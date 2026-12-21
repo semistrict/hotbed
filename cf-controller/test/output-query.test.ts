@@ -151,4 +151,134 @@ describe("queryStoredOutput", () => {
 		expect(badRe).toBeInstanceOf(HotbedError);
 		expect((badRe as HotbedError).code).toBe(ErrorCode.InvalidArgs);
 	});
+
+	it("handles streaming grep with context, overlapping windows, maxLines cap, and tail+context", () => {
+		// 30 lines with matches at 3, 5, 10, 11, 20, 25 and excluded noise on line 4 and 24.
+		const rawLines = Array.from({ length: 30 }, (_, idx) => {
+			const n = idx + 1;
+			if (n === 4 || n === 24) return `noise line ${n}`;
+			if (n === 3 || n === 5 || n === 10 || n === 11 || n === 20 || n === 25) {
+				return `HIT line ${n}`;
+			}
+			return `plain line ${n}`;
+		});
+		const chunks = chunksOf(`${rawLines.join("\n")}\n`);
+
+		// Forward grep with head=1, context=2: match 5 falls within match 3's after-context
+		// so it is emitted as non-match context (matching two-pass semantics), while line 4 is excluded.
+		const headCtx = queryStoredOutput(
+			create(QueryOutputRequestSchema, {
+				id: "c5",
+				grep: ["HIT"],
+				exclude: ["noise"],
+				head: 1,
+				context: 2,
+			}),
+			chunks,
+			finishedOk,
+		);
+		expect(headCtx.matches).toBe(6n);
+		expect(headCtx.lines.map((l) => [Number(l.number), l.match])).toEqual([
+			[1, false],
+			[2, false],
+			[3, true],
+			[5, false],
+		]);
+		expect(headCtx.omitted).toContain("showing 1 of 6 matches (5 not shown");
+
+		// Forward grep capped by maxLines mid-window reports omitted context/matches cleanly.
+		const capped = queryStoredOutput(
+			create(QueryOutputRequestSchema, {
+				id: "c5",
+				grep: ["HIT"],
+				exclude: ["noise"],
+				head: 4,
+				context: 1,
+				maxLines: 5,
+			}),
+			chunks,
+			finishedOk,
+		);
+		expect(capped.matches).toBe(6n);
+		expect(capped.lines.map((l) => [Number(l.number), l.match])).toEqual([
+			[2, false],
+			[3, true],
+			[5, true],
+			[6, false],
+			[9, false],
+		]);
+		expect(capped.omitted).toContain("showing 2 of 6 matches (4 not shown");
+
+		// Tail grep without context (single-pass ring).
+		const tailNoCtx = queryStoredOutput(
+			create(QueryOutputRequestSchema, {
+				id: "c5",
+				grep: ["HIT"],
+				tail: 2,
+			}),
+			chunks,
+			finishedOk,
+		);
+		expect(tailNoCtx.matches).toBe(6n);
+		expect(tailNoCtx.lines.map((l) => [Number(l.number), l.match])).toEqual([
+			[20, true],
+			[25, true],
+		]);
+		expect(tailNoCtx.omitted).toContain("showing 2 of 6 matches (4 not shown");
+
+		// Tail grep with context (two-pass streaming, excluded line 24 omitted).
+		const tailCtx = queryStoredOutput(
+			create(QueryOutputRequestSchema, {
+				id: "c5",
+				grep: ["HIT"],
+				exclude: ["noise"],
+				tail: 2,
+				context: 1,
+			}),
+			chunks,
+			finishedOk,
+		);
+		expect(tailCtx.matches).toBe(6n);
+		expect(tailCtx.lines.map((l) => [Number(l.number), l.match])).toEqual([
+			[19, false],
+			[20, true],
+			[21, false],
+			[25, true],
+			[26, false],
+		]);
+		expect(tailCtx.omitted).toContain("showing 2 of 6 matches (4 not shown");
+
+		// Until + tail + context: matched switches to grep, unmatched falls back to plain tail.
+		const untilTailMatch = queryStoredOutput(
+			create(QueryOutputRequestSchema, {
+				id: "c5",
+				until: "HIT",
+				exclude: ["noise"],
+				tail: 1,
+				context: 1,
+			}),
+			chunks,
+			finishedOk,
+		);
+		expect(untilTailMatch.waited).toBe("matched");
+		expect(untilTailMatch.matches).toBe(6n);
+		expect(untilTailMatch.lines.map((l) => [Number(l.number), l.match])).toEqual([
+			[25, true],
+			[26, false],
+		]);
+
+		const untilTailMiss = queryStoredOutput(
+			create(QueryOutputRequestSchema, {
+				id: "c5",
+				until: "NEVER_PRESENT",
+				tail: 2,
+				context: 1,
+			}),
+			chunks,
+			finishedOk,
+		);
+		expect(untilTailMiss.waited).toBe("ended");
+		expect(untilTailMiss.matches).toBeUndefined();
+		expect(untilTailMiss.lines.map((l) => Number(l.number))).toEqual([29, 30]);
+	});
 });

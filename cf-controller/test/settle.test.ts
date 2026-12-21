@@ -261,4 +261,48 @@ describe("GoUtf8Decoder fast path and UTF-8 byte-budget parity", () => {
 		expect(got12.lines).toEqual(["é", "€", "🚀"]);
 		expect(got12.cut).toBe(false);
 	});
+
+	it("handles surrogate pairs, overwrites, erases, CSI params, and WINDOW wrap-around cleanly", () => {
+		// Non-BMP emoji mixed with mid-line overwrites, CSI P/X, and CSI 0/1/2K.
+		expect(lines("a🚀b🚀c\r\x1b[2GX\n")).toEqual(["aXb🚀c"]);
+		expect(lines("a🚀bcde\x1b[2G\x1b[2P\n")).toEqual(["acde"]);
+		expect(lines("a🚀bcde\x1b[2G\x1b[2X\n")).toEqual(["a  cde"]);
+		expect(lines("a🚀bcde\x1b[3G\x1b[1K\n")).toEqual(["   cde"]);
+		expect(lines("a🚀bcde\x1b[2G\x1b[0K\n")).toEqual(["a"]);
+		// CSI parameter edge cases matching Go's strconv.Atoi + MAX_COLS clamp.
+		expect(lines("abc\x1b[+2GX\n")).toEqual(["aXc"]);
+		expect(lines("abc\x1b[-0GX\n")).toEqual(["Xbc"]);
+		expect(lines("abc\x1b[-2GX\n")).toEqual(["Xbc"]);
+		expect(lines("abc\x1b[0000000000000000000002GX\n")).toEqual(["aXc"]);
+		expect(lines("abc\x1b[9223372036854775808GX\n")).toEqual(["Xbc"]);
+		expect(lines("\x1b[9223372036854775807Gx\n")).toEqual([`${" ".repeat(MAX_COLS - 1)}x`]);
+
+		// Scroll well past multiple WINDOW cycles with cursor-up redraws and SGR colors.
+		const total = WINDOW * 3 + 17;
+		let input = "";
+		for (let i = 0; i < total; i++) {
+			input += `\x1b[32mline ${i}\x1b[0m\n`;
+		}
+		input += "\x1b[3A\x1b[Kredrawn-3\n\n\nfinal\n";
+		const settled = lines(input);
+		expect(settled).toHaveLength(total + 1);
+		expect(settled[0]).toBe("line 0");
+		expect(settled[total - 3]).toBe("redrawn-3");
+		expect(settled[total - 2]).toBe(`line ${total - 2}`);
+		expect(settled[total - 1]).toBe(`line ${total - 1}`);
+		expect(settled[total]).toBe("final");
+
+		// Bounded tail ring in extractLogLines across multiple wrap-arounds (plain and settled).
+		const plainChunks = chunksOf(Array.from({ length: 150 }, (_, i) => `row-${i}\n`).join(""));
+		const plainTail = extractLogLines(plainChunks, 7, 0);
+		expect(plainTail.cut).toBe(false);
+		expect(plainTail.lines).toEqual(Array.from({ length: 7 }, (_, i) => `row-${143 + i}`));
+
+		const ansiChunks = chunksOf(
+			Array.from({ length: 150 }, (_, i) => `\x1b[1;33mrow-${i}\x1b[0m\n`).join(""),
+		);
+		const ansiTail = extractLogLines(ansiChunks, 7, 0);
+		expect(ansiTail.cut).toBe(false);
+		expect(ansiTail.lines).toEqual(Array.from({ length: 7 }, (_, i) => `row-${143 + i}`));
+	});
 });

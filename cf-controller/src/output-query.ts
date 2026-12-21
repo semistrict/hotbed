@@ -12,7 +12,7 @@ import {
 	type QueryOutputRequest,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { ErrorCode, hotbedError } from "./errors.ts";
-import { chunksNeedSettle, GoUtf8Decoder, Screen, type TimedOutputChunk } from "./settle.ts";
+import { forEachChunkLine, type TimedOutputChunk } from "./settle.ts";
 
 const DEFAULT_MAX = 200;
 const MAX_MAX = 5000;
@@ -74,48 +74,294 @@ function clipMatch(s: string, re: RegExp | null): string {
 	return out;
 }
 
-function extractStoredLines(chunks: TimedOutputChunk[], raw: boolean): StoredLine[] {
-	const lines: StoredLine[] = [];
-	const decoder = new GoUtf8Decoder();
-	const push = (text: string, ts: number) => {
-		lines.push({ number: lines.length + 1, text, receivedAt: ts });
-	};
-	if (!raw && chunksNeedSettle(chunks)) {
-		const screen = new Screen((line, ts) => push(line, ts));
-		for (const c of chunks) {
-			screen.write(decoder.decode(c.data), c.receivedAt);
+/** Bounded FIFO ring retaining the newest `cap` items in O(1) per push. */
+class BoundedRing<T> {
+	private readonly items: T[] = [];
+	private head = 0;
+
+	constructor(private readonly cap: number) {}
+
+	push(item: T): void {
+		if (this.cap <= 0) return;
+		if (this.items.length < this.cap) {
+			this.items.push(item);
+			return;
 		}
-		screen.flush();
-		return lines;
+		this.items[this.head] = item;
+		this.head = this.head + 1 === this.cap ? 0 : this.head + 1;
 	}
-	let cur = "";
-	let curTs = 0;
-	const feedPlain = (text: string, ts: number) => {
-		let pos = 0;
-		while (pos < text.length) {
-			const nl = text.indexOf("\n", pos);
-			if (nl === -1) {
-				cur += text.slice(pos);
-				if (ts > 0) curTs = ts;
-				break;
+
+	clear(): void {
+		if (this.items.length === 0) return;
+		this.items.length = 0;
+		this.head = 0;
+	}
+
+	forEach(fn: (item: T) => void): void {
+		const n = this.items.length;
+		for (let i = 0; i < n; i++) {
+			const idx = this.head + i;
+			fn(this.items[idx >= n ? idx - n : idx]!);
+		}
+	}
+
+	toArray(): T[] {
+		if (this.head === 0) return this.items.slice();
+		return this.items.slice(this.head).concat(this.items.slice(0, this.head));
+	}
+}
+
+class PlainCollector {
+	private readonly want: number;
+	private readonly fromEnd: boolean;
+	private readonly take: number;
+	private readonly headLines: StoredLine[] | null;
+	private readonly tailRing: BoundedRing<StoredLine> | null;
+	private keptCount = 0;
+
+	constructor(
+		private readonly defaultMax: number,
+		reqHead: number,
+		reqTail: number,
+		hasRange: boolean,
+	) {
+		if (reqHead > 0) {
+			this.want = reqHead;
+			this.fromEnd = false;
+		} else if (reqTail > 0) {
+			this.want = reqTail;
+			this.fromEnd = true;
+		} else if (hasRange) {
+			this.want = defaultMax;
+			this.fromEnd = false;
+		} else {
+			this.want = defaultMax;
+			this.fromEnd = true;
+		}
+		this.take = Math.min(this.want, defaultMax);
+		this.headLines = this.fromEnd ? null : [];
+		this.tailRing = this.fromEnd ? new BoundedRing<StoredLine>(this.take) : null;
+	}
+
+	feed(number: number, text: string, receivedAt: number): void {
+		this.keptCount++;
+		if (this.tailRing) {
+			this.tailRing.push({ number, text, receivedAt });
+		} else if (this.headLines!.length < this.take) {
+			this.headLines!.push({ number, text, receivedAt });
+		}
+	}
+
+	finish(): { outLines: OutputLine[]; omitted: string } {
+		const picked = this.tailRing ? this.tailRing.toArray() : this.headLines!;
+		const outLines = picked.map((l) =>
+			create(OutputLineSchema, {
+				number: BigInt(l.number),
+				text: clipLine(l.text),
+				match: false,
+				receivedAt: BigInt(l.receivedAt),
+			}),
+		);
+		let omitted = "";
+		const left = this.keptCount - outLines.length;
+		if (left > 0) {
+			const capped = this.take === this.defaultMax && this.want >= this.defaultMax;
+			const headMsg =
+				outLines.length === 0
+					? `${left} lines in range not shown`
+					: `showing lines ${outLines[0]!.number}–${outLines[outLines.length - 1]!.number} of the ${this.keptCount} in range; ${left} not shown`;
+			const capMsg = capped
+				? ` (an answer holds at most ${this.defaultMax} lines: --max raises it up to ${MAX_MAX})`
+				: "";
+			omitted = `${headMsg}${capMsg}: page with --from/--to or --after, or find what matters with --grep`;
+		}
+		return { outLines, omitted };
+	}
+}
+
+function formatGrepOmitted(
+	shown: number,
+	totalMatches: number,
+	cut: boolean,
+	defaultMax: number,
+): string {
+	const left = totalMatches - shown;
+	if (left <= 0 && !cut) return "";
+	return left > 0
+		? `showing ${shown} of ${totalMatches} matches (${left} not shown; an answer holds at most ${defaultMax} lines: --max raises it up to ${MAX_MAX}): narrow with --from/--to, --after, or --head/--tail`
+		: `some context lines were omitted (an answer holds at most ${defaultMax} lines: --max raises it up to ${MAX_MAX})`;
+}
+
+class ForwardGrepCollector {
+	private readonly want: number;
+	private readonly limit: number;
+	private readonly beforeRing: BoundedRing<StoredLine> | null;
+	private readonly outLines: OutputLine[] = [];
+	private totalMatches = 0;
+	private chosenCount = 0;
+	private shownMatches = 0;
+	private lastChosenNum = 0;
+	private lastEmittedNum = 0;
+	private cut = false;
+
+	constructor(
+		private readonly re: RegExp,
+		private readonly defaultMax: number,
+		private readonly context: number,
+		reqHead: number,
+	) {
+		this.want = reqHead > 0 ? reqHead : 0;
+		const take = Math.min(this.want, defaultMax);
+		this.limit = take > 0 ? take : Math.max(1, Math.ceil(defaultMax / (2 * context + 1)));
+		this.beforeRing = context > 0 ? new BoundedRing<StoredLine>(context) : null;
+	}
+
+	private emit(number: number, text: string, receivedAt: number, isMatch: boolean): void {
+		if (this.outLines.length === this.defaultMax) {
+			this.cut = true;
+			return;
+		}
+		this.outLines.push(
+			create(OutputLineSchema, {
+				number: BigInt(number),
+				text: isMatch ? clipMatch(text, this.re) : clipLine(text),
+				match: isMatch,
+				receivedAt: BigInt(receivedAt),
+			}),
+		);
+		this.lastEmittedNum = number;
+		if (isMatch) this.shownMatches++;
+	}
+
+	feed(number: number, text: string, receivedAt: number): void {
+		if (this.re.test(text)) {
+			this.totalMatches++;
+			if (this.chosenCount < this.limit) {
+				this.chosenCount++;
+				if (this.beforeRing) {
+					const minCtx = number - this.context;
+					this.beforeRing.forEach((b) => {
+						if (b.number >= minCtx && b.number > this.lastEmittedNum) {
+							this.emit(b.number, b.text, b.receivedAt, false);
+						}
+					});
+					this.beforeRing.clear();
+				}
+				this.emit(number, text, receivedAt, true);
+				this.lastChosenNum = number;
+			} else if (this.lastChosenNum > 0 && number <= this.lastChosenNum + this.context) {
+				this.emit(number, text, receivedAt, false);
 			}
-			cur += text.slice(pos, nl);
-			if (ts > 0) curTs = ts;
-			push(cur, curTs);
-			cur = "";
-			curTs = 0;
-			pos = nl + 1;
+			return;
 		}
-	};
-	for (const c of chunks) {
-		feedPlain(decoder.decode(c.data), c.receivedAt);
+		if (this.lastChosenNum > 0 && number <= this.lastChosenNum + this.context) {
+			this.emit(number, text, receivedAt, false);
+		} else if (this.beforeRing && this.chosenCount < this.limit) {
+			this.beforeRing.push({ number, text, receivedAt });
+		}
 	}
-	const tailText = decoder.flush();
-	if (tailText) feedPlain(tailText, 0);
-	if (cur.length > 0) {
-		push(cur, curTs);
+
+	finish(): { outLines: OutputLine[]; matches: bigint; omitted: string } {
+		const cut = this.cut || (this.want > this.defaultMax && this.totalMatches > this.defaultMax);
+		return {
+			outLines: this.outLines,
+			matches: BigInt(this.totalMatches),
+			omitted: formatGrepOmitted(this.shownMatches, this.totalMatches, cut, this.defaultMax),
+		};
 	}
-	return lines;
+}
+
+class TailGrepCollector {
+	private readonly want: number;
+	private readonly take: number;
+	private readonly linesRing: BoundedRing<StoredLine> | null;
+	private readonly numsRing: BoundedRing<number> | null;
+	private totalMatches = 0;
+
+	constructor(
+		private readonly re: RegExp,
+		private readonly defaultMax: number,
+		private readonly context: number,
+		reqTail: number,
+	) {
+		this.want = reqTail;
+		this.take = Math.min(reqTail, defaultMax);
+		this.linesRing = context === 0 ? new BoundedRing<StoredLine>(this.take) : null;
+		this.numsRing = context > 0 ? new BoundedRing<number>(this.take) : null;
+	}
+
+	feed(number: number, text: string, receivedAt: number): void {
+		if (!this.re.test(text)) return;
+		this.totalMatches++;
+		if (this.linesRing) {
+			this.linesRing.push({ number, text, receivedAt });
+		} else {
+			this.numsRing!.push(number);
+		}
+	}
+
+	finish(
+		chunks: TimedOutputChunk[],
+		raw: boolean,
+		inRange: (n: number) => boolean,
+		excludeRe: RegExp | null,
+	): { outLines: OutputLine[]; matches: bigint; omitted: string } {
+		if (this.linesRing) {
+			const picked = this.linesRing.toArray();
+			const outLines = picked.map((l) =>
+				create(OutputLineSchema, {
+					number: BigInt(l.number),
+					text: clipMatch(l.text, this.re),
+					match: true,
+					receivedAt: BigInt(l.receivedAt),
+				}),
+			);
+			const cut = this.want > this.defaultMax && this.totalMatches > this.defaultMax;
+			return {
+				outLines,
+				matches: BigInt(this.totalMatches),
+				omitted: formatGrepOmitted(outLines.length, this.totalMatches, cut, this.defaultMax),
+			};
+		}
+		const chosen = this.numsRing!.toArray();
+		if (chosen.length === 0) {
+			return { outLines: [], matches: BigInt(this.totalMatches), omitted: "" };
+		}
+		const isMatch = new Set(chosen);
+		const outLines: OutputLine[] = [];
+		let ci = 0;
+		let cut = this.want > this.defaultMax && this.totalMatches > this.defaultMax;
+		let shown = 0;
+		let lineNum = 0;
+		let stopped = false;
+		forEachChunkLine(chunks, raw, (text, receivedAt) => {
+			lineNum++;
+			if (stopped) return;
+			while (ci < chosen.length && chosen[ci]! + this.context < lineNum) ci++;
+			if (ci === chosen.length || lineNum < chosen[ci]! - this.context) return;
+			if (!inRange(lineNum) || (excludeRe && excludeRe.test(text))) return;
+			if (outLines.length === this.defaultMax) {
+				cut = true;
+				stopped = true;
+				return;
+			}
+			const m = isMatch.has(lineNum);
+			if (m) shown++;
+			outLines.push(
+				create(OutputLineSchema, {
+					number: BigInt(lineNum),
+					text: m ? clipMatch(text, this.re) : clipLine(text),
+					match: m,
+					receivedAt: BigInt(receivedAt),
+				}),
+			);
+		});
+		return {
+			outLines,
+			matches: BigInt(this.totalMatches),
+			omitted: formatGrepOmitted(shown, this.totalMatches, cut, this.defaultMax),
+		};
+	}
 }
 
 function requestFilter(req: QueryOutputRequest): OutputFilter | undefined {
@@ -191,16 +437,14 @@ export function queryStoredOutput(
 	}
 
 	const filter = requestFilter(req);
-	let grepRe = compilePatterns(req.grep, req.ignoreCase, "grep");
+	const grepRe = compilePatterns(req.grep, req.ignoreCase, "grep");
 	const excludeRe = compilePatterns(req.exclude, req.ignoreCase, "exclude");
 	const untilRe = req.until ? compilePatterns([req.until], req.ignoreCase, "until") : null;
 
-	const allLines = extractStoredLines(chunks, req.raw);
-	const total = allLines.length;
 	const totalBytes =
 		chunks.length > 0
 			? Math.max(
-					chunks[chunks.length - 1].nextOffset,
+					chunks[chunks.length - 1]!.nextOffset,
 					chunks.reduce((acc, c) => acc + c.data.byteLength, 0),
 				)
 			: 0;
@@ -209,23 +453,19 @@ export function queryStoredOutput(
 	const to = Number(req.to);
 	const after = Number(req.after);
 
-	let waited = "";
-	if (untilRe) {
-		const matchedUntil = allLines.some((l) => l.number > after && untilRe.test(l.text));
-		waited = matchedUntil ? "matched" : "ended";
-		if (matchedUntil && !grepRe) {
-			grepRe = untilRe;
+	// Match internal/outq.FilterMax: never lower the line budget below DEFAULT_MAX
+	// for small --head/--tail (which would clip --context lines around a match),
+	// and expand the budget for large --head/--tail * (1 + 2*context) up to MAX_MAX.
+	let filterMax = 0;
+	if (filter && (filter.head > 0 || filter.tail > 0)) {
+		let n = Math.max(filter.head, filter.tail);
+		if (filter.grep.length > 0) {
+			n *= 1 + 2 * filter.context;
 		}
-	} else if (req.wait) {
-		waited = "ended";
+		filterMax = Math.min(Math.max(n, DEFAULT_MAX), MAX_MAX);
 	}
-
 	const defaultMax =
-		req.maxLines > 0
-			? Math.min(req.maxLines, MAX_MAX)
-			: filter && (filter.head > 0 || filter.tail > 0)
-				? Math.min(Math.max(filter.head, filter.tail), MAX_MAX)
-				: DEFAULT_MAX;
+		req.maxLines > 0 ? Math.min(req.maxLines, MAX_MAX) : filterMax > 0 ? filterMax : DEFAULT_MAX;
 
 	const inRange = (n: number): boolean => {
 		if (from > 0 && n < from) return false;
@@ -233,112 +473,64 @@ export function queryStoredOutput(
 		if (n <= after) return false;
 		return true;
 	};
-	const kept = (l: StoredLine): boolean =>
-		inRange(l.number) && (!excludeRe || !excludeRe.test(l.text));
 
-	let outLines: OutputLine[] = [];
-	let matches: bigint | undefined;
+	const activeGrepRe = grepRe ?? untilRe;
+	const needPlain = !grepRe;
+	const plain = needPlain
+		? new PlainCollector(defaultMax, req.head, req.tail, from > 0 || to > 0 || after > 0)
+		: null;
+	const forwardGrep =
+		activeGrepRe && req.tail === 0
+			? new ForwardGrepCollector(activeGrepRe, defaultMax, req.context, req.head)
+			: null;
+	const tailGrep =
+		activeGrepRe && req.tail > 0
+			? new TailGrepCollector(activeGrepRe, defaultMax, req.context, req.tail)
+			: null;
+
+	let total = 0;
 	let inRangeAll = 0;
-	let omitted = "";
+	let matchedUntil = false;
+	forEachChunkLine(chunks, req.raw, (text, receivedAt) => {
+		const n = ++total;
+		if (untilRe && !matchedUntil && n > after && untilRe.test(text)) {
+			matchedUntil = true;
+		}
+		if (!inRange(n)) return;
+		inRangeAll++;
+		if (excludeRe && excludeRe.test(text)) return;
+		if (plain && !matchedUntil) {
+			plain.feed(n, text, receivedAt);
+		}
+		if (forwardGrep) {
+			forwardGrep.feed(n, text, receivedAt);
+		} else if (tailGrep) {
+			tailGrep.feed(n, text, receivedAt);
+		}
+	});
 
-	if (grepRe) {
-		const want = req.head > 0 ? req.head : req.tail > 0 ? req.tail : 0;
-		const fromEnd = req.tail > 0;
-		const take = Math.min(want, defaultMax);
-		const matchedNums: number[] = [];
-		for (const l of allLines) {
-			if (!inRange(l.number)) continue;
-			inRangeAll++;
-			if (!kept(l) || !grepRe.test(l.text)) continue;
-			matchedNums.push(l.number);
-		}
-		const totalMatches = matchedNums.length;
-		matches = BigInt(totalMatches);
-		let chosen: number[];
-		if (fromEnd) {
-			chosen = matchedNums.slice(Math.max(0, matchedNums.length - take));
-		} else if (take > 0) {
-			chosen = matchedNums.slice(0, take);
-		} else {
-			const limit = Math.max(1, Math.ceil(defaultMax / (2 * req.context + 1)));
-			chosen = matchedNums.slice(0, limit);
-		}
-		if (chosen.length > 0) {
-			const isMatch = new Set(chosen);
-			let ci = 0;
-			let cut = want > defaultMax && totalMatches > defaultMax;
-			for (const l of allLines) {
-				while (ci < chosen.length && chosen[ci] + req.context < l.number) ci++;
-				if (ci === chosen.length || l.number < chosen[ci] - req.context) continue;
-				const m = isMatch.has(l.number);
-				if (!kept(l)) continue;
-				if (outLines.length === defaultMax) {
-					cut = true;
-					break;
-				}
-				outLines.push(
-					create(OutputLineSchema, {
-						number: BigInt(l.number),
-						text: m ? clipMatch(l.text, grepRe) : clipLine(l.text),
-						match: m,
-						receivedAt: BigInt(l.receivedAt),
-					}),
-				);
-			}
-			const shown = outLines.filter((l) => l.match).length;
-			const left = totalMatches - shown;
-			if (left > 0 || cut) {
-				omitted =
-					left > 0
-						? `showing ${shown} of ${totalMatches} matches (${left} not shown; an answer holds at most ${defaultMax} lines: --max raises it up to ${MAX_MAX}): narrow with --from/--to, --after, or --head/--tail`
-						: `some context lines were omitted (an answer holds at most ${defaultMax} lines: --max raises it up to ${MAX_MAX})`;
-			}
-		}
+	let waited = "";
+	if (untilRe) {
+		waited = matchedUntil ? "matched" : "ended";
+	} else if (req.wait) {
+		waited = "ended";
+	}
+
+	let outLines: OutputLine[];
+	let matches: bigint | undefined;
+	let omitted: string;
+	const useGrep = grepRe !== null || matchedUntil;
+	if (useGrep) {
+		const res = forwardGrep
+			? forwardGrep.finish()
+			: tailGrep!.finish(chunks, req.raw, inRange, excludeRe);
+		outLines = res.outLines;
+		matches = res.matches;
+		omitted = res.omitted;
 	} else {
-		let want = req.head;
-		let fromEnd = false;
-		if (req.head > 0) {
-			// from start
-		} else if (req.tail > 0) {
-			want = req.tail;
-			fromEnd = true;
-		} else if (from > 0 || to > 0 || after > 0) {
-			want = defaultMax;
-		} else {
-			want = defaultMax;
-			fromEnd = true;
-		}
-		const take = Math.min(want, defaultMax);
-		const keptLines: StoredLine[] = [];
-		for (const l of allLines) {
-			if (!inRange(l.number)) continue;
-			inRangeAll++;
-			if (excludeRe && excludeRe.test(l.text)) continue;
-			keptLines.push(l);
-		}
-		const picked = fromEnd
-			? keptLines.slice(Math.max(0, keptLines.length - take))
-			: keptLines.slice(0, take);
-		outLines = picked.map((l) =>
-			create(OutputLineSchema, {
-				number: BigInt(l.number),
-				text: clipLine(l.text),
-				match: false,
-				receivedAt: BigInt(l.receivedAt),
-			}),
-		);
-		const left = keptLines.length - outLines.length;
-		if (left > 0) {
-			const capped = take === defaultMax && want >= defaultMax;
-			const headMsg =
-				outLines.length === 0
-					? `${left} lines in range not shown`
-					: `showing lines ${outLines[0].number}–${outLines[outLines.length - 1].number} of the ${keptLines.length} in range; ${left} not shown`;
-			const capMsg = capped
-				? ` (an answer holds at most ${defaultMax} lines: --max raises it up to ${MAX_MAX})`
-				: "";
-			omitted = `${headMsg}${capMsg}: page with --from/--to or --after, or find what matters with --grep`;
-		}
+		const res = plain!.finish();
+		outLines = res.outLines;
+		omitted = res.omitted;
 	}
 
 	if (filter && outLines.length === 0 && inRangeAll > 0 && !omitted) {

@@ -30,6 +30,7 @@ export interface ExtractedLogLines {
  * cursor up: more than any multi-line progress display.
  */
 export const WINDOW = 64;
+const WINDOW_MASK = WINDOW - 1;
 /**
  * The height of the terminal a command runs in (guestd's): absolute
  * positions (CSI H) count from the top of its last SCREEN_ROWS rows.
@@ -41,7 +42,7 @@ export const SCREEN_ROWS = 50;
  */
 export const MAX_COLS = 1 << 16;
 
-const INT64_MAX = (1n << 63n) - 1n;
+const INT64_MAX_STR = "9223372036854775807";
 
 const enum EscState {
 	Ground,
@@ -52,19 +53,85 @@ const enum EscState {
 	Charset, // after ESC ( and the like: one more character
 }
 
-type Row = string[]; // one code point per column
+// A row is stored as a plain string whenever every code point on it is a
+// non-surrogate BMP character (so string.length === column count). Only rows
+// that receive a surrogate code point (e.g. emoji) materialize a code-point
+// array so column indexing stays exact without allocating per-character arrays
+// for typical build logs.
+type Row = string | string[];
 
 function rowLine(r: Row): string {
+	if (typeof r === "string") {
+		let end = r.length;
+		while (end > 0 && r.charCodeAt(end - 1) === 0x20) end--;
+		return end === r.length ? r : r.slice(0, end);
+	}
 	let end = r.length;
 	while (end > 0 && r[end - 1] === " ") end--;
-	return r.slice(0, end).join("");
+	if (end === 0) return "";
+	return end === r.length ? r.join("") : r.slice(0, end).join("");
+}
+
+/** Parses the i-th ';'-delimited CSI parameter matching Go's strconv.Atoi + MAX_COLS clamp. */
+function parseCsiParam(params: string, index: number, def: number): number {
+	const len = params.length;
+	let start = 0;
+	for (let field = 0; field < index; field++) {
+		const sep = params.indexOf(";", start);
+		if (sep === -1) return def;
+		start = sep + 1;
+	}
+	let end = params.indexOf(";", start);
+	if (end === -1) end = len;
+	if (start === end) return def;
+
+	let p = start;
+	let neg = false;
+	const first = params.charCodeAt(p);
+	if (first === 0x2d) {
+		// '-'
+		neg = true;
+		p++;
+	} else if (first === 0x2b) {
+		// '+'
+		p++;
+	}
+	if (p === end) return def;
+
+	let sigStart = -1;
+	for (let k = p; k < end; k++) {
+		const c = params.charCodeAt(k);
+		if (c < 0x30 || c > 0x39) return def;
+		if (sigStart === -1 && c !== 0x30) sigStart = k;
+	}
+	if (sigStart === -1) {
+		// All zeros (including "-0", "+0", "000"): value is 0.
+		return def > 0 ? def : 0;
+	}
+	if (neg) return def;
+
+	const sigLen = end - sigStart;
+	if (sigLen > 19) return def;
+	if (sigLen === 19) {
+		return params.slice(sigStart, end) > INT64_MAX_STR ? def : MAX_COLS;
+	}
+	if (sigLen > 5) return MAX_COLS;
+
+	let v = 0;
+	for (let k = sigStart; k < end; k++) {
+		v = v * 10 + (params.charCodeAt(k) - 0x30);
+	}
+	return v > MAX_COLS ? MAX_COLS : v;
 }
 
 /** A terminal emulator that emits each row once it settles. */
 export class Screen {
-	private rows: Row[] = [[]];
-	private rowTs: number[] = [0]; // receive time (unix ms) of each row, 0 when unknown
-	private row = 0; // the cursor's row, an index into rows
+	// Circular buffer of WINDOW rows: logical row i lives at (head + i) & WINDOW_MASK.
+	private readonly rows: Row[];
+	private readonly rowTs = new Float64Array(WINDOW); // receive time (unix ms) of each row, 0 when unknown
+	private head = 0;
+	private count = 1;
+	private row = 0; // the cursor's logical row in [0, count)
 	private col = 0;
 	private curTs = 0; // the receive time of the write executing
 
@@ -72,194 +139,321 @@ export class Screen {
 	private state = EscState.Ground;
 	private params = "";
 
-	// The cursor as saved (ESC 7, CSI s), its row an index into rows kept
-	// current as rows settle; savedRow < 0 once that row has settled.
+	// The cursor as saved (ESC 7, CSI s), its logical row kept current as rows
+	// settle; savedRow < 0 once that row has settled.
 	private saved = false;
 	private savedRow = 0;
 	private savedCol = 0;
 
-	constructor(private readonly emit: (line: string, ts: number) => void) {}
+	constructor(private readonly emit: (line: string, ts: number) => void) {
+		this.rows = Array.from<unknown, Row>({ length: WINDOW }, () => "");
+	}
 
 	/** Feeds text the program wrote, received at unix-ms ts (0 when unknown). */
 	write(text: string, ts = 0): void {
 		const prev = this.curTs;
 		this.curTs = ts;
-		for (const ch of text) this.char(ch);
-		this.curTs = prev;
-	}
+		const len = text.length;
+		let i = 0;
+		while (i < len) {
+			if (this.state === EscState.Ground) {
+				const c0 = text.charCodeAt(i);
+				// Fast path: contiguous span of printable non-surrogate BMP chars.
+				if (c0 >= 0x20 && c0 !== 0x7f && (c0 < 0xd800 || c0 > 0xdfff)) {
+					const start = i;
+					i++;
+					while (i < len) {
+						const c = text.charCodeAt(i);
+						if (c < 0x20 || c === 0x7f || (c >= 0xd800 && c <= 0xdfff)) break;
+						i++;
+					}
+					this.putSpan(text, start, i);
+					continue;
+				}
+				if (c0 === 0x0a) {
+					// A newline starts the next line at its start, as a terminal turns
+					// it into \r\n (onlcr) and as a log written to a file means.
+					this.lineFeed();
+					this.col = 0;
+					i++;
+					continue;
+				}
+				if (c0 === 0x1b) {
+					// Fast path for complete CSI sequences within this write (especially SGR \x1b[...m).
+					if (i + 1 < len && text.charCodeAt(i + 1) === 0x5b) {
+						let j = i + 2;
+						while (j < len) {
+							const cc = text.charCodeAt(j);
+							if (cc < 0x20 || cc > 0x3f) break;
+							j++;
+						}
+						if (j < len) {
+							const finalCode = text.charCodeAt(j);
+							if (finalCode < 0xd800 || finalCode > 0xdfff) {
+								if (
+									finalCode === 0x6d || // 'm' (SGR colors)
+									(j > i + 2 &&
+										(text.charCodeAt(i + 2) === 0x3f ||
+											text.charCodeAt(i + 2) === 0x3e ||
+											text.charCodeAt(i + 2) === 0x3d))
+								) {
+									i = j + 1;
+									continue;
+								}
+								this.params = j > i + 2 ? text.slice(i + 2, j) : "";
+								this.applyCsi(finalCode);
+								i = j + 1;
+								continue;
+							}
+						}
+					}
+					this.state = EscState.Escape;
+					i++;
+					continue;
+				}
+				if (c0 === 0x0d) {
+					this.col = 0;
+					i++;
+					continue;
+				}
+				if (c0 === 0x08) {
+					if (this.col > 0) this.col--;
+					i++;
+					continue;
+				}
+				if (c0 === 0x09) {
+					this.col = Math.min(((this.col >> 3) + 1) << 3, MAX_COLS);
+					i++;
+					continue;
+				}
+				if (c0 < 0x20 || c0 === 0x7f) {
+					// other controls (BEL, SI, SO, NUL) print nothing
+					i++;
+					continue;
+				}
+				// Surrogate code unit (0xd800..0xdfff): match `for (const ch of text)`.
+				if (c0 >= 0xd800 && c0 <= 0xdbff && i + 1 < len) {
+					const c1 = text.charCodeAt(i + 1);
+					if (c1 >= 0xdc00 && c1 <= 0xdfff) {
+						this.putCodePoint(text.slice(i, i + 2));
+						i += 2;
+						continue;
+					}
+				}
+				this.putCodePoint(text[i]!);
+				i++;
+				continue;
+			}
 
-	private char(ch: string): void {
-		switch (this.state) {
-			case EscState.Escape:
-				this.escapeChar(ch);
-				return;
-			case EscState.CSI:
-				this.csiChar(ch);
-				return;
-			case EscState.OSC:
-				if (ch === "\x07") this.state = EscState.Ground;
-				else if (ch === "\x1b") this.state = EscState.OSCEsc;
-				return;
-			case EscState.OSCEsc:
+			if (this.state === EscState.OSC) {
+				while (i < len) {
+					const c = text.charCodeAt(i);
+					if (c === 0x07) {
+						this.state = EscState.Ground;
+						i++;
+						break;
+					}
+					if (c === 0x1b) {
+						this.state = EscState.OSCEsc;
+						i++;
+						break;
+					}
+					i++;
+				}
+				continue;
+			}
+
+			if (this.state === EscState.CSI) {
+				const start = i;
+				while (i < len) {
+					const c = text.charCodeAt(i);
+					if (c < 0x20 || c > 0x3f) break;
+					i++;
+				}
+				if (i > start) this.params += text.slice(start, i);
+				if (i < len) {
+					const c = text.charCodeAt(i);
+					i += this.codePointUnits(text, i, len);
+					this.finishCsi(c);
+				}
+				continue;
+			}
+
+			const c = text.charCodeAt(i);
+			i += this.codePointUnits(text, i, len);
+			if (this.state === EscState.Escape) {
+				this.escapeChar(c);
+			} else if (this.state === EscState.OSCEsc) {
 				// ESC \ ends it; any other ESC starts a new sequence.
-				if (ch === "\\") {
+				if (c === 0x5c) {
 					this.state = EscState.Ground;
 				} else {
 					this.state = EscState.Escape;
-					this.escapeChar(ch);
+					this.escapeChar(c);
 				}
-				return;
-			case EscState.Charset:
+			} else {
+				// EscState.Charset
 				this.state = EscState.Ground;
-				return;
+			}
 		}
-		const code = ch.codePointAt(0)!;
-		if (ch === "\x1b") {
-			this.state = EscState.Escape;
-		} else if (ch === "\n") {
-			// A newline starts the next line at its start, as a terminal turns
-			// it into \r\n (onlcr) and as a log written to a file means.
-			this.lineFeed();
-			this.col = 0;
-		} else if (ch === "\r") {
-			this.col = 0;
-		} else if (ch === "\b") {
-			if (this.col > 0) this.col--;
-		} else if (ch === "\t") {
-			this.col = Math.min((Math.floor(this.col / 8) + 1) * 8, MAX_COLS);
-		} else if (code < 0x20 || code === 0x7f) {
-			// other controls (BEL, SI, SO, NUL) print nothing
-		} else {
-			this.put(ch);
-		}
+		this.curTs = prev;
 	}
 
-	private escapeChar(ch: string): void {
+	private codePointUnits(text: string, i: number, len: number): number {
+		const c0 = text.charCodeAt(i);
+		if (c0 >= 0xd800 && c0 <= 0xdbff && i + 1 < len) {
+			const c1 = text.charCodeAt(i + 1);
+			if (c1 >= 0xdc00 && c1 <= 0xdfff) return 2;
+		}
+		return 1;
+	}
+
+	private slotOf(logicalRow: number): number {
+		return (this.head + logicalRow) & WINDOW_MASK;
+	}
+
+	private ensureCells(logicalRow: number): string[] {
+		const slot = this.slotOf(logicalRow);
+		const r = this.rows[slot]!;
+		if (typeof r !== "string") return r;
+		const arr: string[] = [];
+		for (let k = 0; k < r.length; k++) arr.push(r[k]!);
+		this.rows[slot] = arr;
+		return arr;
+	}
+
+	private escapeChar(code: number): void {
 		this.state = EscState.Ground;
-		switch (ch) {
-			case "[":
+		switch (code) {
+			case 0x5b: // '['
 				this.state = EscState.CSI;
 				this.params = "";
 				return;
-			case "]":
+			case 0x5d: // ']'
 				this.state = EscState.OSC;
 				return;
-			case "(":
-			case ")":
-			case "*":
-			case "+":
-			case "#":
-			case "%":
+			case 0x28: // '('
+			case 0x29: // ')'
+			case 0x2a: // '*'
+			case 0x2b: // '+'
+			case 0x23: // '#'
+			case 0x25: // '%'
 				this.state = EscState.Charset;
 				return;
-			case "7": // save the cursor
+			case 0x37: // '7': save the cursor
 				this.save();
 				return;
-			case "8": // restore it
+			case 0x38: // '8': restore it
 				this.restore();
 				return;
-			case "M": // reverse index: up a row
+			case 0x4d: // 'M': reverse index: up a row
 				this.up(1);
 				return;
-			case "E": // next line
+			case 0x45: // 'E': next line
 				this.lineFeed();
 				this.col = 0;
 				return;
-			case "D": // index: down a row
+			case 0x44: // 'D': index: down a row
 				this.lineFeed();
 				return;
 		}
 		// ESC =, and the rest change nothing seen here
 	}
 
-	/** Parameter i of the CSI in progress, as Go's strconv.Atoi reads it. */
 	private param(i: number, def: number): number {
-		const p = this.params.split(";")[i];
-		if (p === undefined || !/^[+-]?\d+$/.test(p)) return def;
-		const v = BigInt(p);
-		if (v < 0n || v > INT64_MAX) return def;
-		if (v === 0n && def > 0) return def;
-		return v > BigInt(MAX_COLS) ? MAX_COLS : Number(v);
+		return parseCsiParam(this.params, i, def);
 	}
 
-	private csiChar(ch: string): void {
-		const code = ch.codePointAt(0)!;
-		if (code >= 0x20 && code <= 0x3f) {
-			// parameters and intermediates
-			this.params += ch;
-			return;
-		}
+	private finishCsi(finalCode: number): void {
 		this.state = EscState.Ground;
-		const lead = this.params[0];
-		if (lead === "?" || lead === ">" || lead === "=") {
+		const lead = this.params.charCodeAt(0);
+		if (lead === 0x3f || lead === 0x3e || lead === 0x3d) {
 			return; // private modes: cursor visibility, alternate screens and the like
 		}
-		const n = (i: number, def: number) => this.param(i, def);
-		switch (ch) {
-			case "A": // cursor up
-				this.up(n(0, 1));
+		this.applyCsi(finalCode);
+	}
+
+	private applyCsi(finalCode: number): void {
+		switch (finalCode) {
+			case 0x41: // 'A': cursor up
+				this.up(this.param(0, 1));
 				break;
-			case "B":
-			case "e": // cursor down
-				this.down(n(0, 1));
+			case 0x42: // 'B'
+			case 0x65: // 'e': cursor down
+				this.down(this.param(0, 1));
 				break;
-			case "C":
-			case "a": // cursor forward
-				this.col = Math.min(this.col + n(0, 1), MAX_COLS);
+			case 0x43: // 'C'
+			case 0x61: // 'a': cursor forward
+				this.col = Math.min(this.col + this.param(0, 1), MAX_COLS);
 				break;
-			case "D": // cursor back
-				this.col = Math.max(0, this.col - n(0, 1));
+			case 0x44: // 'D': cursor back
+				this.col = Math.max(0, this.col - this.param(0, 1));
 				break;
-			case "E": // next line
-				this.down(n(0, 1));
+			case 0x45: // 'E': next line
+				this.down(this.param(0, 1));
 				this.col = 0;
 				break;
-			case "F": // previous line
-				this.up(n(0, 1));
+			case 0x46: // 'F': previous line
+				this.up(this.param(0, 1));
 				this.col = 0;
 				break;
-			case "G":
-			case "`": // column
-				this.col = n(0, 1) - 1;
+			case 0x47: // 'G'
+			case 0x60: // '`': column
+				this.col = this.param(0, 1) - 1;
 				break;
-			case "H":
-			case "f": {
-				// position on the screen: its last SCREEN_ROWS rows
-				const top = Math.max(0, this.rows.length - SCREEN_ROWS);
-				this.row = top + Math.min(n(0, 1), SCREEN_ROWS) - 1;
-				while (this.row >= this.rows.length) {
-					this.rows.push([]);
-					this.rowTs.push(0);
+			case 0x48: // 'H'
+			case 0x66: {
+				// 'f': position on the screen: its last SCREEN_ROWS rows
+				const top = Math.max(0, this.count - SCREEN_ROWS);
+				this.row = top + Math.min(this.param(0, 1), SCREEN_ROWS) - 1;
+				while (this.row >= this.count) {
+					const s = this.slotOf(this.count);
+					this.rows[s] = "";
+					this.rowTs[s] = 0;
+					this.count++;
 				}
-				this.col = n(1, 1) - 1;
+				this.col = this.param(1, 1) - 1;
 				break;
 			}
-			case "s":
+			case 0x73: // 's'
 				this.save();
 				break;
-			case "u":
+			case 0x75: // 'u'
 				this.restore();
 				break;
-			case "K": // erase in line
-				this.eraseLine(n(0, 0));
+			case 0x4b: // 'K': erase in line
+				this.eraseLine(this.param(0, 0));
 				break;
-			case "J": // erase in display
-				this.eraseDisplay(n(0, 0));
+			case 0x4a: // 'J': erase in display
+				this.eraseDisplay(this.param(0, 0));
 				break;
-			case "P": {
-				// delete characters
-				const r = this.rows[this.row];
+			case 0x50: {
+				// 'P': delete characters
+				const slot = this.slotOf(this.row);
+				const r = this.rows[slot]!;
 				if (this.col < r.length) {
-					r.splice(this.col, Math.min(n(0, 1), r.length - this.col));
+					const del = Math.min(this.param(0, 1), r.length - this.col);
+					if (typeof r === "string") {
+						this.rows[slot] = r.slice(0, this.col) + r.slice(this.col + del);
+					} else {
+						r.splice(this.col, del);
+					}
 					this.touchRow(this.row);
 				}
 				break;
 			}
-			case "X": {
-				// erase characters
-				const r = this.rows[this.row];
-				const end = Math.min(this.col + n(0, 1), r.length);
-				for (let i = this.col; i < end; i++) r[i] = " ";
+			case 0x58: {
+				// 'X': erase characters
+				const slot = this.slotOf(this.row);
+				const r = this.rows[slot]!;
+				const end = Math.min(this.col + this.param(0, 1), r.length);
+				if (this.col < end) {
+					if (typeof r === "string") {
+						this.rows[slot] = r.slice(0, this.col) + " ".repeat(end - this.col) + r.slice(end);
+					} else {
+						for (let k = this.col; k < end; k++) r[k] = " ";
+					}
+				}
 				this.touchRow(this.row);
 				break;
 			}
@@ -269,8 +463,8 @@ export class Screen {
 	}
 
 	private touchRow(row: number): void {
-		if (this.curTs > 0 && row >= 0 && row < this.rowTs.length) {
-			this.rowTs[row] = this.curTs;
+		if (this.curTs > 0 && row >= 0 && row < this.count) {
+			this.rowTs[this.slotOf(row)] = this.curTs;
 		}
 	}
 
@@ -287,9 +481,43 @@ export class Screen {
 		}
 	}
 
-	private put(ch: string): void {
+	private putSpan(text: string, start: number, end: number): void {
+		if (this.col >= MAX_COLS || start >= end) return;
+		const len = Math.min(end - start, MAX_COLS - this.col);
+		const slot = this.slotOf(this.row);
+		const r = this.rows[slot]!;
+		if (typeof r !== "string") {
+			while (r.length < this.col) r.push(" ");
+			for (let k = 0; k < len; k++) {
+				r[this.col + k] = text[start + k]!;
+			}
+			this.touchRow(this.row);
+			this.col += len;
+			return;
+		}
+		const slice = start === 0 && len === text.length ? text : text.slice(start, start + len);
+		if (this.col === r.length) {
+			this.rows[slot] = r.length === 0 ? slice : r + slice;
+		} else if (this.col > r.length) {
+			const pad = " ".repeat(this.col - r.length);
+			this.rows[slot] = r.length === 0 ? pad + slice : r + pad + slice;
+		} else {
+			const tailStart = this.col + len;
+			if (this.col === 0 && tailStart >= r.length) {
+				this.rows[slot] = slice;
+			} else if (tailStart >= r.length) {
+				this.rows[slot] = r.slice(0, this.col) + slice;
+			} else {
+				this.rows[slot] = r.slice(0, this.col) + slice + r.slice(tailStart);
+			}
+		}
+		this.touchRow(this.row);
+		this.col += len;
+	}
+
+	private putCodePoint(ch: string): void {
 		if (this.col >= MAX_COLS) return;
-		const r = this.rows[this.row];
+		const r = this.ensureCells(this.row);
 		while (r.length < this.col) r.push(" ");
 		r[this.col] = ch;
 		this.touchRow(this.row);
@@ -301,15 +529,23 @@ export class Screen {
 	 * row scrolls out of the window and settles.
 	 */
 	private lineFeed(): void {
-		if (this.curTs > 0 && this.rowTs[this.row] === 0) {
-			this.rowTs[this.row] = this.curTs;
+		const curSlot = this.slotOf(this.row);
+		if (this.curTs > 0 && this.rowTs[curSlot] === 0) {
+			this.rowTs[curSlot] = this.curTs;
 		}
 		this.row++;
-		if (this.row === this.rows.length) {
-			this.rows.push([]);
-			this.rowTs.push(0);
-			if (this.rows.length > WINDOW) {
-				this.emit(rowLine(this.rows.shift()!), this.rowTs.shift()!);
+		if (this.row === this.count) {
+			if (this.count < WINDOW) {
+				const s = this.slotOf(this.count);
+				this.rows[s] = "";
+				this.rowTs[s] = 0;
+				this.count++;
+			} else {
+				const oldest = this.head;
+				this.emit(rowLine(this.rows[oldest]!), this.rowTs[oldest]!);
+				this.rows[oldest] = "";
+				this.rowTs[oldest] = 0;
+				this.head = (oldest + 1) & WINDOW_MASK;
 				this.row--;
 				this.savedRow--;
 			}
@@ -321,17 +557,31 @@ export class Screen {
 	}
 
 	private down(k: number): void {
-		this.row = Math.min(this.rows.length - 1, this.row + k);
+		this.row = Math.min(this.count - 1, this.row + k);
 	}
 
 	private eraseLine(mode: number): void {
-		const r = this.rows[this.row];
+		const slot = this.slotOf(this.row);
+		const r = this.rows[slot]!;
 		if (mode === 0) {
-			if (this.col < r.length) r.length = this.col;
+			if (this.col < r.length) {
+				if (typeof r === "string") {
+					this.rows[slot] = r.slice(0, this.col);
+				} else {
+					r.length = this.col;
+				}
+			}
 		} else if (mode === 1) {
-			for (let i = 0; i <= this.col && i < r.length; i++) r[i] = " ";
+			const end = Math.min(this.col + 1, r.length);
+			if (end > 0) {
+				if (typeof r === "string") {
+					this.rows[slot] = " ".repeat(end) + r.slice(end);
+				} else {
+					for (let k = 0; k < end; k++) r[k] = " ";
+				}
+			}
 		} else {
-			this.rows[this.row] = []; // the cursor stays where it is
+			this.rows[slot] = ""; // the cursor stays where it is
 		}
 		this.touchRow(this.row);
 	}
@@ -339,39 +589,50 @@ export class Screen {
 	private eraseDisplay(mode: number): void {
 		if (mode === 0) {
 			this.eraseLine(0);
-			for (let i = this.row + 1; i < this.rows.length; i++) {
-				this.rows[i] = [];
-				this.rowTs[i] = 0;
+			for (let i = this.row + 1; i < this.count; i++) {
+				const s = this.slotOf(i);
+				this.rows[s] = "";
+				this.rowTs[s] = 0;
 			}
 		} else if (mode === 1) {
 			for (let i = 0; i < this.row; i++) {
-				this.rows[i] = [];
-				this.rowTs[i] = 0;
+				const s = this.slotOf(i);
+				this.rows[s] = "";
+				this.rowTs[s] = 0;
 			}
 			this.eraseLine(1);
 		} else {
 			// A cleared screen keeps what scrolled before it: drop the window's
 			// rows, as a reader of the log would not see them again.
-			for (let i = 0; i < this.rows.length; i++) {
-				this.rows[i] = [];
-				this.rowTs[i] = 0;
+			for (let i = 0; i < this.count; i++) {
+				const s = this.slotOf(i);
+				this.rows[s] = "";
+				this.rowTs[s] = 0;
 			}
 		}
 	}
 
 	private lastLiveRow(): number {
-		let last = this.rows.length - 1;
-		while (last > this.row && this.rows[last].length === 0) last--;
-		if (last === this.row && this.rows[last].length === 0) last--;
+		let last = this.count - 1;
+		while (last > this.row && this.rows[this.slotOf(last)]!.length === 0) last--;
+		if (last === this.row && this.rows[this.slotOf(last)]!.length === 0) last--;
 		return last;
 	}
 
 	/** Emits the live window's rows, as the output ended: nothing can redraw them now. */
 	flush(): void {
 		const last = this.lastLiveRow();
-		for (let i = 0; i <= last; i++) this.emit(rowLine(this.rows[i]), this.rowTs[i]);
-		this.rows = [[]];
-		this.rowTs = [0];
+		for (let i = 0; i <= last; i++) {
+			const s = this.slotOf(i);
+			this.emit(rowLine(this.rows[s]!), this.rowTs[s]!);
+		}
+		for (let i = 0; i < this.count; i++) {
+			const s = this.slotOf(i);
+			this.rows[s] = "";
+			this.rowTs[s] = 0;
+		}
+		this.head = 0;
+		this.count = 1;
 		this.row = 0;
 		this.col = 0;
 	}
@@ -616,6 +877,55 @@ export class GoUtf8Decoder {
 }
 
 /**
+ * Streams lines out of ordered output chunks, settling terminal redraws unless
+ * `raw` is true (or no chunk contains ESC, CR, or BS).
+ */
+export function forEachChunkLine(
+	chunks: TimedOutputChunk[],
+	raw: boolean,
+	emit: (line: string, ts: number) => void,
+): void {
+	const decoder = new GoUtf8Decoder();
+	if (!raw && chunksNeedSettle(chunks)) {
+		const screen = new Screen(emit);
+		// Streaming throughout: a rune split across chunks joins up, and one
+		// left incomplete at the end is dropped, as Go's Screen drops it.
+		for (const c of chunks) {
+			screen.write(decoder.decode(c.data), c.receivedAt);
+		}
+		screen.flush();
+		return;
+	}
+	let cur = "";
+	let curTs = 0;
+	const feedPlain = (text: string, ts: number) => {
+		let pos = 0;
+		while (pos < text.length) {
+			const nl = text.indexOf("\n", pos);
+			if (nl === -1) {
+				cur = cur.length === 0 ? text.slice(pos) : cur + text.slice(pos);
+				if (ts > 0) curTs = ts;
+				break;
+			}
+			const line = cur.length === 0 ? text.slice(pos, nl) : cur + text.slice(pos, nl);
+			if (ts > 0) curTs = ts;
+			emit(line, curTs);
+			cur = "";
+			curTs = 0;
+			pos = nl + 1;
+		}
+	};
+	for (const c of chunks) {
+		feedPlain(decoder.decode(c.data), c.receivedAt);
+	}
+	const tailText = decoder.flush();
+	if (tailText) feedPlain(tailText, 0);
+	if (cur.length > 0) {
+		emit(cur, curTs);
+	}
+}
+
+/**
  * The settled lines of ordered output chunks, each with the receive time of
  * the chunk that last wrote it, keeping at most the last `tail` lines and
  * `maxBytes` bytes of them.
@@ -630,62 +940,48 @@ export function extractLogLines(
 	maxBytes: number,
 	alreadyCut = false,
 ): ExtractedLogLines {
-	const rawLines: string[] = [];
-	const rawTimestamps: number[] = [];
-	const decoder = new GoUtf8Decoder();
-	if (chunksNeedSettle(chunks)) {
-		const screen = new Screen((line, ts) => {
+	let rawLines: string[];
+	let rawTimestamps: number[];
+	if (tail > 0) {
+		// Keep only the newest `tail` lines in a bounded ring so large logs
+		// do not retain every earlier line in isolate memory (and small logs
+		// do not pre-allocate `tail` slots).
+		const ringLines: string[] = [];
+		const ringTs: number[] = [];
+		let ringHead = 0;
+		forEachChunkLine(chunks, false, (line, ts) => {
+			if (ringLines.length < tail) {
+				ringLines.push(line);
+				ringTs.push(ts);
+			} else {
+				ringLines[ringHead] = line;
+				ringTs[ringHead] = ts;
+				ringHead = ringHead + 1 === tail ? 0 : ringHead + 1;
+			}
+		});
+		if (ringHead === 0) {
+			rawLines = ringLines;
+			rawTimestamps = ringTs;
+		} else {
+			rawLines = ringLines.slice(ringHead).concat(ringLines.slice(0, ringHead));
+			rawTimestamps = ringTs.slice(ringHead).concat(ringTs.slice(0, ringHead));
+		}
+	} else {
+		rawLines = [];
+		rawTimestamps = [];
+		forEachChunkLine(chunks, false, (line, ts) => {
 			rawLines.push(line);
 			rawTimestamps.push(ts);
 		});
-		// Streaming throughout: a rune split across chunks joins up, and one
-		// left incomplete at the end is dropped, as Go's Screen drops it.
-		for (const c of chunks) {
-			screen.write(decoder.decode(c.data), c.receivedAt);
-		}
-		screen.flush();
-	} else {
-		let cur = "";
-		let curTs = 0;
-		const feedPlain = (text: string, ts: number) => {
-			let pos = 0;
-			while (pos < text.length) {
-				const nl = text.indexOf("\n", pos);
-				if (nl === -1) {
-					cur += text.slice(pos);
-					if (ts > 0) curTs = ts;
-					break;
-				}
-				cur += text.slice(pos, nl);
-				if (ts > 0) curTs = ts;
-				rawLines.push(cur);
-				rawTimestamps.push(curTs);
-				cur = "";
-				curTs = 0;
-				pos = nl + 1;
-			}
-		};
-		for (const c of chunks) {
-			feedPlain(decoder.decode(c.data), c.receivedAt);
-		}
-		const tailText = decoder.flush();
-		if (tailText) feedPlain(tailText, 0);
-		if (cur.length > 0) {
-			rawLines.push(cur);
-			rawTimestamps.push(curTs);
-		}
 	}
 
 	let startIdx = 0;
-	if (tail > 0 && rawLines.length > tail) {
-		startIdx = rawLines.length - tail;
-	}
 	let cut = alreadyCut;
 	if (maxBytes > 0) {
 		let used = 0;
 		let keepFrom = rawLines.length;
 		for (let i = rawLines.length - 1; i >= startIdx; i--) {
-			const sz = utf8ByteLength(rawLines[i]) + 1;
+			const sz = utf8ByteLength(rawLines[i]!) + 1;
 			if (used + sz > maxBytes && keepFrom < rawLines.length) {
 				cut = true;
 				break;
