@@ -359,6 +359,21 @@ func TestGrepSinglePassSourceReads(t *testing.T) {
 			q:    Query{Grep: re, Tail: 2, SinceOffset: -1},
 			want: "6:error two\n8:error three\n[showing 2 of 3 matching lines; earlier ones: --head, or --to before the first shown]\n",
 		},
+		{
+			name: "tail with context and exclude",
+			q:    Query{Grep: re, Exclude: excl, Tail: 2, Context: 1, SinceOffset: -1},
+			want: "5 keep 5\n6:error two\n7 keep 7\n8:error three\n[showing 2 of 3 matching lines; earlier ones: --head, or --to before the first shown]\n",
+		},
+		{
+			name: "tail with overlapping matches and evicted earlier match as context",
+			q:    Query{Grep: re, Tail: 1, Context: 2, SinceOffset: -1},
+			want: "6 error two\n7 keep 7\n8:error three\n[showing 1 of 3 matching lines; earlier ones: --head, or --to before the first shown]\n",
+		},
+		{
+			name: "tail with context capped by max",
+			q:    Query{Grep: re, Tail: 2, Context: 2, Max: 3, SinceOffset: -1},
+			want: "4 keep 4\n5 keep 5\n6:error two\n[showing 1 of 3 matching lines (an answer holds at most 3 lines: --max raises it up to 5000); earlier ones: --head, or --to before the first shown]\n",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			passes := 0

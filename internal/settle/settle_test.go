@@ -187,4 +187,24 @@ func TestScreenSteadyStateRecyclesRowsAndParsesCSIZeroAlloc(t *testing.T) {
 	if !slices.Equal(got, []string{"XYcdZf"}) {
 		t.Fatalf("overwrite/pad = %q, want [XYcdZf]", got)
 	}
+
+	// Steady-state TTY (cols > 0) ASCII line emission also does <= 1 alloc/line
+	// and preserves VT100 DECAWM pending-wrap across exact-width and multi-wrap runs.
+	tty := NewCols(ScreenCols, func(string) {})
+	for range Window + 10 {
+		tty.Write(lineBytes)
+	}
+	if ttyAllocs := testing.AllocsPerRun(200, func() {
+		tty.Write(lineBytes)
+	}); ttyAllocs > 1 {
+		t.Fatalf("steady-state TTY Write(lineBytes) allocs = %v, want <= 1", ttyAllocs)
+	}
+	var wrapped []string
+	w := NewCols(5, func(l string) { wrapped = append(wrapped, l) })
+	w.Write([]byte("abcde\n"))     // exact width + newline -> single row, no blank line
+	w.Write([]byte("1234567890X")) // 11 chars -> 5 + 5 + 1
+	w.Flush()
+	if want := []string{"abcde", "12345", "67890", "X"}; !slices.Equal(wrapped, want) {
+		t.Fatalf("putASCIIWrap = %q, want %q", wrapped, want)
+	}
 }

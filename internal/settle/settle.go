@@ -146,6 +146,18 @@ func (s *Screen) Write(p []byte) {
 		}
 		switch {
 		case b == 0x1b:
+			// Fast path for complete SGR color sequences (ESC [ <params> m),
+			// which dominate build/test output and never change screen state.
+			if i+2 < len(p) && p[i+1] == '[' {
+				j := i + 2
+				for j < len(p) && p[j] >= 0x20 && p[j] <= 0x3f {
+					j++
+				}
+				if j < len(p) && p[j] == 'm' {
+					i = j + 1
+					continue
+				}
+			}
 			s.state = escape
 			i++
 		case b == '\n':
@@ -172,17 +184,16 @@ func (s *Screen) Write(p []byte) {
 		case b < 0x20 || b == 0x7f:
 			i++ // other controls (BEL, SI, SO, NUL) print nothing
 		case b < utf8.RuneSelf:
-			if s.cols == 0 {
-				end := i + 1
-				for end < len(p) && p[end] >= 0x20 && p[end] < 0x7f {
-					end++
-				}
-				s.putASCII(p[i:end])
-				i = end
-			} else {
-				s.put(rune(b))
-				i++
+			end := i + 1
+			for end < len(p) && p[end] >= 0x20 && p[end] < 0x7f {
+				end++
 			}
+			if s.cols == 0 {
+				s.putASCII(p[i:end])
+			} else {
+				s.putASCIIWrap(p[i:end])
+			}
+			i = end
 		default:
 			if !utf8.FullRune(p[i:]) {
 				s.partial = append([]byte(nil), p[i:]...)
@@ -389,6 +400,43 @@ func (s *Screen) putASCII(run []byte) {
 	s.rows[s.row] = row
 	s.touchRow(s.row)
 	s.col = need
+}
+
+func (s *Screen) putASCIIWrap(run []byte) {
+	for len(run) > 0 {
+		if s.pendingWrap {
+			s.pendingWrap = false
+			s.lineFeed()
+			s.col = 0
+		}
+		avail := s.cols - s.col
+		chunk := run
+		if len(chunk) > avail {
+			chunk = chunk[:avail]
+		}
+		row := s.rows[s.row]
+		need := s.col + len(chunk)
+		if need > len(row) {
+			row = slices.Grow(row, need-len(row))
+			for len(row) < s.col {
+				row = append(row, ' ')
+			}
+			row = row[:need]
+		}
+		dst := row[s.col:need]
+		for j, b := range chunk {
+			dst[j] = rune(b)
+		}
+		s.rows[s.row] = row
+		s.touchRow(s.row)
+		if need >= s.cols {
+			s.col = s.cols - 1
+			s.pendingWrap = true
+		} else {
+			s.col = need
+		}
+		run = run[len(chunk):]
+	}
 }
 
 func (s *Screen) put(r rune) {

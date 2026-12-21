@@ -153,9 +153,13 @@ func (q *Query) lines(src TimedSource, fn func(n int64, text string, ts int64, s
 				if ts > 0 {
 					lineTs = ts
 				}
-				partial = append(partial, chunk[:min(i, max(0, rawCap-len(partial)))]...)
-				emit(toText(partial), lineTs)
-				partial = partial[:0]
+				if len(partial) == 0 {
+					emit(toText(chunk[:min(i, rawCap)]), lineTs)
+				} else {
+					partial = append(partial, chunk[:min(i, max(0, rawCap-len(partial)))]...)
+					emit(toText(partial), lineTs)
+					partial = partial[:0]
+				}
 				lineTs = 0
 				chunk = chunk[i+1:]
 			}
@@ -248,12 +252,6 @@ func (q *Query) inRange(n, sinceLine int64) bool {
 	return true
 }
 
-// kept says whether line n, text, is one q may show: in range and not
-// excluded.
-func (q *Query) kept(n int64, text string, sinceLine int64) bool {
-	return q.inRange(n, sinceLine) && (q.Exclude == nil || !q.Exclude.MatchString(text))
-}
-
 // Run answers q of src.
 func Run(src Source, q Query) (Answer, error) {
 	return RunTimed(untimed(src), q)
@@ -323,7 +321,7 @@ func (q *Query) plain(src TimedSource) (Answer, error) {
 	}
 	take := min(want, max)
 	var picked []*pb.OutputLine
-	tail := tailRing[*pb.OutputLine]{cap: take}
+	tail := tailRing[bufferedLine]{cap: take}
 	var inRange int64
 	var all int64
 	total, final, err := q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
@@ -335,18 +333,23 @@ func (q *Query) plain(src TimedSource) (Answer, error) {
 			return
 		}
 		inRange++
-		l := &pb.OutputLine{Number: n, Text: clip(text), ReceivedAt: ts}
 		if fromEnd {
-			tail.push(l)
+			tail.push(bufferedLine{n: n, text: text, ts: ts})
 		} else if len(picked) < take {
-			picked = append(picked, l)
+			picked = append(picked, &pb.OutputLine{Number: n, Text: clip(text), ReceivedAt: ts})
 		}
 	})
 	if err != nil {
 		return Answer{}, err
 	}
 	if fromEnd {
-		picked = tail.items()
+		kept := tail.items()
+		if len(kept) > 0 {
+			picked = make([]*pb.OutputLine, len(kept))
+			for i, b := range kept {
+				picked[i] = &pb.OutputLine{Number: b.n, Text: clip(b.text), ReceivedAt: b.ts}
+			}
+		}
 	}
 	a := Answer{Lines: picked, Total: total, Final: final, InRange: all}
 	if left := inRange - int64(len(picked)); left > 0 {
@@ -470,7 +473,7 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 	}
 
 	if q.Context == 0 {
-		tail := tailRing[*pb.OutputLine]{cap: take}
+		tail := tailRing[bufferedLine]{cap: take}
 		var matches, all int64
 		total, final, err := q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
 			if !q.inRange(n, sinceLine) {
@@ -481,69 +484,132 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 				return
 			}
 			matches++
-			tail.push(&pb.OutputLine{Number: n, Text: clipMatch(text, q.Grep), Match: true, ReceivedAt: ts})
+			tail.push(bufferedLine{n: n, text: text, ts: ts})
 		})
 		if err != nil {
 			return Answer{}, err
 		}
+		kept := tail.items()
+		var lines []*pb.OutputLine
+		if len(kept) > 0 {
+			lines = make([]*pb.OutputLine, len(kept))
+			for i, b := range kept {
+				lines[i] = &pb.OutputLine{Number: b.n, Text: clipMatch(b.text, q.Grep), Match: true, ReceivedAt: b.ts}
+			}
+		}
 		cut := want > max && matches > int64(max)
-		return q.finishGrep(tail.items(), total, final, matches, all, fromEnd, cut, max), nil
+		return q.finishGrep(lines, total, final, matches, all, fromEnd, cut, max), nil
 	}
 
-	// Two-pass fallback for --tail with --context so memory stays strictly O(max)
-	// even when tail matches have overlapping context windows.
-	tail := tailRing[int64]{cap: take}
+	// Single-pass collector for --tail with --context: retains a bounded ring of
+	// the last `take` matches along with each match's before/after context lines
+	// so memory stays O(take * Context) without reading src or settling twice.
+	type tailMatch struct {
+		line   bufferedLine
+		before []bufferedLine
+		after  []bufferedLine
+	}
+	ring := make([]tailMatch, 0, take)
+	ringNext := 0
+	ringFull := false
+	prev := tailRing[bufferedLine]{cap: q.Context}
+	ctx := int64(q.Context)
 	var matches, all int64
-	total, final, err := q.lines(src, func(n int64, text string, _ int64, sinceLine int64) {
+	total, final, err := q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
 		if !q.inRange(n, sinceLine) {
 			return
 		}
 		all++
-		if !q.kept(n, text, sinceLine) || !q.Grep.MatchString(text) {
+		if q.Exclude != nil && q.Exclude.MatchString(text) {
 			return
 		}
-		matches++
-		tail.push(n)
+		cur := bufferedLine{n: n, text: text, ts: ts}
+		// Attach cur as after-context to any active recent matches in the ring.
+		count := len(ring)
+		for back := 1; back <= count; back++ {
+			idx := ringNext - back
+			if idx < 0 {
+				idx += count
+			}
+			m := &ring[idx]
+			if n > m.line.n+ctx {
+				break
+			}
+			m.after = append(m.after, cur)
+		}
+		if q.Grep.MatchString(text) {
+			matches++
+			if take > 0 {
+				minBefore := n - ctx
+				var before []bufferedLine
+				for _, b := range prev.items() {
+					if b.n >= minBefore {
+						before = append(before, b)
+					}
+				}
+				tm := tailMatch{line: cur, before: before}
+				if len(ring) < take {
+					ring = append(ring, tm)
+					ringNext = len(ring)
+					if len(ring) == take {
+						ringFull = true
+						ringNext = 0
+					}
+				} else {
+					ring[ringNext] = tm
+					ringNext++
+					if ringNext == take {
+						ringNext = 0
+					}
+				}
+			}
+		}
+		prev.push(cur)
 	})
 	if err != nil {
 		return Answer{}, err
 	}
-	chosen := tail.items()
-	if len(chosen) == 0 {
+	if len(ring) == 0 {
 		return Answer{Total: total, Final: final, Matches: matches, InRange: all}, nil
 	}
-	isMatch := make(map[int64]bool, len(chosen))
-	for _, m := range chosen {
-		isMatch[m] = true
+	ordered := ring
+	if ringFull && ringNext != 0 {
+		ordered = make([]tailMatch, len(ring))
+		copied := copy(ordered, ring[ringNext:])
+		copy(ordered[copied:], ring[:ringNext])
+	}
+	isMatch := make(map[int64]bool, len(ordered))
+	for i := range ordered {
+		isMatch[ordered[i].line.n] = true
 	}
 	var lines []*pb.OutputLine
-	ci := 0
+	var lastEmitted int64
 	cut := want > max && matches > int64(max)
-	_, _, err = q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
-		for ci < len(chosen) && chosen[ci]+int64(q.Context) < n {
-			ci++
-		}
-		if ci == len(chosen) || n < chosen[ci]-int64(q.Context) {
-			return
-		}
-		if isMatch[n] && (!q.kept(n, text, sinceLine) || !q.Grep.MatchString(text)) {
-			return
-		}
-		if !isMatch[n] && !q.kept(n, text, sinceLine) {
+	emit := func(b bufferedLine) {
+		if b.n <= lastEmitted {
 			return
 		}
 		if len(lines) == max {
 			cut = true
 			return
 		}
-		txt := clip(text)
-		if isMatch[n] {
-			txt = clipMatch(text, q.Grep)
+		matched := isMatch[b.n]
+		txt := clip(b.text)
+		if matched {
+			txt = clipMatch(b.text, q.Grep)
 		}
-		lines = append(lines, &pb.OutputLine{Number: n, Text: txt, Match: isMatch[n], ReceivedAt: ts})
-	})
-	if err != nil {
-		return Answer{}, err
+		lines = append(lines, &pb.OutputLine{Number: b.n, Text: txt, Match: matched, ReceivedAt: b.ts})
+		lastEmitted = b.n
+	}
+	for i := range ordered {
+		m := &ordered[i]
+		for _, b := range m.before {
+			emit(b)
+		}
+		emit(m.line)
+		for _, b := range m.after {
+			emit(b)
+		}
 	}
 	return q.finishGrep(lines, total, final, matches, all, fromEnd, cut, max), nil
 }
