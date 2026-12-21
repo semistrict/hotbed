@@ -95,13 +95,12 @@ function toWorkerSample(r: Record<string, SqlStorageValue>): WorkerSample {
 	};
 }
 
-/** The index of the first sample at or after t in samples sorted by t. */
-function firstSampleAtOrAfter(samples: WorkerSample[], t: number): number {
-	let lo = 0;
+/** The index of the first sample at or after t in samples[lo..] sorted by t. */
+function firstSampleAtOrAfter(samples: WorkerSample[], t: number, lo = 0): number {
 	let hi = samples.length;
 	while (lo < hi) {
 		const mid = (lo + hi) >>> 1;
-		if (samples[mid].t < t) lo = mid + 1;
+		if (samples[mid]!.t < t) lo = mid + 1;
 		else hi = mid;
 	}
 	return lo;
@@ -227,17 +226,26 @@ export class WorkerDO extends DurableObject<Env> {
 	 * SQLite each time, that was some 17k rows read per worker per snapshot.
 	 */
 	private samples: WorkerSample[] | null = null;
+	/** Logical head index into `samples`; lazily compacted so 5s pruning never shifts 17k elements. */
+	private samplesHead = 0;
 	/** Independent versions so heartbeat samples do not bust events/logSummary caches. */
 	private samplesVersion = 0;
 	private eventsVersion = 0;
 	private logsVersion = 0;
 	/**
-	 * The last cockpit answer: until a write, or a new sample interval (its
-	 * time windows slide), the cockpit's every-second polls get it again.
+	 * The last cockpit answer and its independently memoized sub-parts: until a
+	 * part's own data changes (or its time bucket rolls), cockpit polls reuse it
+	 * without re-scanning samples or querying SQLite.
 	 */
 	private cockpitMemo: { key: string; value: WorkerCockpitDTO } | null = null;
+	private seriesMemo: { key: string; value: NodeSeries } | null = null;
 	private eventsMemo: { key: string; value: WorkerEventRecord[] } | null = null;
-	private logSummaryMemo: { key: string; value: WorkerLogSummaryDTO } | null = null;
+	private logSummaryMemo: {
+		key: string;
+		minuteBucket: number;
+		hasWarnOrErr: boolean;
+		value: WorkerLogSummaryDTO;
+	} | null = null;
 
 	private get sql(): SqlStorage {
 		const sql = this.ctx.storage.sql;
@@ -297,7 +305,9 @@ export class WorkerDO extends DurableObject<Env> {
 			this.existingTables.clear();
 			this.metaSeen.clear();
 			this.samples = null;
+			this.samplesHead = 0;
 			this.cockpitMemo = null;
+			this.seriesMemo = null;
 			this.eventsMemo = null;
 			this.logSummaryMemo = null;
 			this.samplesVersion++;
@@ -314,7 +324,9 @@ export class WorkerDO extends DurableObject<Env> {
 		this.existingTables.clear();
 		this.metaSeen.clear();
 		this.samples = null;
+		this.samplesHead = 0;
 		this.cockpitMemo = null;
+		this.seriesMemo = null;
 		this.eventsMemo = null;
 		this.logSummaryMemo = null;
 		this.samplesVersion++;
@@ -333,15 +345,26 @@ export class WorkerDO extends DurableObject<Env> {
 						.toArray()
 						.map(toWorkerSample)
 				: [];
+			this.samplesHead = 0;
 		}
 		return this.samples;
 	}
 
 	/** Drops kept samples older than the cutoff, as pruning drops their rows. */
 	private forgetSamplesBefore(cutoffMs: number): void {
-		if (this.samples === null) return;
-		const keep = firstSampleAtOrAfter(this.samples, cutoffMs);
-		if (keep > 0) this.samples.splice(0, keep);
+		if (this.samples === null || this.samplesHead >= this.samples.length) return;
+		if (this.samples[this.samplesHead]!.t >= cutoffMs) return;
+		const keep = firstSampleAtOrAfter(this.samples, cutoffMs, this.samplesHead);
+		if (keep >= this.samples.length) {
+			this.samples = [];
+			this.samplesHead = 0;
+			return;
+		}
+		this.samplesHead = keep;
+		if (this.samplesHead >= 512) {
+			this.samples = this.samples.slice(this.samplesHead);
+			this.samplesHead = 0;
+		}
 	}
 
 	private async ensureAlarm(): Promise<void> {
@@ -359,15 +382,18 @@ export class WorkerDO extends DurableObject<Env> {
 		this.alarmScheduledUntil = desired;
 	}
 
-	private readLogSummary(nowMs: number): WorkerLogSummaryDTO {
+	private readLogSummary(nowMs: number): { value: WorkerLogSummaryDTO; hasWarnOrErr: boolean } {
 		const hasStreamedLogs = this.getMeta("has_streamed_logs") === "1";
 		if (!hasStreamedLogs || !this.hasTable("worker_logs")) {
 			return {
-				hasStreamedLogs: false,
-				errors24h: 0,
-				warns24h: 0,
-				lastAt: 0,
-				diskBytes: 0,
+				hasWarnOrErr: false,
+				value: {
+					hasStreamedLogs: false,
+					errors24h: 0,
+					warns24h: 0,
+					lastAt: 0,
+					diskBytes: 0,
+				},
 			};
 		}
 		// Each figure is read off an index (worker_logs_level_at, worker_logs_at),
@@ -402,21 +428,25 @@ export class WorkerDO extends DurableObject<Env> {
 		};
 		const lastWarnOrErr = Math.max(newestAt(DaemonLogLevel.WARN), newestAt(DaemonLogLevel.ERROR));
 		return {
-			hasStreamedLogs: true,
-			errors24h: countSince(DaemonLogLevel.ERROR),
-			warns24h: countSince(DaemonLogLevel.WARN),
-			lastAt: lastWarnOrErr > 0 ? lastWarnOrErr : newestAt(),
-			diskBytes: sql.databaseSize,
+			hasWarnOrErr: lastWarnOrErr > 0,
+			value: {
+				hasStreamedLogs: true,
+				errors24h: countSince(DaemonLogLevel.ERROR),
+				warns24h: countSince(DaemonLogLevel.WARN),
+				lastAt: lastWarnOrErr > 0 ? lastWarnOrErr : newestAt(),
+				diskBytes: sql.databaseSize,
+			},
 		};
 	}
 
 	private cachedLogSummary(nowMs: number): WorkerLogSummaryDTO {
-		const key = `${this.logsVersion}:${Math.floor(nowMs / 60_000)}`;
+		const minuteBucket = Math.floor(nowMs / 60_000);
+		const key = `${this.logsVersion}:${minuteBucket}`;
 		if (this.logSummaryMemo?.key === key) {
 			return { ...this.logSummaryMemo.value };
 		}
-		const value = this.readLogSummary(nowMs);
-		this.logSummaryMemo = { key, value };
+		const { value, hasWarnOrErr } = this.readLogSummary(nowMs);
+		this.logSummaryMemo = { key, minuteBucket, hasWarnOrErr, value };
 		return { ...value };
 	}
 
@@ -430,6 +460,9 @@ export class WorkerDO extends DurableObject<Env> {
 		const nowMs = params.nowMs ?? Date.now();
 		let ackedSeq = 0;
 		let logsChanged = false;
+		let batchOther = 0;
+		let maxBatchAt = 0;
+		let pruned = false;
 		this.transaction(() => {
 			if (params.nodeId) this.setMeta("node_id", params.nodeId);
 			if (params.host) this.setMeta("hostname", params.host);
@@ -440,7 +473,6 @@ export class WorkerDO extends DurableObject<Env> {
 				logsChanged = true;
 			}
 			let batchInfo = 0;
-			let batchOther = 0;
 			for (const e of params.entries) {
 				const at = e.at > 0 ? e.at : nowMs;
 				// Use RETURNING 1 rather than rowsWritten: worker_logs has AUTOINCREMENT,
@@ -464,6 +496,7 @@ export class WorkerDO extends DurableObject<Env> {
 				if (inserted) {
 					if (e.level === DaemonLogLevel.INFO) batchInfo++;
 					else batchOther++;
+					if (at > maxBatchAt) maxBatchAt = at;
 					logsChanged = true;
 				}
 				if (e.seq > ackedSeq) ackedSeq = e.seq;
@@ -486,13 +519,37 @@ export class WorkerDO extends DurableObject<Env> {
 			if (this.insertsSincePrune >= 2000) {
 				this.insertsSincePrune = 0;
 				this.pruneLogsLocked(nowMs);
+				pruned = true;
 				logsChanged = true;
 			}
 		});
 		if (logsChanged) {
 			this.logsVersion++;
-			this.logSummaryMemo = null;
 			this.cockpitMemo = null;
+			if (
+				batchOther === 0 &&
+				!pruned &&
+				this.logSummaryMemo !== null &&
+				this.logSummaryMemo.value.hasStreamedLogs
+			) {
+				// Pure-INFO batch leaves errors24h/warns24h untouched; update diskBytes
+				// and (if no WARN/ERROR exists) lastAt in place to skip SQLite COUNTs.
+				const prev = this.logSummaryMemo.value;
+				this.logSummaryMemo = {
+					key: `${this.logsVersion}:${this.logSummaryMemo.minuteBucket}`,
+					minuteBucket: this.logSummaryMemo.minuteBucket,
+					hasWarnOrErr: this.logSummaryMemo.hasWarnOrErr,
+					value: {
+						...prev,
+						lastAt: this.logSummaryMemo.hasWarnOrErr
+							? prev.lastAt
+							: Math.max(prev.lastAt, maxBatchAt),
+						diskBytes: this.ctx.storage.sql.databaseSize,
+					},
+				};
+			} else {
+				this.logSummaryMemo = null;
+			}
 		}
 		await this.ensureAlarm();
 		return { ackedSeq };
@@ -597,8 +654,19 @@ export class WorkerDO extends DurableObject<Env> {
 
 		const logSummary = this.cachedLogSummary(params.nowMs);
 
+		const seriesKey = `${this.samplesVersion}:${sampleBucket}`;
+		let series: NodeSeries;
+		if (this.seriesMemo?.key === seriesKey) {
+			series = this.seriesMemo.value;
+		} else {
+			const kept = this.keptSamples();
+			const startIdx = firstSampleAtOrAfter(kept, params.nowMs - 24 * 3600_000, this.samplesHead);
+			series = nodeSeries(kept, params.nowMs, startIdx);
+			this.seriesMemo = { key: seriesKey, value: series };
+		}
+
 		const value: WorkerCockpitDTO = {
-			series: nodeSeries(this.samplesSince(params.nowMs - 24 * 3600_000), params.nowMs),
+			series,
 			events,
 			logSummary,
 		};
@@ -642,20 +710,22 @@ export class WorkerDO extends DurableObject<Env> {
 			);
 		});
 		if (this.samples !== null) {
-			// As INSERT OR REPLACE keys them: one sample per t.
-			const at = firstSampleAtOrAfter(this.samples, s.t);
-			if (this.samples[at]?.t === s.t) this.samples[at] = { ...s };
-			else this.samples.splice(at, 0, { ...s });
+			const n = this.samples.length;
+			if (n === this.samplesHead || s.t > this.samples[n - 1]!.t) {
+				// Common monotonic heartbeat path: O(1) append without binary search or splice.
+				this.samples.push({ ...s });
+			} else {
+				// As INSERT OR REPLACE keys them: one sample per t.
+				const at = firstSampleAtOrAfter(this.samples, s.t, this.samplesHead);
+				if (this.samples[at]?.t === s.t) this.samples[at] = { ...s };
+				else this.samples.splice(at, 0, { ...s });
+			}
 			this.forgetSamplesBefore(Date.now() - KEEP_SAMPLES_MS);
 		}
 		this.samplesVersion++;
+		this.seriesMemo = null;
 		this.cockpitMemo = null;
 		await this.ensureAlarm();
-	}
-
-	private samplesSince(sinceMs: number): WorkerSample[] {
-		const kept = this.keptSamples();
-		return kept.slice(firstSampleAtOrAfter(kept, sinceMs));
 	}
 
 	async appendEvents(params: {
@@ -900,6 +970,7 @@ export class WorkerDO extends DurableObject<Env> {
 		this.eventsVersion++;
 		this.logsVersion++;
 		this.cockpitMemo = null;
+		this.seriesMemo = null;
 		this.eventsMemo = null;
 		this.logSummaryMemo = null;
 	}

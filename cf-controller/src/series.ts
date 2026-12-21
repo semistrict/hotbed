@@ -149,8 +149,15 @@ export interface NodeSeries {
 	oom: number;
 }
 
-/** A node's part of the charts, from its samples (sorted by time) since a day ago. */
-export function nodeSeries(samples: NodeSample[], nowMs: number): NodeSeries {
+/**
+ * A node's part of the charts, from its samples (sorted by time) starting at
+ * `startIdx` (default 0) since a day ago.
+ */
+export function nodeSeries(
+	samples: readonly NodeSample[],
+	nowMs: number,
+	startIdx = 0,
+): NodeSeries {
 	const live: LivePoint[] = [];
 	const loadByBucket = new Map<number, { running: number; queued: number; parked: number }>();
 	const hours = new Map<number, HourAcc>();
@@ -159,27 +166,46 @@ export function nodeSeries(samples: NodeSample[], nowMs: number): NodeSeries {
 	let prevR2: NodeSample | undefined;
 	let firstOom: number | undefined;
 	let lastOom: number | undefined;
+	let lastHour = -1;
+	let lastAcc: HourAcc | undefined;
 
-	for (const s of samples) {
-		const d = zeroR2Totals();
+	for (let i = startIdx; i < samples.length; i++) {
+		const s = samples[i]!;
+		let dUp = 0;
+		let dDown = 0;
+		let dGets = 0;
+		let dWaitNs = 0;
+		let dPeerGiven = 0;
+		let dPeerServed = 0;
+		let dPeerGivenBytes = 0;
+		let dPeerServedBytes = 0;
 		let dtSec = SAMPLE_SECONDS;
 		if (hasObjectStoreCounters(s)) {
 			if (prevR2 !== undefined && s.t > prevR2.t) {
 				dtSec = Math.max(1, (s.t - prevR2.t) / 1000);
-				d.up = counterDelta(s.r2Up, prevR2.r2Up);
-				d.down = counterDelta(s.r2Down, prevR2.r2Down);
-				d.puts = counterDelta(s.r2Puts, prevR2.r2Puts);
-				d.gets = counterDelta(s.r2Gets, prevR2.r2Gets);
-				d.fails = counterDelta(s.r2Fails, prevR2.r2Fails);
-				d.waitNs = counterDelta(s.r2WaitNs, prevR2.r2WaitNs);
-				d.peerGiven = counterDelta(s.peerGiven, prevR2.peerGiven);
-				d.peerServed = counterDelta(s.peerServed, prevR2.peerServed);
-				d.peerGivenBytes = counterDelta(s.peerGivenBytes, prevR2.peerGivenBytes);
-				d.peerServedBytes = counterDelta(s.peerServedBytes, prevR2.peerServedBytes);
+				dUp = counterDelta(s.r2Up, prevR2.r2Up);
+				dDown = counterDelta(s.r2Down, prevR2.r2Down);
+				const dPuts = counterDelta(s.r2Puts, prevR2.r2Puts);
+				dGets = counterDelta(s.r2Gets, prevR2.r2Gets);
+				const dFails = counterDelta(s.r2Fails, prevR2.r2Fails);
+				dWaitNs = counterDelta(s.r2WaitNs, prevR2.r2WaitNs);
+				dPeerGiven = counterDelta(s.peerGiven, prevR2.peerGiven);
+				dPeerServed = counterDelta(s.peerServed, prevR2.peerServed);
+				dPeerGivenBytes = counterDelta(s.peerGivenBytes, prevR2.peerGivenBytes);
+				dPeerServedBytes = counterDelta(s.peerServedBytes, prevR2.peerServedBytes);
+				r2.up += dUp;
+				r2.down += dDown;
+				r2.puts += dPuts;
+				r2.gets += dGets;
+				r2.fails += dFails;
+				r2.waitNs += dWaitNs;
+				r2.peerGiven += dPeerGiven;
+				r2.peerServed += dPeerServed;
+				r2.peerGivenBytes += dPeerGivenBytes;
+				r2.peerServedBytes += dPeerServedBytes;
 			}
 			prevR2 = s;
 		}
-		addR2Totals(r2, d);
 
 		if (s.t >= since) {
 			live.push({
@@ -189,31 +215,39 @@ export function nodeSeries(samples: NodeSample[], nowMs: number): NodeSeries {
 				memoryPressure: s.psi,
 				cpuPressure: s.cpuPsi,
 				holding: s.holding,
-				uploadBytesPerSec: d.up / dtSec,
-				downloadBytesPerSec: d.down / dtSec,
-				commitWaitMsPerSec: d.waitNs / 1e6 / dtSec,
-				peerPartsGivenPerSec: d.peerGiven / dtSec,
-				peerPartsServedPerSec: d.peerServed / dtSec,
-				r2GetsPerSec: d.gets / dtSec,
-				peerGivenBytesPerSec: d.peerGivenBytes / dtSec,
-				peerServedBytesPerSec: d.peerServedBytes / dtSec,
+				uploadBytesPerSec: dUp / dtSec,
+				downloadBytesPerSec: dDown / dtSec,
+				commitWaitMsPerSec: dWaitNs / 1e6 / dtSec,
+				peerPartsGivenPerSec: dPeerGiven / dtSec,
+				peerPartsServedPerSec: dPeerServed / dtSec,
+				r2GetsPerSec: dGets / dtSec,
+				peerGivenBytesPerSec: dPeerGivenBytes / dtSec,
+				peerServedBytesPerSec: dPeerServedBytes / dtSec,
 			});
 			const b = Math.floor(s.t / (SAMPLE_SECONDS * 1000)) * (SAMPLE_SECONDS * 1000);
 			loadByBucket.set(b, { running: s.running, queued: s.queued, parked: s.parked });
 		}
 
 		const h = hourOf(s.t);
-		let acc = hours.get(h);
-		if (!acc) {
-			acc = { hour: h, cpu: 0, mem: 0, held: 0, n: 0, r2Up: 0, r2Down: 0 };
-			hours.set(h, acc);
+		let acc: HourAcc;
+		if (h === lastHour && lastAcc !== undefined) {
+			acc = lastAcc;
+		} else {
+			let existing = hours.get(h);
+			if (!existing) {
+				existing = { hour: h, cpu: 0, mem: 0, held: 0, n: 0, r2Up: 0, r2Down: 0 };
+				hours.set(h, existing);
+			}
+			acc = existing;
+			lastHour = h;
+			lastAcc = acc;
 		}
 		acc.cpu += s.cpu;
 		acc.mem += s.memory;
 		if (s.holding) acc.held++;
 		acc.n++;
-		acc.r2Up += d.up;
-		acc.r2Down += d.down;
+		acc.r2Up += dUp;
+		acc.r2Down += dDown;
 
 		// A daemon restart resets its OOM count: what it had counted stays counted.
 		if (firstOom === undefined) firstOom = s.oom;

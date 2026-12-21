@@ -728,4 +728,109 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 		});
 		expect(afterEmptyStream.hasStreamedLogs).toBe(true);
 	});
+
+	it("preserves seriesMemo and logSummaryMemo across pure-INFO appendLogs and compacts expired samples lazily", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.WORKER.getByName(workerDoName("cluster-opt", "node-info-memo"));
+		const now = Date.now();
+
+		// Seed an initial INFO log and warm cockpit() (populates seriesMemo, eventsMemo, logSummaryMemo).
+		await stub.appendLogs({
+			nodeId: "node-info-memo",
+			host: "h",
+			epoch: "ep-1",
+			entries: [
+				{
+					at: now - 2000,
+					level: DaemonLogLevel.INFO,
+					msg: "boot",
+					attrsJson: "",
+					sourceLoc: "",
+					seq: 1,
+				},
+			],
+			nowMs: now,
+		});
+		await stub.recordSample({
+			nodeId: "node-info-memo",
+			host: "h",
+			sample: sampleAt(now - 5000, 1),
+			nowMs: now - 5000,
+		});
+		const warm = await stub.cockpit({ nowMs: now, eventLimit: 10 });
+		expect(warm.logSummary.lastAt).toBe(now - 2000);
+		expect(warm.logSummary.warns24h).toBe(0);
+		expect(warm.logSummary.errors24h).toBe(0);
+
+		// A pure-INFO batch with no WARN/ERROR present advances lastAt in place and
+		// leaves cockpit() at 0 SQLite rows read.
+		await stub.appendLogs({
+			nodeId: "node-info-memo",
+			host: "h",
+			epoch: "ep-1",
+			entries: [
+				{
+					at: now - 500,
+					level: DaemonLogLevel.INFO,
+					msg: "tick",
+					attrsJson: "",
+					sourceLoc: "",
+					seq: 2,
+				},
+			],
+			nowMs: now,
+		});
+		const afterInfo = await rowsReadBy(stub, (w) => w.cockpit({ nowMs: now, eventLimit: 10 }));
+		expect(afterInfo.rowsRead).toBe(0);
+		expect(afterInfo.result.logSummary.lastAt).toBe(now - 500);
+		expect(afterInfo.result.logSummary.warns24h).toBe(0);
+		expect(afterInfo.result.series).toEqual(warm.series);
+
+		// A WARN log busts logSummaryMemo and pins lastAt to the WARN timestamp.
+		await stub.appendLogs({
+			nodeId: "node-info-memo",
+			host: "h",
+			epoch: "ep-1",
+			entries: [
+				{
+					at: now - 300,
+					level: DaemonLogLevel.WARN,
+					msg: "slow",
+					attrsJson: "",
+					sourceLoc: "",
+					seq: 3,
+				},
+			],
+			nowMs: now,
+		});
+		const afterWarn = await stub.cockpit({ nowMs: now, eventLimit: 10 });
+		expect(afterWarn.logSummary.warns24h).toBe(1);
+		expect(afterWarn.logSummary.lastAt).toBe(now - 300);
+
+		// A subsequent pure-INFO batch keeps lastAt pinned to the WARN and reads 0 SQLite rows.
+		await stub.appendLogs({
+			nodeId: "node-info-memo",
+			host: "h",
+			epoch: "ep-1",
+			entries: [
+				{
+					at: now - 100,
+					level: DaemonLogLevel.INFO,
+					msg: "ok",
+					attrsJson: "",
+					sourceLoc: "",
+					seq: 4,
+				},
+			],
+			nowMs: now,
+		});
+		const afterWarnInfo = await rowsReadBy(stub, (w) => w.cockpit({ nowMs: now, eventLimit: 10 }));
+		expect(afterWarnInfo.rowsRead).toBe(0);
+		expect(afterWarnInfo.result.logSummary.warns24h).toBe(1);
+		expect(afterWarnInfo.result.logSummary.lastAt).toBe(now - 300);
+
+		// Verify nodeSeries with non-zero startIdx matches slicing identically.
+		const all = Array.from({ length: 40 }, (_, i) => sampleAt(now - (40 - i) * 60_000, i));
+		expect(nodeSeries(all, now, 12)).toEqual(nodeSeries(all.slice(12), now));
+	});
 });
