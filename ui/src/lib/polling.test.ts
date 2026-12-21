@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { isCIRunDetailActive, isQuestionTerminal, questionListRefetchMs } from "@hotbed/core/viewmodels";
-import { CloudNodeState, QuestionState } from "../api";
+import { hasActiveReviews, isCIRunDetailActive, isQuestionTerminal, questionListRefetchMs } from "@hotbed/core/viewmodels";
+import { CloudNodeState, QuestionState, ReviewState } from "../api";
 import { hasTransitionalCloudNode } from "./cloud";
 import { isCIRunActive } from "../pages/CIRun";
 
@@ -39,5 +39,13 @@ describe("adaptive Cockpit polling predicates", () => {
     expect(hasTransitionalCloudNode([{ state: CloudNodeState.READY }, { state: CloudNodeState.CREATING }])).toBe(true);
     expect(hasTransitionalCloudNode([{ state: CloudNodeState.BOOTING }])).toBe(true);
     expect(hasTransitionalCloudNode([{ state: CloudNodeState.DESTROYING }])).toBe(true);
+  });
+
+  it("polls open reviews fast only while a review is requested or in progress", () => {
+    expect(hasActiveReviews(undefined)).toBe(false);
+    expect(hasActiveReviews([])).toBe(false);
+    expect(hasActiveReviews([{ state: ReviewState.DONE }, { state: ReviewState.CLOSED }])).toBe(false);
+    expect(hasActiveReviews([{ state: ReviewState.DONE }, { state: ReviewState.REQUESTED }])).toBe(true);
+    expect(hasActiveReviews([{ state: ReviewState.IN_PROGRESS }])).toBe(true);
   });
 });

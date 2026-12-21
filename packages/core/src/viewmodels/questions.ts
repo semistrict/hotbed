@@ -90,7 +90,8 @@ export function useQuestionsViewModel(opts: QuestionsViewModelOptions = {}) {
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === project ? prev : undefined),
   });
 
-  // Skip duplicate outbox query while already viewing the outbox tab, and back off when empty.
+  // Skip duplicate outbox query while already viewing the outbox tab, fetch only
+  // 1 row since only `total` is needed for the badge count, and back off when empty.
   const outbox = useQuery({
     queryKey: ["questions", project, "outbox", "count"],
     queryFn: () =>
@@ -98,6 +99,7 @@ export function useQuestionsViewModel(opts: QuestionsViewModelOptions = {}) {
         scope: projectScope(project),
         states: TAB_STATES.outbox,
         order: QUESTION_ORDER_FROM_SLUG.newest,
+        limit: 1,
       }),
     enabled: tab !== "outbox",
     refetchInterval: (q) => ((q.state.data?.total ?? 0) > 0 ? 5000 : 15_000),

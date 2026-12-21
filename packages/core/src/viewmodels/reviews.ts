@@ -58,6 +58,13 @@ export function reviewSearchText(r: Review): string[] {
   ];
 }
 
+/** Whether any review is currently queued or actively being reviewed by an agent. */
+export function hasActiveReviews(reviews: readonly Pick<Review, "state">[] | undefined): boolean {
+  return Boolean(
+    reviews?.some((r) => r.state === ReviewState.REQUESTED || r.state === ReviewState.IN_PROGRESS),
+  );
+}
+
 /** Shared view model for the Reviews list (/reviews). */
 export function useReviewsViewModel(opts: ReviewsViewModelOptions = {}) {
   const clients = useHotbedClients();
@@ -72,7 +79,7 @@ export function useReviewsViewModel(opts: ReviewsViewModelOptions = {}) {
     queryKey: ["reviews", project, "open"],
     queryFn: async () =>
       (await clients.reviews.listReviews({ scope: projectScope(project), states: REVIEWS_TAB_STATES.open })).reviews,
-    refetchInterval: (q) => (q.state.data && q.state.data.length > 0 ? 2500 : 10_000),
+    refetchInterval: (q) => (hasActiveReviews(q.state.data) ? 2500 : 10_000),
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === project ? prev : undefined),
   });
 

@@ -15,6 +15,7 @@ import {
 	MemoryScope,
 	PromptSchema,
 	QuestionOrder,
+	QuestionState,
 	QuickResponse,
 	ReviewEventSchema,
 	ReviewerSchema,
@@ -1313,5 +1314,45 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 			oldSkip: false,
 			recentSkip: true,
 		});
+	});
+
+	it("QuestionStore.list with limit=1 returns exact total via indexed questions count without unnecessary joins", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("query-plan-qcount"),
+			(instance) => {
+				const { store } = instance as unknown as { store: ControllerStore };
+				const now = 1_700_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(now), session: "s1", host: "h1" });
+				store.projects.add("alpha", [], stamp);
+				store.questions.add(
+					"alpha",
+					"",
+					[0, 1, 2, 3].map((i) =>
+						create(PromptSchema, { header: `Q${i}`, question: `Question ${i}?` }),
+					),
+					null,
+					stamp,
+				);
+				const listed = store.questions.list({
+					states: [QuestionState.OPEN],
+					order: QuestionOrder.NEWEST,
+					project: "alpha",
+					askedBy: "",
+					t3codeThreadId: "",
+					limit: 1,
+				});
+				const plan = store.kernel
+					.rows(
+						"EXPLAIN QUERY PLAN SELECT COUNT(*) AS total FROM questions q WHERE q.state IN (?) AND q.project_id = ?",
+						"QUESTION_STATE_OPEN",
+						store.projects.idByName("alpha"),
+					)
+					.map((r) => str(r.detail));
+				return { returned: listed.questions.length, total: listed.total, plan };
+			},
+		);
+		expect(res.returned).toBe(1);
+		expect(res.total).toBe(4);
+		expect(res.plan.join(" | ")).not.toContain("SCAN q");
 	});
 });

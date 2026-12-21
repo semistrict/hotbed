@@ -269,20 +269,12 @@ export class QuestionStore {
 			...args,
 			filter.limit > 0 ? filter.limit : -1,
 		);
+		const countFrom = filter.t3codeThreadId
+			? "FROM questions q LEFT JOIN sessions s ON s.id = q.asked_by"
+			: "FROM questions q";
 		const total =
 			filter.limit > 0 && rows.length >= filter.limit
-				? num(
-						this.sql
-							.exec(
-								`SELECT COUNT(*) AS total
-								 FROM questions q
-								 JOIN projects p ON p.id = q.project_id
-								 LEFT JOIN sessions s ON s.id = q.asked_by
-								 ${where}`,
-								...args,
-							)
-							.one().total,
-					)
+				? num(this.sql.exec(`SELECT COUNT(*) AS total ${countFrom} ${where}`, ...args).one().total)
 				: rows.length;
 		const questions = rows.map((r) => {
 			const q = questionRow(r);
