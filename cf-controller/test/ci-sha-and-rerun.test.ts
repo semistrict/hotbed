@@ -12,7 +12,13 @@ import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it } from "vite-plus/test";
 import { signGitHubWebhookBody } from "../src/ci-github.ts";
-import { gunzipBytes, gzipBytes, readGzippedR2Slice } from "../src/ci-gc.ts";
+import {
+	GzippedBodyTooLargeError,
+	gunzipBytes,
+	gzipBytes,
+	readGzippedR2Bytes,
+	readGzippedR2Slice,
+} from "../src/ci-gc.ts";
 import {
 	canonicalJson,
 	computeJobSpecHashes,
@@ -2932,5 +2938,15 @@ jobs:
 		expect(dec.decode(p4.slice)).toBe(`${emoji}\n`);
 		expect(p4.totalBytes).toBe(fullBytes.byteLength);
 		expect(p4.eof).toBe(false);
+
+		// 5. readGzippedR2Bytes streams cleanly within limit and cancels early when exceeding maxBytes.
+		const small = await readGzippedR2Bytes(await gzipBytes(enc.encode("ok-blob")), 1024);
+		expect(dec.decode(small)).toBe("ok-blob");
+		const s5 = makeTrackedStream();
+		await expect(readGzippedR2Bytes(s5.stream, 1024)).rejects.toBeInstanceOf(
+			GzippedBodyTooLargeError,
+		);
+		expect(s5.stats().cancelled).toBe(true);
+		expect(s5.stats().pulledChunks).toBeLessThan(s5.stats().totalChunks);
 	});
 });

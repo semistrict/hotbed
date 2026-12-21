@@ -52,6 +52,125 @@ export async function gunzipBytes(input: Uint8Array): Promise<Uint8Array> {
 	return out;
 }
 
+export class GzippedBodyTooLargeError extends Error {
+	constructor(readonly maxBytes: number) {
+		super(`decompressed body exceeds limit of ${maxBytes} bytes`);
+		this.name = "GzippedBodyTooLargeError";
+	}
+}
+
+/**
+ * Pumps a gzipped ReadableStream or Uint8Array through DecompressionStream with
+ * tight backpressure, invoking `onChunk(chunk)` for each decompressed chunk.
+ * Returning `false` from `onChunk` (or throwing) stops early and guarantees
+ * both the DecompressionStream and upstream R2 body are cancelled before
+ * returning so Cloudflare Workers never warns about stalled response bodies.
+ */
+async function pumpDecompress(
+	source: ReadableStream<Uint8Array> | Uint8Array,
+	onChunk: (chunk: Uint8Array) => boolean,
+): Promise<{ hitEof: boolean; stoppedEarly: boolean }> {
+	const rawStream =
+		source instanceof Uint8Array
+			? new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(source);
+						controller.close();
+					},
+				})
+			: source;
+
+	const ds = new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>;
+	const rawReader = rawStream.getReader();
+	const writer = ds.writable.getWriter();
+	const reader = ds.readable.getReader();
+
+	let stopPump = false;
+	let pumpErr: unknown;
+	const pump = (async () => {
+		try {
+			while (!stopPump) {
+				const { done, value } = await rawReader.read();
+				if (done) {
+					if (!stopPump) await writer.close();
+					return;
+				}
+				if (stopPump) return;
+				if (value && value.byteLength > 0) {
+					await writer.write(value);
+				}
+			}
+		} catch (err) {
+			if (!stopPump) {
+				pumpErr = err;
+				await writer.abort(err).catch(() => {});
+			}
+		}
+	})();
+
+	let hitEof = false;
+	let stoppedEarly = false;
+
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) {
+				hitEof = true;
+				break;
+			}
+			if (!value || value.byteLength === 0) continue;
+			if (!onChunk(value)) {
+				stoppedEarly = true;
+				break;
+			}
+		}
+	} finally {
+		stopPump = true;
+		if (!hitEof) {
+			await reader.cancel().catch(() => {});
+			await rawReader.cancel().catch(() => {});
+			await writer.abort().catch(() => {});
+		}
+		await pump;
+		reader.releaseLock();
+		rawReader.releaseLock();
+		writer.releaseLock();
+	}
+	if (!stoppedEarly && pumpErr !== undefined) {
+		throw pumpErr;
+	}
+	return { hitEof, stoppedEarly };
+}
+
+/**
+ * Streams a gzipped R2 body through DecompressionStream into a single Uint8Array
+ * without holding both the compressed and decompressed buffers in memory at once.
+ * Cancels the upstream stream immediately and throws GzippedBodyTooLargeError if
+ * the decompressed output exceeds `maxBytes`.
+ */
+export async function readGzippedR2Bytes(
+	source: ReadableStream<Uint8Array> | Uint8Array,
+	maxBytes: number,
+): Promise<Uint8Array> {
+	const parts: Uint8Array[] = [];
+	let total = 0;
+	await pumpDecompress(source, (value) => {
+		total += value.byteLength;
+		if (maxBytes > 0 && total > maxBytes) {
+			throw new GzippedBodyTooLargeError(maxBytes);
+		}
+		parts.push(value.slice());
+		return true;
+	});
+	const out = new Uint8Array(total);
+	let off = 0;
+	for (const p of parts) {
+		out.set(p, off);
+		off += p.byteLength;
+	}
+	return out;
+}
+
 /**
  * Streams a gzipped R2 body through DecompressionStream and extracts only the
  * UTF-8-safe page `[afterOff, afterOff + maxBytes)`. Keeps peak memory bounded
@@ -83,93 +202,28 @@ export async function readGzippedR2Slice(
 		};
 	}
 
-	const rawStream =
-		source instanceof Uint8Array
-			? new ReadableStream<Uint8Array>({
-					start(controller) {
-						controller.enqueue(source);
-						controller.close();
-					},
-				})
-			: source;
-
 	// Hold at least 4 bytes so a 2..4-byte UTF-8 sequence starting at startOff
 	// completes intact even when maxBytes < 4 (#16599).
 	const readBudget = Math.max(maxBytes, 4);
-	const ds = new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>;
-	const rawReader = rawStream.getReader();
-	const writer = ds.writable.getWriter();
-	const reader = ds.readable.getReader();
-
-	let stopPump = false;
-	let pumpErr: unknown;
-	const pump = (async () => {
-		try {
-			while (!stopPump) {
-				const { done, value } = await rawReader.read();
-				if (done) {
-					if (!stopPump) await writer.close();
-					return;
-				}
-				if (stopPump) return;
-				if (value && value.byteLength > 0) {
-					await writer.write(value);
-				}
-			}
-		} catch (err) {
-			if (!stopPump) {
-				pumpErr = err;
-				await writer.abort(err).catch(() => {});
-			}
-		}
-	})();
-
 	let pos = 0;
 	const parts: Uint8Array[] = [];
 	let collected = 0;
-	let hitEof = false;
-	let stoppedEarly = false;
 
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) {
-				hitEof = true;
-				break;
-			}
-			if (!value || value.byteLength === 0) continue;
-			const chunkStart = pos;
-			const chunkEnd = pos + value.byteLength;
-			pos = chunkEnd;
-			if (chunkEnd <= startOff) continue;
-			if (collected < readBudget) {
-				const relStart = Math.max(0, startOff - chunkStart);
-				const need = readBudget - collected;
-				const relEnd = Math.min(value.byteLength, relStart + need);
-				const take = value.subarray(relStart, relEnd);
-				parts.push(take.slice());
-				collected += take.byteLength;
-			}
-			if (collected >= readBudget && knownTotalBytes > 0) {
-				stoppedEarly = true;
-				break;
-			}
+	const { hitEof, stoppedEarly } = await pumpDecompress(source, (value) => {
+		const chunkStart = pos;
+		const chunkEnd = pos + value.byteLength;
+		pos = chunkEnd;
+		if (chunkEnd <= startOff) return true;
+		if (collected < readBudget) {
+			const relStart = Math.max(0, startOff - chunkStart);
+			const need = readBudget - collected;
+			const relEnd = Math.min(value.byteLength, relStart + need);
+			const take = value.subarray(relStart, relEnd);
+			parts.push(take.slice());
+			collected += take.byteLength;
 		}
-	} finally {
-		stopPump = true;
-		if (!hitEof) {
-			await reader.cancel().catch(() => {});
-			await rawReader.cancel().catch(() => {});
-			await writer.abort().catch(() => {});
-		}
-		await pump;
-		reader.releaseLock();
-		rawReader.releaseLock();
-		writer.releaseLock();
-	}
-	if (!stoppedEarly && pumpErr !== undefined) {
-		throw pumpErr;
-	}
+		return !(collected >= readBudget && knownTotalBytes > 0);
+	});
 
 	const buf = new Uint8Array(collected);
 	let off = 0;

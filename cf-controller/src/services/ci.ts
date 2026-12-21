@@ -31,8 +31,9 @@ import {
 	CI_R2_OUTPUT_PREFIX,
 	DEFAULT_CI_R2_PREFIX,
 	DEFAULT_CI_TTL_DAYS,
-	gunzipBytes,
+	GzippedBodyTooLargeError,
 	gzipBytes,
+	readGzippedR2Bytes,
 	readGzippedR2Slice,
 	sweepCIObjects,
 } from "../ci-gc.ts";
@@ -1584,6 +1585,28 @@ export function createCIService(
 		);
 	}
 
+	const R2_CONCURRENCY = 6;
+	const MAX_CI_OUTPUT_HYDRATE_BYTES = 2 * 1024 * 1024;
+	const MAX_CI_BLOB_RPC_BYTES = 3_500_000;
+
+	async function runBounded<T>(
+		items: readonly T[],
+		concurrency: number,
+		fn: (item: T) => Promise<void>,
+	): Promise<void> {
+		if (items.length === 0) return;
+		let next = 0;
+		const workers = Math.min(Math.max(1, concurrency), items.length);
+		await Promise.all(
+			Array.from({ length: workers }, async () => {
+				while (next < items.length) {
+					const idx = next++;
+					await fn(items[idx]);
+				}
+			}),
+		);
+	}
+
 	async function offloadLargeOutputs(
 		runId: string,
 		jobId: string,
@@ -1593,6 +1616,7 @@ export function createCIService(
 		if (!gcBucket) return outputs;
 		const out: Record<string, string> = {};
 		const enc = new TextEncoder();
+		const toUpload: Array<{ key: string; name: string; raw: Uint8Array; fallback: string }> = [];
 		for (const [k, v] of Object.entries(outputs)) {
 			if (v.startsWith(CI_R2_OUTPUT_PREFIX)) {
 				out[k] = v;
@@ -1604,34 +1628,40 @@ export function createCIService(
 				continue;
 			}
 			const key = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/outputs/${sanitizeKey(runId)}/${sanitizeKey(jobId)}-a${attempt}-${sanitizeKey(k)}.gz`;
-			const blob = await putR2Gzipped("output", runId, jobId, k, key, raw);
-			out[k] = blob ? `${CI_R2_OUTPUT_PREFIX}${blob.objectKey}` : v;
+			toUpload.push({ key, name: k, raw, fallback: v });
 		}
+		await runBounded(toUpload, R2_CONCURRENCY, async (item) => {
+			const blob = await putR2Gzipped("output", runId, jobId, item.name, item.key, item.raw);
+			out[item.name] = blob ? `${CI_R2_OUTPUT_PREFIX}${blob.objectKey}` : item.fallback;
+		});
 		return out;
 	}
 
 	async function hydrateOutputs(outputs: Record<string, string>): Promise<Record<string, string>> {
 		const out: Record<string, string> = {};
 		const dec = new TextDecoder();
+		const toFetch: Array<{ name: string; rawValue: string; key: string }> = [];
 		for (const [k, v] of Object.entries(outputs)) {
 			if (!v.startsWith(CI_R2_OUTPUT_PREFIX) || !gcBucket) {
 				out[k] = v;
 				continue;
 			}
-			const key = v.slice(CI_R2_OUTPUT_PREFIX.length);
-			try {
-				const obj = await gcBucket.get(key);
-				if (!obj) {
-					out[k] = v;
-					continue;
-				}
-				const gz = new Uint8Array(await obj.arrayBuffer());
-				const plain = await gunzipBytes(gz);
-				out[k] = dec.decode(plain);
-			} catch {
-				out[k] = v;
-			}
+			toFetch.push({ name: k, rawValue: v, key: v.slice(CI_R2_OUTPUT_PREFIX.length) });
 		}
+		await runBounded(toFetch, R2_CONCURRENCY, async ({ name, rawValue, key }) => {
+			try {
+				const obj = await gcBucket!.get(key);
+				if (!obj) {
+					out[name] = rawValue;
+					return;
+				}
+				const src = obj.body ?? new Uint8Array(await obj.arrayBuffer());
+				const plain = await readGzippedR2Bytes(src, MAX_CI_OUTPUT_HYDRATE_BYTES);
+				out[name] = dec.decode(plain);
+			} catch {
+				out[name] = rawValue;
+			}
+		});
 		return out;
 	}
 
@@ -1763,28 +1793,26 @@ export function createCIService(
 	): Promise<Record<string, { result: string; outputs: Record<string, string> }>> {
 		if (needs.length === 0) return {};
 		const allJobs = ctrl.store.ci.listJobs(runId);
-		const out: Record<string, { result: string; outputs: Record<string, string> }> = {};
-		for (const depKey of needs) {
-			const depLegs = allJobs.filter((j) => j.jobKey === depKey);
-			let depResult = "success";
-			let allSkipped = depLegs.length > 0;
-			const merged: Record<string, string> = {};
-			for (const leg of depLegs) {
-				const legOut = parseJsonObject<Record<string, string>>(leg.outputsJson, {});
-				Object.assign(merged, legOut);
-				if (leg.conclusion !== "skipped") allSkipped = false;
-				if (leg.conclusion === "failure") depResult = "failure";
-				else if (leg.conclusion === "cancelled" && depResult === "success") {
-					depResult = "cancelled";
+		const entries = await Promise.all(
+			needs.map(async (depKey) => {
+				const depLegs = allJobs.filter((j) => j.jobKey === depKey);
+				let depResult = "success";
+				let allSkipped = depLegs.length > 0;
+				const merged: Record<string, string> = {};
+				for (const leg of depLegs) {
+					const legOut = parseJsonObject<Record<string, string>>(leg.outputsJson, {});
+					Object.assign(merged, legOut);
+					if (leg.conclusion !== "skipped") allSkipped = false;
+					if (leg.conclusion === "failure") depResult = "failure";
+					else if (leg.conclusion === "cancelled" && depResult === "success") {
+						depResult = "cancelled";
+					}
 				}
-			}
-			if (allSkipped) depResult = "skipped";
-			out[depKey] = {
-				result: depResult,
-				outputs: await hydrateOutputs(merged),
-			};
-		}
-		return out;
+				if (allSkipped) depResult = "skipped";
+				return [depKey, { result: depResult, outputs: await hydrateOutputs(merged) }] as const;
+			}),
+		);
+		return Object.fromEntries(entries);
 	}
 
 	function encodeBase64Utf8(text: string): string {
@@ -3973,18 +4001,54 @@ export function createCIService(
 	async function copyReusedArtifacts(sourceRunIds: Set<string>, destRunId: string): Promise<void> {
 		if (!gcBucket || sourceRunIds.size === 0) return;
 		const destPrefix = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/artifacts/${sanitizeKey(destRunId)}/`;
-		const copiedNames = new Set<string>();
-		for (const srcRunId of sourceRunIds) {
-			if (srcRunId === destRunId) continue;
-			const srcPrefix = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/artifacts/${sanitizeKey(srcRunId)}/`;
+		const uniqueSources = [...sourceRunIds].filter((id) => id !== destRunId);
+		if (uniqueSources.length === 0) return;
+
+		const listedBySource: Array<Array<{ key: string; name: string }>> = Array.from(
+			{ length: uniqueSources.length },
+			() => [],
+		);
+		await runBounded(
+			uniqueSources.map((srcRunId, idx) => ({ srcRunId, idx })),
+			R2_CONCURRENCY,
+			async ({ srcRunId, idx }) => {
+				const srcPrefix = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/artifacts/${sanitizeKey(srcRunId)}/`;
+				const items: Array<{ key: string; name: string }> = [];
+				let cursor: string | undefined;
+				try {
+					for (;;) {
+						const listed = await gcBucket.list({ prefix: srcPrefix, limit: 1000, cursor });
+						for (const obj of listed.objects) {
+							const name = obj.key.slice(srcPrefix.length);
+							if (!name || name === `${GIT_BUNDLE_ARTIFACT_NAME}.tar`) continue;
+							items.push({ key: obj.key, name });
+						}
+						if (!listed.truncated || !listed.cursor) break;
+						cursor = listed.cursor;
+					}
+				} catch {
+					// best effort; downstream job will report missing artifact if needed
+				}
+				listedBySource[idx] = items;
+			},
+		);
+
+		const seenNames = new Set<string>();
+		const toCopy: Array<{ key: string; name: string }> = [];
+		for (const items of listedBySource) {
+			if (!items) continue;
+			for (const item of items) {
+				if (seenNames.has(item.name)) continue;
+				seenNames.add(item.name);
+				toCopy.push(item);
+			}
+		}
+
+		await runBounded(toCopy, R2_CONCURRENCY, async ({ key, name }) => {
 			try {
-				const listed = await gcBucket.list({ prefix: srcPrefix, limit: 100 });
-				for (const obj of listed.objects) {
-					const name = obj.key.slice(srcPrefix.length);
-					if (!name || name === `${GIT_BUNDLE_ARTIFACT_NAME}.tar` || copiedNames.has(name))
-						continue;
-					const srcObj = await gcBucket.get(obj.key);
-					if (!srcObj?.body) continue;
+				const srcObj = await gcBucket.get(key);
+				if (!srcObj?.body) return;
+				try {
 					await gcBucket.put(`${destPrefix}${name}`, srcObj.body, {
 						httpMetadata: srcObj.httpMetadata,
 						customMetadata: {
@@ -3993,12 +4057,13 @@ export function createCIService(
 							expiresAt: String(ctrl.now() + DEFAULT_TTL_MS),
 						},
 					});
-					copiedNames.add(name);
+				} catch {
+					await srcObj.body.cancel().catch(() => {});
 				}
 			} catch {
 				// best effort; downstream job will report missing artifact if needed
 			}
-		}
+		});
 	}
 
 	async function tryAdoptActiveRunForSHA(opts: {
@@ -6047,6 +6112,12 @@ export function createCIService(
 			if (!meta) {
 				throw hotbedError(ErrorCode.NotFound, `CI blob "${req.name || req.objectKey}" not found`);
 			}
+			if (meta.bytesRaw > MAX_CI_BLOB_RPC_BYTES) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`CI blob "${meta.name || meta.objectKey}" is ${meta.bytesRaw} bytes, exceeding GetCIBlob RPC limit (${MAX_CI_BLOB_RPC_BYTES} bytes)`,
+				).withSuggestion("download large CI logs via GetCILog pagination or artifacts via HTTP");
+			}
 			const obj = await gcBucket.get(meta.objectKey);
 			if (!obj) {
 				throw hotbedError(
@@ -6054,8 +6125,19 @@ export function createCIService(
 					`CI blob "${meta.objectKey}" expired or missing from R2`,
 				);
 			}
-			const gz = new Uint8Array(await obj.arrayBuffer());
-			const plain = await gunzipBytes(gz);
+			const src = obj.body ?? new Uint8Array(await obj.arrayBuffer());
+			let plain: Uint8Array;
+			try {
+				plain = await readGzippedR2Bytes(src, MAX_CI_BLOB_RPC_BYTES);
+			} catch (err) {
+				if (err instanceof GzippedBodyTooLargeError) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`CI blob "${meta.name || meta.objectKey}" exceeds GetCIBlob RPC limit (${MAX_CI_BLOB_RPC_BYTES} bytes)`,
+					).withSuggestion("download large CI logs via GetCILog pagination or artifacts via HTTP");
+				}
+				throw err;
+			}
 			return create(GetCIBlobResponseSchema, {
 				blob: toProtoBlob(meta),
 				data: plain,
