@@ -12,7 +12,7 @@ import {
 	type QueryOutputRequest,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { ErrorCode, hotbedError } from "./errors.ts";
-import { forEachChunkLine, type TimedOutputChunk } from "./settle.ts";
+import { ChunkLineScanner, forEachChunkLine, type TimedOutputChunk } from "./settle.ts";
 
 const DEFAULT_MAX = 200;
 const MAX_MAX = 5000;
@@ -428,6 +428,172 @@ function describeFilter(f: OutputFilter): string {
 	return parts.join(" ");
 }
 
+class StoredOutputQueryState {
+	readonly filter: OutputFilter | undefined;
+	readonly grepRe: RegExp | null;
+	readonly excludeRe: RegExp | null;
+	readonly untilRe: RegExp | null;
+	private readonly from: number;
+	private readonly to: number;
+	private readonly after: number;
+	private readonly plain: PlainCollector | null;
+	private readonly forwardGrep: ForwardGrepCollector | null;
+	private readonly tailGrep: TailGrepCollector | null;
+	private total = 0;
+	private inRangeAll = 0;
+	private matchedUntil = false;
+	private chunkBytesSum = 0;
+	private lastNextOffset = 0;
+
+	constructor(private readonly req: QueryOutputRequest) {
+		if (req.timestamps) {
+			throw hotbedError(ErrorCode.InvalidArgs, "timestamps is a client-only formatting option");
+		}
+		if (req.timeoutSeconds < 0) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				`--timeout ${req.timeoutSeconds}s may not be negative`,
+			);
+		}
+		if (req.head > 0 && req.tail > 0) {
+			throw hotbedError(ErrorCode.InvalidArgs, "--head and --tail ask for both ends: take one");
+		}
+		if (
+			req.head < 0 ||
+			req.tail < 0 ||
+			req.context < 0 ||
+			req.maxLines < 0 ||
+			req.from < 0n ||
+			req.to < 0n ||
+			req.after < 0n
+		) {
+			throw hotbedError(ErrorCode.InvalidArgs, "counts and line numbers may not be negative");
+		}
+		if (req.to > 0n && req.from > req.to) {
+			throw hotbedError(ErrorCode.InvalidArgs, `--from ${req.from} is past --to ${req.to}`);
+		}
+		if (req.context > MAX_CONTEXT) {
+			throw hotbedError(ErrorCode.InvalidArgs, `--context ${req.context}: at most ${MAX_CONTEXT}`);
+		}
+
+		this.filter = requestFilter(req);
+		this.grepRe = compilePatterns(req.grep, req.ignoreCase, "grep");
+		this.excludeRe = compilePatterns(req.exclude, req.ignoreCase, "exclude");
+		this.untilRe = req.until ? compilePatterns([req.until], req.ignoreCase, "until") : null;
+
+		this.from = Number(req.from);
+		this.to = Number(req.to);
+		this.after = Number(req.after);
+
+		// Match internal/outq.FilterMax: never lower the line budget below DEFAULT_MAX
+		// for small --head/--tail (which would clip --context lines around a match),
+		// and expand the budget for large --head/--tail * (1 + 2*context) up to MAX_MAX.
+		let filterMax = 0;
+		if (this.filter && (this.filter.head > 0 || this.filter.tail > 0)) {
+			let n = Math.max(this.filter.head, this.filter.tail);
+			if (this.filter.grep.length > 0) {
+				n *= 1 + 2 * this.filter.context;
+			}
+			filterMax = Math.min(Math.max(n, DEFAULT_MAX), MAX_MAX);
+		}
+		const defaultMax =
+			req.maxLines > 0 ? Math.min(req.maxLines, MAX_MAX) : filterMax > 0 ? filterMax : DEFAULT_MAX;
+
+		const activeGrepRe = this.grepRe ?? this.untilRe;
+		this.plain = !this.grepRe
+			? new PlainCollector(
+					defaultMax,
+					req.head,
+					req.tail,
+					this.from > 0 || this.to > 0 || this.after > 0,
+				)
+			: null;
+		this.forwardGrep =
+			activeGrepRe && req.tail === 0
+				? new ForwardGrepCollector(activeGrepRe, defaultMax, req.context, req.head)
+				: null;
+		this.tailGrep =
+			activeGrepRe && req.tail > 0
+				? new TailGrepCollector(activeGrepRe, defaultMax, req.context, req.tail)
+				: null;
+	}
+
+	noteChunk(c: TimedOutputChunk): void {
+		this.chunkBytesSum += c.data.byteLength;
+		if (c.nextOffset > this.lastNextOffset) {
+			this.lastNextOffset = c.nextOffset;
+		}
+	}
+
+	onLine = (text: string, receivedAt: number): void => {
+		const n = ++this.total;
+		if (this.untilRe && !this.matchedUntil && n > this.after && this.untilRe.test(text)) {
+			this.matchedUntil = true;
+		}
+		if (this.from > 0 && n < this.from) return;
+		if (this.to > 0 && n > this.to) return;
+		if (n <= this.after) return;
+		this.inRangeAll++;
+		if (this.excludeRe && this.excludeRe.test(text)) return;
+		if (this.plain && !this.matchedUntil) {
+			this.plain.feed(n, text, receivedAt);
+		}
+		if (this.forwardGrep) {
+			this.forwardGrep.feed(n, text, receivedAt);
+		} else if (this.tailGrep) {
+			this.tailGrep.feed(n, text, receivedAt);
+		}
+	};
+
+	finish(finished?: FinishedCommand): OutputQuery {
+		const totalBytes = Math.max(this.lastNextOffset, this.chunkBytesSum);
+		let waited = "";
+		if (this.untilRe) {
+			waited = this.matchedUntil ? "matched" : "ended";
+		} else if (this.req.wait) {
+			waited = "ended";
+		}
+
+		let outLines: OutputLine[];
+		let matches: bigint | undefined;
+		let omitted: string;
+		const useGrep = this.grepRe !== null || this.matchedUntil;
+		if (useGrep) {
+			const res = this.forwardGrep ? this.forwardGrep.finish() : this.tailGrep!.finish();
+			outLines = res.outLines;
+			matches = res.matches;
+			omitted = res.omitted;
+		} else {
+			const res = this.plain!.finish();
+			outLines = res.outLines;
+			omitted = res.omitted;
+		}
+
+		if (this.filter && outLines.length === 0 && this.inRangeAll > 0 && !omitted) {
+			const of =
+				this.inRangeAll === this.total
+					? `its ${this.total} lines`
+					: `the ${this.inRangeAll} lines in range (${this.total} in all)`;
+			omitted = `the filter ${describeFilter(this.filter)} matched none of ${of}: --unfiltered reads them all; --grep, --exclude, --head or --tail filters them differently`;
+		}
+
+		return create(OutputQuerySchema, {
+			commandId: this.req.id,
+			state: finished?.state ?? CommandState.UNSPECIFIED,
+			exitCode: finished?.exitCode,
+			totalLines: BigInt(this.total),
+			totalBytes: BigInt(totalBytes),
+			lines: outLines,
+			matches,
+			omitted,
+			nextLine: BigInt(this.total),
+			waited,
+			progress: finished?.progress ? clone(CommandProgressSchema, finished.progress) : undefined,
+			filter: this.filter,
+		});
+	}
+}
+
 /**
  * Answers a QueryOutputRequest against finished output chunks stored in
  * CommandDO, matching internal/outq and internal/worker/output_query.go
@@ -439,151 +605,30 @@ export function queryStoredOutput(
 	chunks: TimedOutputChunk[],
 	finished?: FinishedCommand,
 ): OutputQuery {
-	if (req.timestamps) {
-		throw hotbedError(ErrorCode.InvalidArgs, "timestamps is a client-only formatting option");
-	}
-	if (req.timeoutSeconds < 0) {
-		throw hotbedError(
-			ErrorCode.InvalidArgs,
-			`--timeout ${req.timeoutSeconds}s may not be negative`,
-		);
-	}
-	if (req.head > 0 && req.tail > 0) {
-		throw hotbedError(ErrorCode.InvalidArgs, "--head and --tail ask for both ends: take one");
-	}
-	if (
-		req.head < 0 ||
-		req.tail < 0 ||
-		req.context < 0 ||
-		req.maxLines < 0 ||
-		req.from < 0n ||
-		req.to < 0n ||
-		req.after < 0n
-	) {
-		throw hotbedError(ErrorCode.InvalidArgs, "counts and line numbers may not be negative");
-	}
-	if (req.to > 0n && req.from > req.to) {
-		throw hotbedError(ErrorCode.InvalidArgs, `--from ${req.from} is past --to ${req.to}`);
-	}
-	if (req.context > MAX_CONTEXT) {
-		throw hotbedError(ErrorCode.InvalidArgs, `--context ${req.context}: at most ${MAX_CONTEXT}`);
-	}
+	const state = new StoredOutputQueryState(req);
+	for (const c of chunks) state.noteChunk(c);
+	forEachChunkLine(chunks, req.raw, state.onLine);
+	return state.finish(finished);
+}
 
-	const filter = requestFilter(req);
-	const grepRe = compilePatterns(req.grep, req.ignoreCase, "grep");
-	const excludeRe = compilePatterns(req.exclude, req.ignoreCase, "exclude");
-	const untilRe = req.until ? compilePatterns([req.until], req.ignoreCase, "until") : null;
-
-	const totalBytes =
-		chunks.length > 0
-			? Math.max(
-					chunks[chunks.length - 1]!.nextOffset,
-					chunks.reduce((acc, c) => acc + c.data.byteLength, 0),
-				)
-			: 0;
-
-	const from = Number(req.from);
-	const to = Number(req.to);
-	const after = Number(req.after);
-
-	// Match internal/outq.FilterMax: never lower the line budget below DEFAULT_MAX
-	// for small --head/--tail (which would clip --context lines around a match),
-	// and expand the budget for large --head/--tail * (1 + 2*context) up to MAX_MAX.
-	let filterMax = 0;
-	if (filter && (filter.head > 0 || filter.tail > 0)) {
-		let n = Math.max(filter.head, filter.tail);
-		if (filter.grep.length > 0) {
-			n *= 1 + 2 * filter.context;
+/**
+ * Streaming variant of `queryStoredOutput` that consumes paginated `CommandDO`
+ * chunk pages one at a time so multi-MiB logs never buffer up to 32 MiB inside
+ * ControllerDO's Workers isolate. Validates `req` before pulling the first page.
+ */
+export async function queryStoredOutputPages(
+	req: QueryOutputRequest,
+	pages: AsyncIterable<readonly TimedOutputChunk[]>,
+	finished?: FinishedCommand,
+): Promise<OutputQuery> {
+	const state = new StoredOutputQueryState(req);
+	const scanner = new ChunkLineScanner(req.raw, state.onLine);
+	for await (const page of pages) {
+		for (const c of page) {
+			state.noteChunk(c);
+			scanner.push(c);
 		}
-		filterMax = Math.min(Math.max(n, DEFAULT_MAX), MAX_MAX);
 	}
-	const defaultMax =
-		req.maxLines > 0 ? Math.min(req.maxLines, MAX_MAX) : filterMax > 0 ? filterMax : DEFAULT_MAX;
-
-	const inRange = (n: number): boolean => {
-		if (from > 0 && n < from) return false;
-		if (to > 0 && n > to) return false;
-		if (n <= after) return false;
-		return true;
-	};
-
-	const activeGrepRe = grepRe ?? untilRe;
-	const needPlain = !grepRe;
-	const plain = needPlain
-		? new PlainCollector(defaultMax, req.head, req.tail, from > 0 || to > 0 || after > 0)
-		: null;
-	const forwardGrep =
-		activeGrepRe && req.tail === 0
-			? new ForwardGrepCollector(activeGrepRe, defaultMax, req.context, req.head)
-			: null;
-	const tailGrep =
-		activeGrepRe && req.tail > 0
-			? new TailGrepCollector(activeGrepRe, defaultMax, req.context, req.tail)
-			: null;
-
-	let total = 0;
-	let inRangeAll = 0;
-	let matchedUntil = false;
-	forEachChunkLine(chunks, req.raw, (text, receivedAt) => {
-		const n = ++total;
-		if (untilRe && !matchedUntil && n > after && untilRe.test(text)) {
-			matchedUntil = true;
-		}
-		if (!inRange(n)) return;
-		inRangeAll++;
-		if (excludeRe && excludeRe.test(text)) return;
-		if (plain && !matchedUntil) {
-			plain.feed(n, text, receivedAt);
-		}
-		if (forwardGrep) {
-			forwardGrep.feed(n, text, receivedAt);
-		} else if (tailGrep) {
-			tailGrep.feed(n, text, receivedAt);
-		}
-	});
-
-	let waited = "";
-	if (untilRe) {
-		waited = matchedUntil ? "matched" : "ended";
-	} else if (req.wait) {
-		waited = "ended";
-	}
-
-	let outLines: OutputLine[];
-	let matches: bigint | undefined;
-	let omitted: string;
-	const useGrep = grepRe !== null || matchedUntil;
-	if (useGrep) {
-		const res = forwardGrep ? forwardGrep.finish() : tailGrep!.finish();
-		outLines = res.outLines;
-		matches = res.matches;
-		omitted = res.omitted;
-	} else {
-		const res = plain!.finish();
-		outLines = res.outLines;
-		omitted = res.omitted;
-	}
-
-	if (filter && outLines.length === 0 && inRangeAll > 0 && !omitted) {
-		const of =
-			inRangeAll === total
-				? `its ${total} lines`
-				: `the ${inRangeAll} lines in range (${total} in all)`;
-		omitted = `the filter ${describeFilter(filter)} matched none of ${of}: --unfiltered reads them all; --grep, --exclude, --head or --tail filters them differently`;
-	}
-
-	return create(OutputQuerySchema, {
-		commandId: req.id,
-		state: finished?.state ?? CommandState.UNSPECIFIED,
-		exitCode: finished?.exitCode,
-		totalLines: BigInt(total),
-		totalBytes: BigInt(totalBytes),
-		lines: outLines,
-		matches,
-		omitted,
-		nextLine: BigInt(total),
-		waited,
-		progress: finished?.progress ? clone(CommandProgressSchema, finished.progress) : undefined,
-		filter,
-	});
+	scanner.flush();
+	return state.finish(finished);
 }

@@ -6,7 +6,7 @@ import {
 	QueryOutputRequestSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { ErrorCode, HotbedError } from "../src/errors.ts";
-import { queryStoredOutput } from "../src/output-query.ts";
+import { queryStoredOutput, queryStoredOutputPages } from "../src/output-query.ts";
 import type { TimedOutputChunk } from "../src/settle.ts";
 
 const enc = new TextEncoder();
@@ -336,5 +336,53 @@ describe("queryStoredOutput", () => {
 			[12, false],
 		]);
 		expect(cappedTail.omitted).toContain("showing 2 of 6 matches (4 not shown");
+	});
+
+	it("queryStoredOutputPages matches queryStoredOutput across paginated plain, redraw, and grep queries and validates args before pulling pages", async () => {
+		const enc = new TextEncoder();
+		const lines = Array.from({ length: 120 }, (_, i) => `row-${i + 1}\n`);
+		lines[90] = "spinner 10%\rspinner 100% HIT\n";
+		lines[91] = "\x1b[32mgreen HIT\x1b[0m\n";
+		const allChunks: TimedOutputChunk[] = [];
+		let off = 0;
+		for (let i = 0; i < lines.length; i += 10) {
+			const data = enc.encode(lines.slice(i, i + 10).join(""));
+			allChunks.push({
+				offset: off,
+				nextOffset: off + data.byteLength,
+				receivedAt: 1000 + i,
+				data,
+			});
+			off += data.byteLength;
+		}
+		async function* asPages() {
+			for (let i = 0; i < allChunks.length; i += 3) {
+				yield allChunks.slice(i, i + 3);
+			}
+		}
+
+		const req = create(QueryOutputRequestSchema, {
+			id: "c-paged",
+			grep: ["HIT"],
+			context: 1,
+		});
+		const syncRes = queryStoredOutput(req, allChunks, finishedOk);
+		const pagedRes = await queryStoredOutputPages(req, asPages(), finishedOk);
+		expect(pagedRes).toEqual(syncRes);
+
+		// Invalid args must reject before reading page 0.
+		let pulled = 0;
+		async function* spyPages() {
+			pulled++;
+			yield allChunks;
+		}
+		await expect(
+			queryStoredOutputPages(
+				create(QueryOutputRequestSchema, { id: "c-bad", head: 5, tail: 5 }),
+				spyPages(),
+				finishedOk,
+			),
+		).rejects.toThrow(/both ends/);
+		expect(pulled).toBe(0);
 	});
 });

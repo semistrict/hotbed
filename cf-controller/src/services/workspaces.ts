@@ -112,7 +112,7 @@ import {
 	type NodeView,
 } from "../placement.ts";
 import { isCommandLive } from "../wakeups.ts";
-import { queryStoredOutput } from "../output-query.ts";
+import { queryStoredOutputPages } from "../output-query.ts";
 import { queryProfile } from "../profile-query.ts";
 import {
 	sessionEndedError,
@@ -2946,27 +2946,41 @@ export function createWorkspaceService(
 						break;
 					}
 				}
-				const stored = await ctrl.commands.readOutputChunks(req.id, reqOffset);
+				const OUTPUT_STREAM_PAGE_BYTES = 2 * 1024 * 1024;
+				const status = await ctrl.commands.outputStatus(req.id);
 				// When the worker is merely unreachable (e.g. restarting mid-drain),
 				// only serve from CommandDO once outputPusher has written EOF; an
 				// incomplete prefix (hasOutput && !eof) would look like clean EOF to
 				// drainLog and silently drop the command's trailing output.
-				if (!stored.hasOutput || (codeOf(failed) === ErrorCode.WorkerUnreachable && !stored.eof)) {
+				if (!status.hasOutput || (codeOf(failed) === ErrorCode.WorkerUnreachable && !status.eof)) {
 					throw failed;
 				}
-				for (const c of stored.chunks) {
-					let data = c.data;
-					// If caller requested a mid-chunk offset on normal (non-marker) data, slice to reqOffset.
-					if (reqOffset > c.offset && c.nextOffset === c.offset + c.data.byteLength) {
-						const skip = reqOffset - c.offset;
-						if (skip >= data.byteLength) continue;
-						data = data.subarray(skip);
+				let cursor = reqOffset;
+				for (;;) {
+					const page = await ctrl.commands.readOutputChunks(
+						req.id,
+						cursor,
+						OUTPUT_STREAM_PAGE_BYTES,
+					);
+					if (!page.hasOutput || page.chunks.length === 0) break;
+					const prevCursor = cursor;
+					for (const c of page.chunks) {
+						if (c.nextOffset <= cursor) continue;
+						let data = c.data;
+						// If caller requested a mid-chunk offset on normal (non-marker) data, slice to cursor.
+						if (cursor > c.offset && c.nextOffset === c.offset + c.data.byteLength) {
+							const skip = cursor - c.offset;
+							if (skip >= data.byteLength) continue;
+							data = data.subarray(skip);
+						}
+						yield create(LogChunkSchema, {
+							data,
+							nextOffset: BigInt(c.nextOffset),
+							receivedAt: req.timestamps ? BigInt(c.receivedAt) : 0n,
+						});
+						cursor = c.nextOffset;
 					}
-					yield create(LogChunkSchema, {
-						data,
-						nextOffset: BigInt(c.nextOffset),
-						receivedAt: req.timestamps ? BigInt(c.receivedAt) : 0n,
-					});
+					if (!page.hasMore || page.eof || cursor <= prevCursor) break;
 				}
 			} finally {
 				endWork();
@@ -3085,9 +3099,30 @@ export function createWorkspaceService(
 				}
 				const f = ctrl.store.commands.finished(req.id);
 				if (!f) return null;
-				const stored = await ctrl.commands.readOutputChunks(req.id, 0);
-				if (stored.hasOutput && stored.eof) {
-					return queryStoredOutput(req, stored.chunks, f);
+				const status = await ctrl.commands.outputStatus(req.id);
+				if (status.hasOutput && status.eof) {
+					const OUTPUT_STREAM_PAGE_BYTES = 2 * 1024 * 1024;
+					async function* iterStoredPages() {
+						let cursor = 0;
+						for (;;) {
+							const page = await ctrl.commands.readOutputChunks(
+								req.id,
+								cursor,
+								OUTPUT_STREAM_PAGE_BYTES,
+							);
+							if (!page.hasOutput || page.chunks.length === 0) break;
+							const prevCursor = cursor;
+							const fresh = [];
+							for (const c of page.chunks) {
+								if (c.nextOffset <= cursor) continue;
+								fresh.push(c);
+								cursor = c.nextOffset;
+							}
+							if (fresh.length > 0) yield fresh;
+							if (!page.hasMore || page.eof || cursor <= prevCursor) break;
+						}
+					}
+					return queryStoredOutputPages(req, iterStoredPages(), f);
 				}
 				return finishedWithoutLog(err);
 			};

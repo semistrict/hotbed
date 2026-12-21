@@ -640,9 +640,13 @@ export class Screen {
 
 const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+export function chunkNeedsSettle(data: Uint8Array): boolean {
+	return data.includes(0x1b) || data.includes(0x0d) || data.includes(0x08);
+}
+
 export function chunksNeedSettle(chunks: TimedOutputChunk[]): boolean {
 	for (const c of chunks) {
-		if (c.data.includes(0x1b) || c.data.includes(0x0d) || c.data.includes(0x08)) {
+		if (chunkNeedsSettle(c.data)) {
 			return true;
 		}
 	}
@@ -922,6 +926,114 @@ export function forEachChunkLine(
 	if (tailText) feedPlain(tailText, 0);
 	if (cur.length > 0) {
 		emit(cur, curTs);
+	}
+}
+
+/**
+ * Stateful streaming line scanner across paginated output chunks.
+ * Holds at most `WINDOW` lines in RAM so multi-page CommandDO reads never
+ * buffer a full 32 MiB log while still settling terminal redraws (ESC/CR/BS)
+ * across the live `WINDOW` rows if control sequences appear mid-stream.
+ */
+export class ChunkLineScanner {
+	private readonly decoder = new GoUtf8Decoder();
+	private screen: Screen | null = null;
+	private readonly pending: Array<{ text: string; ts: number }> = [];
+	private pendingHead = 0;
+	private cur = "";
+	private curTs = 0;
+
+	constructor(
+		private readonly raw: boolean,
+		private readonly emit: (line: string, ts: number) => void,
+	) {}
+
+	private pushPlainLine(text: string, ts: number): void {
+		if (this.raw) {
+			this.emit(text, ts);
+			return;
+		}
+		if (this.pending.length < WINDOW) {
+			this.pending.push({ text, ts });
+			return;
+		}
+		const oldest = this.pending[this.pendingHead]!;
+		this.emit(oldest.text, oldest.ts);
+		this.pending[this.pendingHead] = { text, ts };
+		this.pendingHead = (this.pendingHead + 1) & WINDOW_MASK;
+	}
+
+	private feedPlain(text: string, ts: number): void {
+		let pos = 0;
+		while (pos < text.length) {
+			const nl = text.indexOf("\n", pos);
+			if (nl === -1) {
+				this.cur = this.cur.length === 0 ? text.slice(pos) : this.cur + text.slice(pos);
+				if (ts > 0) this.curTs = ts;
+				break;
+			}
+			const line = this.cur.length === 0 ? text.slice(pos, nl) : this.cur + text.slice(pos, nl);
+			if (ts > 0) this.curTs = ts;
+			this.pushPlainLine(line, this.curTs);
+			this.cur = "";
+			this.curTs = 0;
+			pos = nl + 1;
+		}
+	}
+
+	private switchToScreen(): Screen {
+		const screen = new Screen(this.emit);
+		const n = this.pending.length;
+		for (let i = 0; i < n; i++) {
+			const idx = (this.pendingHead + i) % n;
+			const p = this.pending[idx]!;
+			screen.write(`${p.text}\n`, p.ts);
+		}
+		this.pending.length = 0;
+		this.pendingHead = 0;
+		if (this.cur.length > 0) {
+			screen.write(this.cur, this.curTs);
+			this.cur = "";
+			this.curTs = 0;
+		}
+		this.screen = screen;
+		return screen;
+	}
+
+	push(chunk: TimedOutputChunk): void {
+		const decoded = this.decoder.decode(chunk.data);
+		if (this.screen) {
+			this.screen.write(decoded, chunk.receivedAt);
+			return;
+		}
+		if (!this.raw && chunkNeedsSettle(chunk.data)) {
+			const screen = this.switchToScreen();
+			screen.write(decoded, chunk.receivedAt);
+			return;
+		}
+		this.feedPlain(decoded, chunk.receivedAt);
+	}
+
+	flush(): void {
+		if (this.screen) {
+			this.screen.flush();
+			return;
+		}
+		const tailText = this.decoder.flush();
+		if (tailText) this.feedPlain(tailText, 0);
+		const n = this.pending.length;
+		for (let i = 0; i < n; i++) {
+			const idx = (this.pendingHead + i) % n;
+			const p = this.pending[idx]!;
+			this.emit(p.text, p.ts);
+		}
+		this.pending.length = 0;
+		this.pendingHead = 0;
+		if (this.cur.length > 0) {
+			this.emit(this.cur, this.curTs);
+			this.cur = "";
+			this.curTs = 0;
+		}
 	}
 }
 
