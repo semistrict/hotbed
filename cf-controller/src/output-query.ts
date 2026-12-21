@@ -271,11 +271,19 @@ class ForwardGrepCollector {
 	}
 }
 
+interface TailMatchEntry {
+	before: StoredLine[];
+	match: StoredLine;
+	after: StoredLine[];
+}
+
 class TailGrepCollector {
 	private readonly want: number;
 	private readonly take: number;
 	private readonly linesRing: BoundedRing<StoredLine> | null;
-	private readonly numsRing: BoundedRing<number> | null;
+	private readonly matchRing: BoundedRing<TailMatchEntry> | null;
+	private readonly beforeRing: BoundedRing<StoredLine> | null;
+	private readonly pendingAfter: TailMatchEntry[] = [];
 	private totalMatches = 0;
 
 	constructor(
@@ -287,25 +295,47 @@ class TailGrepCollector {
 		this.want = reqTail;
 		this.take = Math.min(reqTail, defaultMax);
 		this.linesRing = context === 0 ? new BoundedRing<StoredLine>(this.take) : null;
-		this.numsRing = context > 0 ? new BoundedRing<number>(this.take) : null;
+		this.matchRing = context > 0 ? new BoundedRing<TailMatchEntry>(this.take) : null;
+		this.beforeRing = context > 0 ? new BoundedRing<StoredLine>(context) : null;
 	}
 
 	feed(number: number, text: string, receivedAt: number): void {
-		if (!this.re.test(text)) return;
-		this.totalMatches++;
-		if (this.linesRing) {
-			this.linesRing.push({ number, text, receivedAt });
-		} else {
-			this.numsRing!.push(number);
+		let line: StoredLine | null = null;
+		if (this.pendingAfter.length > 0) {
+			line = { number, text, receivedAt };
+			let drop = 0;
+			for (let i = 0; i < this.pendingAfter.length; i++) {
+				const entry = this.pendingAfter[i]!;
+				if (number <= entry.match.number + this.context) {
+					entry.after.push(line);
+				} else if (i === drop) {
+					drop++;
+				}
+			}
+			if (drop > 0) this.pendingAfter.splice(0, drop);
+		}
+		if (this.re.test(text)) {
+			this.totalMatches++;
+			line ??= { number, text, receivedAt };
+			if (this.linesRing) {
+				this.linesRing.push(line);
+			} else {
+				const before: StoredLine[] = [];
+				const minCtx = number - this.context;
+				this.beforeRing!.forEach((b) => {
+					if (b.number >= minCtx) before.push(b);
+				});
+				const entry: TailMatchEntry = { before, match: line, after: [] };
+				this.matchRing!.push(entry);
+				this.pendingAfter.push(entry);
+			}
+		}
+		if (this.beforeRing) {
+			this.beforeRing.push(line ?? { number, text, receivedAt });
 		}
 	}
 
-	finish(
-		chunks: TimedOutputChunk[],
-		raw: boolean,
-		inRange: (n: number) => boolean,
-		excludeRe: RegExp | null,
-	): { outLines: OutputLine[]; matches: bigint; omitted: string } {
+	finish(): { outLines: OutputLine[]; matches: bigint; omitted: string } {
 		if (this.linesRing) {
 			const picked = this.linesRing.toArray();
 			const outLines = picked.map((l) =>
@@ -323,39 +353,42 @@ class TailGrepCollector {
 				omitted: formatGrepOmitted(outLines.length, this.totalMatches, cut, this.defaultMax),
 			};
 		}
-		const chosen = this.numsRing!.toArray();
+		const chosen = this.matchRing!.toArray();
 		if (chosen.length === 0) {
 			return { outLines: [], matches: BigInt(this.totalMatches), omitted: "" };
 		}
-		const isMatch = new Set(chosen);
+		const isMatch = new Set<number>();
+		for (const e of chosen) isMatch.add(e.match.number);
 		const outLines: OutputLine[] = [];
-		let ci = 0;
 		let cut = this.want > this.defaultMax && this.totalMatches > this.defaultMax;
 		let shown = 0;
-		let lineNum = 0;
-		let stopped = false;
-		forEachChunkLine(chunks, raw, (text, receivedAt) => {
-			lineNum++;
-			if (stopped) return;
-			while (ci < chosen.length && chosen[ci]! + this.context < lineNum) ci++;
-			if (ci === chosen.length || lineNum < chosen[ci]! - this.context) return;
-			if (!inRange(lineNum) || (excludeRe && excludeRe.test(text))) return;
+		let lastEmitted = 0;
+		let full = false;
+		const emitLine = (l: StoredLine): void => {
+			if (full || l.number <= lastEmitted) return;
 			if (outLines.length === this.defaultMax) {
 				cut = true;
-				stopped = true;
+				full = true;
 				return;
 			}
-			const m = isMatch.has(lineNum);
+			const m = isMatch.has(l.number);
 			if (m) shown++;
 			outLines.push(
 				create(OutputLineSchema, {
-					number: BigInt(lineNum),
-					text: m ? clipMatch(text, this.re) : clipLine(text),
+					number: BigInt(l.number),
+					text: m ? clipMatch(l.text, this.re) : clipLine(l.text),
 					match: m,
-					receivedAt: BigInt(receivedAt),
+					receivedAt: BigInt(l.receivedAt),
 				}),
 			);
-		});
+			lastEmitted = l.number;
+		};
+		for (const e of chosen) {
+			for (const b of e.before) emitLine(b);
+			emitLine(e.match);
+			for (const a of e.after) emitLine(a);
+			if (full) break;
+		}
 		return {
 			outLines,
 			matches: BigInt(this.totalMatches),
@@ -521,9 +554,7 @@ export function queryStoredOutput(
 	let omitted: string;
 	const useGrep = grepRe !== null || matchedUntil;
 	if (useGrep) {
-		const res = forwardGrep
-			? forwardGrep.finish()
-			: tailGrep!.finish(chunks, req.raw, inRange, excludeRe);
+		const res = forwardGrep ? forwardGrep.finish() : tailGrep!.finish();
 		outLines = res.outLines;
 		matches = res.matches;
 		omitted = res.omitted;

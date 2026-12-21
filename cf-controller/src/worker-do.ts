@@ -20,7 +20,15 @@ import {
 import { big, num, str } from "./sql-values.ts";
 import { KEEP_DAEMON_LOGS_MS } from "./store/daemon-logs.ts";
 import { KEEP_SAMPLES_MS, type SampleRow } from "./store/fleet.ts";
-import { nodeSeries, SAMPLE_SECONDS, type NodeSeries } from "./series.ts";
+import {
+	appendSampleToHourBlocks,
+	buildHourBlocks,
+	dropHourBlocksBefore,
+	nodeSeriesFromBlocks,
+	SAMPLE_SECONDS,
+	type HourBlock,
+	type NodeSeries,
+} from "./series.ts";
 
 /** How long INFO-level streamed slog entries are kept in each WorkerDO. */
 export const KEEP_WORKER_INFO_LOGS_MS = 48 * 3600_000;
@@ -228,6 +236,8 @@ export class WorkerDO extends DurableObject<Env> {
 	private samples: WorkerSample[] | null = null;
 	/** Logical head index into `samples`; lazily compacted so 5s pruning never shifts 17k elements. */
 	private samplesHead = 0;
+	/** Pre-aggregated per-hour summaries aligned to `samples[samplesHead..]` for O(1) heartbeat updates. */
+	private seriesBlocks: HourBlock[] | null = null;
 	/** Independent versions so heartbeat samples do not bust events/logSummary caches. */
 	private samplesVersion = 0;
 	private eventsVersion = 0;
@@ -306,6 +316,7 @@ export class WorkerDO extends DurableObject<Env> {
 			this.metaSeen.clear();
 			this.samples = null;
 			this.samplesHead = 0;
+			this.seriesBlocks = null;
 			this.cockpitMemo = null;
 			this.seriesMemo = null;
 			this.eventsMemo = null;
@@ -325,6 +336,7 @@ export class WorkerDO extends DurableObject<Env> {
 		this.metaSeen.clear();
 		this.samples = null;
 		this.samplesHead = 0;
+		this.seriesBlocks = null;
 		this.cockpitMemo = null;
 		this.seriesMemo = null;
 		this.eventsMemo = null;
@@ -346,6 +358,7 @@ export class WorkerDO extends DurableObject<Env> {
 						.map(toWorkerSample)
 				: [];
 			this.samplesHead = 0;
+			this.seriesBlocks = null;
 		}
 		return this.samples;
 	}
@@ -358,12 +371,16 @@ export class WorkerDO extends DurableObject<Env> {
 		if (keep >= this.samples.length) {
 			this.samples = [];
 			this.samplesHead = 0;
+			this.seriesBlocks = this.seriesBlocks !== null ? [] : null;
 			return;
 		}
 		this.samplesHead = keep;
 		if (this.samplesHead >= 512) {
 			this.samples = this.samples.slice(this.samplesHead);
 			this.samplesHead = 0;
+			this.seriesBlocks = null;
+		} else if (this.seriesBlocks !== null) {
+			dropHourBlocksBefore(this.seriesBlocks, this.samplesHead);
 		}
 	}
 
@@ -660,8 +677,11 @@ export class WorkerDO extends DurableObject<Env> {
 			series = this.seriesMemo.value;
 		} else {
 			const kept = this.keptSamples();
+			if (this.seriesBlocks === null) {
+				this.seriesBlocks = buildHourBlocks(kept, this.samplesHead);
+			}
 			const startIdx = firstSampleAtOrAfter(kept, params.nowMs - 24 * 3600_000, this.samplesHead);
-			series = nodeSeries(kept, params.nowMs, startIdx);
+			series = nodeSeriesFromBlocks(kept, this.seriesBlocks, params.nowMs, startIdx);
 			this.seriesMemo = { key: seriesKey, value: series };
 		}
 
@@ -713,12 +733,17 @@ export class WorkerDO extends DurableObject<Env> {
 			const n = this.samples.length;
 			if (n === this.samplesHead || s.t > this.samples[n - 1]!.t) {
 				// Common monotonic heartbeat path: O(1) append without binary search or splice.
-				this.samples.push({ ...s });
+				const copy = { ...s };
+				this.samples.push(copy);
+				if (this.seriesBlocks !== null) {
+					appendSampleToHourBlocks(this.seriesBlocks, copy, n);
+				}
 			} else {
 				// As INSERT OR REPLACE keys them: one sample per t.
 				const at = firstSampleAtOrAfter(this.samples, s.t, this.samplesHead);
 				if (this.samples[at]?.t === s.t) this.samples[at] = { ...s };
 				else this.samples.splice(at, 0, { ...s });
+				this.seriesBlocks = null;
 			}
 			this.forgetSamplesBefore(Date.now() - KEEP_SAMPLES_MS);
 		}

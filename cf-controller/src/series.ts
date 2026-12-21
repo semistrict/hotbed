@@ -149,6 +149,289 @@ export interface NodeSeries {
 	oom: number;
 }
 
+/** Pre-aggregated summary of one contiguous calendar hour of samples. */
+export interface HourBlock {
+	hour: number;
+	start: number;
+	end: number;
+	cpu: number;
+	mem: number;
+	held: number;
+	n: number;
+	/** Object-store deltas strictly between samples inside this hour block. */
+	internalR2Up: number;
+	internalR2Down: number;
+	internalR2: R2Totals;
+	firstR2: NodeSample | undefined;
+	lastR2: NodeSample | undefined;
+	firstOom: number;
+	lastOom: number;
+	/** OOM counter deltas strictly between samples inside this hour block. */
+	internalOomDelta: number;
+}
+
+function addSampleR2Delta(
+	into: R2Totals,
+	s: NodeSample,
+	prev: NodeSample,
+): { up: number; down: number } {
+	const dUp = counterDelta(s.r2Up, prev.r2Up);
+	const dDown = counterDelta(s.r2Down, prev.r2Down);
+	into.up += dUp;
+	into.down += dDown;
+	into.puts += counterDelta(s.r2Puts, prev.r2Puts);
+	into.gets += counterDelta(s.r2Gets, prev.r2Gets);
+	into.fails += counterDelta(s.r2Fails, prev.r2Fails);
+	into.waitNs += counterDelta(s.r2WaitNs, prev.r2WaitNs);
+	into.peerGiven += counterDelta(s.peerGiven, prev.peerGiven);
+	into.peerServed += counterDelta(s.peerServed, prev.peerServed);
+	into.peerGivenBytes += counterDelta(s.peerGivenBytes, prev.peerGivenBytes);
+	into.peerServedBytes += counterDelta(s.peerServedBytes, prev.peerServedBytes);
+	return { up: dUp, down: dDown };
+}
+
+/** Appends a monotonically-ordered sample at `index` into `blocks` in O(1). */
+export function appendSampleToHourBlocks(blocks: HourBlock[], s: NodeSample, index: number): void {
+	const h = hourOf(s.t);
+	const last = blocks.length > 0 ? blocks[blocks.length - 1] : undefined;
+	if (last !== undefined && last.hour === h && last.end === index) {
+		last.end = index + 1;
+		last.cpu += s.cpu;
+		last.mem += s.memory;
+		if (s.holding) last.held++;
+		last.n++;
+		if (hasObjectStoreCounters(s)) {
+			if (last.lastR2 !== undefined && s.t > last.lastR2.t) {
+				const { up, down } = addSampleR2Delta(last.internalR2, s, last.lastR2);
+				last.internalR2Up += up;
+				last.internalR2Down += down;
+			}
+			if (last.firstR2 === undefined) last.firstR2 = s;
+			last.lastR2 = s;
+		}
+		last.internalOomDelta += counterDelta(s.oom, last.lastOom);
+		last.lastOom = s.oom;
+		return;
+	}
+	const hasR2 = hasObjectStoreCounters(s);
+	blocks.push({
+		hour: h,
+		start: index,
+		end: index + 1,
+		cpu: s.cpu,
+		mem: s.memory,
+		held: s.holding ? 1 : 0,
+		n: 1,
+		internalR2Up: 0,
+		internalR2Down: 0,
+		internalR2: zeroR2Totals(),
+		firstR2: hasR2 ? s : undefined,
+		lastR2: hasR2 ? s : undefined,
+		firstOom: s.oom,
+		lastOom: s.oom,
+		internalOomDelta: 0,
+	});
+}
+
+/** Builds per-hour summaries for `samples[startIdx..]`. */
+export function buildHourBlocks(samples: readonly NodeSample[], startIdx = 0): HourBlock[] {
+	const blocks: HourBlock[] = [];
+	for (let i = startIdx; i < samples.length; i++) {
+		appendSampleToHourBlocks(blocks, samples[i]!, i);
+	}
+	return blocks;
+}
+
+/** Drops leading hour blocks whose samples all precede `head`. */
+export function dropHourBlocksBefore(blocks: HourBlock[], head: number): void {
+	let drop = 0;
+	while (drop < blocks.length && blocks[drop]!.end <= head) drop++;
+	if (drop > 0) blocks.splice(0, drop);
+}
+
+function firstAtOrAfter(samples: readonly NodeSample[], t: number, lo: number): number {
+	let hi = samples.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (samples[mid]!.t < t) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+/**
+ * Builds the exact same NodeSeries as `nodeSeries(samples, nowMs, startIdx)`
+ * using pre-aggregated per-hour blocks so interior full hours (up to 23h of 5s
+ * samples) are merged in O(1) each instead of re-scanned on every cockpit poll.
+ */
+export function nodeSeriesFromBlocks(
+	samples: readonly NodeSample[],
+	blocks: readonly HourBlock[],
+	nowMs: number,
+	startIdx = 0,
+): NodeSeries {
+	const hours: HourAcc[] = [];
+	const r2 = zeroR2Totals();
+	let prevR2: NodeSample | undefined;
+	let hasOom = false;
+	let lastOom = 0;
+	let oomTotal = 0;
+
+	let firstBlockIdx = 0;
+	while (firstBlockIdx < blocks.length && blocks[firstBlockIdx]!.end <= startIdx) {
+		firstBlockIdx++;
+	}
+
+	for (let bi = firstBlockIdx; bi < blocks.length; bi++) {
+		const b = blocks[bi]!;
+		if (b.start < startIdx) {
+			const acc: HourAcc = { hour: b.hour, cpu: 0, mem: 0, held: 0, n: 0, r2Up: 0, r2Down: 0 };
+			for (let i = startIdx; i < b.end; i++) {
+				const s = samples[i]!;
+				if (hasObjectStoreCounters(s)) {
+					if (prevR2 !== undefined && s.t > prevR2.t) {
+						const { up, down } = addSampleR2Delta(r2, s, prevR2);
+						acc.r2Up += up;
+						acc.r2Down += down;
+					}
+					prevR2 = s;
+				}
+				acc.cpu += s.cpu;
+				acc.mem += s.memory;
+				if (s.holding) acc.held++;
+				acc.n++;
+				if (!hasOom) {
+					hasOom = true;
+					lastOom = s.oom;
+				} else {
+					oomTotal += counterDelta(s.oom, lastOom);
+					lastOom = s.oom;
+				}
+			}
+			if (acc.n > 0) hours.push(acc);
+			continue;
+		}
+
+		let crossUp = 0;
+		let crossDown = 0;
+		if (b.firstR2 !== undefined) {
+			if (prevR2 !== undefined && b.firstR2.t > prevR2.t) {
+				const { up, down } = addSampleR2Delta(r2, b.firstR2, prevR2);
+				crossUp = up;
+				crossDown = down;
+			}
+			addR2Totals(r2, b.internalR2);
+			prevR2 = b.lastR2;
+		}
+		if (!hasOom) {
+			hasOom = true;
+			oomTotal = b.internalOomDelta;
+			lastOom = b.lastOom;
+		} else {
+			oomTotal += counterDelta(b.firstOom, lastOom) + b.internalOomDelta;
+			lastOom = b.lastOom;
+		}
+		hours.push({
+			hour: b.hour,
+			cpu: b.cpu,
+			mem: b.mem,
+			held: b.held,
+			n: b.n,
+			r2Up: crossUp + b.internalR2Up,
+			r2Down: crossDown + b.internalR2Down,
+		});
+	}
+
+	const since = nowMs - LIVE_WINDOW_MS;
+	const liveStart = firstAtOrAfter(samples, since, startIdx);
+	let livePrevR2: NodeSample | undefined;
+	if (liveStart > startIdx) {
+		for (let bi = blocks.length - 1; bi >= firstBlockIdx; bi--) {
+			const b = blocks[bi]!;
+			if (b.start >= liveStart) continue;
+			if (b.end <= liveStart) {
+				if (b.start >= startIdx) {
+					if (b.lastR2 !== undefined) {
+						livePrevR2 = b.lastR2;
+						break;
+					}
+					continue;
+				}
+				for (let i = b.end - 1; i >= startIdx; i--) {
+					if (hasObjectStoreCounters(samples[i]!)) {
+						livePrevR2 = samples[i]!;
+						break;
+					}
+				}
+				break;
+			}
+			const floor = Math.max(startIdx, b.start);
+			for (let i = liveStart - 1; i >= floor; i--) {
+				if (hasObjectStoreCounters(samples[i]!)) {
+					livePrevR2 = samples[i]!;
+					break;
+				}
+			}
+			if (livePrevR2 !== undefined || floor === startIdx) break;
+		}
+	}
+
+	const live: LivePoint[] = [];
+	const loadByBucket = new Map<number, { running: number; queued: number; parked: number }>();
+	for (let i = liveStart; i < samples.length; i++) {
+		const s = samples[i]!;
+		let dUp = 0;
+		let dDown = 0;
+		let dGets = 0;
+		let dWaitNs = 0;
+		let dPeerGiven = 0;
+		let dPeerServed = 0;
+		let dPeerGivenBytes = 0;
+		let dPeerServedBytes = 0;
+		let dtSec = SAMPLE_SECONDS;
+		if (hasObjectStoreCounters(s)) {
+			if (livePrevR2 !== undefined && s.t > livePrevR2.t) {
+				dtSec = Math.max(1, (s.t - livePrevR2.t) / 1000);
+				dUp = counterDelta(s.r2Up, livePrevR2.r2Up);
+				dDown = counterDelta(s.r2Down, livePrevR2.r2Down);
+				dGets = counterDelta(s.r2Gets, livePrevR2.r2Gets);
+				dWaitNs = counterDelta(s.r2WaitNs, livePrevR2.r2WaitNs);
+				dPeerGiven = counterDelta(s.peerGiven, livePrevR2.peerGiven);
+				dPeerServed = counterDelta(s.peerServed, livePrevR2.peerServed);
+				dPeerGivenBytes = counterDelta(s.peerGivenBytes, livePrevR2.peerGivenBytes);
+				dPeerServedBytes = counterDelta(s.peerServedBytes, livePrevR2.peerServedBytes);
+			}
+			livePrevR2 = s;
+		}
+		live.push({
+			t: s.t,
+			cpuBusy: s.cpu,
+			memoryUsed: s.memory,
+			memoryPressure: s.psi,
+			cpuPressure: s.cpuPsi,
+			holding: s.holding,
+			uploadBytesPerSec: dUp / dtSec,
+			downloadBytesPerSec: dDown / dtSec,
+			commitWaitMsPerSec: dWaitNs / 1e6 / dtSec,
+			peerPartsGivenPerSec: dPeerGiven / dtSec,
+			peerPartsServedPerSec: dPeerServed / dtSec,
+			r2GetsPerSec: dGets / dtSec,
+			peerGivenBytesPerSec: dPeerGivenBytes / dtSec,
+			peerServedBytesPerSec: dPeerServedBytes / dtSec,
+		});
+		const bucket = Math.floor(s.t / (SAMPLE_SECONDS * 1000)) * (SAMPLE_SECONDS * 1000);
+		loadByBucket.set(bucket, { running: s.running, queued: s.queued, parked: s.parked });
+	}
+
+	return {
+		live,
+		load: [...loadByBucket.entries()].map(([t, c]) => ({ t, ...c })),
+		hours,
+		r2,
+		oom: oomTotal,
+	};
+}
+
 /**
  * A node's part of the charts, from its samples (sorted by time) starting at
  * `startIdx` (default 0) since a day ago.

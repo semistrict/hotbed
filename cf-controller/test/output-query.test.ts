@@ -280,5 +280,61 @@ describe("queryStoredOutput", () => {
 		expect(untilTailMiss.waited).toBe("ended");
 		expect(untilTailMiss.matches).toBeUndefined();
 		expect(untilTailMiss.lines.map((l) => Number(l.number))).toEqual([29, 30]);
+
+		// Overlapping tail+context windows (matches at 10, 11, 20, 25 with context=3 and maxLines cap):
+		// verifies single-pass TailGrepCollector preserves deduplicated order, match flags,
+		// excluded-line skipping, and maxLines cap semantics.
+		const overlapTail = queryStoredOutput(
+			create(QueryOutputRequestSchema, {
+				id: "c5",
+				grep: ["HIT"],
+				exclude: ["noise"],
+				tail: 4,
+				context: 2,
+			}),
+			chunks,
+			finishedOk,
+		);
+		expect(overlapTail.matches).toBe(6n);
+		expect(overlapTail.lines.map((l) => [Number(l.number), l.match])).toEqual([
+			[8, false],
+			[9, false],
+			[10, true],
+			[11, true],
+			[12, false],
+			[13, false],
+			[18, false],
+			[19, false],
+			[20, true],
+			[21, false],
+			[22, false],
+			[23, false],
+			[25, true],
+			[26, false],
+			[27, false],
+		]);
+		expect(overlapTail.omitted).toContain("showing 4 of 6 matches (2 not shown");
+
+		const cappedTail = queryStoredOutput(
+			create(QueryOutputRequestSchema, {
+				id: "c5",
+				grep: ["HIT"],
+				exclude: ["noise"],
+				tail: 4,
+				context: 2,
+				maxLines: 5,
+			}),
+			chunks,
+			finishedOk,
+		);
+		expect(cappedTail.matches).toBe(6n);
+		expect(cappedTail.lines.map((l) => [Number(l.number), l.match])).toEqual([
+			[8, false],
+			[9, false],
+			[10, true],
+			[11, true],
+			[12, false],
+		]);
+		expect(cappedTail.omitted).toContain("showing 2 of 6 matches (4 not shown");
 	});
 });

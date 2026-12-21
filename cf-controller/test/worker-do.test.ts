@@ -21,7 +21,13 @@ import {
 	WorkerEventSchema,
 	WorkspaceService,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import { nodeSeries } from "../src/series.ts";
+import {
+	appendSampleToHourBlocks,
+	buildHourBlocks,
+	dropHourBlocksBefore,
+	nodeSeries,
+	nodeSeriesFromBlocks,
+} from "../src/series.ts";
 import {
 	KEEP_WORKER_INFO_LOGS_MS,
 	workerDoName,
@@ -832,5 +838,92 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 		// Verify nodeSeries with non-zero startIdx matches slicing identically.
 		const all = Array.from({ length: 40 }, (_, i) => sampleAt(now - (40 - i) * 60_000, i));
 		expect(nodeSeries(all, now, 12)).toEqual(nodeSeries(all.slice(12), now));
+	});
+
+	it("matches nodeSeries bit-for-bit via incremental HourBlocks across restarts, quiet hours, and window slides", () => {
+		const baseHour = Math.floor(1_800_000_000_000 / 3_600_000) * 3_600_000;
+		const samples: WorkerSample[] = [];
+		let r2Up = 0;
+		let r2Down = 0;
+		let r2Puts = 0;
+		let r2Gets = 0;
+		let oom = 2;
+		// 26 hours of samples (3 per hour + denser last 20 minutes) with:
+		// - daemon restarts resetting R2 and OOM counters mid-hour and across hours
+		// - quiet hours with all-zero object-store counters
+		for (let h = 0; h < 26; h++) {
+			const quietHour = h === 4 || h === 5 || h === 17;
+			const stepMs = h === 25 ? 60_000 : 1_200_000;
+			const perHour = h === 25 ? 30 : 3;
+			for (let k = 0; k < perHour; k++) {
+				const t = baseHour + h * 3_600_000 + k * stepMs + 5_000;
+				const idx = samples.length;
+				if ((h === 7 && k === 1) || (h === 19 && k === 0)) {
+					// Simulated daemon restart: counters drop back near zero.
+					r2Up = 50;
+					r2Down = 20;
+					r2Puts = 1;
+					r2Gets = 2;
+					oom = 0;
+				} else {
+					r2Up += 1000 + idx * 7;
+					r2Down += 500 + idx * 3;
+					r2Puts += 2;
+					r2Gets += 3;
+					if (idx % 9 === 0) oom++;
+				}
+				samples.push({
+					t,
+					cpu: (idx % 10) / 10,
+					memory: 0.25 + (idx % 5) * 0.1,
+					psi: (idx % 3) * 0.05,
+					cpuPsi: (idx % 4) * 0.02,
+					holding: idx % 4 === 0,
+					running: idx % 6,
+					queued: idx % 3,
+					parked: idx % 2,
+					oom,
+					r2Up: quietHour ? 0 : r2Up,
+					r2Down: quietHour ? 0 : r2Down,
+					r2Puts: quietHour ? 0 : r2Puts,
+					r2Gets: quietHour ? 0 : r2Gets,
+					r2Fails: quietHour ? 0 : idx % 5,
+					r2WaitNs: quietHour ? 0 : idx * 100_000,
+					peerGiven: quietHour ? 0 : idx,
+					peerServed: quietHour ? 0 : idx * 2,
+					peerGivenBytes: quietHour ? 0 : idx * 4096,
+					peerServedBytes: quietHour ? 0 : idx * 8192,
+				});
+			}
+		}
+
+		// Build incrementally one sample at a time (matching WorkerDO.recordSample)
+		// and compare against buildHourBlocks and full nodeSeries across many startIdx positions.
+		const incremental = buildHourBlocks(samples.slice(0, 10), 0);
+		for (let i = 10; i < samples.length; i++) {
+			appendSampleToHourBlocks(incremental, samples[i]!, i);
+		}
+		expect(incremental).toEqual(buildHourBlocks(samples, 0));
+
+		const nowMs = samples[samples.length - 1]!.t + 1_000;
+		for (const startIdx of [
+			0,
+			1,
+			3,
+			5,
+			11,
+			18,
+			22,
+			50,
+			samples.length - 15,
+			samples.length - 1,
+			samples.length,
+		]) {
+			const blocksCopy = incremental.slice();
+			dropHourBlocksBefore(blocksCopy, startIdx);
+			expect(nodeSeriesFromBlocks(samples, blocksCopy, nowMs, startIdx)).toEqual(
+				nodeSeries(samples, nowMs, startIdx),
+			);
+		}
 	});
 });
