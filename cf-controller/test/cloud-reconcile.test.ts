@@ -61,12 +61,19 @@ function makeCloudHarness() {
 		tags: ["hotbed-cluster:test-cluster"],
 	});
 
+	const meta = new Map<string, string>();
 	const ctrl = {
 		clusterId: "test-cluster",
 		now: () => nowMs,
 		withOnline: (n: { id: string }) => ({ ...n, online }),
 		retireNode: vi.fn(async () => {}),
 		store: {
+			meta: {
+				get: (k: string) => meta.get(k) ?? null,
+				set: (k: string, v: string) => {
+					meta.set(k, v);
+				},
+			},
 			cloud: {
 				pruneDestroyed: () => {},
 				hasLive: () => [...cloudNodes.values()].some((n) => n.state !== CloudNodeState.DESTROYED),
@@ -102,6 +109,8 @@ function makeCloudHarness() {
 	const svc = createCloudService(ctrl, { provider: () => provider });
 	return {
 		svc,
+		ctrl,
+		provider,
 		listMock,
 		destroyMock,
 		getNode: () => cloudNodes.get(hostname)!,
@@ -224,6 +233,23 @@ describe("cloud reconcile polling", () => {
 
 		h.advanceMs(35_000);
 		await expect(h.svc.reconcile()).rejects.toThrow("ubu1 disconnected");
+	});
+
+	it("persists cloud_last_sweep_at across DO restarts so deploys do not trigger redundant Vultr polls", async () => {
+		const h = makeCloudHarness();
+		await h.svc.reconcile();
+		expect(h.listMock).toHaveBeenCalledTimes(1);
+
+		// Simulate a controller deploy/hibernation restart 30s later sharing the same persisted meta store.
+		h.advanceMs(30_000);
+		const restarted = createCloudService(h.ctrl, { provider: () => h.provider });
+		await restarted.reconcile();
+		expect(h.listMock).toHaveBeenCalledTimes(1);
+
+		// Once 10m have elapsed since the persisted sweep, the restarted service polls again.
+		h.advanceMs(10 * 60_000);
+		await restarted.reconcile();
+		expect(h.listMock).toHaveBeenCalledTimes(2);
 	});
 });
 

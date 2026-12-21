@@ -478,7 +478,9 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 	};
 
 	const startedAt = ctrl.now();
-	let lastSweepAt = 0;
+	const CLOUD_LAST_SWEEP_AT_META_KEY = "cloud_last_sweep_at";
+	const storedLastSweep = Number(ctrl.store.meta?.get(CLOUD_LAST_SWEEP_AT_META_KEY) ?? "0");
+	let lastSweepAt = Number.isFinite(storedLastSweep) && storedLastSweep > 0 ? storedLastSweep : 0;
 	const LAST_WORK_WRITE_MIN_INTERVAL_MS = 60_000;
 
 	const reconcile = async (): Promise<void> => {
@@ -562,6 +564,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 			throw err;
 		}
 		lastSweepAt = nowMs;
+		ctrl.store.meta?.set(CLOUD_LAST_SWEEP_AT_META_KEY, String(nowMs));
 		const byId = new Map(servers.map((s) => [s.id, s]));
 		const byLabel = new Map(servers.map((s) => [s.label, s]));
 

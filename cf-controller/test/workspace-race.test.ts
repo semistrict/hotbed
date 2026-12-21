@@ -1,5 +1,5 @@
 import { create } from "@bufbuild/protobuf";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { ControllerContext } from "../src/context.ts";
 import { ErrorCode, hotbedError } from "../src/errors.ts";
 import {
@@ -656,6 +656,8 @@ describe("command routing across a lost RunCommand reply (#17619)", () => {
 						if (!routed) throw hotbedError(ErrorCode.NotFound, "no route");
 						return { session: "s", node: node.id, source: "commands" as const };
 					},
+					view: () => null,
+					finished: () => null,
 				};
 				const ctrl = {
 					now: () => 1000,
@@ -730,6 +732,9 @@ describe("getCommand history fallback", () => {
 				hostname: "n1.host",
 				online: scenario === "worker-not-found",
 			});
+			const callUnary = vi.fn(async () => {
+				throw hotbedError(ErrorCode.NotFound, "no command f-hist-only");
+			});
 			const ctrl = {
 				now: () => 20_000,
 				withOnline: () => node,
@@ -757,11 +762,7 @@ describe("getCommand history fallback", () => {
 						tryGet: () => ({ project: "hotbed" }),
 					},
 				},
-				tunnel: {
-					callUnary: async () => {
-						throw hotbedError(ErrorCode.NotFound, "no command f-hist-only");
-					},
-				},
+				tunnel: { callUnary },
 			} as unknown as ControllerContext;
 
 			const { impl } = createWorkspaceService(ctrl);
@@ -776,8 +777,76 @@ describe("getCommand history fallback", () => {
 			expect(cmd.memoryBytes).toBe(128n << 20n);
 			expect(cmd.project).toBe("hotbed");
 			expect(cmd.reason).toBe("");
+			// Archived history commands absent from node_state are served directly without a worker tunnel RTT.
+			expect(callUnary).not.toHaveBeenCalled();
 		});
 	}
+
+	it("serves terminal node_state commands directly without hitting the worker tunnel, while still querying live commands", async () => {
+		const node = create(NodeSchema, { id: "n1", hostname: "n1.host", online: true });
+		const terminalView = create(CommandSchema, {
+			id: "c-done",
+			nodeId: "n1",
+			sessionId: "s1",
+			state: CommandState.SUCCEEDED,
+			exitCode: 0,
+			argv: "echo ok",
+			endedAt: 15_000n,
+		});
+		const liveView = create(CommandSchema, {
+			id: "c-live",
+			nodeId: "n1",
+			sessionId: "s1",
+			state: CommandState.RUNNING,
+			argv: "sleep 60",
+		});
+		const liveFresh = create(CommandSchema, {
+			id: "c-live",
+			nodeId: "n1",
+			sessionId: "s1",
+			state: CommandState.RUNNING,
+			argv: "sleep 60",
+			memoryBytes: 512n << 20n,
+		});
+		const callUnary = vi.fn(async () => liveFresh);
+		const ctrl = {
+			now: () => 20_000,
+			withOnline: () => node,
+			store: {
+				commands: {
+					lookup: (id: string) => ({ session: "s1", node: "n1", source: "commands" as const, id }),
+					view: (id: string) =>
+						id === "c-done"
+							? { nodeId: "n1", cmd: terminalView }
+							: id === "c-live"
+								? { nodeId: "n1", cmd: liveView }
+								: null,
+					finished: () => null,
+					baseBuiltBy: () => null,
+				},
+				fleet: { get: () => ({ node }) },
+				sessions: { touch: () => {}, tryGet: () => ({ project: "hotbed" }) },
+			},
+			tunnel: { callUnary },
+		} as unknown as ControllerContext;
+
+		const { impl } = createWorkspaceService(ctrl);
+		const done = await impl.getCommand(
+			create(GetCommandRequestSchema, { id: "c-done" }),
+			{} as never,
+		);
+		expect(done.id).toBe("c-done");
+		expect(done.project).toBe("hotbed");
+		expect(callUnary).not.toHaveBeenCalled();
+
+		const live = await impl.getCommand(
+			create(GetCommandRequestSchema, { id: "c-live" }),
+			{} as never,
+		);
+		expect(live.memoryBytes).toBe(512n << 20n);
+		expect(live.project).toBe("hotbed");
+		expect(callUnary).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("WorkerTunnelClient DO transport error mapping", () => {

@@ -2614,6 +2614,20 @@ export function createWorkspaceService(
 			}
 			if (route) {
 				if (route.session) ctrl.store.sessions.touch(route.session, ctrl.now());
+				// Once a command reaches a terminal state, its worker snapshot in
+				// node_state (or its archived FinishedCommand after worker pruning) is
+				// immutable: serve directly from ControllerDO without an unnecessary
+				// worker-tunnel RTT or stall during worker reconnects.
+				const vcmd = viewCommandById(req.id);
+				if (vcmd && !isCommandLive(vcmd.state)) {
+					return vcmd;
+				}
+				if (!vcmd && (route.source === "commands" || route.source === "history")) {
+					const f = ctrl.store.commands.finished(req.id);
+					if (f) {
+						return commandOfHistory(f);
+					}
+				}
 				let host = route.node;
 				try {
 					host = ensureOnlineWorker(route.node).host;
