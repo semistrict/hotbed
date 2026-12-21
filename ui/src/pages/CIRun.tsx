@@ -1,7 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { Cpu, FastForward, RotateCcw, SlidersHorizontal, Square, Terminal } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -66,11 +66,43 @@ export function CIRunPage() {
     placeholderData: keepPreviousData,
   });
 
-  const jobs = data?.jobs ?? [];
+  const jobs = data?.jobs;
+  const blobs = data?.blobs;
+  const criticalPath = data?.perf?.criticalPath;
   const isRunActive = isCIRunActive(data);
   const nowMs = useNow(isRunActive);
-  const selectedJobId = search.job && jobs.some((j) => j.id === search.job) ? search.job : (jobs[0]?.id ?? "");
-  const selectedJob = jobs.find((j) => j.id === selectedJobId);
+
+  const critSet = useMemo(() => new Set(criticalPath ?? []), [criticalPath]);
+  const { doneCount, runningCount, queuedCount, maxLayer, byLayer } = useMemo(() => {
+    let done = 0;
+    let running = 0;
+    let queued = 0;
+    let maxL = 0;
+    const layers = new Map<number, Map<string, CIJob[]>>();
+    for (const j of jobs ?? []) {
+      if (j.status === "completed") done++;
+      else if (j.status === "running") running++;
+      else if (j.status === "queued") queued++;
+      if (j.layer > maxL) maxL = j.layer;
+      let keyMap = layers.get(j.layer);
+      if (!keyMap) {
+        keyMap = new Map();
+        layers.set(j.layer, keyMap);
+      }
+      const list = keyMap.get(j.jobKey);
+      if (list) list.push(j);
+      else keyMap.set(j.jobKey, [j]);
+    }
+    return { doneCount: done, runningCount: running, queuedCount: queued, maxLayer: maxL, byLayer: layers };
+  }, [jobs]);
+  const blobsStoredBytes = useMemo(
+    () => (blobs ?? []).reduce((acc, b) => acc + Number(b.bytesStored), 0),
+    [blobs],
+  );
+
+  const jobList = jobs ?? [];
+  const selectedJobId = search.job && jobList.some((j) => j.id === search.job) ? search.job : (jobList[0]?.id ?? "");
+  const selectedJob = jobList.find((j) => j.id === selectedJobId);
   const selectedJobKey = `${selectedJobId}:${selectedJob?.attempt ?? 1}`;
   const [logLimits, setLogLimits] = useState<Record<string, number>>({});
   const logLimit = logLimits[selectedJobKey] ?? INITIAL_CI_LOG_BYTES;
@@ -138,9 +170,8 @@ export function CIRunPage() {
 
   const run = data.run;
   const perf = data.perf;
-  const blobs = data.blobs ?? [];
+  const blobList = blobs ?? [];
   const annotations = data.annotations ?? [];
-  const critSet = new Set(perf?.criticalPath ?? []);
   const liveWallMs = liveElapsedMs(run.status, run.startedAt, run.durationMs || perf?.wallClockMs || 0n, nowMs);
   const runETA = formatCIETA({
     status: run.status,
@@ -150,23 +181,6 @@ export function CIRunPage() {
     endedAt: Number(run.endedAt),
     nowMs,
   });
-  const doneCount = jobs.filter((j) => j.status === "completed").length;
-  const runningCount = jobs.filter((j) => j.status === "running").length;
-  const queuedCount = jobs.filter((j) => j.status === "queued").length;
-
-  // Group jobs by topological layer -> jobKey for the interactive DAG graph.
-  const maxLayer = jobs.reduce((m, j) => Math.max(m, j.layer), 0);
-  const byLayer = new Map<number, Map<string, CIJob[]>>();
-  for (const j of jobs) {
-    let keyMap = byLayer.get(j.layer);
-    if (!keyMap) {
-      keyMap = new Map();
-      byLayer.set(j.layer, keyMap);
-    }
-    const list = keyMap.get(j.jobKey) ?? [];
-    list.push(j);
-    keyMap.set(j.jobKey, list);
-  }
 
   const setView = (next: Partial<CIRunSearch>) => {
     void navigate({ search: (prev) => ({ ...prev, ...next }), replace: true });
@@ -232,7 +246,7 @@ export function CIRunPage() {
         <StatTile
           label="Wall Clock"
           value={liveWallMs > 0 ? durationMs(liveWallMs) : "—"}
-          foot={`${doneCount}/${jobs.length} done${runningCount > 0 ? ` · ${runningCount} running` : ""}${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}`}
+          foot={`${doneCount}/${jobList.length} done${runningCount > 0 ? ` · ${runningCount} running` : ""}${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}`}
         />
         <StatTile
           label={run.status === "completed" ? "Finished" : "Estimated End"}
@@ -258,8 +272,8 @@ export function CIRunPage() {
         />
         <StatTile
           label="R2 Archived Blobs"
-          value={blobs.length}
-          foot={`${bytes(blobs.reduce((acc, b) => acc + Number(b.bytesStored), 0))} stored (14d TTL)`}
+          value={blobList.length}
+          foot={`${bytes(blobsStoredBytes)} stored (14d TTL)`}
         />
       </div>
       {run.status === "running" && runETA.progress !== null && (
@@ -273,9 +287,9 @@ export function CIRunPage() {
 
       <Tabs value={tab} onValueChange={(v) => setView({ tab: v as CIRunTab })}>
         <TabsList>
-          <TabsTrigger value="dag">DAG &amp; Node Reruns ({jobs.length})</TabsTrigger>
+          <TabsTrigger value="dag">DAG &amp; Node Reruns ({jobList.length})</TabsTrigger>
           <TabsTrigger value="logs">Logs &amp; Outputs</TabsTrigger>
-          <TabsTrigger value="blobs">R2 Object Store ({blobs.length})</TabsTrigger>
+          <TabsTrigger value="blobs">R2 Object Store ({blobList.length})</TabsTrigger>
           <TabsTrigger value="annotations">Annotations ({annotations.length})</TabsTrigger>
         </TabsList>
 
@@ -553,7 +567,7 @@ export function CIRunPage() {
             }
           >
             <div className="mb-3 flex flex-wrap gap-1.5">
-              {jobs.map((j) => (
+              {jobList.map((j) => (
                 <Button
                   key={j.id}
                   variant={j.id === selectedJobId ? "default" : "outline"}
@@ -634,7 +648,7 @@ export function CIRunPage() {
 
         <TabsContent value="blobs" className="pt-3">
           <Card title="R2 Object Store Blobs" sub="Completed job logs, large outputs (>4 KiB), and artifacts stored in R2 with automatic TTL expiration.">
-            {blobs.length === 0 ? (
+            {blobList.length === 0 ? (
               <Empty>No R2 blobs archived for this run yet (live jobs stream via Command Durable Objects until completion).</Empty>
             ) : (
               <Table>
@@ -648,7 +662,7 @@ export function CIRunPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {blobs.map((b) => (
+                  {blobList.map((b) => (
                     <TableRow key={b.objectKey}>
                       <TableCell>
                         <Badge variant="outline">{b.kind}</Badge>

@@ -1,7 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Clock, Play, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -152,16 +152,28 @@ export function CIPage() {
   });
 
   const workflows: CIWorkflow[] = wfData?.workflows ?? [];
-  const runs: CIRun[] = data?.runs ?? [];
-  const active = runs.filter((r) => r.status === "running" || r.status === "queued").length;
+  const rawRuns = data?.runs;
+  const runs: CIRun[] = rawRuns ?? [];
+  const { active, passed, failed, p50 } = useMemo(() => {
+    let activeCount = 0;
+    let passedCount = 0;
+    let failedCount = 0;
+    const completedDurs: number[] = [];
+    for (const r of rawRuns ?? []) {
+      if (r.status === "running" || r.status === "queued") activeCount++;
+      if (r.conclusion === "success") passedCount++;
+      else if (r.conclusion === "failure") failedCount++;
+      if (r.status === "completed" && r.durationMs > 0n) completedDurs.push(Number(r.durationMs));
+    }
+    completedDurs.sort((a, b) => a - b);
+    return {
+      active: activeCount,
+      passed: passedCount,
+      failed: failedCount,
+      p50: completedDurs[Math.floor(completedDurs.length / 2)] ?? 0,
+    };
+  }, [rawRuns]);
   const nowMs = useNow(active > 0);
-  const passed = runs.filter((r) => r.conclusion === "success").length;
-  const failed = runs.filter((r) => r.conclusion === "failure").length;
-  const completedDurs = runs
-    .filter((r) => r.status === "completed" && r.durationMs > 0n)
-    .map((r) => Number(r.durationMs))
-    .sort((a, b) => a - b);
-  const p50 = completedDurs[Math.floor(completedDurs.length / 2)] ?? 0;
   const scopeLabel = project ?? "every project";
 
   return (

@@ -58,11 +58,26 @@ describe("FlameGraph findNodeByPath", () => {
       createElement(FlameGraph, {
         stacks: [create(FoldedStackSchema, { frames: [0, 1, 2], samples: 10n })],
         frames,
-        highlight: "vfs_write",
+        highlight: "VFS_WRITE",
       }),
     );
     expect(html).toContain("text-[#1c1713]");
+    expect(html).toContain("var(--warning)");
     expect(html).not.toContain("text-background");
     expect(html).toContain("max-h-[480px]");
+  });
+
+  it("handles empty stacks and out-of-range frame indices cleanly", () => {
+    const emptyHtml = renderToStaticMarkup(
+      createElement(FlameGraph, { stacks: [], frames }),
+    );
+    expect(emptyHtml).toContain("No stack samples to plot.");
+
+    const tree = buildTree(
+      [create(FoldedStackSchema, { frames: [0, 99, 2], samples: 7n })],
+      frames,
+    );
+    expect(tree.total).toBe(7);
+    expect(findNodeByPath(tree, ["app", "vfs_write_[k]"])?.self).toBe(7);
   });
 });

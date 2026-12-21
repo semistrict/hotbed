@@ -1,5 +1,7 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { durationMs, formatCIETA, liveElapsedMs } from "./ciTiming";
+import { durationMs, formatCIETA, liveElapsedMs, useNow } from "./ciTiming";
 
 describe("ciTiming", () => {
   it("formats milliseconds without the 1000x seconds confusion", () => {
@@ -64,5 +66,14 @@ describe("ciTiming", () => {
       nowMs: now,
     });
     expect(queued.label).toBe("~4m 0s typ");
+  });
+
+  it("renders useNow safely in environments without document (SSR / React Native)", () => {
+    function Probe({ active }: { active: boolean }) {
+      const now = useNow(active);
+      return createElement("span", null, String(now > 0));
+    }
+    expect(renderToStaticMarkup(createElement(Probe, { active: true }))).toBe("<span>true</span>");
+    expect(renderToStaticMarkup(createElement(Probe, { active: false }))).toBe("<span>true</span>");
   });
 });

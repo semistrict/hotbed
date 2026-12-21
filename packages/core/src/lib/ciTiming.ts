@@ -96,14 +96,42 @@ export function formatCIETA(opts: {
   return { label: "no baseline yet", progress: null, over: false };
 }
 
-/** Ticks Date.now() every `intervalMs` while `active` is true. */
+interface VisibilityDoc {
+  hidden?: boolean;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+}
+
+/**
+ * Ticks Date.now() every `intervalMs` while `active` is true, pausing while a
+ * browser tab is hidden and snapping immediately when it becomes visible.
+ */
 export function useNow(active: boolean, intervalMs = 1000): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!active) return;
-    setNow(Date.now());
-    const id = globalThis.setInterval(() => setNow(Date.now()), intervalMs);
-    return () => globalThis.clearInterval(id);
+    const doc = (globalThis as { document?: VisibilityDoc }).document ?? null;
+    let id: ReturnType<typeof globalThis.setInterval> | undefined;
+    const start = () => {
+      if (id !== undefined) return;
+      setNow(Date.now());
+      id = globalThis.setInterval(() => setNow(Date.now()), intervalMs);
+    };
+    const stop = () => {
+      if (id === undefined) return;
+      globalThis.clearInterval(id);
+      id = undefined;
+    };
+    const onVisibility = () => {
+      if (doc?.hidden) stop();
+      else start();
+    };
+    if (!doc?.hidden) start();
+    doc?.addEventListener?.("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      doc?.removeEventListener?.("visibilitychange", onVisibility);
+    };
   }, [active, intervalMs]);
   return now;
 }
