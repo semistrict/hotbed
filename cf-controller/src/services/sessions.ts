@@ -269,12 +269,27 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 
 			const nvs = ctrl.views();
 			const nodeHosts: Record<string, string> = {};
-			const targetNodes = new Set<string>();
-			for (const sw of sess.workspaces) targetNodes.add(sw.nodeId);
+			const wsTargetNodes = new Set<string>();
+			const cmdTargetNodes = new Set<string>();
+			for (const sw of sess.workspaces) {
+				if (sw.releasedAt === undefined) {
+					wsTargetNodes.add(sw.nodeId);
+					cmdTargetNodes.add(sw.nodeId);
+				}
+			}
 			for (const nv of nvs) {
 				nodeHosts[nv.node.id] = nv.node.hostname;
-				for (const ws of nv.workspaces) if (ws.sessionId === id) targetNodes.add(nv.node.id);
-				for (const c of nv.commands) if (c.sessionId === id) targetNodes.add(nv.node.id);
+				for (const ws of nv.workspaces) {
+					if (ws.sessionId === id && ws.state !== WorkspaceState.RELEASED) {
+						wsTargetNodes.add(nv.node.id);
+						cmdTargetNodes.add(nv.node.id);
+					}
+				}
+				for (const c of nv.commands) {
+					if (c.sessionId === id && c.kind !== "freshen" && isCommandLive(c.state)) {
+						cmdTargetNodes.add(nv.node.id);
+					}
+				}
 			}
 
 			// A workspace still being created when the nodes are asked may be
@@ -282,8 +297,12 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 			// one made before the question can be judged by it.
 			const creatingBefore = ctrl.creatingWorkspacesSet();
 			const [liveCmds, liveWSByNode] = await Promise.all([
-				ctrl.liveNodeCommands(nvs, targetNodes, id),
-				ctrl.liveNodeWorkspaces(nvs, targetNodes),
+				cmdTargetNodes.size > 0
+					? ctrl.liveNodeCommands(nvs, cmdTargetNodes, id)
+					: Promise.resolve(new Map<string, Command[]>()),
+				wsTargetNodes.size > 0
+					? ctrl.liveNodeWorkspaces(nvs, wsTargetNodes)
+					: Promise.resolve(new Map<string, Workspace[]>()),
 			]);
 
 			let reconciled = false;

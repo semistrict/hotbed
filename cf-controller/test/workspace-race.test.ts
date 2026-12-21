@@ -9,6 +9,8 @@ import {
 	CommandState,
 	FinishedCommandSchema,
 	GetCommandRequestSchema,
+	GetSessionRequestSchema,
+	ListCommandsRequestSchema,
 	RunCommandRequestSchema,
 	CreateWorkspaceRequestSchema,
 	HeartbeatRequestSchema,
@@ -18,6 +20,7 @@ import {
 	RepoSchema,
 	ResourcesSchema,
 	SessionSchema,
+	SessionWorkspaceSchema,
 	SyncHeaderSchema,
 	SyncRequestSchema,
 	SyncResponseSchema,
@@ -25,6 +28,7 @@ import {
 	WorkspaceState,
 	type Workspace,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { createSessionService } from "../src/services/sessions.ts";
 import { createWorkspaceService, discardRacedWorkspace } from "../src/services/workspaces.ts";
 import { Wakeups } from "../src/wakeups.ts";
 import { WorkerTunnelClient, type WorkerTunnelDO } from "../src/worker-tunnel-do.ts";
@@ -1001,5 +1005,137 @@ describe("WorkerTunnelClient DO transport error mapping", () => {
 		).rejects.toMatchObject({
 			code: ErrorCode.InvalidArgs,
 		});
+	});
+});
+
+describe("session and command listing skip tunnel polls for released workspaces and terminal commands", () => {
+	it("getSession and listCommands skip nodes with only released workspaces or ended commands", async () => {
+		const liveNodeCommands = vi.fn(
+			async (_nvs: unknown, _nodes: Set<string> | null, _sid: string) => new Map(),
+		);
+		const liveNodeWorkspaces = vi.fn(
+			async (_nvs: unknown, _nodes: Set<string> | null) => new Map(),
+		);
+		const endedSession = create(SessionSchema, {
+			id: "ended-fox",
+			project: "hotbed",
+			startedAt: 1000n,
+			lastActiveAt: 2000n,
+			endedAt: 3000n,
+			workspaces: [
+				create(SessionWorkspaceSchema, {
+					id: "ws-old",
+					nodeId: "node-old",
+					createdAt: 1000n,
+					releasedAt: 2500n,
+				}),
+			],
+		});
+		const liveSession = create(SessionSchema, {
+			id: "live-fox",
+			project: "hotbed",
+			startedAt: 1000n,
+			lastActiveAt: 4000n,
+			workspaces: [
+				create(SessionWorkspaceSchema, {
+					id: "ws-old-2",
+					nodeId: "node-old",
+					createdAt: 1000n,
+					releasedAt: 2000n,
+				}),
+				create(SessionWorkspaceSchema, {
+					id: "ws-live",
+					nodeId: "node-live",
+					createdAt: 3000n,
+				}),
+			],
+		});
+		const sessionsById = new Map([
+			[endedSession.id, endedSession],
+			[liveSession.id, liveSession],
+		]);
+		const nvs = [
+			{
+				node: create(NodeSchema, { id: "node-old", hostname: "ubu-old" }),
+				online: true,
+				workspaces: [
+					create(WorkspaceSchema, {
+						id: "ws-old",
+						sessionId: endedSession.id,
+						state: WorkspaceState.RELEASED,
+					}),
+				],
+				commands: [
+					create(CommandSchema, {
+						id: "cmd-ended",
+						sessionId: endedSession.id,
+						state: CommandState.SUCCEEDED,
+						endedAt: 2400n,
+					}),
+				],
+			},
+			{
+				node: create(NodeSchema, { id: "node-live", hostname: "ubu-live" }),
+				online: true,
+				workspaces: [
+					create(WorkspaceSchema, {
+						id: "ws-live",
+						sessionId: liveSession.id,
+						state: WorkspaceState.IDLE,
+					}),
+				],
+				commands: [],
+			},
+		];
+		const ctrl = {
+			now: () => 5000,
+			sessionIdleMs: () => 3_600_000,
+			views: () => nvs,
+			creatingWorkspacesSet: () => new Set<string>(),
+			creatingWS: new Map(),
+			liveNodeCommands,
+			liveNodeWorkspaces,
+			store: {
+				sessions: {
+					get: (id: string) => sessionsById.get(id)!,
+					tryGet: (id: string) => sessionsById.get(id) ?? null,
+					touch: () => {},
+				},
+				commands: {
+					historyMatching: () => ({ items: [], total: 0 }),
+					inHistory: () => new Set<string>(),
+				},
+			},
+		} as unknown as ControllerContext;
+
+		const sessSvc = createSessionService(ctrl);
+		const wsSvc = createWorkspaceService(ctrl).impl;
+
+		// 1. Ended session with only released workspaces & terminal commands: 0 tunnel RPCs.
+		await sessSvc.getSession(create(GetSessionRequestSchema, { id: endedSession.id }), {} as never);
+		expect(liveNodeCommands).not.toHaveBeenCalled();
+		expect(liveNodeWorkspaces).not.toHaveBeenCalled();
+
+		await wsSvc.listCommands(
+			create(ListCommandsRequestSchema, { sessionId: endedSession.id, ended: true }),
+			{} as never,
+		);
+		expect(liveNodeCommands).not.toHaveBeenCalled();
+
+		// 2. Live session with 1 active workspace on node-live and 1 released workspace on node-old:
+		//    polls ONLY node-live (never node-old).
+		await sessSvc.getSession(create(GetSessionRequestSchema, { id: liveSession.id }), {} as never);
+		expect(liveNodeCommands).toHaveBeenCalledTimes(1);
+		expect(liveNodeWorkspaces).toHaveBeenCalledTimes(1);
+		expect([...(liveNodeCommands.mock.calls[0][1] as Set<string>)]).toEqual(["node-live"]);
+		expect([...(liveNodeWorkspaces.mock.calls[0][1] as Set<string>)]).toEqual(["node-live"]);
+
+		liveNodeCommands.mockClear();
+		await wsSvc.listCommands(
+			create(ListCommandsRequestSchema, { sessionId: liveSession.id }),
+			{} as never,
+		);
+		expect(liveNodeCommands).toHaveBeenCalledTimes(1);
+		expect([...(liveNodeCommands.mock.calls[0][1] as Set<string>)]).toEqual(["node-live"]);
 	});
 });

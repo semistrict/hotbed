@@ -2043,20 +2043,28 @@ export function createWorkspaceService(
 					seen.add(ws.id);
 				}
 			}
-			for (const id of sess?.workspaceIds ?? []) {
-				if (seen.has(id)) continue;
-				try {
-					const ws = await getWorkspaceInternal(id);
+			const missingIds = (sess?.workspaceIds ?? []).filter((id) => !seen.has(id));
+			if (missingIds.length > 0) {
+				const fetched = await Promise.all(
+					missingIds.map(async (id) => {
+						try {
+							return await getWorkspaceInternal(id);
+						} catch (err) {
+							if (codeOf(err) === ErrorCode.NotFound && !ctrl.creatingWS.has(id)) {
+								ctrl.store.workspaces.reconcileMissing(
+									id,
+									ctrl.now(),
+									"its node no longer has it (workspace list)",
+								);
+							}
+							return null;
+						}
+					}),
+				);
+				for (const ws of fetched) {
+					if (!ws) continue;
 					if (req.project && ws.project !== req.project) continue;
 					out.push(ws);
-				} catch (err) {
-					if (codeOf(err) === ErrorCode.NotFound && !ctrl.creatingWS.has(id)) {
-						ctrl.store.workspaces.reconcileMissing(
-							id,
-							ctrl.now(),
-							"its node no longer has it (workspace list)",
-						);
-					}
 				}
 			}
 			out.sort((a, b) => Number(a.createdAt - b.createdAt));
@@ -2719,15 +2727,26 @@ export function createWorkspaceService(
 			let targetNodes: Set<string> | null = null;
 			if (req.sessionId) {
 				targetNodes = new Set<string>();
-				for (const sw of sess?.workspaces ?? []) targetNodes.add(sw.nodeId);
+				for (const sw of sess?.workspaces ?? []) {
+					if (sw.releasedAt === undefined) targetNodes.add(sw.nodeId);
+				}
 				for (const nv of nvs) {
-					for (const ws of nv.workspaces)
-						if (ws.sessionId === req.sessionId) targetNodes.add(nv.node.id);
-					for (const c of nv.commands)
-						if (c.sessionId === req.sessionId) targetNodes.add(nv.node.id);
+					for (const ws of nv.workspaces) {
+						if (ws.sessionId === req.sessionId && ws.state !== WorkspaceState.RELEASED) {
+							targetNodes.add(nv.node.id);
+						}
+					}
+					for (const c of nv.commands) {
+						if (c.sessionId === req.sessionId && isCommandLive(c.state)) {
+							targetNodes.add(nv.node.id);
+						}
+					}
 				}
 			}
-			const live = await ctrl.liveNodeCommands(nvs, targetNodes, req.sessionId);
+			const live =
+				targetNodes !== null && targetNodes.size === 0
+					? new Map<string, Command[]>()
+					: await ctrl.liveNodeCommands(nvs, targetNodes, req.sessionId);
 			const running: Command[] = [];
 			const endedView: Command[] = [];
 			for (const nv of nvs) {
