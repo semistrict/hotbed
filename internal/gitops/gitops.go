@@ -1579,6 +1579,12 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	return len(names), timings, nil
 }
 
+type submoduleGitlink struct {
+	path        string
+	oid         string
+	initialized bool
+}
+
 // updateSubmodules brings any uninitialized or out-of-step submodules to the
 // commit recorded in g's index without running `git checkout --force` inside
 // submodules that are already initialized at the exact target commit (which
@@ -1587,21 +1593,45 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 // (which invokes `git describe` across large submodule tag graphs like a
 // kernel tree just to compute tag labels we discard).
 //
-// When only a subset of submodules are uninitialized or at a different commit,
-// `git submodule update` is scoped to those paths so sibling submodules (and
-// clean parent submodules when only a nested submodule changed) are never
-// re-checked out, even if the `--force` fallback is needed on a dirty path.
+// Already-initialized mismatched submodules are updated directly via targeted
+// single-commit `--no-tags` fetch + `update-index -q --refresh` + `checkout
+// --detach --force` rather than `git submodule update --recursive --force`,
+// which would otherwise fetch all tags/refs and recursively force-checkout
+// unchanged nested submodules (e.g. an 80k-file Linux tree inside a parent
+// submodule whose commit bumped). Uninitialized submodules are initialized via
+// scoped non-recursive `git submodule update --init` and then inspected
+// recursively so nested submodules get the same targeted treatment.
 func updateSubmodules(ctx context.Context, g Git) error {
 	if _, err := os.Stat(filepath.Join(g.Dir, ".gitmodules")); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	mismatched, nestedDirs, ok := inspectSubmodules(ctx, g)
 	if !ok {
-		return runSubmoduleUpdate(ctx, g, nil)
+		return runSubmoduleUpdate(ctx, g, nil, true)
 	}
-	if len(mismatched) > 0 {
-		if err := runSubmoduleUpdate(ctx, g, mismatched); err != nil {
+	var uninitialized []string
+	for _, m := range mismatched {
+		if !m.initialized {
+			uninitialized = append(uninitialized, m.path)
+			continue
+		}
+		subDir := filepath.Join(g.Dir, filepath.FromSlash(m.path))
+		if err := updateInitializedSubmodule(ctx, g, subDir, m.path, m.oid); err != nil {
 			return err
+		}
+		if _, err := os.Stat(filepath.Join(subDir, ".gitmodules")); err == nil {
+			nestedDirs = append(nestedDirs, subDir)
+		}
+	}
+	if len(uninitialized) > 0 {
+		if err := runSubmoduleUpdate(ctx, g, uninitialized, false); err != nil {
+			return err
+		}
+		for _, rel := range uninitialized {
+			subDir := filepath.Join(g.Dir, filepath.FromSlash(rel))
+			if _, err := os.Stat(filepath.Join(subDir, ".gitmodules")); err == nil {
+				nestedDirs = append(nestedDirs, subDir)
+			}
 		}
 	}
 	for _, subDir := range nestedDirs {
@@ -1614,7 +1644,66 @@ func updateSubmodules(ctx context.Context, g Git) error {
 	return nil
 }
 
-func runSubmoduleUpdate(ctx context.Context, g Git, paths []string) error {
+func isPromisorOrigin(ctx context.Context, g Git) bool {
+	v, err := g.Run(ctx, "config", "--get", "remote.origin.promisor")
+	return err == nil && strings.EqualFold(strings.TrimSpace(v), "true")
+}
+
+// updateInitializedSubmodule moves an already-initialized submodule at subDir
+// to oid directly without running `git submodule update --recursive --force`.
+// It fetches only oid with `--no-tags` when missing locally, refreshes the
+// index so stat-drifted unchanged files are not rewritten, and checks out oid.
+func updateInitializedSubmodule(ctx context.Context, parent Git, subDir, rel, oid string) error {
+	if err := ValidateSHA(oid); err != nil {
+		return fmt.Errorf("submodule %s: invalid commit: %w", rel, err)
+	}
+	sg := parent
+	sg.Dir = subDir
+	if !hasCommit(ctx, sg, oid) {
+		promisor := isPromisorOrigin(ctx, sg)
+		fetchArgs := func(extra ...string) []string {
+			args := []string{
+				"-c", "core.fsync=none",
+				"-c", "core.logAllRefUpdates=false",
+				"fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+			}
+			if promisor {
+				args = append(args, "--filter=blob:none")
+			}
+			args = append(args, "origin")
+			args = append(args, extra...)
+			return args
+		}
+		// 1. Try single-commit fetch (supported by GitHub and modern servers;
+		//    avoids pulling unrelated branches and thousands of tags).
+		if _, err := sg.Run(ctx, fetchArgs(oid)...); err != nil || !hasCommit(ctx, sg, oid) {
+			// 2. Sync .gitmodules URL in case it moved, then fetch default refspecs
+			//    still with --no-tags and --filter=blob:none when promisor.
+			_, _ = parent.Run(ctx, "--literal-pathspecs", "submodule", "sync", "--quiet", "--", rel)
+			_, _ = sg.Run(ctx, fetchArgs()...)
+		}
+		if !hasCommit(ctx, sg, oid) {
+			// 3. Final fallback to non-recursive git submodule update for exotic
+			//    remote/submodule layouts.
+			return runSubmoduleUpdate(ctx, parent, []string{rel}, false)
+		}
+	}
+	if err := deinitDropped(ctx, sg, oid); err != nil {
+		return err
+	}
+	if _, err := sg.Run(ctx, "-c", "core.fsync=none", "--no-lazy-fetch", "update-index", "-q", "--refresh"); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			return err
+		}
+	}
+	// Omit --no-lazy-fetch here: unbundled partial-clone submodules may need
+	// to lazy-fetch blobs for files that changed between HEAD and oid.
+	_, err := sg.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "-c", "checkout.workers=0", "checkout", "--quiet", "--detach", "--force", oid, "--")
+	return err
+}
+
+func runSubmoduleUpdate(ctx context.Context, g Git, paths []string, recursive bool) error {
 	run := func(force bool) error {
 		args := []string{
 			"-c", "core.fsync=none",
@@ -1624,7 +1713,10 @@ func runSubmoduleUpdate(ctx context.Context, g Git, paths []string) error {
 		if len(paths) > 0 {
 			args = append(args, "--literal-pathspecs")
 		}
-		args = append(args, "submodule", "update", "--quiet", "--init", "--recursive")
+		args = append(args, "submodule", "update", "--quiet", "--init")
+		if recursive {
+			args = append(args, "--recursive")
+		}
 		if force {
 			args = append(args, "--force")
 		}
@@ -1647,19 +1739,15 @@ func runSubmoduleUpdate(ctx context.Context, g Git, paths []string) error {
 }
 
 // inspectSubmodules checks every gitlink in g's index and partitions them into:
-//   - mismatched: top-level submodule paths that are uninitialized or whose
+//   - mismatched: top-level submodule entries that are uninitialized or whose
 //     HEAD differs from the commit recorded in g's index
 //   - nestedDirs: full paths of matching submodules that themselves have
 //     .gitmodules (for recursive inspection without touching clean parents)
 //
 // Returns ok=false on any git/parse error or conflicted gitlink so callers
 // fall back to an unscoped `git submodule update`.
-func inspectSubmodules(ctx context.Context, g Git) (mismatched []string, nestedDirs []string, ok bool) {
-	type gitlinkEntry struct {
-		path string
-		oid  string
-	}
-	var links []gitlinkEntry
+func inspectSubmodules(ctx context.Context, g Git) (mismatched []submoduleGitlink, nestedDirs []string, ok bool) {
+	var links []submoduleGitlink
 	var parseFailed bool
 	err := g.stream(ctx, func(r io.Reader) error {
 		br := bufio.NewReaderSize(r, 64*1024)
@@ -1680,7 +1768,7 @@ func inspectSubmodules(ctx context.Context, g Git) (mismatched []string, nestedD
 						parseFailed = true
 						return nil
 					}
-					links = append(links, gitlinkEntry{path: path, oid: fields[1]})
+					links = append(links, submoduleGitlink{path: path, oid: fields[1]})
 				}
 			}
 			if errors.Is(err, io.EOF) {
@@ -1697,9 +1785,11 @@ func inspectSubmodules(ctx context.Context, g Git) (mismatched []string, nestedD
 	for _, gl := range links {
 		subDir := filepath.Join(g.Dir, filepath.FromSlash(gl.path))
 		if _, err := os.Lstat(filepath.Join(subDir, ".git")); err != nil {
-			mismatched = append(mismatched, gl.path)
+			gl.initialized = false
+			mismatched = append(mismatched, gl)
 			continue
 		}
+		gl.initialized = true
 		// Fast path: resolve detached and symbolic submodule HEADs directly from
 		// <subGitDir>/HEAD (and loose/packed refs), avoiding a git fork/exec per
 		// submodule. Fall back to `git rev-parse` for reftables or unusual layouts.
@@ -1710,12 +1800,12 @@ func inspectSubmodules(ctx context.Context, g Git) (mismatched []string, nestedD
 			var err error
 			gotOID, err = sg.Run(ctx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", "HEAD")
 			if err != nil {
-				mismatched = append(mismatched, gl.path)
+				mismatched = append(mismatched, gl)
 				continue
 			}
 		}
 		if !strings.EqualFold(gotOID, gl.oid) {
-			mismatched = append(mismatched, gl.path)
+			mismatched = append(mismatched, gl)
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(subDir, ".gitmodules")); err == nil {
@@ -2364,7 +2454,7 @@ func fetchSubPrerequisites(ctx context.Context, g Git, bundle string) error {
 	}
 	slog.Warn("submodule lacks commits its sync bundle builds on: fetching them from its origin", "dir", g.Dir, "commits", missing)
 	args := []string{"-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head"}
-	if v, err := g.Run(ctx, "config", "--get", "remote.origin.promisor"); err == nil && strings.EqualFold(strings.TrimSpace(v), "true") {
+	if isPromisorOrigin(ctx, g) {
 		args = append(args, "--filter=blob:none")
 	}
 	args = append(args, "origin")

@@ -2149,10 +2149,11 @@ func TestUpdateSubmodulesScopesToMismatchedAndUsesFastGitFlags(t *testing.T) {
 	ws := t.TempDir()
 	subGit(t, ws, "clone", "--quiet", "--recurse-submodules", "file://"+appOrigin, ".")
 
-	// Commit a second revision to sub-b and advance app's gitlink for sub-b only.
+	// Commit a second revision (plus an unrelated tag) to sub-b and advance app's gitlink for sub-b only.
 	write(t, filepath.Join(subBOrigin, "b.txt"), "b2\n")
 	subGit(t, subBOrigin, "add", "b.txt")
 	subGit(t, subBOrigin, "commit", "-q", "-m", "b2")
+	subGit(t, subBOrigin, "tag", "v-unrelated-tag")
 	subBCommit2 := strings.TrimSpace(subGit(t, subBOrigin, "rev-parse", "HEAD"))
 
 	subGit(t, filepath.Join(appOrigin, "sub-b"), "fetch", "-q", "origin")
@@ -2160,13 +2161,15 @@ func TestUpdateSubmodulesScopesToMismatchedAndUsesFastGitFlags(t *testing.T) {
 	subGit(t, appOrigin, "add", "sub-b")
 	subGit(t, appOrigin, "commit", "-q", "-m", "bump sub-b")
 
-	// Pull only the parent commit in ws so sub-b is out of step while sub-a still matches.
-	subGit(t, ws, "fetch", "-q", "origin")
+	// Pull only the parent commit in ws (--no-recurse-submodules so Git's default
+	// on-demand submodule fetch does not pre-fetch sub-b or its tags before our test).
+	subGit(t, ws, "fetch", "-q", "--no-recurse-submodules", "origin")
 	subGit(t, ws, "checkout", "-q", "--detach", "origin/HEAD")
 
 	// Dirty tracked files in BOTH sub-a (clean gitlink) and sub-b (mismatched gitlink).
-	// Because sub-b has a dirty tracked file, updateSubmodules falls back to --force,
-	// which MUST stay scoped to sub-b so sub-a's working tree is never touched.
+	// updateInitializedSubmodule updates sub-b directly via targeted --no-tags fetch +
+	// update-index --refresh + checkout --detach --force without running `git submodule
+	// update` or touching sibling sub-a.
 	write(t, filepath.Join(ws, "sub-a", "a.txt"), "local-untouched-in-sub-a\n")
 	write(t, filepath.Join(ws, "sub-b", "b.txt"), "dirty-blocks-checkout\n")
 
@@ -2189,50 +2192,80 @@ func TestUpdateSubmodulesScopesToMismatchedAndUsesFastGitFlags(t *testing.T) {
 		t.Fatalf("updateSubmodules: %v", err)
 	}
 
-	// sub-b moved to subBCommit2 with b2; sub-a was never forced/overwritten.
+	// sub-b moved to subBCommit2 with b2 without pulling unrelated tags; sub-a was untouched.
 	if got := strings.TrimSpace(git(t, filepath.Join(ws, "sub-b"), "rev-parse", "HEAD")); got != subBCommit2 {
 		t.Fatalf("sub-b HEAD = %s, want %s", got, subBCommit2)
 	}
 	if got, _ := os.ReadFile(filepath.Join(ws, "sub-b", "b.txt")); string(got) != "b2\n" {
 		t.Fatalf("sub-b/b.txt = %q, want b2", got)
 	}
+	if tags := strings.TrimSpace(git(t, filepath.Join(ws, "sub-b"), "tag", "-l")); tags != "" {
+		t.Fatalf("sub-b fetched unrelated tags: %q", tags)
+	}
 	if got, _ := os.ReadFile(filepath.Join(ws, "sub-a", "a.txt")); string(got) != "local-untouched-in-sub-a\n" {
 		t.Fatalf("sub-a/a.txt was overwritten: %q", got)
 	}
 
-	var sawScopedUpdate, sawForceScoped bool
+	var sawNoTagsFetch, sawDirectCheckout bool
+	subBDir := filepath.Join(ws, "sub-b")
 	for _, call := range calls {
-		if !slices.Contains(call.args, "submodule") {
-			continue
+		if slices.Contains(call.args, "submodule") && slices.Contains(call.args, "update") {
+			t.Errorf("initialized submodule update should not invoke git submodule update: %v", call.args)
 		}
-		if !slices.Contains(call.args, "core.fsync=none") ||
-			!slices.Contains(call.args, "core.logAllRefUpdates=false") ||
-			!slices.Contains(call.args, "checkout.workers=0") {
-			t.Errorf("submodule update missing fast git flags: %v", call.args)
+		if call.dir == subBDir && slices.Contains(call.args, "fetch") && slices.Contains(call.args, "--no-tags") {
+			sawNoTagsFetch = true
 		}
-		if slices.Contains(call.args, "sub-a") {
-			t.Errorf("matching sibling sub-a should not be passed to submodule update: %v", call.args)
-		}
-		if slices.Contains(call.args, "sub-b") {
-			sawScopedUpdate = true
-			if slices.Contains(call.args, "--force") {
-				sawForceScoped = true
-			}
+		if call.dir == subBDir && slices.Contains(call.args, "checkout") &&
+			slices.Contains(call.args, "core.fsync=none") &&
+			slices.Contains(call.args, "core.logAllRefUpdates=false") &&
+			slices.Contains(call.args, "checkout.workers=0") {
+			sawDirectCheckout = true
 		}
 	}
-	if !sawScopedUpdate || !sawForceScoped {
-		t.Fatalf("expected scoped submodule update and --force fallback for sub-b, calls=%v", calls)
+	if !sawNoTagsFetch || !sawDirectCheckout {
+		t.Fatalf("expected direct --no-tags fetch + fast checkout for sub-b, calls=%v", calls)
 	}
 
-	// Now advance only the nested submodule (sub-a/nested) via detaching nested to an
-	// empty/missing state while sub-a itself matches parent's index: updateSubmodules
-	// must repair sub-a/nested inside sub-a without running submodule update at ws root.
+	// Advance sub-a itself (NOT sub-a/nested) while sub-a/nested has a local modification:
+	// direct update of sub-a must NOT run `--recursive --force` over unchanged sub-a/nested.
+	write(t, filepath.Join(subAOrigin, "a.txt"), "a2\n")
+	subGit(t, subAOrigin, "add", "a.txt")
+	subGit(t, subAOrigin, "commit", "-q", "-m", "a2")
+	subACommit2 := strings.TrimSpace(subGit(t, subAOrigin, "rev-parse", "HEAD"))
+	subGit(t, filepath.Join(appOrigin, "sub-a"), "fetch", "-q", "origin")
+	subGit(t, filepath.Join(appOrigin, "sub-a"), "checkout", "-q", "--detach", subACommit2)
+	subGit(t, appOrigin, "add", "sub-a")
+	subGit(t, appOrigin, "commit", "-q", "-m", "bump sub-a")
+	subGit(t, ws, "fetch", "-q", "--no-recurse-submodules", "origin")
+	subGit(t, ws, "checkout", "-q", "--detach", "origin/HEAD")
+	write(t, filepath.Join(ws, "sub-a", "nested", "n.txt"), "untouched-nested\n")
+
+	calls = nil
+	if err := updateSubmodules(t.Context(), g); err != nil {
+		t.Fatalf("updateSubmodules (parent bump with clean nested): %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "sub-a", "a.txt")); string(got) != "a2\n" {
+		t.Fatalf("sub-a/a.txt = %q, want a2", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "sub-a", "nested", "n.txt")); string(got) != "untouched-nested\n" {
+		t.Fatalf("unchanged nested submodule was force-overwritten when parent bumped: %q", got)
+	}
+	for _, call := range calls {
+		if slices.Contains(call.args, "--recursive") {
+			t.Errorf("unexpected --recursive submodule update when parent bumped: %v", call.args)
+		}
+	}
+
+	// Now remove the nested submodule (sub-a/nested) so it is uninitialized while sub-a
+	// matches parent's index: updateSubmodules must repair sub-a/nested inside sub-a
+	// via scoped non-recursive `git submodule update --init` without touching ws root.
+	write(t, filepath.Join(ws, "sub-a", "a.txt"), "local-untouched-in-sub-a\n")
 	if err := os.RemoveAll(filepath.Join(ws, "sub-a", "nested")); err != nil {
 		t.Fatal(err)
 	}
 	calls = nil
 	if err := updateSubmodules(t.Context(), g); err != nil {
-		t.Fatalf("updateSubmodules (nested): %v", err)
+		t.Fatalf("updateSubmodules (nested uninitialized): %v", err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(ws, "sub-a", "nested", "n.txt")); string(got) != "n1\n" {
 		t.Fatalf("sub-a/nested/n.txt = %q, want n1", got)
@@ -2243,6 +2276,13 @@ func TestUpdateSubmodulesScopesToMismatchedAndUsesFastGitFlags(t *testing.T) {
 	for _, call := range calls {
 		if slices.Contains(call.args, "submodule") && call.dir == ws {
 			t.Errorf("unexpected root-level submodule update when only nested submodule mismatched: %v", call.args)
+		}
+		if slices.Contains(call.args, "submodule") && slices.Contains(call.args, "update") {
+			if !slices.Contains(call.args, "core.fsync=none") ||
+				!slices.Contains(call.args, "core.logAllRefUpdates=false") ||
+				!slices.Contains(call.args, "checkout.workers=0") {
+				t.Errorf("uninitialized submodule update missing fast git flags: %v", call.args)
+			}
 		}
 	}
 }
