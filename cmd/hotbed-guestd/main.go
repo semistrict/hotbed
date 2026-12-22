@@ -166,12 +166,13 @@ func main() {
 		})
 	}
 	if *listenDir == "" {
-		// Provision guest zram swap asynchronously once the control plane is
-		// listening: allocating a 32 GiB zram table through a 64 GiB memory-cell
-		// UFFD window + mkswap/swapon takes ~3s and must not block VM boot Health.
-		// Running inside PID 2 also avoids racing PID 1's Wait4(-1) reaper if
-		// modprobe is needed.
+		// Provision guest zram swap and systemd-udevd asynchronously once the
+		// control plane is listening: allocating zram or loading systemd-udevd +
+		// udev rules from cold CladeFS extents can take several seconds and must
+		// not block VM boot Health or trip the 30s silent-boot timeout. Running
+		// inside PID 2 also avoids racing PID 1's Wait4(-1) reaper.
 		go configureGuestZramSwap(log)
+		go startGuestUdevd(log)
 		g.Go(func() error {
 			srv.WatchFileCache(gctx)
 			return nil

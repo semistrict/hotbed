@@ -20,6 +20,8 @@ import (
 	"time"
 	"unsafe"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/semistrict/hotbed/internal/bench"
 	"github.com/semistrict/hotbed/internal/guestd"
 )
@@ -368,12 +370,14 @@ var guestSysctls = []struct {
 
 // startGuestUdevd starts systemd-udevd when installed in the guest rootfs (e.g.
 // ubuntu-24.04 runner images) so /etc/udev/rules.d rules and udevadm commands
-// work inside the microVM. Bounded to 5s so a wedged udevd never stalls boot.
+// work inside the microVM. Called asynchronously in PID 2 after the control
+// listener is up so loading systemd-udevd + libsystemd-shared + udev rules over
+// cold CladeFS extents never stalls VM boot readiness or races PID 1's reaper.
 func startGuestUdevd(log *slog.Logger) {
 	for _, p := range []string{"/usr/lib/systemd/systemd-udevd", "/lib/systemd/systemd-udevd"} {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			_ = os.MkdirAll("/etc/udev/rules.d", 0o755)
-			uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			uctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			err := exec.CommandContext(uctx, p, "--daemon").Run()
 			cancel()
 			if err != nil && log != nil {
@@ -382,6 +386,39 @@ func startGuestUdevd(log *slog.Logger) {
 			return
 		}
 	}
+}
+
+// bringUpLoopback ensures the loopback interface ("lo") is UP directly via
+// SIOCGIFFLAGS/SIOCSIFFLAGS instead of spawning `ip link set lo up` from the
+// workspace rootfs (which would pull iproute2 and its shared libraries over
+// cold CladeFS extents during VM boot).
+func bringUpLoopback(log *slog.Logger) {
+	if err := bringUpInterface("lo"); err != nil && log != nil {
+		log.Warn("bring up loopback failed", "err", err)
+	}
+}
+
+func bringUpInterface(name string) error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("socket: %w", err)
+	}
+	defer unix.Close(fd)
+	ifr, err := unix.NewIfreq(name)
+	if err != nil {
+		return err
+	}
+	if err := unix.IoctlIfreq(fd, unix.SIOCGIFFLAGS, ifr); err != nil {
+		return fmt.Errorf("SIOCGIFFLAGS %s: %w", name, err)
+	}
+	if ifr.Uint16()&unix.IFF_UP != 0 {
+		return nil
+	}
+	ifr.SetUint16(ifr.Uint16() | unix.IFF_UP)
+	if err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {
+		return fmt.Errorf("SIOCSIFFLAGS %s: %w", name, err)
+	}
+	return nil
 }
 
 func configureGuestSysctls(log *slog.Logger, procRoot string) {
@@ -710,26 +747,22 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 	// Bare devtmpfs creates /dev/fuse, /dev/userfaultfd, /dev/kvm, and
 	// /dev/net/tun as 0600 root:root (no udev); open them to workspace users.
 	fixDevPermissions(log, "/dev")
-	// Start systemd-udevd when installed in the guest rootfs (e.g. ubuntu-24.04
-	// runner images) so udevadm control --reload-rules and udevadm trigger work
-	// and rules written to /etc/udev/rules.d/ take effect.
-	startGuestUdevd(log)
 	configureGuestSysctls(log, "/proc")
 	configureGuestMGLRU(log, "/sys")
 	// Shield hotbed-guestd (PID 1 and its forked PID 2 child) from the guest
 	// OOM killer; spawned command processes explicitly raise oom_score_adj to
 	// +1000 so workloads are always killed before the control agent.
 	protectSelfFromOOM(log, "/proc/self/oom_score_adj")
-	// Ensure loopback is up (minimal Firecracker kernels leave lo DOWN).
-	if ipBin, err := exec.LookPath("ip"); err == nil {
-		_ = exec.Command(ipBin, "link", "set", "lo", "up").Run()
-	}
+	// Ensure loopback is up (minimal Firecracker kernels leave lo DOWN) via
+	// ioctl so PID 1 spawns zero binaries from the cold workspace rootfs.
+	bringUpLoopback(log)
 
 	args := append([]string{"--no-pid1"}, os.Args[1:]...)
 	cmd := exec.Command("/proc/self/exe", args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	log.Info("pid1: starting guestd")
 	if err := cmd.Start(); err != nil {
 		log.Error("pid1 supervisor failed to spawn guestd child; falling back in-process", "err", err)
 		return false

@@ -672,3 +672,12 @@ func TestWorkspaceRootMountReadiness(t *testing.T) {
 		})
 	}
 }
+
+func TestBringUpInterface(t *testing.T) {
+	if err := bringUpInterface("lo"); err != nil {
+		t.Fatalf("bringUpInterface(lo) = %v, want nil", err)
+	}
+	if err := bringUpInterface("no-such-if0"); err == nil {
+		t.Fatalf("bringUpInterface(no-such-if0) = nil, want error")
+	}
+}
