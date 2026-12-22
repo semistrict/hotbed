@@ -319,4 +319,50 @@ describe("the controller's bucket collector", () => {
 			pendingTotal: 1,
 		});
 	});
+
+	it("batches large gc_cell_usage roster sync, usage upserts, and deletions across SQLite bind-parameter chunks", async () => {
+		const stub = controllerEnv.CONTROLLER.getByName("default");
+		const initialRoster = Array.from({ length: 105 }, (_, i) => ({
+			id: `0/${(i + 1).toString(32)}`,
+			tenant: "0",
+		}));
+		await stub.syncGcCellRoster(initialRoster, 1_797_700_000_000);
+		let snap = await stub.getGcStatusSnapshot();
+		expect(snap.cells).toBe(105);
+		expect(snap.measuredCells).toBe(0);
+
+		// Batch-upsert 35 cells (> 14-row batch size) and verify existing measurements survive a roster sync.
+		const measured = initialRoster.slice(0, 35).map((c, i) => ({
+			tenant: "0",
+			cell: c.id,
+			measuredUnixMs: 1_797_700_010_000 + i,
+			objects: i + 1,
+			bytes: (i + 1) * 100,
+			kinds: null,
+		}));
+		await stub.upsertGcCellUsage(measured);
+		snap = await stub.getGcStatusSnapshot();
+		expect(snap.measuredCells).toBe(35);
+		expect(snap.totalObjects).toBe((35 * 36) / 2);
+
+		// Re-sync keeping first 20 + adding 5 new cells -> prunes 85 stale rows (> 80 idChunks size).
+		const nextRoster = [
+			...initialRoster.slice(0, 20),
+			...Array.from({ length: 5 }, (_, i) => ({
+				id: `0/${(200 + i).toString(32)}`,
+				tenant: "0",
+			})),
+		];
+		await stub.syncGcCellRoster(nextRoster, 1_797_700_020_000);
+		snap = await stub.getGcStatusSnapshot();
+		expect(snap.cells).toBe(25);
+		expect(snap.measuredCells).toBe(20);
+		expect(snap.totalObjects).toBe((20 * 21) / 2);
+
+		// Batch-delete 10 measured cells in a single RPC.
+		await stub.deleteGcCellUsageBatch(initialRoster.slice(0, 10).map((c) => c.id));
+		snap = await stub.getGcStatusSnapshot();
+		expect(snap.cells).toBe(15);
+		expect(snap.measuredCells).toBe(10);
+	});
 });

@@ -226,25 +226,35 @@ export async function collectCells(
 	try {
 		ensureCollectorWasm();
 		const bridge = await probedBridge(env.GC_BUCKET);
+		const uniqueAcked = [...new Set(ackedCells)];
 		const toUpsert: CellUsageResult[] = [];
 		const toDelete: string[] = [];
-		for (const cellId of ackedCells) {
-			const usage = JSON.parse(await cellUsage(bridge, cellId)) as CellUsageResult;
-			if (usage.measuredUnixMs !== null) {
-				toUpsert.push(usage);
-			} else {
-				const live = JSON.parse(await liveCell(bridge, cellId)) as LiveCellResult;
-				if (!live.live) {
-					toDelete.push(cellId);
+		let cursor = 0;
+		const concurrency = Math.min(16, uniqueAcked.length);
+		await Promise.all(
+			Array.from({ length: concurrency }, async () => {
+				for (;;) {
+					const i = cursor++;
+					if (i >= uniqueAcked.length) break;
+					const cellId = uniqueAcked[i];
+					const usage = JSON.parse(await cellUsage(bridge, cellId)) as CellUsageResult;
+					if (usage.measuredUnixMs !== null) {
+						toUpsert.push(usage);
+					} else {
+						const live = JSON.parse(await liveCell(bridge, cellId)) as LiveCellResult;
+						if (!live.live) {
+							toDelete.push(cellId);
+						}
+					}
 				}
-			}
-		}
+			}),
+		);
 		const stub = env.CONTROLLER.getByName("default");
 		if (toUpsert.length > 0) {
 			await stub.upsertGcCellUsage(toUpsert);
 		}
-		for (const cellId of toDelete) {
-			await stub.deleteGcCellUsage(cellId);
+		if (toDelete.length > 0) {
+			await stub.deleteGcCellUsageBatch(toDelete);
 		}
 	} catch (err) {
 		console.warn("gc: failed to sync collected cell usage to ControllerDO:", err);

@@ -81,6 +81,7 @@ import { createSessionService } from "./services/sessions.ts";
 import { createSkillService } from "./services/skills.ts";
 import { createWorkspaceService } from "./services/workspaces.ts";
 import { ControllerStore, workspaceReleasedError } from "./store/index.ts";
+import { idChunks } from "./store/kernel.ts";
 import type { TenantRegistryDO } from "./tenant-registry-do.ts";
 import { handleTestHarness, TestOverrides } from "./test-harness.ts";
 import { parseProxyPath } from "./tunnel.ts";
@@ -931,8 +932,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	/**
 	 * Reconciles the cached `gc_cell_usage` roster against a full bucket listing:
-	 * registers newly discovered cells (preserving existing measurements) and
-	 * prunes cells no longer present in R2.
+	 * inserts newly discovered cells (preserving existing measurements) and
+	 * prunes cells no longer present in R2, using batched SQL statements so large
+	 * buckets (thousands of cells) stay well within DO SQLite budgets.
 	 */
 	syncGcCellRoster(
 		cells: Array<{ id: string; tenant: string }>,
@@ -940,23 +942,40 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	): void {
 		const now = Date.now();
 		const present = new Set<string>();
+		const uniqueCells: Array<{ id: string; tenant: string }> = [];
+		for (const entry of cells) {
+			if (!entry.id || present.has(entry.id)) continue;
+			present.add(entry.id);
+			uniqueCells.push({ id: entry.id, tenant: entry.tenant || "0" });
+		}
 		const sql = this.ctx.storage.sql;
 		this.ctx.storage.transactionSync(() => {
-			for (const entry of cells) {
-				if (!entry.id) continue;
-				present.add(entry.id);
-				sql.exec(
-					`INSERT OR IGNORE INTO gc_cell_usage (cell, tenant, updated_at) VALUES (?, ?, ?)`,
-					entry.id,
-					entry.tenant || "0",
-					now,
-				);
-			}
+			const existing = new Set<string>();
+			const stale: string[] = [];
 			for (const row of sql.exec(`SELECT cell FROM gc_cell_usage`).toArray()) {
 				const id = typeof row.cell === "string" ? row.cell : "";
-				if (id && !present.has(id)) {
-					sql.exec(`DELETE FROM gc_cell_usage WHERE cell = ?`, id);
+				if (!id) continue;
+				existing.add(id);
+				if (!present.has(id)) stale.push(id);
+			}
+			const toInsert = uniqueCells.filter((e) => !existing.has(e.id));
+			// 3 bind params per row -> 30 rows = 90 params (< Cloudflare DO 100-param limit).
+			const ROSTER_INSERT_BATCH = 30;
+			for (let i = 0; i < toInsert.length; i += ROSTER_INSERT_BATCH) {
+				const slice = toInsert.slice(i, i + ROSTER_INSERT_BATCH);
+				const placeholders: string[] = [];
+				const values: unknown[] = [];
+				for (const e of slice) {
+					placeholders.push("(?, ?, ?)");
+					values.push(e.id, e.tenant, now);
 				}
+				sql.exec(
+					`INSERT OR IGNORE INTO gc_cell_usage (cell, tenant, updated_at) VALUES ${placeholders.join(", ")}`,
+					...values,
+				);
+			}
+			for (const chunk of idChunks(stale)) {
+				sql.exec(`DELETE FROM gc_cell_usage WHERE cell IN (${chunk.ph})`, ...chunk.ids);
 			}
 			if (sweepStartedMs !== null && Number.isFinite(sweepStartedMs)) {
 				sql.exec(
@@ -968,17 +987,34 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		});
 	}
 
-	/** Upserts measured per-cell R2 lease usage rows into `gc_cell_usage`. */
+	/** Upserts measured per-cell R2 lease usage rows into `gc_cell_usage` in batched multi-row statements. */
 	upsertGcCellUsage(rows: CellUsageResult[]): void {
-		if (rows.length === 0) return;
+		const valid = rows.filter((r) => Boolean(r.cell));
+		if (valid.length === 0) return;
 		const now = Date.now();
 		const sql = this.ctx.storage.sql;
+		// 7 bind params per row -> 14 rows = 98 params (< Cloudflare DO 100-param limit).
+		const USAGE_UPSERT_BATCH = 14;
 		this.ctx.storage.transactionSync(() => {
-			for (const row of rows) {
-				if (!row.cell) continue;
+			for (let i = 0; i < valid.length; i += USAGE_UPSERT_BATCH) {
+				const slice = valid.slice(i, i + USAGE_UPSERT_BATCH);
+				const placeholders: string[] = [];
+				const values: unknown[] = [];
+				for (const row of slice) {
+					placeholders.push("(?, ?, ?, ?, ?, ?, ?)");
+					values.push(
+						row.cell,
+						row.tenant || "0",
+						row.measuredUnixMs ?? null,
+						row.objects ?? null,
+						row.bytes ?? null,
+						row.kinds ? JSON.stringify(row.kinds) : null,
+						now,
+					);
+				}
 				sql.exec(
 					`INSERT INTO gc_cell_usage (cell, tenant, measured_unix_ms, objects, bytes, kinds_json, updated_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?)
+					 VALUES ${placeholders.join(", ")}
 					 ON CONFLICT(cell) DO UPDATE SET
 					   tenant = excluded.tenant,
 					   measured_unix_ms = excluded.measured_unix_ms,
@@ -986,13 +1022,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 					   bytes = excluded.bytes,
 					   kinds_json = excluded.kinds_json,
 					   updated_at = excluded.updated_at`,
-					row.cell,
-					row.tenant || "0",
-					row.measuredUnixMs ?? null,
-					row.objects ?? null,
-					row.bytes ?? null,
-					row.kinds ? JSON.stringify(row.kinds) : null,
-					now,
+					...values,
 				);
 			}
 		});
@@ -1001,7 +1031,19 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	/** Removes a completely collected cell from the cached `gc_cell_usage` table. */
 	deleteGcCellUsage(cellId: string): void {
 		if (!cellId) return;
-		this.ctx.storage.sql.exec(`DELETE FROM gc_cell_usage WHERE cell = ?`, cellId);
+		this.deleteGcCellUsageBatch([cellId]);
+	}
+
+	/** Removes a batch of completely collected cells from `gc_cell_usage` in chunked DELETEs. */
+	deleteGcCellUsageBatch(cellIds: string[]): void {
+		const valid = cellIds.filter(Boolean);
+		if (valid.length === 0) return;
+		const sql = this.ctx.storage.sql;
+		this.ctx.storage.transactionSync(() => {
+			for (const chunk of idChunks(valid)) {
+				sql.exec(`DELETE FROM gc_cell_usage WHERE cell IN (${chunk.ph})`, ...chunk.ids);
+			}
+		});
 	}
 
 	/**
