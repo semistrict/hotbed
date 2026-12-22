@@ -61680,7 +61680,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x1bPERSISTENT_AGENT_ORDER_NAME\x10\x02\x12!\n" +
 	"\x1dPERSISTENT_AGENT_ORDER_NEWEST\x10\x03\x12!\n" +
 	"\x1dPERSISTENT_AGENT_ORDER_OLDEST\x10\x04\x12\"\n" +
-	"\x1ePERSISTENT_AGENT_ORDER_UPDATED\x10\x052\xc8F\n" +
+	"\x1ePERSISTENT_AGENT_ORDER_UPDATED\x10\x052\xa5E\n" +
 	"\x0eClusterService\x127\n" +
 	"\x04Join\x12\x16.hotbed.v1.JoinRequest\x1a\x17.hotbed.v1.JoinResponse\x12I\n" +
 	"\n" +
@@ -61775,11 +61775,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"ListEvents\x12\x1c.hotbed.v1.ListEventsRequest\x1a\x1d.hotbed.v1.ListEventsResponse\"j\x82\xb5\x18c\n" +
 	"\x06eventsP\x01bW{{range .events}}{{time .at}}  {{pad 12 .hostname}}  {{pad 7 .kind}}  {{.text}}\n" +
-	"{{end}}\x90\x02\x02\x12\xcc\x04\n" +
-	"\x0fGetWorkerConfig\x12!.hotbed.v1.GetWorkerConfigRequest\x1a\".hotbed.v1.GetWorkerConfigResponse\"\xf1\x03\x82\xb5\x18\xe9\x03\n" +
-	"\vconfig showP\x01b\xd7\x03{{with .defaults}}defaults  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}{{with .vm}}  vm(enabled={{.enabled}} vcpus={{.vcpus}} memMiB={{.memMib}}){{end}}\n" +
-	"{{end}}{{range .nodes}}{{.node}}  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}{{with .vm}}  vm(enabled={{.enabled}} vcpus={{.vcpus}} memMiB={{.memMib}}){{end}}\n" +
-	"{{end}}{{with .effective}}effective({{.node}})  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}\n" +
+	"{{end}}\x90\x02\x02\x12\xa9\x03\n" +
+	"\x0fGetWorkerConfig\x12!.hotbed.v1.GetWorkerConfigRequest\x1a\".hotbed.v1.GetWorkerConfigResponse\"\xce\x02\x82\xb5\x18\xc6\x02\n" +
+	"\vconfig showP\x01b\xb4\x02{{with .defaults}}{{pad 14 \"defaults\"}}  rev={{.revision}}{{with (workerConfig .)}}  {{.}}{{end}}\n" +
+	"{{end}}{{range .nodes}}{{pad 14 .node}}  rev={{.revision}}{{with (workerConfig .)}}  {{.}}{{end}}\n" +
+	"{{end}}{{with .effective}}effective({{.node}})  rev={{.revision}}{{with (workerConfig .)}}  {{.}}{{end}}\n" +
 	"{{end}}\x90\x02\x02\x12\xda\x01\n" +
 	"\x0fSetWorkerConfig\x12!.hotbed.v1.SetWorkerConfigRequest\x1a\x17.hotbed.v1.WorkerConfig\"\x8a\x01\x82\xb5\x18\x85\x01\n" +
 	"\n" +

@@ -324,7 +324,7 @@ service ClusterService {
     option (command) = {
       name: "config show"
       read_only: true
-      format: "{{with .defaults}}defaults  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}{{with .vm}}  vm(enabled={{.enabled}} vcpus={{.vcpus}} memMiB={{.memMib}}){{end}}\n{{end}}{{range .nodes}}{{.node}}  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}{{with .vm}}  vm(enabled={{.enabled}} vcpus={{.vcpus}} memMiB={{.memMib}}){{end}}\n{{end}}{{with .effective}}effective({{.node}})  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}\n{{end}}"
+      format: "{{with .defaults}}{{pad 14 \"defaults\"}}  rev={{.revision}}{{with (workerConfig .)}}  {{.}}{{end}}\n{{end}}{{range .nodes}}{{pad 14 .node}}  rev={{.revision}}{{with (workerConfig .)}}  {{.}}{{end}}\n{{end}}{{with .effective}}effective({{.node}})  rev={{.revision}}{{with (workerConfig .)}}  {{.}}{{end}}\n{{end}}"
     };
   }
   // Set (merge or replace) organization default or per-node configuration

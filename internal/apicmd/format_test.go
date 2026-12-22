@@ -15,6 +15,7 @@ func TestSignalFormat(t *testing.T) {
 	}{
 		{map[string]any{"value": 72.0, "limit": 60.0, "resume": 30.0, "unit": "%"}, "72% (holds at 60%, resumes under 30%)"},
 		{map[string]any{"value": float64(3 << 30), "limit": float64(5 << 30), "floor": true, "unit": "bytes"}, "3.0 GiB (holds under 5.0 GiB)"},
+		{map[string]any{"value": float64(3 << 30), "limit": float64(5 << 30), "resume": float64(6 << 30), "floor": true, "unit": "bytes"}, "3.0 GiB (holds under 5.0 GiB, resumes above 6.0 GiB)"},
 		{map[string]any{"value": 90.0, "limit": 180.0, "unit": "s"}, "1m30s (holds at 3m0s)"},
 	} {
 		if got := f(tc.sig); got != tc.want {
@@ -83,6 +84,46 @@ func TestOutputFilterNoteNamesTheFilterAndTheRuns(t *testing.T) {
 	} {
 		if got := OutputFilterNote(tc.applied, tc.run); got != tc.want {
 			t.Errorf("OutputFilterNote(%v, %v) = %q, want %q", tc.applied, tc.run, got, tc.want)
+		}
+	}
+}
+
+func TestWorkerConfigFormat(t *testing.T) {
+	f := formatFuncs["workerConfig"].(func(any) string)
+	for _, tc := range []struct {
+		cfg  map[string]any
+		want string
+	}{
+		{
+			map[string]any{"vm": map[string]any{"vcpus": 0.0, "memMib": 0.0}},
+			"",
+		},
+		{
+			map[string]any{
+				"defaultRuntime": "vm",
+				"vm":             map[string]any{"enabled": true, "memMib": 0.0},
+			},
+			"runtime=vm  vm(enabled=true)",
+		},
+		{
+			map[string]any{
+				"vm": map[string]any{"enabled": false, "vcpus": 6.0, "memMib": 8192.0},
+			},
+			"vm(enabled=false vcpus=6 memMiB=8192)",
+		},
+		{
+			map[string]any{
+				"controller": map[string]any{
+					"defaultReviewProvider": "codex",
+					"defaultReviewModel":    "gpt-6.3-astra",
+					"gcSweepPaused":         true,
+				},
+			},
+			"review=codex/gpt-6.3-astra  gc=paused",
+		},
+	} {
+		if got := f(tc.cfg); got != tc.want {
+			t.Errorf("workerConfig(%v) = %q, want %q", tc.cfg, got, tc.want)
 		}
 	}
 }

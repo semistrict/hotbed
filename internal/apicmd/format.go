@@ -50,13 +50,13 @@ var formatFuncs = template.FuncMap{
 			}
 			return fmt.Sprintf("%.0f%%", x)
 		}
-		cmp := "at"
+		cmp, resumeCmp := "at", "under"
 		if floor {
-			cmp = "under"
+			cmp, resumeCmp = "under", "above"
 		}
 		s := fmt.Sprintf("%s (holds %s %s", f(value), cmp, f(limit))
 		if resume > 0 {
-			s += fmt.Sprintf(", resumes under %s", f(resume))
+			s += fmt.Sprintf(", resumes %s %s", resumeCmp, f(resume))
 		}
 		return s + ")"
 	},
@@ -233,6 +233,50 @@ var formatFuncs = template.FuncMap{
 			return "any node"
 		}
 		return strings.Join(parts, " ")
+	},
+	// workerConfig summarizes the set fields of a WorkerConfig (runtime, VM
+	// overrides, controller review/GC settings) without emitting "<no value>"
+	// or zero placeholders for unset optional fields.
+	"workerConfig": func(v any) string {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return ""
+		}
+		var parts []string
+		if rt, _ := m["defaultRuntime"].(string); rt != "" {
+			parts = append(parts, "runtime="+rt)
+		}
+		if vm, ok := m["vm"].(map[string]any); ok {
+			var vmParts []string
+			if enabled, ok := vm["enabled"].(bool); ok {
+				vmParts = append(vmParts, fmt.Sprintf("enabled=%t", enabled))
+			}
+			if n, err := toInt64(vm["vcpus"]); err == nil && n > 0 {
+				vmParts = append(vmParts, fmt.Sprintf("vcpus=%d", n))
+			}
+			if n, err := toInt64(vm["memMib"]); err == nil && n > 0 {
+				vmParts = append(vmParts, fmt.Sprintf("memMiB=%d", n))
+			}
+			if len(vmParts) > 0 {
+				parts = append(parts, "vm("+strings.Join(vmParts, " ")+")")
+			}
+		}
+		if ctrl, ok := m["controller"].(map[string]any); ok {
+			prov, _ := ctrl["defaultReviewProvider"].(string)
+			model, _ := ctrl["defaultReviewModel"].(string)
+			switch {
+			case prov != "" && model != "":
+				parts = append(parts, "review="+prov+"/"+model)
+			case prov != "":
+				parts = append(parts, "review="+prov)
+			case model != "":
+				parts = append(parts, "review="+model)
+			}
+			if paused, _ := ctrl["gcSweepPaused"].(bool); paused {
+				parts = append(parts, "gc=paused")
+			}
+		}
+		return strings.Join(parts, "  ")
 	},
 }
 

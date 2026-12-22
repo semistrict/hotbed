@@ -113,8 +113,8 @@ func TestWorkerConfigCLI(t *testing.T) {
 		t.Fatalf("config show ubu1 effective = %+v", showOut.Effective)
 	}
 
-	// 5. Plain text formatting works for `config show`.
-	if code, out, stderr := c.hotbed("config", "show"); code != 0 || !strings.Contains(out, "defaults") || !strings.Contains(out, "ubu1") {
+	// 5. Plain text formatting works for `config show` without "<no value>".
+	if code, out, stderr := c.hotbed("config", "show"); code != 0 || !strings.Contains(out, "defaults") || !strings.Contains(out, "ubu1") || strings.Contains(out, "<no value>") {
 		t.Fatalf("config show text: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 
