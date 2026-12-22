@@ -2,11 +2,13 @@ package apicmd_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -26,19 +28,76 @@ import (
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1cli"
 )
 
+var (
+	hotbedOptionsOnce  sync.Once
+	hotbedOptionsDesc  protoreflect.FileDescriptor
+	hotbedOptionsProto *descriptorpb.FileDescriptorProto
+	hotbedOptionsErr   error
+)
+
+// loadHotbedOptions builds a service-stripped FileDescriptor for
+// hotbed/v1/hotbed.proto once per test binary from the embedded descriptors so
+// synthetic test protos importing it for (hotbed.v1.command)/(param)/(group)
+// don't re-parse 11k lines of proto source or re-load all ~200 hotbed RPCs on
+// every test case.
+func loadHotbedOptions() (protoreflect.FileDescriptor, *descriptorpb.FileDescriptorProto, error) {
+	hotbedOptionsOnce.Do(func() {
+		var set descriptorpb.FileDescriptorSet
+		if err := proto.Unmarshal(hotbedv1cli.Descriptors, &set); err != nil {
+			hotbedOptionsErr = err
+			return
+		}
+		for i, f := range set.File {
+			if f.GetName() == "hotbed/v1/hotbed.proto" {
+				stripped := proto.Clone(f).(*descriptorpb.FileDescriptorProto)
+				stripped.Service = nil
+				stripped.SourceCodeInfo = nil
+				set.File[i] = stripped
+				files, err := protodesc.NewFiles(&set)
+				if err != nil {
+					hotbedOptionsErr = err
+					return
+				}
+				fd, err := files.FindFileByPath("hotbed/v1/hotbed.proto")
+				if err != nil {
+					hotbedOptionsErr = err
+					return
+				}
+				hotbedOptionsDesc = fd
+				hotbedOptionsProto = stripped
+				return
+			}
+		}
+		hotbedOptionsErr = fmt.Errorf("hotbed/v1/hotbed.proto not found in embedded descriptors")
+	})
+	return hotbedOptionsDesc, hotbedOptionsProto, hotbedOptionsErr
+}
+
 // descriptors compiles test.proto, which may import hotbed/v1/hotbed.proto
 // for its options, into a FileDescriptorSet with source info, as buf
 // builds hotbed's own.
 func descriptors(t *testing.T, srcs map[string]string) []byte {
 	t.Helper()
+	hotbedDesc, hotbedProto, err := loadHotbedOptions()
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := protocompile.Compiler{
-		Resolver: protocompile.WithStandardImports(&protocompile.SourceResolver{
-			ImportPaths: []string{"../../proto", "."},
-			Accessor: func(path string) (io.ReadCloser, error) {
-				if src, ok := srcs[path]; ok {
-					return io.NopCloser(strings.NewReader(src)), nil
+		Resolver: protocompile.WithStandardImports(protocompile.CompositeResolver{
+			protocompile.ResolverFunc(func(path string) (protocompile.SearchResult, error) {
+				if _, ok := srcs[path]; !ok && path == "hotbed/v1/hotbed.proto" {
+					return protocompile.SearchResult{Desc: hotbedDesc}, nil
 				}
-				return os.Open(path)
+				return protocompile.SearchResult{}, protoregistry.NotFound
+			}),
+			&protocompile.SourceResolver{
+				ImportPaths: []string{"../../proto", "."},
+				Accessor: func(path string) (io.ReadCloser, error) {
+					if src, ok := srcs[path]; ok {
+						return io.NopCloser(strings.NewReader(src)), nil
+					}
+					return os.Open(path)
+				},
 			},
 		}),
 		SourceInfoMode: protocompile.SourceInfoStandard,
@@ -57,6 +116,10 @@ func descriptors(t *testing.T, srcs map[string]string) []byte {
 		seen[f.Path()] = true
 		for i := range f.Imports().Len() {
 			add(f.Imports().Get(i).FileDescriptor)
+		}
+		if f == hotbedDesc {
+			set.File = append(set.File, hotbedProto)
+			return
 		}
 		set.File = append(set.File, protodesc.ToFileDescriptorProto(f))
 	}
