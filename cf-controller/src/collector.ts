@@ -356,6 +356,51 @@ export async function seedGcStatusFromBucket(
 	return summarizeCellUsages(usage);
 }
 
+export type CachedGcStatusResult =
+	| ({ ok: true; paused: boolean } & GcUsageAggregate)
+	| { ok: false; paused: boolean; error: string };
+
+/**
+ * Serves bucket GC status from ControllerDO's cached `gc_cell_usage` table
+ * (verifying R2 reachability in O(1) operations), or seeds a bounded sample on
+ * cold start. Both `/api/gc/status` and `/api/admin-agent/gc?action=status`
+ * use this so neither performs an unbounded live `/usage` R2 scan.
+ */
+export async function readCachedGcStatus(env: ControllerEnv): Promise<CachedGcStatusResult> {
+	const stub = env.CONTROLLER.getByName("default");
+	const snapshot = await stub.getGcStatusSnapshot();
+	const hasCache = snapshot.cells > 0 || snapshot.lastSweepStartedMs !== null;
+	try {
+		if (hasCache) {
+			// Verify the collector still reads the bucket in O(1) R2 operations
+			// while serving per-cell usage from ControllerDO's SQLite cache.
+			await probeCollectorHealth(env, snapshot.usage[0]?.cell);
+			return {
+				ok: true,
+				paused: snapshot.paused,
+				cells: snapshot.cells,
+				measuredCells: snapshot.measuredCells,
+				totalObjects: snapshot.totalObjects,
+				totalBytes: snapshot.totalBytes,
+				usage: snapshot.usage,
+			};
+		}
+		const seeded = await seedGcStatusFromBucket(env);
+		return {
+			ok: true,
+			paused: snapshot.paused,
+			cells: seeded.cells,
+			measuredCells: seeded.measuredCells,
+			totalObjects: seeded.totalObjects,
+			totalBytes: seeded.totalBytes,
+			usage: seeded.usage,
+		};
+	} catch (err) {
+		const error = err instanceof Error ? err.message : String(err);
+		return { ok: false, paused: snapshot.paused, error };
+	}
+}
+
 export interface CollectorReply {
 	ok: boolean;
 	status: number;

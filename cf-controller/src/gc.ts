@@ -2,9 +2,8 @@ import { isOrgAdminCaller } from "./auth.ts";
 import {
 	callCollector,
 	inspectCellsPage,
-	probeCollectorHealth,
+	readCachedGcStatus,
 	readCellUsage,
-	seedGcStatusFromBucket,
 	sweepBucket,
 	type CollectResult,
 } from "./collector.ts";
@@ -109,53 +108,33 @@ export async function handleGcRoute(
 
 	if (request.method === "GET" && sub === "/status") {
 		const where = { bucket: GC_BUCKET_NAME, queue: GC_QUEUE_NAME, schedule: GC_SCHEDULE };
-		const stub = env.CONTROLLER.getByName("default");
-		const snapshot = await stub.getGcStatusSnapshot();
-		const hasCache = snapshot.cells > 0 || snapshot.lastSweepStartedMs !== null;
-		try {
-			if (hasCache) {
-				// Verify the collector still reads the bucket in O(1) R2 operations
-				// while serving per-cell usage from ControllerDO's SQLite cache.
-				await probeCollectorHealth(env, snapshot.usage[0]?.cell);
-				return reply({
-					...where,
-					paused: snapshot.paused,
-					healthy: true,
-					cells: snapshot.cells,
-					measuredCells: snapshot.measuredCells,
-					totalObjects: snapshot.totalObjects,
-					totalBytes: snapshot.totalBytes,
-					usage: snapshot.usage,
-				});
-			}
-			const seeded = await seedGcStatusFromBucket(env);
-			return reply({
-				...where,
-				paused: snapshot.paused,
-				healthy: true,
-				cells: seeded.cells,
-				measuredCells: seeded.measuredCells,
-				totalObjects: seeded.totalObjects,
-				totalBytes: seeded.totalBytes,
-				usage: seeded.usage,
-			});
-		} catch (err) {
-			const error = err instanceof Error ? err.message : String(err);
+		const status = await readCachedGcStatus(env);
+		if (!status.ok) {
 			return reply(
 				{
 					...where,
-					paused: snapshot.paused,
+					paused: status.paused,
 					healthy: false,
 					cells: 0,
 					measuredCells: 0,
 					totalObjects: 0,
 					totalBytes: 0,
 					usage: [],
-					error,
+					error: status.error,
 				},
 				502,
 			);
 		}
+		return reply({
+			...where,
+			paused: status.paused,
+			healthy: true,
+			cells: status.cells,
+			measuredCells: status.measuredCells,
+			totalObjects: status.totalObjects,
+			totalBytes: status.totalBytes,
+			usage: status.usage,
+		});
 	}
 
 	if (request.method === "POST" && sub === "/sweep") {

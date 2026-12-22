@@ -7,7 +7,7 @@
 // Global multi-tenant objects (TenantRegistryDO) and account-wide Cloudflare
 // APIs are NEVER accessible here.
 
-import { callCollector } from "./collector.ts";
+import { callCollector, readCachedGcStatus } from "./collector.ts";
 import { commandDoName } from "./command-do.ts";
 import type { ControllerDO, ControllerEnv } from "./controller-do.ts";
 import type { DoSchemaInfo, DoSqlRpcResult, SqlParamValue } from "./do-sql.ts";
@@ -380,15 +380,36 @@ export async function inspectGcForScope(
 	const tenantB32 = encodeCrockfordBase32Short(tenantNumeric);
 
 	if (input.action === "status") {
-		const usage = await callCollector(env, "GET", "/usage");
+		const status = await readCachedGcStatus(env);
+		if (!status.ok) {
+			return {
+				ok: false,
+				status: 502,
+				body: {
+					ok: false,
+					tenantId: tenantB32,
+					tenantNumericId: tenantNumeric,
+					error: status.error,
+					usage: { error: status.error },
+				},
+			};
+		}
+		const payload = {
+			paused: status.paused,
+			cells: status.cells,
+			measuredCells: status.measuredCells,
+			totalObjects: status.totalObjects,
+			totalBytes: status.totalBytes,
+			usage: status.usage,
+		};
 		return {
-			ok: usage.ok,
-			status: usage.status,
+			ok: true,
+			status: 200,
 			body: {
-				ok: usage.ok,
+				ok: true,
 				tenantId: tenantB32,
 				tenantNumericId: tenantNumeric,
-				usage: usage.ok ? filterGcUsageForTenant(usage.body, tenantB32) : usage.body,
+				usage: filterGcUsageForTenant(payload, tenantB32),
 			},
 		};
 	}

@@ -1,4 +1,4 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { handleAdminAgentRoute } from "../src/admin-agent-routes.ts";
 import { encodeCrockfordBase32Short, filterGcUsageForTenant } from "../src/admin-cf-api.ts";
@@ -484,5 +484,118 @@ describe("Per-organization tenant isolation (strict for ALL orgs, including defa
 		expect(await gcRes!.json()).toMatchObject({
 			message: "this organization does not have a CladeFS tenant ID assigned yet",
 		});
+	});
+
+	it("serves /api/admin-agent/gc?action=status from ControllerDO cache in O(1) R2 calls scoped to the org tenant", async () => {
+		const e = testEnv();
+		const orgId = "org_gc_cached";
+		const token = await makeOrgToken(e, orgId, "admin@gc.test", "admin");
+		const headers = { Authorization: `Bearer ${token}` };
+
+		// Read the CladeFS tenant ID assigned to this org's ControllerDO.
+		const orgStub = e.CONTROLLER.getByName(`org:${orgId}`);
+		const orgHealth = await orgStub.getHealth();
+		const tenantNum = orgHealth.cladefsTenantId!;
+		expect(tenantNum).toBeTypeOf("number");
+		const tenantB32 = encodeCrockfordBase32Short(tenantNum);
+		const paddedTenant = tenantB32.padStart(13, "0");
+
+		// Seed bucket gate metadata + cached gc_cell_usage in the default ControllerDO
+		// across multiple tenants (0, this org's tenant, and another tenant "z").
+		await e.GC_BUCKET.put(
+			"metadata.json",
+			JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [9] }),
+		);
+		const defaultStub = e.CONTROLLER.getByName("default");
+		await defaultStub.syncGcCellRoster(
+			[
+				{ id: "0/1", tenant: "0" },
+				{ id: `${tenantB32}/1`, tenant: tenantB32 },
+				{ id: `${tenantB32}/2`, tenant: paddedTenant },
+				{ id: "z/3", tenant: "z" },
+			],
+			1_797_600_000_000,
+		);
+		await defaultStub.upsertGcCellUsage([
+			{
+				tenant: "0",
+				cell: "0/1",
+				measuredUnixMs: 1_797_600_010_000,
+				objects: 99,
+				bytes: 9999,
+				kinds: null,
+			},
+			{
+				tenant: tenantB32,
+				cell: `${tenantB32}/1`,
+				measuredUnixMs: 1_797_600_020_000,
+				objects: 12,
+				bytes: 4096,
+				kinds: null,
+			},
+			{
+				tenant: paddedTenant,
+				cell: `${tenantB32}/2`,
+				measuredUnixMs: 1_797_600_030_000,
+				objects: 8,
+				bytes: 2048,
+				kinds: null,
+			},
+			{
+				tenant: "z",
+				cell: "z/3",
+				measuredUnixMs: 1_797_600_040_000,
+				objects: 50,
+				bytes: 5000,
+				kinds: null,
+			},
+		]);
+
+		let listCalls = 0;
+		const guardedBucket = new Proxy(e.GC_BUCKET, {
+			get(target, prop, receiver) {
+				if (prop === "list") {
+					return () => {
+						listCalls++;
+						throw new Error("unexpected R2 list on warm /api/admin-agent/gc?action=status");
+					};
+				}
+				const value = Reflect.get(target, prop, receiver);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const guardedEnv = testEnv({ GC_BUCKET: guardedBucket });
+
+		try {
+			const res = await handleAdminAgentRoute(
+				new Request("https://hotbed.test/api/admin-agent/gc?action=status", { headers }),
+				new URL("https://hotbed.test/api/admin-agent/gc?action=status"),
+				guardedEnv,
+			);
+			const body = await res!.json();
+			expect(res?.status, JSON.stringify(body)).toBe(200);
+			expect(listCalls).toBe(0);
+			expect(body).toMatchObject({
+				ok: true,
+				tenantId: tenantB32,
+				tenantNumericId: tenantNum,
+				usage: {
+					tenantFilter: tenantB32,
+					cells: 2,
+					measuredCells: 2,
+					totalObjects: 20,
+					totalBytes: 6144,
+					usage: [
+						{ cell: `${tenantB32}/1`, objects: 12, bytes: 4096 },
+						{ cell: `${tenantB32}/2`, objects: 8, bytes: 2048 },
+					],
+				},
+			});
+		} finally {
+			await runInDurableObject(defaultStub, (_instance, state) => {
+				state.storage.sql.exec(`DELETE FROM gc_cell_usage`);
+				state.storage.sql.exec(`DELETE FROM kv_meta WHERE key = 'gc:last_sweep_started_ms'`);
+			});
+		}
 	});
 });
