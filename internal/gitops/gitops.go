@@ -2650,7 +2650,7 @@ func compactRepoPacks(ctx context.Context, g Git, gitDir, base string) {
 	// "cannot use internal rev list with --stdin-packs" on partial clones.
 	// Consolidate non-promisor packs directly via `pack-objects --stdin-packs`
 	// so `.promisor` packs are untouched and no non-promisor object is dropped.
-	if totalPacks, nonPromisorPacks := countPackFiles(gitDir); totalPacks > nonPromisorPacks || isPromisorOrigin(ctx, g) {
+	if totalPacks, nonPromisorPacks := countPackFiles(gitDir); totalPacks > nonPromisorPacks || isPromisorOriginFromGitDir(ctx, g, gitDir) {
 		compactPartialClonePacks(ctx, g, gitDir)
 		return
 	}

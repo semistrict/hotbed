@@ -2258,6 +2258,56 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 		return fresh && held != nil && held.Ref.Cell == origCell
 	})
 
+	// 3b. Once the project already has a fresh held warm base, a subsequent
+	// deferred ephemeral auto-promote must NOT cut an active VM's idle grace
+	// in half to 5m: it stays warm past ephemeralAutoPromoteIdleGrace and only
+	// retires to capture once warmVMIdleTTL elapses.
+	advance(autoPromoteSameCommitCooldown + time.Second)
+	ws2, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-warm-ephem-2",
+		SessionId: "s-warm-2",
+		Agent:     "agent-1",
+		Project:   &pb.HostedProject{Name: "cladefs"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace ws2: %v", err)
+	}
+	secondCell := ws2.CladefsCell.GetCell()
+	capi.mu.Lock()
+	capi.cellOwn[secondCell] = 640 << 20
+	capi.mu.Unlock()
+	c3b, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws2.Id,
+		Args:        []string{"sh", "-c", "true"},
+		Kind:        "build",
+	})
+	if err != nil {
+		t.Fatalf("Exec c3b: %v", err)
+	}
+	eventuallyTrue(t, "c3b started", func() bool { return guests.started(ws2.Id) == c3b.Id })
+	guests.end(c3b.Id, 0)
+	eventuallyTrue(t, "c3b armed deferred promote", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		w2 := eng.workspaces[ws2.Id]
+		return w2 != nil && w2.capturePending && w2.captureEphemeral && !w2.promoteChecking
+	})
+	advance(ephemeralAutoPromoteIdleGrace + time.Second)
+	eng.retireVMs(ctx)
+	eng.mu.Lock()
+	w2 := eng.workspaces[ws2.Id]
+	warmPast5m := w2 != nil && w2.vmUsed && !w2.capturing && vmb.mgr.Get(ws2.Id) != nil
+	eng.mu.Unlock()
+	if !warmPast5m {
+		t.Fatalf("expected warm VM kept alive past ephemeralAutoPromoteIdleGrace when project already has a fresh warm base")
+	}
+	advance(warmVMIdleTTL - ephemeralAutoPromoteIdleGrace)
+	eng.retireVMs(ctx)
+	eventuallyTrue(t, "second ephemeral capture completed after warmVMIdleTTL", func() bool {
+		held, fresh := vmb.heldBases().get("cladefs")
+		return fresh && held != nil && held.Ref.Cell == secondCell
+	})
+
 	// 4. Explicit --capture-base workspace must STILL retire immediately on exit 0
 	// even when host RAM is plentiful.
 	wsExplicit, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{

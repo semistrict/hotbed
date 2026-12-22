@@ -176,10 +176,10 @@ const warmVMIdleTTL = 10 * time.Minute
 
 // ephemeralAutoPromoteIdleGrace is how long a warm VM with a deferred
 // speculative ephemeral auto-promote stays warm before retiring to finalize
-// capture. Long enough to keep active interactive edit/compile/test loops warm
-// (avoiding cold reboots and captureWait stalls while PrepareEphemeralPromotion
-// pre-copies sealed extents in the background), yet shorter than warmVMIdleTTL
-// so paused workspaces still publish freshly warmed bases promptly.
+// capture when the project does not yet have a fresh held warm base. Once a
+// project already has a fresh warm base, deferred auto-promote keeps the full
+// warmVMIdleTTL so active interactive edit/compile/test loops are not
+// interrupted with cold reboots just to republish incremental caches.
 const ephemeralAutoPromoteIdleGrace = 5 * time.Minute
 
 // warmVMMinHeadroom, warmVMMinHeadroomFloor, and warmVMMaxUsedPercent gate warm
@@ -288,7 +288,14 @@ func (e *Engine) warmDenyReasonLocked(w *workspace) string {
 	}
 	idleTTL := warmVMIdleTTL
 	if capturePending && w.captureEphemeral {
-		idleTTL = ephemeralAutoPromoteIdleGrace
+		hasFreshBase := false
+		if b := e.cladefs(); b != nil {
+			held, fresh := b.heldBases().get(ws.Project)
+			hasFreshBase = held != nil && fresh
+		}
+		if !hasFreshBase {
+			idleTTL = ephemeralAutoPromoteIdleGrace
+		}
 	}
 	if ws.LastActiveAt <= 0 {
 		return "idle"
