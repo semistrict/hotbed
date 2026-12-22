@@ -103,6 +103,64 @@ func TestEnvTagsReadTheCommandsEnvironment(t *testing.T) {
 	}
 }
 
+// Reusing pooled kong parsers must never leak flags, slice values, --json,
+// --help, or parse-error context across consecutive calls.
+func TestPooledParserResetsStateAcrossCalls(t *testing.T) {
+	t.Parallel()
+
+	// 1. Hand-written command with flags, slices, and global --json.
+	cmd1, _, opts1, _, err := parse([]string{"--json", "run", "--keep-idle", "--mem", "8G", "--env", "A=1", "--env", "B=2", "--", "echo", "hi"}, io.Discard, noEnv)
+	if err != nil {
+		t.Fatalf("first run parse: %v", err)
+	}
+	r1 := cmd1.(*runCmd)
+	if !opts1.JSON || !r1.KeepIdle || r1.Mem != "8G" || !slices.Equal(r1.Env, []string{"A=1", "B=2"}) || !slices.Equal(r1.Args, []string{"echo", "hi"}) {
+		t.Fatalf("first run parse mismatch: opts=%+v cmd=%+v", opts1, r1)
+	}
+
+	// 2. Subsequent minimal parse of the same command must see clean defaults and
+	//    must NOT mutate r1's struct fields or slices.
+	cmd2, _, opts2, _, err := parse([]string{"run", "--", "true"}, io.Discard, noEnv)
+	if err != nil {
+		t.Fatalf("second run parse: %v", err)
+	}
+	r2 := cmd2.(*runCmd)
+	if opts2.JSON || r2.KeepIdle || r2.Mem != "" || len(r2.Env) != 0 || !slices.Equal(r2.Args, []string{"true"}) {
+		t.Fatalf("second run parse leaked prior state: opts=%+v cmd=%+v", opts2, r2)
+	}
+	if !r1.KeepIdle || r1.Mem != "8G" || !slices.Equal(r1.Env, []string{"A=1", "B=2"}) {
+		t.Fatalf("second run parse mutated first parsed command: %+v", r1)
+	}
+
+	// 3. --help / --version exit panics must still reset and return cleanly.
+	var helpBuf bytes.Buffer
+	if _, _, _, code, err := parse([]string{"--help"}, &helpBuf, noEnv); err != nil || code == nil || *code != 0 {
+		t.Fatalf("--help: code=%v err=%v", code, err)
+	}
+	var verBuf bytes.Buffer
+	if _, _, _, code, err := parse([]string{"-V"}, &verBuf, noEnv); err != nil || code == nil || *code != 0 {
+		t.Fatalf("-V: code=%v err=%v", code, err)
+	}
+
+	// 4. Generated API command after a flag-heavy parse must not leak prior Set flags.
+	c3, _, _, _, err := parse([]string{"ci", "ls", "-a", "-n", "7", "--sha", "abc123"}, io.Discard, noEnv)
+	if err != nil {
+		t.Fatalf("ci ls (flags): %v", err)
+	}
+	if len(c3.(*apiCommand).Args.Given) < 3 {
+		t.Fatalf("ci ls expected >=3 given params, got %d", len(c3.(*apiCommand).Args.Given))
+	}
+	c4, _, _, _, err := parse([]string{"ci", "ls"}, io.Discard, noEnv)
+	if err != nil {
+		t.Fatalf("ci ls (bare): %v", err)
+	}
+	for p := range c4.(*apiCommand).Args.Given {
+		if p.Name == "all" || p.Name == "sha" {
+			t.Fatalf("bare ci ls leaked flag %q from previous parse", p.Name)
+		}
+	}
+}
+
 // Commands read their environment and working directory from deps.here
 // alone: one that read the process's would see another test's, or the
 // developer's shell's, when tests run side by side.

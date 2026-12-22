@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -186,27 +187,112 @@ func parse(args []string, stdout io.Writer, getenv func(string) string) (cmd com
 	return parseOnce(args, stdout, getenv)
 }
 
-func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd command, name string, opts outputOpts, exitCode *int, err error) {
-	var c cli
+// cliParser holds a built *kong.Kong grammar and its backing cli struct so
+// repeated parseOnce calls (such as "--" retry and tests) reuse the compiled
+// grammar instead of re-running kong.New's reflection and regex interpolation
+// on every parse.
+type cliParser struct {
+	c         cli
+	generated *apicmd.Kong
+	parser    *kong.Kong
+	envs      envFlags
+	valueFmt  kong.HelpValueFormatter
+	nodes     []*kong.Node
+	flags     []*kong.Flag
+	values    []*kong.Value
+	required  []bool
+}
+
+// Bounded free list of built parsers so GC cycles under heavy load (such as
+// parallel race tests) do not repeatedly evict and rebuild the ~150-command
+// kong grammar.
+var cliParserPool = make(chan *cliParser, 8)
+
+func acquireCLIParser() (*cliParser, error) {
+	select {
+	case p := <-cliParserPool:
+		return p, nil
+	default:
+		return newCLIParser()
+	}
+}
+
+func releaseCLIParser(p *cliParser) {
+	p.reset()
+	select {
+	case cliParserPool <- p:
+	default:
+	}
+}
+
+func newCLIParser() (*cliParser, error) {
 	generated, err := apiCommands()
 	if err != nil {
-		return nil, "", outputOpts{}, nil, api.Errorf(api.CodeInternal, "%v", err)
+		return nil, api.Errorf(api.CodeInternal, "%v", err)
 	}
-	var envs envFlags
-	valueFmt := func(v *kong.Value) string { return envs.helpValue(v) }
-	parser, err := kong.New(&c, append([]kong.Option{
+	p := &cliParser{generated: generated}
+	p.valueFmt = func(v *kong.Value) string { return p.envs.helpValue(v) }
+	parser, err := kong.New(&p.c, append([]kong.Option{
 		kong.Name("hotbed"),
 		kong.Description(description),
-		kong.Writers(stdout, stdout),
+		kong.Writers(io.Discard, io.Discard),
 		kong.Exit(func(code int) { panic(exited{code}) }),
-		kong.ValueFormatter(valueFmt),
+		kong.ValueFormatter(p.valueFmt),
 		kong.Help(helpPrinter),
 		kong.PostBuild(wholeListValues),
 	}, generated.Options()...)...)
 	if err != nil {
+		return nil, err
+	}
+	p.parser = parser
+	p.envs = takeEnvs(parser.Model)
+	_ = kong.Visit(parser.Model.Node, func(node kong.Visitable, next kong.Next) error {
+		switch n := node.(type) {
+		case *kong.Node:
+			p.nodes = append(p.nodes, n)
+		case *kong.Flag:
+			p.flags = append(p.flags, n)
+		case *kong.Value:
+			p.values = append(p.values, n)
+			p.required = append(p.required, n.Required)
+		}
+		return next(nil)
+	})
+	return p, nil
+}
+
+func (p *cliParser) reset() {
+	for _, n := range p.nodes {
+		n.Active = false
+	}
+	for _, f := range p.flags {
+		f.Negated = false
+	}
+	for i, v := range p.values {
+		v.Set = false
+		v.Active = false
+		v.Required = p.required[i]
+		if v.Target.IsValid() && v.Target.CanSet() {
+			v.Target.SetZero()
+		}
+	}
+	p.parser.Stdout = io.Discard
+	p.parser.Stderr = io.Discard
+}
+
+func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd command, name string, opts outputOpts, exitCode *int, err error) {
+	p, err := acquireCLIParser()
+	if err != nil {
 		return nil, "", outputOpts{}, nil, err
 	}
-	envs = takeEnvs(parser.Model)
+	reusable := false
+	defer func() {
+		if reusable {
+			releaseCLIParser(p)
+		}
+	}()
+	p.parser.Stdout = stdout
+	p.parser.Stderr = stdout
 	defer func() {
 		if r := recover(); r != nil {
 			e, ok := r.(exited)
@@ -214,24 +300,27 @@ func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd
 				panic(r)
 			}
 			cmd, exitCode, err = nil, &e.code, nil
+			reusable = true
 		}
 	}()
-	kctx, perr := parser.Parse(args)
+	kctx, perr := p.parser.Parse(args)
 	if perr == nil {
-		perr = envs.fill(kctx, getenv)
+		perr = p.envs.fill(kctx, getenv)
 	}
-	opts = outputOpts{JSON: c.JSON, JQ: c.JQ}
+	opts = outputOpts{JSON: p.c.JSON, JQ: p.c.JQ}
 	if perr != nil && !opts.JSON {
 		opts.JSON = slices.Contains(args, "--json")
 	}
 	var pe *kong.ParseError
 	if perr != nil && !opts.machine() && errors.As(perr, &pe) && isMissingSubcommand(pe.Context, perr) {
-		if herr := helpPrinter(kong.HelpOptions{ValueFormatter: valueFmt}, pe.Context); herr == nil {
+		if herr := helpPrinter(kong.HelpOptions{ValueFormatter: p.valueFmt}, pe.Context); herr == nil {
 			code := exitOK
+			reusable = true
 			return nil, "", opts, &code, nil
 		}
 	}
-	cmd, name, err = selected(generated, kctx, perr)
+	cmd, name, err = selected(p.generated, kctx, perr)
+	reusable = true
 	return cmd, name, opts, nil, err
 }
 
@@ -272,12 +361,17 @@ func selected(generated *apicmd.Kong, kctx *kong.Context, err error) (command, s
 		name = commandName(kctx.Selected())
 	}
 	if err != nil {
-		return nil, name, err
+		// Materialize *api.Error before the pooled kong.Context is reset/reused.
+		return nil, name, invalidArgs(name, err)
 	}
 	if p, ok := generated.Selected(kctx.Selected()); ok {
 		return &apiCommand{Parsed: p}, name, nil
 	}
-	cmd, ok := kctx.Selected().Target.Addr().Interface().(command)
+	// Copy the selected command struct out of the pooled cli before reset().
+	target := kctx.Selected().Target
+	cp := reflect.New(target.Type())
+	cp.Elem().Set(target)
+	cmd, ok := cp.Interface().(command)
 	if !ok {
 		return nil, name, fmt.Errorf("%q is not a command", name)
 	}
