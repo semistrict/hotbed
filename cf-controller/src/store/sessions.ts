@@ -25,6 +25,10 @@ const SESSION_SELECT = `SELECT s.id, s.agent, p.name AS project, s.t3code_thread
 const SESSION_TOUCH_THROTTLE_MS = 60_000;
 /** Max hydrated sessions cached by id (positive hits only, bounded FIFO). */
 const MAX_SESSION_BY_ID_CACHE = 256;
+/** Retention window before reaping empty "CI job waiting for capacity" sessions. */
+const CAPACITY_WAIT_SESSION_PRUNE_AFTER_MS = 3600_000;
+/** Max empty CI capacity-wait sessions deleted per prune pass. */
+const CAPACITY_WAIT_SESSION_PRUNE_BATCH = 5000;
 
 /** Agent sessions and the events each is told about. */
 export class SessionStore {
@@ -742,13 +746,35 @@ export class SessionStore {
 		return this.recordEvent(sessionId, atMs, ev);
 	}
 
-	/** Drops the events of sessions that ended KEEP_HISTORY_MS ago. */
+	/**
+	 * Drops events of sessions that ended KEEP_HISTORY_MS ago, and reaps
+	 * empty "CI job waiting for capacity" sessions in bounded batches.
+	 */
 	prune(nowMs: number): void {
 		this.sql.exec(
 			`DELETE FROM session_events
 			 WHERE session_id IN (SELECT id FROM sessions WHERE ended_at IS NOT NULL AND ended_at < ?)`,
 			nowMs - KEEP_HISTORY_MS,
 		);
+		const deadCapWait = this.sql.exec(
+			`DELETE FROM sessions
+			 WHERE id IN (
+				SELECT s.id FROM sessions s
+				WHERE s.ended_at IS NOT NULL
+				  AND s.ended_at < ?
+				  AND s.end_reason = 'CI job waiting for capacity'
+				  AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.session_id = s.id)
+				  AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.session_id = s.id)
+				  AND NOT EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = s.id)
+				  AND NOT EXISTS (SELECT 1 FROM history h WHERE h.session_id = s.id)
+				LIMIT ?
+			 )`,
+			nowMs - CAPACITY_WAIT_SESSION_PRUNE_AFTER_MS,
+			CAPACITY_WAIT_SESSION_PRUNE_BATCH,
+		);
+		if (deadCapWait.rowsWritten > 0) {
+			this.invalidateRecent();
+		}
 	}
 }
 

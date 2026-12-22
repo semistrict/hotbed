@@ -253,6 +253,181 @@ describe("createWhenFree max queue wait", () => {
 			),
 		).rejects.toThrow(/all eligible nodes are currently full/);
 	});
+
+	it("defers lazySession.ensure until placement picks a node (never on NodesBusy or mismatch)", async () => {
+		const GiB = 1024n ** 3n;
+		let isBusy = true;
+		let ensureCalls = 0;
+		let liveCalls = 0;
+		const addedWorkspaces: Array<{ id: string; session: string }> = [];
+		const makeNode = () => ({
+			node: create(NodeSchema, { id: "n1", hostname: "ubu1", online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 16,
+					memoryBytes: 18n * GiB,
+					runtimes: ["vm"],
+				}),
+				reservedMemoryBytes: isBusy ? 12n * GiB : 0n,
+				admission: create(AdmissionSchema, {
+					holding: isBusy,
+					reason: isBusy ? "memory reserved" : "",
+					signals: isBusy
+						? [create(AdmissionSignalSchema, { name: "memory-reserved", holding: true })]
+						: [],
+				}),
+			}),
+			commands: [],
+			bases: [],
+			workspaces: [],
+		});
+		const ctrl = {
+			now: () => 10_000,
+			placementWaitCapMs: 15,
+			maxQueueWaitMs: 60_000,
+			nodeChanges: new Wakeups(),
+			capacityChanges: new Wakeups(),
+			sessionRaces: new Map(),
+			creatingWS: new Map(),
+			cladefsTenantId: null,
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			markCreatingWS: () => {},
+			unmarkCreatingWS: () => {},
+			reserveNodeClaim: () => {},
+			releaseNodeClaim: () => {},
+			baseCaptureKey: () => "k",
+			baseCaptureIntervalMs: () => 1_800_000,
+			isBaseCaptureInFlight: () => false,
+			markBaseCapture: () => {},
+			clearBaseCaptureForWorkspace: () => {},
+			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({ ...n, online: true }),
+			views: () => [makeNode()],
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			tunnel: {
+				callUnary: async (
+					_node: string,
+					_host: string,
+					_proc: string,
+					_reqS: unknown,
+					req: { id: string; sessionId: string },
+				) =>
+					create(WorkspaceSchema, {
+						id: req.id,
+						sessionId: req.sessionId,
+						nodeId: "n1",
+						state: WorkspaceState.IDLE,
+					}),
+			},
+			store: {
+				fleet: {
+					get: () => ({ node: create(NodeSchema, { id: "n1", hostname: "ubu1", online: true }) }),
+					addPlacement: () => {},
+					list: () => [],
+				},
+				sessions: {
+					live: (id: string) => {
+						liveCalls++;
+						return create(SessionSchema, { id, project: "cladefs", agent: "agent" });
+					},
+					tryGet: (id: string) => create(SessionSchema, { id, project: "cladefs", agent: "ci" }),
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/cladefs"] }),
+					listRepos: () => [
+						create(RepoSchema, { id: "cladefs", url: "https://github.com/semistrict/cladefs.git" }),
+					],
+				},
+				workspaces: {
+					ofSession: () => [],
+					diskEstimate: () => 0n,
+					addLive: (id: string, session: string) => {
+						addedWorkspaces.push({ id, session });
+						return true;
+					},
+					noteCreated: () => {},
+					get: (id: string) => ({
+						id,
+						session: "ci-lazy-1",
+						node: "n1",
+						agent: "ci",
+						released: false,
+						releasedReason: "",
+						throwaway: false,
+					}),
+				},
+				cladefs: {
+					hasSharedBase: () => false,
+					latestSharedBaseWithMeta: () => undefined,
+					nextFencingToken: () => 1n,
+				},
+				workerConfigs: { get: () => null },
+			},
+		} as unknown as ControllerContext;
+
+		const { helpers } = createWorkspaceService(ctrl);
+		const lazySession = {
+			project: "cladefs",
+			ensure: () => {
+				ensureCalls++;
+				return create(SessionSchema, { id: "ci-lazy-1", project: "cladefs", agent: "ci" });
+			},
+		};
+
+		// 1. All nodes busy -> NodesBusy without creating a session.
+		await expect(
+			helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					sessionId: "ci-lazy-1",
+					waitForCapacity: false,
+					placement: create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 10n * GiB }),
+				}),
+				AbortSignal.timeout(5_000),
+				undefined,
+				lazySession,
+			),
+		).rejects.toThrow(/all eligible nodes are currently full/);
+		expect(ensureCalls).toBe(0);
+		expect(liveCalls).toBe(0);
+
+		// 2. Placement mismatch (arm64 on amd64-only fleet) -> error without creating a session.
+		await expect(
+			helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					sessionId: "ci-lazy-1",
+					waitForCapacity: false,
+					placement: create(PlacementSchema, { arch: "arm64" }),
+				}),
+				AbortSignal.timeout(5_000),
+				undefined,
+				lazySession,
+			),
+		).rejects.toThrow(/arm64/);
+		expect(ensureCalls).toBe(0);
+
+		// 3. Free node -> creates the lazy session once and allocates workspace under it.
+		isBusy = false;
+		const ws = await helpers.createWhenFree(
+			create(CreateWorkspaceRequestSchema, {
+				sessionId: "ci-lazy-1",
+				waitForCapacity: false,
+				placement: create(PlacementSchema, { arch: "amd64", runtime: "vm" }),
+			}),
+			AbortSignal.timeout(5_000),
+			undefined,
+			lazySession,
+		);
+		expect(ensureCalls).toBe(1);
+		expect(liveCalls).toBe(0);
+		expect(ws.sessionId).toBe("ci-lazy-1");
+		expect(addedWorkspaces).toHaveLength(1);
+		expect(addedWorkspaces[0].session).toBe("ci-lazy-1");
+	});
 });
 
 describe("a --fresh placement and a workspace its session is still making", () => {

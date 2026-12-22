@@ -3280,8 +3280,14 @@ describe("CI job whose workspace is released under it before it starts", () => {
 		} as unknown as ControllerContext;
 
 		const ws = {
-			createWhenFree: async (req: { sessionId: string }) => {
+			createWhenFree: async (
+				req: { sessionId: string },
+				_signal?: AbortSignal,
+				_ciWait?: unknown,
+				lazySession?: { ensure: () => unknown },
+			) => {
 				launches++;
+				lazySession?.ensure();
 				const id = `ws-${launches}`;
 				const row: WorkspaceRow = {
 					id,
@@ -3366,6 +3372,89 @@ describe("CI job whose workspace is released under it before it starts", () => {
 		expect(h.job().errorMsg).toBe(
 			`infrastructure error, not the job's: workspace ws-${MAX_LOST_WORKSPACE_LAUNCHES} was released: a --fresh placement in session ci-588d69f5 replaced it (each of its ${MAX_LOST_WORKSPACE_LAUNCHES} launches lost its workspace before it started)`,
 		);
+	});
+
+	it("does not create or end a session when createWhenFree rejects with NodesBusy", async () => {
+		const started: string[] = [];
+		const ended: Array<{ id: string; reason: string }> = [];
+		const pending: Promise<unknown>[] = [];
+		let busyCalls = 0;
+		const run = mkRun("ci-busy-1", 1000);
+		const job = mkJob(run.id, "soak", "queued", 1);
+		const jobs = new Map([[job.id, { ...job }]]);
+		let now = 10_000;
+		const ctrl = {
+			clusterId: "test-cluster",
+			now: () => now,
+			waitUntil: (p: Promise<unknown>) => pending.push(p),
+			scheduleAlarm: () => {},
+			releaseWorkspace: async () => {},
+			endSession: async (id: string, reason: string) => {
+				ended.push({ id, reason });
+			},
+			commands: { readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }) },
+			store: {
+				meta: { get: () => undefined },
+				projects: {
+					get: () => ({ name: "cladefs", repos: ["https://github.com/semistrict/cladefs.git"] }),
+					listRepos: () => [{ id: "cladefs", url: "https://github.com/semistrict/cladefs.git" }],
+				},
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => [run],
+					getRun: () => run,
+					tryGetRun: () => run,
+					listJobs: () => [...jobs.values()],
+					getJob: (id: string) => jobs.get(id)!,
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobs.get(id)!, patch);
+					},
+					updateRun: (_id: string, patch: Partial<CIRunRow>) => {
+						Object.assign(run, patch);
+					},
+					runningJobs: () => [...jobs.values()].filter((j) => j.status === "running"),
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+					recentJobMemoryBytes: () => 0n,
+					findReusableAttempt: () => null,
+					findJobSkip: () => null,
+					tryGetWebhook: () => null,
+					listWebhooks: () => [],
+				},
+				commands: { finished: () => undefined },
+				sessions: {
+					touch: () => {},
+					start: (id: string) => {
+						started.push(id);
+					},
+				},
+				workspaces: { get: () => null },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+		const ws = {
+			createWhenFree: async () => {
+				busyCalls++;
+				throw hotbedError(ErrorCode.NodesBusy, "all eligible nodes are currently full", {
+					retryable: true,
+				});
+			},
+			runCommandInternal: async () => ({ id: "cmd-never" }),
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		for (let i = 0; i < 3; i++) {
+			now += 180_000;
+			await runner.tickCI();
+			await Promise.all(pending.splice(0));
+		}
+		expect(busyCalls).toBe(3);
+		expect(started).toEqual([]);
+		expect(ended).toEqual([]);
+		expect(jobs.get(job.id)!.status).toBe("queued");
 	});
 });
 

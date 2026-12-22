@@ -298,6 +298,17 @@ function hasOutputFilter(f: OutputFilter | undefined): boolean {
 	);
 }
 
+export interface LazyWorkspaceSession {
+	/** Project name used to evaluate placement before creating the session. */
+	project: string;
+	/**
+	 * Creates (or returns) the live session once placement has selected a node
+	 * and is about to allocate a workspace. Never called when all nodes are busy
+	 * or placement rejects the request.
+	 */
+	ensure: () => Session;
+}
+
 export interface WorkspaceHelpers {
 	createWorkspaceInternal(
 		req: CreateWorkspaceRequest,
@@ -309,6 +320,7 @@ export interface WorkspaceHelpers {
 		req: CreateWorkspaceRequest,
 		signal?: AbortSignal,
 		ciWait?: CIPlacementWait,
+		lazySession?: LazyWorkspaceSession,
 	): Promise<Workspace>;
 	runCommandInternal(req: RunCommandRequest): Promise<Command>;
 	viewCommandById(id: string): Command | null;
@@ -1083,6 +1095,7 @@ export function createWorkspaceService(
 		signal?: AbortSignal,
 		queueDeadlineMs?: number,
 		ciWait?: CIPlacementWait,
+		lazySession?: LazyWorkspaceSession,
 	): Promise<Workspace> {
 		const requestedRt = reqIn.placement?.runtime || reqIn.runtime || "";
 		if (
@@ -1113,12 +1126,29 @@ export function createWorkspaceService(
 				);
 			}
 		}
-		const sess = ctrl.store.sessions.live(reqIn.sessionId, ctrl.now());
-		ctrl.noteSessionWork(sess.id);
-		const endWork = ctrl.beginActiveSessionWork(sess.id);
+		let sess: Session | null = null;
+		let endWork: (() => void) | null = null;
+		const ensureSession = (): Session => {
+			if (sess) return sess;
+			if (!lazySession) {
+				throw hotbedError(ErrorCode.Internal, "missing session for workspace creation");
+			}
+			sess = lazySession.ensure();
+			ctrl.noteSessionWork(sess.id);
+			endWork = ctrl.beginActiveSessionWork(sess.id);
+			return sess;
+		};
+		if (!lazySession) {
+			sess = ctrl.store.sessions.live(reqIn.sessionId, ctrl.now());
+			ctrl.noteSessionWork(sess.id);
+			endWork = ctrl.beginActiveSessionWork(sess.id);
+		}
+		const project = sess ? sess.project : lazySession!.project;
 		try {
 			return await createWorkspaceForSession(
-				sess,
+				() => sess,
+				ensureSession,
+				project,
 				reqIn,
 				syncHost,
 				signal,
@@ -1126,28 +1156,30 @@ export function createWorkspaceService(
 				ciWait,
 			);
 		} finally {
-			endWork();
+			endWork?.();
 		}
 	}
 
 	// Replacement releases the existing workspace before normal placement.
 	// Reject impossible KVM requirements first, including the capture's arch.
 	function checkKvmReplacement(
-		sess: Session,
+		projectName: string,
 		req: CreateWorkspaceRequest,
 		requiredCapability?: string,
 	) {
 		const placement = req.placement;
 		if (!placement?.kvm) return;
-		const project = ctrl.store.projects.get(sess.project);
-		const candidates = buildCandidates(ctrl.views(), sess.project, new Map());
+		const project = ctrl.store.projects.get(projectName);
+		const candidates = buildCandidates(ctrl.views(), projectName, new Map());
 		const { err } = chooseCandidate(candidates, placement, project.hosts, true, {
 			requiredCapability,
 		});
 		if (err) throw err;
 	}
 	async function createWorkspaceForSession(
-		sess: Session,
+		getSession: () => Session | null,
+		ensureSession: () => Session,
+		project: string,
 		reqIn: CreateWorkspaceRequest,
 		syncHost: string,
 		signal?: AbortSignal,
@@ -1163,7 +1195,7 @@ export function createWorkspaceService(
 				));
 		const req = withWorkspaceEstimates(
 			reqIn,
-			ctrl.store.workspaces.diskEstimate(sess.project),
+			ctrl.store.workspaces.diskEstimate(project),
 			mayUseVM ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n,
 		);
 		let reusableCaptureWsId = "";
@@ -1181,10 +1213,11 @@ export function createWorkspaceService(
 					`no resumable capture ${req.resumeCapture}`,
 				).withSuggestion("hotbed workspace captures lists resumable captures");
 			}
-			if (cap.project && cap.project !== sess.project) {
+			if (cap.project && cap.project !== project) {
+				const sessId = getSession()?.id || reqIn.sessionId;
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
-					`capture ${cap.id} belongs to project ${cap.project}, not session ${sess.id}'s project ${sess.project}`,
+					`capture ${cap.id} belongs to project ${cap.project}, not session ${sessId}'s project ${project}`,
 				);
 			}
 			if (!cap.cell || cap.cell.cell === 0n) {
@@ -1222,14 +1255,15 @@ export function createWorkspaceService(
 			// owned by this session on an online node that fits placement, reuse it
 			// directly without dropping and re-taking the bucket cell.
 			let canReuse = false;
-			if (!req.throwaway && cap.workspaceId) {
+			const curSessForResume = getSession();
+			if (!req.throwaway && cap.workspaceId && curSessForResume) {
 				let oldRow: WorkspaceRow | null = null;
 				try {
 					oldRow = ctrl.store.workspaces.get(cap.workspaceId);
 				} catch {
 					oldRow = null;
 				}
-				if (oldRow && !oldRow.released && oldRow.session === sess.id) {
+				if (oldRow && !oldRow.released && oldRow.session === curSessForResume.id) {
 					const nv = ctrl.views().find((v) => v.node.id === oldRow.node);
 					const found = nv?.workspaces.find((w) => w.id === cap.workspaceId);
 					const nodeFits =
@@ -1253,7 +1287,7 @@ export function createWorkspaceService(
 				}
 			}
 			if (!canReuse) {
-				checkKvmReplacement(sess, req, "capture-resume");
+				checkKvmReplacement(project, req, "capture-resume");
 				if (cap.workspaceId) {
 					let oldRow: WorkspaceRow | null = null;
 					try {
@@ -1312,15 +1346,18 @@ export function createWorkspaceService(
 		let effectiveQueueDeadline = queueDeadlineMs ?? 0;
 
 		while (true) {
-			if (!req.throwaway) {
-				const inFlightRace = ctrl.sessionRaces.get(sess.id);
+			const curSess = getSession();
+			if (!req.throwaway && curSess) {
+				const inFlightRace = ctrl.sessionRaces.get(curSess.id);
 				if (inFlightRace) {
 					await inFlightRace;
 					if (signal?.aborted) throw hotbedError(ErrorCode.Internal, "placement canceled");
 				}
 			}
 			const claimed = await claim(
-				sess,
+				getSession,
+				ensureSession,
+				project,
 				req,
 				syncHost,
 				skip,
@@ -1362,22 +1399,23 @@ export function createWorkspaceService(
 						effectiveQueueDeadline,
 					);
 				}
+				const waiterSess = getSession();
 				if (signal?.aborted) {
-					if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(sess.id);
+					if (!ciWait && waiterSess) ctrl.clearInteractiveCapacityWaiter?.(waiterSess.id);
 					throw hotbedError(ErrorCode.Internal, "placement canceled");
 				}
 				if (nowMs >= effectiveQueueDeadline) {
-					if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(sess.id);
+					if (!ciWait && waiterSess) ctrl.clearInteractiveCapacityWaiter?.(waiterSess.id);
 					if (claimed.transientOfflineErr) {
 						throw claimed.transientOfflineErr;
 					}
 					throw hotbedError(ErrorCode.Internal, MAX_QUEUE_WAIT_ERROR);
 				}
 				if (nowMs >= capacityDeadline) {
-					if (!ciWait) {
+					if (!ciWait && waiterSess) {
 						// Keep yielding scheduled CI across the brief CLI retry gap.
 						ctrl.markInteractiveCapacityWaiter?.(
-							sess.id,
+							waiterSess.id,
 							req.placement?.arch ?? "",
 							ctrl.now() + 10_000,
 						);
@@ -1390,9 +1428,9 @@ export function createWorkspaceService(
 						suggestion: "hotbed run waits automatically until a node frees up",
 					});
 				}
-				if (!ciWait) {
+				if (!ciWait && waiterSess) {
 					ctrl.markInteractiveCapacityWaiter?.(
-						sess.id,
+						waiterSess.id,
 						req.placement?.arch ?? "",
 						ctrl.now() + Math.max(10_000, capacityDeadline - nowMs + 10_000),
 					);
@@ -1401,11 +1439,13 @@ export function createWorkspaceService(
 				continue;
 			}
 			if (claimed.err) {
-				if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(sess.id);
+				const errSess = getSession();
+				if (!ciWait && errSess) ctrl.clearInteractiveCapacityWaiter?.(errSess.id);
 				if (lastErr) throw lastErr;
 				throw claimed.err;
 			}
-			if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(sess.id);
+			const activeSess = ensureSession();
+			if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(activeSess.id);
 			const node = claimed.node!;
 			if (!claimed.fwd) {
 				const inflight = ctrl.creatingWS.get(node.mine);
@@ -1420,7 +1460,7 @@ export function createWorkspaceService(
 						ctrl.store.workspaces.release(ws.id, ctrl.now(), "its node reported it released");
 						continue;
 					}
-					const ready = await catchUpSetup(sess, ws, req.placement);
+					const ready = await catchUpSetup(activeSess, ws, req.placement);
 					ready.placement = claimed.decision;
 					return ready;
 				} catch (err) {
@@ -1438,7 +1478,7 @@ export function createWorkspaceService(
 
 			if (claimed.runnerUp && claimed.decision) {
 				const raced = await raceWorkspaces(
-					sess,
+					activeSess,
 					req,
 					syncHost,
 					node,
@@ -1462,7 +1502,7 @@ export function createWorkspaceService(
 			}
 
 			try {
-				const ws = await makeWorkspace(sess, node, claimed.fwd, signal);
+				const ws = await makeWorkspace(activeSess, node, claimed.fwd, signal);
 				ws.placement = claimed.decision;
 				return ws;
 			} catch (err) {
@@ -1475,7 +1515,9 @@ export function createWorkspaceService(
 	}
 
 	async function claim(
-		sess: Session,
+		getSession: () => Session | null,
+		ensureSession: () => Session,
+		project: string,
 		req: CreateWorkspaceRequest,
 		syncHost: string,
 		skip: Set<string>,
@@ -1498,12 +1540,13 @@ export function createWorkspaceService(
 		const probed = new Map<string, Workspace | null>();
 		while (true) {
 			const step = await ctrl.withPlacementLock(() => {
-				const p = ctrl.store.projects.get(sess.project);
+				const cur = getSession();
+				const p = ctrl.store.projects.get(project);
 				const hosted = hostedProject(ctrl, p);
 				if (req.repo && !hosted.repos.some((r) => r.id === req.repo)) {
 					throw hotbedError(
 						ErrorCode.InvalidArgs,
-						`session ${sess.id} works on project ${p.name}, which holds no repo ${req.repo}`,
+						`session ${cur?.id || req.sessionId} works on project ${p.name}, which holds no repo ${req.repo}`,
 					).withSuggestion(
 						`hotbed project add ${p.name} --repo REMOTE adds the repo's remote to it; or start a session in a project that holds it (hotbed session start -p PROJECT)`,
 					);
@@ -1521,7 +1564,7 @@ export function createWorkspaceService(
 						: req.baseImage
 							? "base-image"
 							: undefined;
-				const held = ctrl.store.workspaces.ofSession(sess.id);
+				const held = cur ? ctrl.store.workspaces.ofSession(cur.id) : [];
 				const nvs = ctrl.views();
 				const needRelease: Array<{ row: WorkspaceRow; reason: string }> = [];
 				const needProbe: WorkspaceRow[] = [];
@@ -1558,7 +1601,7 @@ export function createWorkspaceService(
 						if (ctrl.creatingWS.has(w.id)) continue;
 						needRelease.push({
 							row: w,
-							reason: `a ${replaceWhy(req)} placement in session ${sess.id} replaced it`,
+							reason: `a ${replaceWhy(req)} placement in session ${cur!.id} replaced it`,
 						});
 						continue;
 					}
@@ -1574,7 +1617,7 @@ export function createWorkspaceService(
 					}
 				}
 				if (needRelease.length > 0 || needProbe.length > 0) {
-					if (needRelease.length) checkKvmReplacement(sess, req, requiredCapability);
+					if (needRelease.length) checkKvmReplacement(project, req, requiredCapability);
 					return { kind: "reconcile" as const, needRelease, needProbe };
 				}
 				const filtered = nvs.filter((nv) => !skip.has(nv.node.id));
@@ -1651,14 +1694,22 @@ export function createWorkspaceService(
 						requiredCapability,
 					},
 				);
-				d.sessionId = sess.id;
+				d.sessionId = cur?.id || req.sessionId;
 				d.project = p.name;
 				d.repo = req.repo;
+				if (err || !chosen) {
+					if (!runnerUp) {
+						ctrl.store.fleet.addPlacement(d, ctrl.now());
+					}
+					return { kind: "done" as const, decision: d, err };
+				}
+				// Placement succeeded: create the lazy session now (never on NodesBusy
+				// or placement rejection) before recording the decision and allocating.
+				const activeSess = ensureSession();
+				d.sessionId = activeSess.id;
+				req.sessionId = activeSess.id;
 				if (!runnerUp) {
 					ctrl.store.fleet.addPlacement(d, ctrl.now());
-				}
-				if (err || !chosen) {
-					return { kind: "done" as const, decision: d, err };
 				}
 				if (chosen.mine) {
 					const memClaim =
@@ -1677,10 +1728,17 @@ export function createWorkspaceService(
 					}
 					return { kind: "done" as const, node: chosen, decision: d };
 				}
-				const fwd = allocateWorkspaceLocked(sess, p.name, hosted, chosen, req, syncHost);
+				const fwd = allocateWorkspaceLocked(activeSess, p.name, hosted, chosen, req, syncHost);
 				let runnerUpFwd: CreateWorkspaceRequest | undefined;
 				if (runnerUp && raceImmediate) {
-					runnerUpFwd = allocateWorkspaceLocked(sess, p.name, hosted, runnerUp, req, syncHost);
+					runnerUpFwd = allocateWorkspaceLocked(
+						activeSess,
+						p.name,
+						hosted,
+						runnerUp,
+						req,
+						syncHost,
+					);
 				}
 				return {
 					kind: "done" as const,
@@ -1814,11 +1872,12 @@ export function createWorkspaceService(
 		req: CreateWorkspaceRequest,
 		signal?: AbortSignal,
 		ciWait?: CIPlacementWait,
+		lazySession?: LazyWorkspaceSession,
 	): Promise<Workspace> {
 		const queueDeadline = Date.now() + (ctrl.maxQueueWaitMs || MAX_QUEUE_WAIT_MS);
 		while (true) {
 			try {
-				return await createWorkspaceInternal(req, "", signal, queueDeadline, ciWait);
+				return await createWorkspaceInternal(req, "", signal, queueDeadline, ciWait, lazySession);
 			} catch (err) {
 				// Non-blocking callers (e.g. CI dispatch with waitForCapacity: false) manage
 				// their own persistent queue + alarm backoff; return NodesBusy immediately

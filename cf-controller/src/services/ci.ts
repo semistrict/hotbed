@@ -128,6 +128,7 @@ import {
 	type CIWebhook,
 	type CIWorkflow,
 	type CoveringCIJob,
+	type Session,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { randomHex } from "../ids.ts";
@@ -1493,16 +1494,14 @@ export function createCIService(
 	 * workspace in a session another job places in is that job's to reuse
 	 * or (--fresh) replace. A session that cannot start fails the launch.
 	 */
-	function createJobSession(run: CIRunRow, job: CIJobRow): string {
-		const id = jobSessionId(run.id, job.jobKey);
-		ctrl.store.sessions.start(
+	function startJobSession(id: string, run: CIRunRow, job: CIJobRow): Session {
+		return ctrl.store.sessions.start(
 			id,
 			`ci:${run.workflowName}/${job.name}`,
 			run.project,
 			{ id: "", url: "" },
 			ctrl.now(),
 		);
-		return id;
 	}
 
 	/**
@@ -2075,7 +2074,7 @@ export function createCIService(
 			() => launchAc.abort(new DOMException("CI job launch timed out", "TimeoutError")),
 			LAUNCH_TIMEOUT_MS,
 		);
-		let jobSessionId = "";
+		let activeJobSessionId = "";
 		let createdWsId = "";
 		try {
 			const needs = parseJsonObject<string[]>(job.needsJson, []);
@@ -2126,10 +2125,18 @@ export function createCIService(
 
 			const targetArch = overrides.arch || inferred.arch;
 			const memEst = estimateJobMemoryBytes(run, job, overrides, runtime, inferred.os, targetArch);
-			jobSessionId = createJobSession(run, job);
+			const plannedSessionId = jobSessionId(run.id, job.jobKey);
+			let startedSession: Session | undefined;
+			const ensureJobSession = (): Session => {
+				if (!activeJobSessionId) {
+					startedSession = startJobSession(plannedSessionId, run, job);
+					activeJobSessionId = plannedSessionId;
+				}
+				return startedSession!;
+			};
 			const w = await ws.createWhenFree(
 				create(CreateWorkspaceRequestSchema, {
-					sessionId: jobSessionId,
+					sessionId: plannedSessionId,
 					repo: run.repo,
 					waitForCapacity: false,
 					fresh: Boolean(baseImage),
@@ -2150,7 +2157,16 @@ export function createCIService(
 					now: ctrl.now(),
 					scheduled: run.event === "schedule",
 				},
+				{
+					project: run.project,
+					ensure: ensureJobSession,
+				},
 			);
+			// Unit tests that stub ws.createWhenFree do not invoke lazySession.ensure;
+			// record the job session once a workspace exists.
+			if (!activeJobSessionId) {
+				ensureJobSession();
+			}
 			createdWsId = w.id;
 
 			let artifactBaseURL = "";
@@ -2349,10 +2365,10 @@ export function createCIService(
 					// best effort cleanup
 				}
 			}
-			if (jobSessionId && jobSessionId !== run.sessionId) {
+			if (activeJobSessionId && activeJobSessionId !== run.sessionId) {
 				try {
 					await ctrl.endSession(
-						jobSessionId,
+						activeJobSessionId,
 						retryable
 							? "CI job waiting for capacity"
 							: relaunchLost

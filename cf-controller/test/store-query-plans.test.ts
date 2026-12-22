@@ -1419,4 +1419,73 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.total).toBe(4);
 		expect(res.plan.join(" | ")).not.toContain("SCAN q");
 	});
+
+	it("SessionStore.prune reaps old empty CI capacity-wait sessions using covering indexes", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("query-plan-session-prune"),
+			(instance) => {
+				const { store } = instance as unknown as { store: ControllerStore };
+				const now = 1_750_000_000_000;
+				const oldAt = now - 2 * 3600_000;
+				const recentAt = now - 10 * 60_000;
+				const stamp = create(StampSchema, { at: BigInt(oldAt), session: "s1", host: "h1" });
+				store.projects.add("cladefs", [], stamp);
+
+				// 1. Old empty capacity-wait session -> pruned.
+				store.sessions.start("ci-old-empty", "ci:Nightly/a", "cladefs", { id: "", url: "" }, oldAt);
+				store.sessions.endAndWorkspaces("ci-old-empty", "CI job waiting for capacity", oldAt);
+
+				// 2. Recent (< 1h) empty capacity-wait session -> kept.
+				store.sessions.start(
+					"ci-recent-empty",
+					"ci:Nightly/b",
+					"cladefs",
+					{ id: "", url: "" },
+					recentAt,
+				);
+				store.sessions.endAndWorkspaces("ci-recent-empty", "CI job waiting for capacity", recentAt);
+
+				// 3. Old capacity-wait session that owns a workspace -> kept.
+				store.sessions.start("ci-old-ws", "ci:Nightly/c", "cladefs", { id: "", url: "" }, oldAt);
+				store.workspaces.addLive("ws-kept", "ci-old-ws", "n1", "ci:Nightly/c", oldAt);
+				store.sessions.endAndWorkspaces("ci-old-ws", "CI job waiting for capacity", oldAt);
+
+				// 4. Old normal completed session -> kept.
+				store.sessions.start("ci-old-done", "ci:Nightly/d", "cladefs", { id: "", url: "" }, oldAt);
+				store.sessions.endAndWorkspaces("ci-old-done", "CI job completed", oldAt);
+
+				const plan = store.kernel
+					.rows(
+						`EXPLAIN QUERY PLAN
+						 SELECT s.id FROM sessions s
+						 WHERE s.ended_at IS NOT NULL
+						   AND s.ended_at < ?
+						   AND s.end_reason = 'CI job waiting for capacity'
+						   AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.session_id = s.id)
+						   AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.session_id = s.id)
+						   AND NOT EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = s.id)
+						   AND NOT EXISTS (SELECT 1 FROM history h WHERE h.session_id = s.id)
+						 LIMIT 5000`,
+						now - 3600_000,
+					)
+					.map((r) => str(r.detail));
+
+				store.sessions.prune(now);
+
+				return {
+					oldEmpty: Boolean(store.sessions.tryGet("ci-old-empty")),
+					recentEmpty: Boolean(store.sessions.tryGet("ci-recent-empty")),
+					oldWithWs: Boolean(store.sessions.tryGet("ci-old-ws")),
+					oldDone: Boolean(store.sessions.tryGet("ci-old-done")),
+					plan,
+				};
+			},
+		);
+		expect(res.oldEmpty).toBe(false);
+		expect(res.recentEmpty).toBe(true);
+		expect(res.oldWithWs).toBe(true);
+		expect(res.oldDone).toBe(true);
+		expect(res.plan.join(" | ")).not.toContain("SCAN s");
+		expect(res.plan.join(" | ")).toContain("sessions_ended");
+	});
 });
