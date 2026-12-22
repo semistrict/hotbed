@@ -1721,9 +1721,18 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	}
 
 	// Fetch the top-level bundle and confirm its SyncRef resolves to commit
-	// before mutating the checkout or any submodules.
+	// before mutating the checkout or any submodules. When HEAD was read from a
+	// checked-out repo (index present), skip spawning `git cat-file` for any
+	// bundle prerequisite that already equals prevHead; index-pack --fix-thin
+	// still verifies every delta base locally.
+	knownHead := ""
+	if prevHead != "" && gitDir != "" {
+		if _, statErr := os.Stat(filepath.Join(gitDir, "index")); statErr == nil {
+			knownHead = prevHead
+		}
+	}
 	unbundleStart := time.Now()
-	if err := fetchBundleCommit(ctx, g, bundle, commit); err != nil {
+	if err := fetchBundleCommitWithKnown(ctx, g, bundle, commit, knownHead); err != nil {
 		timings.Unbundle = time.Since(unbundleStart)
 		return 0, timings, err
 	}
@@ -1749,7 +1758,7 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	// a single update-index refresh keeps the check O(changed + dirty paths)
 	// (~5ms even on kernel-sized repos) and falls back to missingTreeObjects if
 	// a tree object itself is missing (#19280).
-	if hasPromisorPacks || isPromisorOrigin(ctx, g) {
+	if hasPromisorPacks || isPromisorOriginFromGitDir(ctx, g, gitDir) {
 		if err := refreshIndex(ctx, g); err != nil {
 			timings.Checkout = time.Since(checkoutStart)
 			return 0, timings, err
@@ -1901,6 +1910,168 @@ func isPromisorOrigin(ctx context.Context, g Git) bool {
 	return err == nil && strings.EqualFold(strings.TrimSpace(v), "true")
 }
 
+// isPromisorOriginFromGitDir checks remote.origin.promisor by reading gitDir's
+// config file directly so non-promisor syncs avoid spawning `git config`. It
+// falls back to isPromisorOrigin when config includes, worktree overrides, or
+// GIT_CONFIG_* environment overrides could affect the result.
+func isPromisorOriginFromGitDir(ctx context.Context, g Git, gitDir string) bool {
+	if gitDir == "" || envMayOverridePromisorConfig(g.Env) {
+		return isPromisorOrigin(ctx, g)
+	}
+	if _, err := os.Lstat(filepath.Join(gitDir, "config.worktree")); err == nil {
+		return isPromisorOrigin(ctx, g)
+	}
+	raw, err := os.ReadFile(filepath.Join(gitCommonDir(gitDir), "config"))
+	if err != nil {
+		return isPromisorOrigin(ctx, g)
+	}
+	promisor, ok := parsePromisorOriginConfig(raw)
+	if !ok {
+		return isPromisorOrigin(ctx, g)
+	}
+	return promisor
+}
+
+func envMayOverridePromisorConfig(env []string) bool {
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch {
+		case k == "GIT_CONFIG" || k == "GIT_CONFIG_PARAMETERS" || k == "GIT_CONFIG_GLOBAL" || k == "GIT_CONFIG_SYSTEM":
+			return true
+		case strings.HasPrefix(k, "GIT_CONFIG_KEY_"):
+			if strings.Contains(strings.ToLower(v), "promisor") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// parsePromisorOriginConfig parses a local git config file for
+// remote.origin.promisor. Returns ok=false if the file contains include /
+// includeIf directives (requiring git config to resolve them).
+func parsePromisorOriginConfig(raw []byte) (promisor, ok bool) {
+	inOrigin := false
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		if line[0] == '[' {
+			end := strings.IndexByte(line, ']')
+			if end < 0 {
+				return false, false
+			}
+			sec, sub, parsed := parseGitConfigSectionHeader(line[1:end])
+			if !parsed {
+				return false, false
+			}
+			secLower := strings.ToLower(sec)
+			if secLower == "include" || secLower == "includeif" {
+				return false, false
+			}
+			inOrigin = secLower == "remote" && sub == "origin"
+			continue
+		}
+		if !inOrigin {
+			continue
+		}
+		key, val, hasEq := strings.Cut(line, "=")
+		if !strings.EqualFold(strings.TrimSpace(key), "promisor") {
+			continue
+		}
+		if !hasEq {
+			// Bare key without '=' is boolean true in git-config.
+			promisor = true
+			continue
+		}
+		v := stripGitConfigValueComment(val)
+		switch strings.ToLower(v) {
+		case "true", "yes", "on", "1":
+			promisor = true
+		case "false", "no", "off", "0", "":
+			promisor = false
+		default:
+			return false, false
+		}
+	}
+	if sc.Err() != nil {
+		return false, false
+	}
+	return promisor, true
+}
+
+func parseGitConfigSectionHeader(header string) (section, subsection string, ok bool) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return "", "", false
+	}
+	q := strings.IndexByte(header, '"')
+	if q < 0 {
+		// Handle legacy [section.subsection] or plain [section].
+		if dot := strings.IndexByte(header, '.'); dot >= 0 {
+			return strings.TrimSpace(header[:dot]), strings.TrimSpace(header[dot+1:]), true
+		}
+		return header, "", true
+	}
+	section = strings.TrimSpace(header[:q])
+	var sub strings.Builder
+	escaped := false
+	closed := false
+	for i := q + 1; i < len(header); i++ {
+		ch := header[i]
+		if escaped {
+			sub.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			closed = true
+			break
+		}
+		sub.WriteByte(ch)
+	}
+	if !closed || section == "" {
+		return "", "", false
+	}
+	return section, sub.String(), true
+}
+
+func stripGitConfigValueComment(raw string) string {
+	var out strings.Builder
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if escaped {
+			out.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inQuotes = !inQuotes
+			continue
+		}
+		if !inQuotes && (ch == '#' || ch == ';') {
+			break
+		}
+		out.WriteByte(ch)
+	}
+	return strings.TrimSpace(out.String())
+}
+
 // updateInitializedSubmodule moves an already-initialized submodule at subDir
 // to oid directly without running `git submodule update --recursive --force`.
 // It fetches only oid with `--no-tags` when missing locally, refreshes the
@@ -1912,7 +2083,7 @@ func updateInitializedSubmodule(ctx context.Context, parent Git, subDir, rel, oi
 	sg := parent
 	sg.Dir = subDir
 	if !hasCommit(ctx, sg, oid) {
-		promisor := isPromisorOrigin(ctx, sg)
+		promisor := isPromisorOriginFromGitDir(ctx, sg, resolveGitDir(sg.Dir))
 		fetchArgs := func(extra ...string) []string {
 			args := []string{
 				"-c", "core.fsync=none",
@@ -2640,13 +2811,17 @@ var errSubmoduleCleanup = errors.New("cleanup failed submodule")
 // blobs are missing) and falls back to "git bundle unbundle" only if a bundle
 // advertises an unfamiliar v3 capability.
 func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error {
+	return fetchBundleCommitWithKnown(ctx, g, bundle, commit, "")
+}
+
+func fetchBundleCommitWithKnown(ctx context.Context, g Git, bundle, commit, knownCommit string) error {
 	if err := ValidateSHA(commit); err != nil {
 		return fmt.Errorf("invalid commit: %w", err)
 	}
 	if err := validateBundlePath(bundle); err != nil {
 		return fmt.Errorf("invalid bundle: %w", err)
 	}
-	refOID, err := unbundlePack(ctx, g, bundle, commit)
+	refOID, err := unbundlePack(ctx, g, bundle, commit, knownCommit)
 	if err != nil {
 		return err
 	}
@@ -2668,7 +2843,7 @@ func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error 
 	return nil
 }
 
-func unbundlePack(ctx context.Context, g Git, bundle, wantCommit string) (string, error) {
+func unbundlePack(ctx context.Context, g Git, bundle, wantCommit, knownCommit string) (string, error) {
 	f, err := os.Open(bundle)
 	if err != nil {
 		return "", err
@@ -2693,8 +2868,15 @@ func unbundlePack(ctx context.Context, g Git, bundle, wantCommit string) (string
 	if !strings.EqualFold(h.syncRefOID, wantCommit) {
 		return "", fmt.Errorf("bundle %s carries commit %s for %s, want %s", bundle, h.syncRefOID, SyncRef, wantCommit)
 	}
-	if len(h.prereqs) > 0 {
-		if err := checkPrereqCommits(ctx, g, bundle, h.prereqs); err != nil {
+	var uncheckedPrereqs []string
+	for _, p := range h.prereqs {
+		if knownCommit != "" && strings.EqualFold(p, knownCommit) {
+			continue
+		}
+		uncheckedPrereqs = append(uncheckedPrereqs, p)
+	}
+	if len(uncheckedPrereqs) > 0 {
+		if err := checkPrereqCommits(ctx, g, bundle, uncheckedPrereqs); err != nil {
 			return "", err
 		}
 	}
@@ -2821,7 +3003,7 @@ func fetchSubPrerequisites(ctx context.Context, g Git, bundle string) error {
 	}
 	slog.Warn("submodule lacks commits its sync bundle builds on: fetching them from its origin", "dir", g.Dir, "commits", missing)
 	args := []string{"-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head"}
-	if isPromisorOrigin(ctx, g) {
+	if isPromisorOriginFromGitDir(ctx, g, resolveGitDir(g.Dir)) {
 		args = append(args, "--filter=blob:none")
 	}
 	args = append(args, "origin")

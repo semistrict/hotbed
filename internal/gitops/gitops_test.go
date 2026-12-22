@@ -1882,6 +1882,12 @@ func TestApplySkipsRedundantForksOnNonSubmoduleRepo(t *testing.T) {
 		if slices.Contains(args, "rev-parse") {
 			t.Errorf("unexpected rev-parse fork on detached HEAD repo: %v", args)
 		}
+		if slices.Contains(args, "config") {
+			t.Errorf("unexpected git config fork on normal repo: %v", args)
+		}
+		if slices.Contains(args, "cat-file") {
+			t.Errorf("unexpected cat-file fork when prereq matches checked-out HEAD: %v", args)
+		}
 		if slices.Contains(args, "checkout.workers=0") {
 			sawCheckoutWorkers = true
 		}
@@ -2573,5 +2579,102 @@ func TestApplyDetectsMissingPromisorObjectsAndHydratesWithoutWedging(t *testing.
 	}
 	if !slices.Contains(me3.OIDs, keepBlob) {
 		t.Fatalf("dirty-file MissingObjectsError.OIDs = %v, want keep.txt blob %s", me3.OIDs, keepBlob)
+	}
+}
+
+func TestIsPromisorOriginFromGitDir(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		cfg      string
+		wantProm bool
+		wantOK   bool
+	}{
+		{
+			name:     "normal clone",
+			cfg:      "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://example.com/repo.git\n",
+			wantProm: false,
+			wantOK:   true,
+		},
+		{
+			name:     "promisor true with comment and mixed case",
+			cfg:      "[REMOTE \"origin\"]\n\tPromisor = true # partial clone\n\tpartialclonefilter = blob:none\n",
+			wantProm: true,
+			wantOK:   true,
+		},
+		{
+			name:     "bare boolean key means true",
+			cfg:      "[remote \"origin\"]\n\tpromisor\n",
+			wantProm: true,
+			wantOK:   true,
+		},
+		{
+			name:     "last value wins",
+			cfg:      "[remote \"origin\"]\n\tpromisor = true\n\tpromisor = false\n",
+			wantProm: false,
+			wantOK:   true,
+		},
+		{
+			name:     "other remote ignored",
+			cfg:      "[remote \"upstream\"]\n\tpromisor = true\n[remote \"origin\"]\n\turl = https://example.com/repo.git\n",
+			wantProm: false,
+			wantOK:   true,
+		},
+		{
+			name:     "include forces fallback",
+			cfg:      "[include]\n\tpath = extra.cfg\n[remote \"origin\"]\n\turl = https://example.com/repo.git\n",
+			wantProm: false,
+			wantOK:   false,
+		},
+		{
+			name:     "includeIf forces fallback",
+			cfg:      "[includeIf \"gitdir:/tmp/\"]\n\tpath = extra.cfg\n",
+			wantProm: false,
+			wantOK:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotProm, gotOK := parsePromisorOriginConfig([]byte(tc.cfg))
+			if gotProm != tc.wantProm || gotOK != tc.wantOK {
+				t.Fatalf("parsePromisorOriginConfig = (%v, %v), want (%v, %v)", gotProm, gotOK, tc.wantProm, tc.wantOK)
+			}
+		})
+	}
+
+	// Verify fast path does not spawn git even when safe.directory is injected via GIT_CONFIG_KEY_0.
+	dir := t.TempDir()
+	git(t, dir, "init", "--quiet")
+	gitDir := resolveGitDir(dir)
+	var forks int
+	g := Git{
+		Dir: dir,
+		Env: []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*"},
+		Command: func(ctx context.Context, d string, args []string) (*exec.Cmd, error) {
+			forks++
+			c := exec.CommandContext(ctx, "git", args...)
+			c.Dir = d
+			return c, nil
+		},
+	}
+	if isPromisorOriginFromGitDir(t.Context(), g, gitDir) {
+		t.Fatal("expected false for normal repo")
+	}
+	if forks != 0 {
+		t.Fatalf("expected 0 git forks on fast path, got %d", forks)
+	}
+
+	// Verify promisor override via GIT_CONFIG_KEY_* triggers fallback to git config.
+	gOverride := g
+	gOverride.Env = []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=remote.origin.promisor",
+		"GIT_CONFIG_VALUE_0=true",
+	}
+	if !isPromisorOriginFromGitDir(t.Context(), gOverride, gitDir) {
+		t.Fatal("expected true when GIT_CONFIG_KEY_0 sets remote.origin.promisor=true")
+	}
+	if forks != 1 {
+		t.Fatalf("expected 1 git fork on env override fallback, got %d", forks)
 	}
 }
