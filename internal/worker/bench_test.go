@@ -31,6 +31,7 @@ func benchEngine(t *testing.T, iso *fake.Isolation) *Engine {
 // A worker that stopped mid-measurement, the measurement gone since, gives
 // the node back when it starts again.
 func TestRestartGivesBackAnIsolationNoMeasurementHolds(t *testing.T) {
+	t.Parallel()
 	iso := fake.NewIsolation("7-10", 7)
 	iso.SetActive(true)
 	e := benchEngine(t, iso)
@@ -45,6 +46,7 @@ func TestRestartGivesBackAnIsolationNoMeasurementHolds(t *testing.T) {
 
 // One that finds its measurement still running keeps it isolated.
 func TestRestartKeepsARunningMeasurementIsolated(t *testing.T) {
+	t.Parallel()
 	iso := fake.NewIsolation("7-10", 7)
 	iso.SetActive(true)
 	e := benchEngine(t, iso)
@@ -57,6 +59,7 @@ func TestRestartKeepsARunningMeasurementIsolated(t *testing.T) {
 
 // An Off that fails is tried again a while later, not at every step.
 func TestFailedOffIsRetriedLater(t *testing.T) {
+	t.Parallel()
 	iso := fake.NewIsolation("7-10", 7)
 	iso.SetActive(true)
 	iso.SetOffErr(errors.New("cpu0's max clock reads 4001000 after giving back 5263061"))
@@ -79,6 +82,7 @@ func TestFailedOffIsRetriedLater(t *testing.T) {
 // Dev servers run until stopped: a measurement doesn't wait for their CPUs,
 // which would hold up every command behind it for good.
 func TestWorkCoresLeaveOutServersAndMeasurements(t *testing.T) {
+	t.Parallel()
 	e := benchEngine(t, fake.NewIsolation("7-10", 7))
 	for id, c := range map[string]*pb.Command{
 		"build":  {State: running, Kind: "build", CpuCores: 3},
@@ -99,6 +103,7 @@ func TestWorkCoresLeaveOutServersAndMeasurements(t *testing.T) {
 // starting it and recording that) is stopped before the command starts:
 // left, it would run on unwatched, in a measurement's slice too.
 func TestALeftoverUnitIsStoppedFirst(t *testing.T) {
+	t.Parallel()
 	units := &fake.Units{}
 	store := &fake.Store{Root: t.TempDir()}
 	e, err := NewEngine(t.Context(), EngineConfig{
@@ -168,6 +173,7 @@ func (e *Engine) exec(t *testing.T, units *fake.Units, id, ws string, bench bool
 // measurement starts until it ends, and other volumes' queued commands
 // wait for it; the measurement's own volume goes on.
 func TestAMeasurementKeepsThePoolQuiet(t *testing.T) {
+	t.Parallel()
 	iso := fake.NewIsolation("4-7", 4)
 	e, units := quietEngine(t, iso)
 	writer := e.exec(t, units, "w-1", "b", false)
@@ -232,6 +238,7 @@ func TestAMeasurementKeepsThePoolQuiet(t *testing.T) {
 // writers back (the VMs' disks, which are asked only while one waits), so
 // it can hold them first; a VM's writer is held as a pool's is.
 func TestAMeasurementWaitsToSeeTheVMsWriters(t *testing.T) {
+	t.Parallel()
 	iso := fake.NewIsolation("4-7", 4)
 	e, units := quietEngine(t, iso)
 	iso.SetQuieted("the VMs' disks")
@@ -264,6 +271,7 @@ func TestAMeasurementWaitsToSeeTheVMsWriters(t *testing.T) {
 // Where the volumes aren't on ZFS, the kernel caps work's writes: nothing
 // is held, and work in other workspaces starts beside a measurement.
 func TestWithoutAPoolNothingIsHeld(t *testing.T) {
+	t.Parallel()
 	iso := fake.NewIsolation("4-7", 4)
 	e, units := quietEngine(t, iso)
 	iso.SetQuieted("")
@@ -285,6 +293,7 @@ func TestWithoutAPoolNothingIsHeld(t *testing.T) {
 // must not mask the command's real exit code as lost isolation (board 7935),
 // while losing isolation while running MUST still be caught and reported.
 func TestBenchFailingCommandKeepsExitCodeWhenSliceVanishesOnExit(t *testing.T) {
+	t.Parallel()
 	sliceENOENT := &os.PathError{
 		Op:   "open",
 		Path: "/sys/fs/cgroup/hotbed_bench.slice/cpuset.cpus.partition",
@@ -455,6 +464,7 @@ func (noopBenchSystemd) Show(context.Context, string, ...string) (map[string][]s
 // (not wall clock after log/cleanup work), and ignores sub-100ms stepSoon
 // bursts so quantized counters do not distort the rate (board 7967).
 func TestObserveUsesSampleTimestampAndIgnoresMicroIntervals(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := benchEngine(t, fake.NewIsolation("4-7", 4))
 	e.cfg.Now = func() time.Time { return now }
@@ -489,6 +499,7 @@ func TestObserveUsesSampleTimestampAndIgnoresMicroIntervals(t *testing.T) {
 // CpuCores is averaged over a ~20s sliding window so brief pauses between build
 // or test steps do not flash 0 cores, while older bursts slide out after 20s.
 func TestObserveAveragesCPUCoresOver20sWindow(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := benchEngine(t, fake.NewIsolation("4-7", 4))
 	e.cfg.Now = func() time.Time { return now }
@@ -536,6 +547,7 @@ func TestObserveAveragesCPUCoresOver20sWindow(t *testing.T) {
 // one ran, started the moment it ended, and work held back behind a series
 // of them was cancelled at 15 minutes having never started.
 func TestMeasurementsTakeTurnsWithTheWorkTheyHoldBack(t *testing.T) {
+	t.Parallel()
 	iso := fake.NewIsolation("4-7", 4)
 	e, units := quietEngine(t, iso)
 	iso.SetQuieted("the VMs' disks")

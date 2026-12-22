@@ -69,6 +69,7 @@ func resume(t *testing.T, eng *worker.Engine, p *pb.HostedProject, catchUp ...*p
 // is ready, and a command queued meanwhile starts once they are done. A step
 // that fails is not run again in it until the project's steps change.
 func TestHandedOutWorkspaceRunsTheStepsAddedSinceItsRevision(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	ctx := t.Context()
 	url := origin(t)
@@ -153,6 +154,7 @@ func TestHandedOutWorkspaceRunsTheStepsAddedSinceItsRevision(t *testing.T) {
 
 // A workspace in use is handed out as it is: its steps wait for it to be idle.
 func TestBusyWorkspaceCatchesUpOnceIdle(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	ctx := t.Context()
 	url := origin(t)
@@ -187,6 +189,7 @@ func TestBusyWorkspaceCatchesUpOnceIdle(t *testing.T) {
 
 // Resume is only for the session's own workspace.
 func TestResumeRefusesAnotherSessionsWorkspace(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	url := origin(t)
 	p := setupProject(t, url, 1)

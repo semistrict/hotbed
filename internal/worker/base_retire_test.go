@@ -105,6 +105,7 @@ func (f *fakeRetireCladefsClient) GetStats(context.Context, *cladefsdv1.GetStats
 }
 
 func TestBaseRetirerLifecycleAndPersistence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cacheDir := filepath.Join(tmp, "bases")
@@ -162,6 +163,7 @@ func TestBaseRetirerLifecycleAndPersistence(t *testing.T) {
 // before keeps only its base images, since another node may now hold a
 // project base this node replaced.
 func TestBaseRetirerLeavesQueuedProjectBasesToTheController(t *testing.T) {
+	t.Parallel()
 	cacheDir := t.TempDir()
 	saved := []retiredBase{
 		{Cell: 1, BaseID: "baseimage-k1"},
@@ -183,6 +185,7 @@ func TestBaseRetirerLeavesQueuedProjectBasesToTheController(t *testing.T) {
 }
 
 func TestDeleteBucketCellTreatsAlreadyDeletedAsSuccess(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	api := &fakeRetireCladefsClient{}
@@ -215,6 +218,7 @@ func TestDeleteBucketCellTreatsAlreadyDeletedAsSuccess(t *testing.T) {
 // held may be another node's, or forked from still, so only the controller,
 // which sees every node's held bases, says when a base cell goes.
 func TestAdoptingSharedBaseLeavesRetiringToTheController(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	tmp := t.TempDir()
 	api := &fakeRetireCladefsClient{}
@@ -271,6 +275,7 @@ func TestAdoptingSharedBaseLeavesRetiringToTheController(t *testing.T) {
 }
 
 func TestRetireSupersededBaseImagesRemovesStaleJSONAndRetiresCells(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cacheDir := filepath.Join(tmp, "bases")
@@ -351,6 +356,7 @@ func TestRetireSupersededBaseImagesRemovesStaleJSONAndRetiresCells(t *testing.T)
 }
 
 func TestCollectSupersededBaseImagesLRUAndSameKeyOverwrite(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	cacheDir := filepath.Join(tmp, "bases")
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
@@ -414,6 +420,7 @@ func (failingVMLauncher) Free(context.Context, vm.Machine, vm.Booted) {}
 func (failingVMLauncher) Sweep(context.Context, map[string]bool)      {}
 
 func TestVMBackendSetsUploadIntervalOnProjectBaseBuild(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	api := &fakeRetireCladefsClient{nextCell: 900, nextVersion: 20}
@@ -504,6 +511,7 @@ func TestVMBackendSetsUploadIntervalOnProjectBaseBuild(t *testing.T) {
 }
 
 func TestRetireRemovedFxfsCellGivesUpImmediately(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	api := &fakeRetireCladefsClient{

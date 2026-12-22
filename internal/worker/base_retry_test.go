@@ -64,6 +64,7 @@ func bootTimedOut(int) *baseBuildError {
 // backoff: a run waiting for it waits for that retry rather than fail with
 // the first attempt's error (issue 39).
 func TestRunWaitsThroughItsBaseRetries(t *testing.T) {
+	t.Parallel()
 	t.Run("the run whose build failed waits for the retry", func(t *testing.T) {
 		r := newBaseRetryRig()
 		res, err := r.ask(t, true, func(n int) *baseBuildError {

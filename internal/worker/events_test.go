@@ -84,6 +84,7 @@ func eventually(t *testing.T, what string, cond func() bool) {
 // numbered in order, and folding the events gives exactly the state the
 // worker keeps: what a checkpoint holds.
 func TestEveryChangeIsAnEvent(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	project := &pb.HostedProject{Name: "app", Repos: []*pb.Repo{{Id: "app", Url: origin(t)}}, Steps: []*pb.Step{{Name: "build", Script: "true", EveryPull: true, Hash: "h1"}}}
 	ctx := t.Context()
@@ -232,6 +233,7 @@ func sorted(cp *pb.Checkpoint) *pb.Checkpoint {
 // A queued command's wait is an event when its kind changes, not each time
 // its numbers do: those go in heartbeats.
 func TestWaitingIsAnEventWhenItsKindChanges(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	project := &pb.HostedProject{Name: "app", Repos: []*pb.Repo{{Id: "app", Url: origin(t)}}, Steps: []*pb.Step{{Name: "build", Script: "true", EveryPull: true, Hash: "h1"}}}
 	ctx := t.Context()
@@ -293,6 +295,7 @@ func TestWaitingIsAnEventWhenItsKindChanges(t *testing.T) {
 // command's reason, its timeline, its session event detail, and its history
 // failure kind (board 7232).
 func TestOOMKillReportsReasonInCommandTimelineAndHistory(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	units := &fake.Units{}
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
@@ -375,6 +378,7 @@ func TestOOMKillReportsReasonInCommandTimelineAndHistory(t *testing.T) {
 // controller's applyCheckpoint does not drop or release a newly created
 // workspace when a stale checkpoint arrives after unmarkCreatingWS (board #17430).
 func TestCreateWorkspaceReportsCreationEpochAndSeq(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	project := &pb.HostedProject{
 		Name:  "app",

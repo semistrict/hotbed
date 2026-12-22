@@ -11,6 +11,7 @@ import (
 // not know would show with no glyph, and one that reuses another's name
 // mixes the two (a node's own hold ended, or a paused command resumed).
 func TestTheCockpitKnowsEveryFeedKind(t *testing.T) {
+	t.Parallel()
 	src, err := os.ReadFile("../../ui/src/components/EventFeed.tsx")
 	if err != nil {
 		t.Fatal(err)

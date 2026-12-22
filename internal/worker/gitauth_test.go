@@ -168,6 +168,7 @@ func runWorkspaceCmd(t *testing.T, eng *worker.Engine, dir, wsID, repo string, a
 }
 
 func TestWorkerCentralizedGitAuthHTTPSAndSSHProxy(t *testing.T) {
+	t.Parallel()
 	repoURL, hostPort, bareDir := newAuthGitServer(t, "/semistrict/hotbed.git", "x-access-token", "secret-tok-123")
 	sshURL := "ssh://git@" + hostPort + "/semistrict/hotbed.git"
 
@@ -270,6 +271,7 @@ git push --quiet origin HEAD:refs/heads/ssh-test
 }
 
 func TestWorkerFakeGHShimDelegatesRESTAndGraphQL(t *testing.T) {
+	t.Parallel()
 	var seen []*pb.ProxyGitHubAPIRequest
 	var mu sync.Mutex
 	provider := &fakeGitAuthClient{
@@ -447,6 +449,7 @@ func TestWorkerMissingGitAuthFailsHardWithoutHostFallback(t *testing.T) {
 }
 
 func TestWorkerChrootSpecBindsGitAuthForAllCommandsAndNotHostCreds(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	units := &fake.Units{}

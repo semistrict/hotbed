@@ -26,6 +26,7 @@ import (
 )
 
 func TestVMBackendSnapshotPrepareKeepAndRelease(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -114,6 +115,7 @@ func TestVMBackendSnapshotPrepareKeepAndRelease(t *testing.T) {
 }
 
 func TestEngineSnapshotFromSnapshotAndScratchWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -258,6 +260,7 @@ func hasCap(caps []string, want string) bool {
 }
 
 func TestEnginePutAndDeleteFileHostConfined(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := &fake.Store{Root: t.TempDir()}
 	units := &fake.Units{}
@@ -354,6 +357,7 @@ func TestEnginePutAndDeleteFileHostConfined(t *testing.T) {
 }
 
 func TestConcurrentExecBesideLiveServerVM(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := &fake.Store{Root: t.TempDir()}
 	units := &fake.Units{}
@@ -443,6 +447,7 @@ func TestConcurrentExecBesideLiveServerVM(t *testing.T) {
 }
 
 func TestPrepareSnapshotIdempotentAndDeleteAbortsPromotion(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()

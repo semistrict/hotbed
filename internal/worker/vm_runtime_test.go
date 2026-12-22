@@ -117,6 +117,7 @@ func runGitTest(t *testing.T, dir string, args ...string) string {
 }
 
 func TestEngineWithGuestRuntimeEndToEnd(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	// Create a real source repo and a guestd WorkDir with a clone of it.
@@ -508,6 +509,7 @@ func TestEngineWithGuestRuntimeEndToEnd(t *testing.T) {
 }
 
 func TestIsVMWorkspaceNoDeadlockUnderEngineLock(t *testing.T) {
+	t.Parallel()
 	eng := &Engine{}
 	eng.cfg.Runtime = &trackingRuntime{}
 	eng.cfg.RuntimeFor = eng.isVMWorkspace
@@ -526,6 +528,7 @@ func TestIsVMWorkspaceNoDeadlockUnderEngineLock(t *testing.T) {
 }
 
 func TestResolveWorkspaceRuntimeOnlyAllowsVM(t *testing.T) {
+	t.Parallel()
 	vmEng := &Engine{cfg: EngineConfig{VM: newVMBackend("", statedir.VMConfig{})}}
 
 	if got, err := vmEng.resolveWorkspaceRuntime(&pb.CreateWorkspaceRequest{}); err != nil || got != runtime.KindVM {
@@ -547,6 +550,7 @@ func TestResolveWorkspaceRuntimeOnlyAllowsVM(t *testing.T) {
 }
 
 func TestObjectStoreStatsFromCounters(t *testing.T) {
+	t.Parallel()
 	got := objectStoreStatsFromCounters(&cladefsdv1.GetCountersResponse{
 		CommitWaitNs: 1_500_000_000,
 		PageInBytes:  900,
@@ -705,6 +709,7 @@ func TestObjectStoreStatsFromCounters(t *testing.T) {
 }
 
 func TestGuestStatePreservesFrozenAndOOM(t *testing.T) {
+	t.Parallel()
 	frozen := guestState(runtime.CommandStatus{
 		ID:     "c-1",
 		Frozen: true,
@@ -731,6 +736,7 @@ func TestGuestStatePreservesFrozenAndOOM(t *testing.T) {
 }
 
 func TestProjectBaseRecipesAndIncrementalStepSelection(t *testing.T) {
+	t.Parallel()
 	proj := &pb.HostedProject{
 		Name: "cladefs",
 		Repos: []*pb.Repo{
@@ -874,6 +880,7 @@ func (h *hostVMReclaimUnits) Reclaim(cg string, n int64) error {
 }
 
 func TestGuestExecutorReclaimsInTheGuestAndTheHostVMUnit(t *testing.T) {
+	t.Parallel()
 	vmCG := "/user.slice/user-1000.slice/user-1000-hotbed.slice/hotbed-vm-ws-42.service"
 	inner := &hostVMReclaimUnits{
 		Units: &fake.Units{},
@@ -967,6 +974,7 @@ func TestGuestExecutorReclaimsInTheGuestAndTheHostVMUnit(t *testing.T) {
 // and guestExecutor.Reclaim on a quiescent VM must reclaim all host RAM above
 // vmHostMinResidentBytes (not just the tiny guest cgroup anon figure).
 func TestGuestExecutorMemoryAndReclaimAccountForHostVMRam(t *testing.T) {
+	t.Parallel()
 	vmCG := "/user.slice/user-1000.slice/user-1000-hotbed.slice/hotbed-vm-ws-zram.service"
 	inner := &hostVMReclaimUnits{
 		Units: &fake.Units{},
@@ -1014,6 +1022,7 @@ func TestGuestExecutorMemoryAndReclaimAccountForHostVMRam(t *testing.T) {
 }
 
 func TestVMCommandInspectTraceSampleDiagnoseAndProfile(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	originRepo := t.TempDir()
@@ -1312,6 +1321,7 @@ func TestVMCommandInspectTraceSampleDiagnoseAndProfile(t *testing.T) {
 }
 
 func TestVMCommandGuestOOMAndPeakMemoryTelemetry(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	e, _, _, now := parkEngine(t)
 
@@ -1475,6 +1485,7 @@ func TestVMCommandGuestOOMAndPeakMemoryTelemetry(t *testing.T) {
 }
 
 func TestObserveMachinedSigkillReportsHostOOM(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	sigkillDetail := "machine ended: failed: firecracker exited with signal: 9 (SIGKILL)"
 
@@ -1555,6 +1566,7 @@ func TestObserveMachinedSigkillReportsHostOOM(t *testing.T) {
 // swap is 0, vmAdjustedMemory must surface hostMem.Swap / nLive even when
 // guestAnon sits near hostAnon or within vmHostMinResidentBytes.
 func TestVMAdjustedMemorySurfacesHostSwap(t *testing.T) {
+	t.Parallel()
 	ru := newGuestExecutor(t.Context(), &reclaimSpyRuntime{}, &fake.Units{}, 0, 0)
 	ru.mu.Lock()
 	ru.cmds["hotbed-c1"] = &rtCmd{wsID: "ws-1", cmdID: "c1"}
@@ -1589,6 +1601,7 @@ func (s strictMemUnits) Memory(cg string) (unit.MemoryUse, error) {
 // than systemd hotbed-vm-<wsID> units. guestExecutor must discover those
 // cgroups so host VM memory/swap accounting and reclaim work on machined nodes.
 func TestGuestExecutorDiscoversMachinedVMCgroup(t *testing.T) {
+	t.Parallel()
 	cgRoot := t.TempDir()
 	machinedBase := filepath.Join(cgRoot, "machined-vms")
 	cg1Name := "machined-vm-hotbed-vm-ws-mac1-2113456-941"
@@ -1667,6 +1680,7 @@ func TestGuestExecutorDiscoversMachinedVMCgroup(t *testing.T) {
 // page cache from guest memory.peak, Firecracker host RSS, or systemd
 // MemoryCurrent. Host admission/reclaim still sees PeakHeldBytes.
 func TestPeakMemoryBytesExcludesReclaimablePageCache(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	e, u, _, now := parkEngine(t)
 

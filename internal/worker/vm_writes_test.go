@@ -37,6 +37,7 @@ func vmStats(conn, tenant, cell uint64, written uint64, answered bool) *cladefsd
 // VolumeWrites asks cladefsd for every VM's guest stats, and names each
 // VM's writes by its workspace's volume, a VM of no workspace by its cell.
 func TestVolumeWritesByWorkspace(t *testing.T) {
+	t.Parallel()
 	api := &statsCladefsd{}
 	st, err := cladefs.NewStore(t.Context(), cladefs.Config{CellRoot: t.TempDir()}, api, nil, nil)
 	if err != nil {
@@ -65,6 +66,7 @@ func TestVolumeWritesByWorkspace(t *testing.T) {
 // doesn't answer counts what it said last, and one that ended still counts
 // until its writes are too old to judge a measurement by.
 func TestVolumeWritesOnlyGrow(t *testing.T) {
+	t.Parallel()
 	vols := map[cellKey]string{{5, 40}: "ws/m", {5, 41}: "ws/b", {5, 42}: "ws/c"}
 	at := time.Unix(1795400000, 0)
 	var s vmWrites

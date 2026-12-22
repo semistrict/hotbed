@@ -15,6 +15,7 @@ import (
 )
 
 func TestEnsureUserfaultfdAccess(t *testing.T) {
+	t.Parallel()
 	t.Run("skips when /dev/userfaultfd is absent", func(t *testing.T) {
 		rulePath := filepath.Join(t.TempDir(), "etc/udev/rules.d/90-hotbed-userfaultfd.rules")
 		var cmds []string
@@ -243,6 +244,7 @@ func TestEnsureUserfaultfdAccess(t *testing.T) {
 // Firecracker runs as the VM user and opens /dev/kvm: on a host whose VM
 // user is not in the kvm group (vm1, set up without it), the worker adds it.
 func TestEnsureKVMAccess(t *testing.T) {
+	t.Parallel()
 	kvmEnv := func(devGID uint32, devPerm fs.FileMode, inKVM *bool, cmds *[]string) userfaultfdEnv {
 		return userfaultfdEnv{
 			devPath:     "/dev/kvm",

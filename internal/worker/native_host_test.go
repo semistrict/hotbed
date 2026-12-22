@@ -28,6 +28,7 @@ import (
 // on the host without touching cladefs/VMs, stream logs, and remove the host
 // workspace directory on release.
 func TestNativeHostWorkspaceRunAndRelease(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "store")}
@@ -130,6 +131,7 @@ func TestNativeHostWorkspaceRunAndRelease(t *testing.T) {
 // file read/write/download/delete operations to /work inside the host workspace
 // directory, and reject interactive SSH shells with CodePlatformNotSupported.
 func TestNativeHostWorkspaceSyncFilesAndShell(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "store")}
@@ -332,6 +334,7 @@ func TestNativeHostWorkspaceSyncFilesAndShell(t *testing.T) {
 }
 
 func TestNativeHostResolvesBareBinaryFromCommandPATH(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	customBin := filepath.Join(dir, "custom-bin")
@@ -419,6 +422,7 @@ func TestNativeHostResolvesBareBinaryFromCommandPATH(t *testing.T) {
 }
 
 func TestBuildNativeHostPathIncludesHomebrewRustupAndPrecedence(t *testing.T) {
+	t.Parallel()
 	got := buildNativeHostPath("/usr/bin:/bin:/usr/sbin:/sbin", "/Users/ramon/.local/bin", "/Users/ramon")
 	entries := filepath.SplitList(got)
 
@@ -466,6 +470,7 @@ func TestBuildNativeHostPathIncludesHomebrewRustupAndPrecedence(t *testing.T) {
 }
 
 func TestDisableNativeHostSuppressesHostRuntime(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "store")}

@@ -32,6 +32,7 @@ func (f *fakeCladefsd) sample(context.Context) (*pb.ObjectStoreStats, error) {
 // bucket failing for cladefsdWindow holds new work, says so, and releases
 // it by itself once the bucket answers again.
 func TestCladefsdBucketFailingHoldsNewWork(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	d := &fakeCladefsd{requests: 100, moved: 1 << 20}
@@ -96,6 +97,7 @@ func TestCladefsdBucketFailingHoldsNewWork(t *testing.T) {
 // A cladefsd whose control API does not answer for cladefsdWindow (its
 // socket gone, or hung) holds new work; one that answers again releases it.
 func TestCladefsdNotAnsweringHoldsNewWork(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	d := &fakeCladefsd{requests: 100, moved: 1 << 20}
@@ -132,6 +134,7 @@ func TestCladefsdNotAnsweringHoldsNewWork(t *testing.T) {
 // besides the bucket answering: no failure for the window, and a cladefsd
 // started again.
 func TestCladefsdGate(t *testing.T) {
+	t.Parallel()
 	step := 30 * time.Second
 	type sample struct {
 		requests, failures, moved uint64 // added since the previous sample
@@ -227,6 +230,7 @@ func TestCladefsdGate(t *testing.T) {
 // wire-version refusal holds the cladefsd admission signal immediately until cladefsd
 // restarts.
 func TestCladefsdStaleBinaryAndWireMismatchHoldNewWork(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	binPath := filepath.Join(t.TempDir(), "cladefsd")
 	if err := os.WriteFile(binPath, []byte("cladefsd-v2"), 0o755); err != nil {
@@ -287,6 +291,7 @@ func TestCladefsdStaleBinaryAndWireMismatchHoldNewWork(t *testing.T) {
 }
 
 func TestCladefsdGateHoldsAfterConsecutiveForkTimeouts(t *testing.T) {
+	t.Parallel()
 	var g cladefsdGate
 	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
 

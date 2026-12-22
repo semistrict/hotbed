@@ -18,6 +18,7 @@ import (
 )
 
 func TestSyncSystemUpgradeAutomaticallyUpgradesBinariesAndKernel(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 
@@ -128,6 +129,7 @@ func TestSyncSystemUpgradeAutomaticallyUpgradesBinariesAndKernel(t *testing.T) {
 }
 
 func TestSyncSystemUpgradeRestartsOnUpdatedManagedUnit(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 
@@ -208,6 +210,7 @@ func TestSyncSystemUpgradeRestartsOnUpdatedManagedUnit(t *testing.T) {
 }
 
 func TestSyncSystemUpgradeDisabledByDefault(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 
@@ -248,6 +251,7 @@ func TestSyncSystemUpgradeDisabledByDefault(t *testing.T) {
 }
 
 func TestServiceStartedAtCacheSkipsSteadyStateProbesAndRedetectsStaleFiles(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 
@@ -343,6 +347,7 @@ func TestServiceStartedAtCacheSkipsSteadyStateProbesAndRedetectsStaleFiles(t *te
 }
 
 func TestSaveActiveKernelSkipsUnchangedRewrite(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &ArtifactStore{WorkerDir: dir}
 	kernel1 := filepath.Join(dir, "vmlinux-1")

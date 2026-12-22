@@ -9,6 +9,7 @@ import (
 )
 
 func TestCommandEnvMeasurement(t *testing.T) {
+	t.Parallel()
 	e := &Engine{}
 	for _, bench := range []bool{true, false} {
 		c := &command{rec: &pb.CommandRecord{Command: &pb.Command{Bench: bench}, Env: []string{"HOTBED_BENCH=0", "OTHER=value"}}}

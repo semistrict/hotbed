@@ -18,6 +18,7 @@ import (
 )
 
 func TestWorkerClonesColdBasesFromSharedBaseImage(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	units := &fake.Units{}

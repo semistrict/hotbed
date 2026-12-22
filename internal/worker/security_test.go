@@ -23,6 +23,7 @@ import (
 )
 
 func TestValidateID(t *testing.T) {
+	t.Parallel()
 	valid := []string{
 		"a",
 		"ws1",
@@ -73,6 +74,7 @@ func TestValidateID(t *testing.T) {
 // Path-traversal and malformed IDs must be rejected at every worker RPC entry
 // point as well as inside tmpDir, logPath, and profilePath helpers (board 8001).
 func TestWorkerRPCsAndPathHelpersRejectTraversalIDs(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	eng, err := NewEngine(t.Context(), EngineConfig{
@@ -201,6 +203,7 @@ func TestWorkerRPCsAndPathHelpersRejectTraversalIDs(t *testing.T) {
 // so symlinks pointing outside the workspace/repo root are never followed as
 // root (board 8003).
 func TestWorkspaceFileAndHelpersRefuseSymlinkTraversal(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	outsideDir := t.TempDir()
 	outsideSecret := filepath.Join(outsideDir, "host-secret.txt")
@@ -457,6 +460,7 @@ func TestWorkspaceFileAndHelpersRefuseSymlinkTraversal(t *testing.T) {
 // Finding #1: removeTmp and sweepTmp must anchor at volPath via os.OpenRoot so
 // a symlinked .tmp directory never deletes anything outside the volume.
 func TestTmpCleanupAndSweepRefuseSymlinkedTmpDir(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	outside := t.TempDir()
 	outsideSub := filepath.Join(outside, "dead-cmd")
@@ -564,6 +568,7 @@ func TestWorkerRejectsMaliciousRepoURLAndBranchBeforeGit(t *testing.T) {
 }
 
 func TestServiceCreateWorkspaceRequiresControllerPeer(t *testing.T) {
+	t.Parallel()
 	ctrl := httpx.Peer{NodeID: "nCtrl", Hostname: "ubu1", Login: "ramon@"}
 	client := httpx.Peer{NodeID: "nLaptop", Hostname: "laptop", Login: "ramon@"}
 
@@ -642,6 +647,7 @@ func TestServiceCreateWorkspaceRequiresControllerPeer(t *testing.T) {
 // Finding #14: parseLSRemote requires an exact ref match and rejects ambiguous
 // multi-line matches.
 func TestParseLSRemoteExactAndUnambiguous(t *testing.T) {
+	t.Parallel()
 	sha1 := "1111111111111111111111111111111111111111"
 	sha2 := "2222222222222222222222222222222222222222"
 
@@ -665,6 +671,7 @@ func TestParseLSRemoteExactAndUnambiguous(t *testing.T) {
 }
 
 func TestRemoteHeadBoundsAttemptTimeoutAndRetriesTransientFailure(t *testing.T) {
+	t.Parallel()
 	sha := "1111111111111111111111111111111111111111"
 	repo := &pb.Repo{Id: ".hotbed", Url: "https://github.com/semistrict/.hotbed"}
 
@@ -745,6 +752,7 @@ func TestRemoteHeadBoundsAttemptTimeoutAndRetriesTransientFailure(t *testing.T) 
 // dot) restored from worker.db must still be stoppable via Engine.Stop while
 // path helpers keep enforcing validateID.
 func TestStopAllowsLegacyPersistedCommandID(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	units := &fake.Units{}

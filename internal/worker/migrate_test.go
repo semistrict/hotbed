@@ -15,6 +15,7 @@ import (
 )
 
 func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	// Shared fake CladeFS server across source and target engines so TakeCell /
 	// PlaceCell / PromoteEphemeralCell operate on the same cell registry.

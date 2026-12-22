@@ -410,6 +410,7 @@ func newTestVMBackendAt(t *testing.T, api *strictVMCladefsClient, fl *fakeVMLaun
 }
 
 func TestVMBackendPrepareWorkspaceIdempotentAndGuardsLiveVM(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -457,6 +458,7 @@ func TestVMBackendPrepareWorkspaceIdempotentAndGuardsLiveVM(t *testing.T) {
 }
 
 func TestEngineSweepOrphansAndPeriodicReconcileVMZombies(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := &fake.Store{Root: t.TempDir()}
@@ -560,6 +562,7 @@ func TestEngineSweepOrphansAndPeriodicReconcileVMZombies(t *testing.T) {
 // A VM up at another size than a command asks (booted for a sync, say) boots
 // again at that size; one asking no size takes the VM as it is.
 func TestVMBackendEnsureVMBootsAgainAtTheSizeAsked(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -604,6 +607,7 @@ func TestVMBackendEnsureVMBootsAgainAtTheSizeAsked(t *testing.T) {
 // follow-up RunCommand with --vm-cpus / --vm-mem reuses the VM without tearing
 // down and double-booting, and skips eager boot when skipBoot is true (--bench).
 func TestVMBackendPrepareWorkspaceWithBootAvoidsDoubleBoot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -660,6 +664,7 @@ func TestVMBackendPrepareWorkspaceWithBootAvoidsDoubleBoot(t *testing.T) {
 // Callers that find a VM down at once (a file list and a file read, say)
 // wait for one boot rather than fail on the boot in flight.
 func TestVMBackendEnsureVMBootsOnceForConcurrentCallers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -698,6 +703,7 @@ func TestVMBackendEnsureVMBootsOnceForConcurrentCallers(t *testing.T) {
 // it caught up on its setup (aea6da49) was left without its cell, and every
 // command after the catch-up failed to start in it.
 func TestEngineRestartBootsSavedVMWorkspaceOnItsCell(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := &fake.Store{Root: t.TempDir()}
@@ -803,6 +809,7 @@ func TestVMBackendPrepareWorkspaceWithBootBoundsHungFork(t *testing.T) {
 }
 
 func TestFileAccessDoesNotQueueForGuestMemory(t *testing.T) {
+	t.Parallel()
 	b, _ := newTestVMBackend(t, newStrictVMCladefsClient(), newFakeVMLauncher())
 	b.wsCells["idle"] = cladefs.CellRef{Tenant: 1, Cell: 999, HostPath: cladefs.FormatCellID(1, 999)}
 	b.mgr.SetMemoryBudget(65536)
@@ -836,6 +843,7 @@ func refusedBootMemory(t *testing.T) error {
 }
 
 func TestVMAllocationCommandWait(t *testing.T) {
+	t.Parallel()
 	e, r, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, e, r, "ws-memory", *now)
 	refusal := refusedBootMemory(t)
@@ -857,6 +865,7 @@ func TestVMAllocationCommandWait(t *testing.T) {
 }
 
 func TestVMAllocationSyncWait(t *testing.T) {
+	t.Parallel()
 	e, r, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, e, r, "ws-memory", *now)
 	refusal := refusedBootMemory(t)
@@ -878,6 +887,7 @@ func TestVMAllocationSyncWait(t *testing.T) {
 }
 
 func TestVMAllocationBenchmarkKeepsPlace(t *testing.T) {
+	t.Parallel()
 	e, r, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) { c.Bench = fake.NewIsolation("4-7", 4) })
 	refusal := refusedBootMemory(t)
 	r.bootError = func(id string) error {

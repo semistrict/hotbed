@@ -49,6 +49,7 @@ func (s *snapInUseStore) DestroySnapshot(ctx context.Context, snap string) error
 // current base image, any image referenced by a warm or building base, and any
 // snapshot still pinned by storage clones (board 8021).
 func TestCollectSupersededBaseImages(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	rawStore := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	store := &snapInUseStore{Store: rawStore}
@@ -187,6 +188,7 @@ func TestCollectSupersededBaseImages(t *testing.T) {
 // symlink at .hotbed-baseimage-ready, and must fail safe by skipping deletion
 // whenever any live base's parent image cannot be safely determined (board 8878).
 func TestCollectBaseImagesHostileMarkers(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (dir string, rawStore *fake.Store, eng *Engine, supersededKey, warmRefKey, currentKey, warmVol string) {
 		t.Helper()
 		dir = t.TempDir()

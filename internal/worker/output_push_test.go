@@ -70,6 +70,7 @@ func (c *outputCaptureCluster) PushCommandOutput(_ context.Context, req *pb.Push
 }
 
 func TestOutputPusherStreamsIncrementallyRetriesAndFlushesEOF(t *testing.T) {
+	t.Parallel()
 	eng, _ := outputEngine(t, cmdlog.Limit{})
 	id := "c-push-out"
 	logPath := filepath.Join(eng.logsDir(), id+".log")
@@ -171,6 +172,7 @@ func TestOutputPusherStreamsIncrementallyRetriesAndFlushesEOF(t *testing.T) {
 // forever (TestLogsTimestampsOption's tail lost a line's time on CI).
 // Once the command ended, what is left goes as it is.
 func TestOutputPusherHoldsBytesUntilStamped(t *testing.T) {
+	t.Parallel()
 	eng, _ := outputEngine(t, cmdlog.Limit{})
 	id := "c-push-stamp"
 	logPath := filepath.Join(eng.logsDir(), id+".log")
@@ -252,6 +254,7 @@ func TestOutputPusherHoldsBytesUntilStamped(t *testing.T) {
 }
 
 func TestOutputPusherSkipsGracefullyWhenControllerUnimplemented(t *testing.T) {
+	t.Parallel()
 	eng, _ := outputEngine(t, cmdlog.Limit{})
 	id := "c-old-ctrl"
 	eng.mu.Lock()
@@ -275,6 +278,7 @@ func (unimplementedOutputCluster) PushCommandOutput(context.Context, *pb.PushCom
 }
 
 func TestOutputPusherIsolatesPerCommandErrorsAndCoalescesSameMsChunks(t *testing.T) {
+	t.Parallel()
 	eng, _ := outputEngine(t, cmdlog.Limit{})
 	logsDir := eng.logsDir()
 	if err := os.MkdirAll(logsDir, 0o755); err != nil {
@@ -408,6 +412,7 @@ func TestRunLogPusherDebouncesInfoIgnoresHealthyWakeAndFlushesErrorImmediately(t
 }
 
 func TestRunOutputPusherSleepsUntilKickedWhenIdle(t *testing.T) {
+	t.Parallel()
 	eng, _ := outputEngine(t, cmdlog.Limit{})
 	cl := &outputCaptureCluster{}
 	p := newOutputPusher(eng, cl)
@@ -464,6 +469,7 @@ func TestRunOutputPusherSleepsUntilKickedWhenIdle(t *testing.T) {
 }
 
 func TestOutputPusherPaginatesAtChunkLimitAndSkipsQuietStat(t *testing.T) {
+	t.Parallel()
 	eng, _ := outputEngine(t, cmdlog.Limit{})
 	id := "c-push-limit"
 	logPath := filepath.Join(eng.logsDir(), id+".log")

@@ -96,6 +96,7 @@ func startWithLimits(t *testing.T, e *Engine, units *fake.Units, now *time.Time,
 // TestSamePriorityDoesNotPreempt verifies that commands of equal priority do
 // not preempt each other and follow normal FIFO / memory rules.
 func TestSamePriorityDoesNotPreempt(t *testing.T) {
+	t.Parallel()
 	e, units, _, now := parkEngine(t)
 	_ = startWithLimits(t, e, units, now, "norm-1", "a", "build", &pb.CommandLimits{Priority: 10})
 	units.SetAnon("hotbed-norm-1", 15<<30)
@@ -120,6 +121,7 @@ func TestSamePriorityDoesNotPreempt(t *testing.T) {
 // TestQueueAdmissionOrdersByPriorityThenFIFO verifies that higher-priority
 // queued commands are admitted ahead of earlier-queued lower-priority commands.
 func TestQueueAdmissionOrdersByPriorityThenFIFO(t *testing.T) {
+	t.Parallel()
 	e, units, _, now := parkEngine(t)
 	// Queue low first (t+1), then high (t+2), each estimating 12 GiB on a 16 GiB
 	// node (pooled growth √(12²+12²) = 17.0 GiB > 16 GiB admitLimit, so only one can start at once).
@@ -153,6 +155,7 @@ func TestQueueAdmissionOrdersByPriorityThenFIFO(t *testing.T) {
 // urgent commands cannot preempt past a node-wide memory pressure hold and
 // that Exec rejects out-of-range priorities.
 func TestPriorityDoesNotBypassMemoryPressureAndRejectsOutOfRange(t *testing.T) {
+	t.Parallel()
 	e, units, sys, now := parkEngine(t)
 
 	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{

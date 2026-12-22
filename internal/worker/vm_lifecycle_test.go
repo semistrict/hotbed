@@ -248,6 +248,7 @@ func seedTestVMWorkspace(t *testing.T, eng *Engine, resolver *lifecycleTestResol
 // its own: a second command in a workspace waits while the first runs, the
 // first's VM stops as soon as it ends, and the second boots a new one.
 func TestSecondCommandInWorkspaceWaitsAndGetsAVMOfItsOwn(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-shared", *now)
 	ctx := t.Context()
@@ -333,6 +334,7 @@ func waitForCommandState(t *testing.T, eng *Engine, id string, want pb.CommandSt
 // boots a new one on the workspace's disk, and that one stops as soon as the
 // command ends: no VM idles between commands.
 func TestFreshVMStopsAfterGraceAndEachCommandStopsItsVM(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-idle", *now)
 	ctx := t.Context()
@@ -387,6 +389,7 @@ func TestFreshVMStopsAfterGraceAndEachCommandStopsItsVM(t *testing.T) {
 // If stopping a VM whose command ended fails, its host RAM is reclaimed so it
 // does not pin memory while it waits a minute to be stopped again.
 func TestVMStopFailureReclaimsHostRAMAndRetries(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 	dir := t.TempDir()
@@ -495,6 +498,7 @@ func (u *lockCheckUnits) Memory(cgroup string) (unit.MemoryUse, error) {
 // Engine.step must read Units.Memory outside e.mu so a slow cgroup or VM vsock
 // memory read never blocks heartbeats, RPCs, or Stop calls across the worker.
 func TestStepReadsMemoryOutsideEngineLock(t *testing.T) {
+	t.Parallel()
 	baseUnits := &fake.Units{}
 	units := &lockCheckUnits{Units: baseUnits}
 	sys := fake.NewSystem()
@@ -535,6 +539,7 @@ func TestStepReadsMemoryOutsideEngineLock(t *testing.T) {
 // --vm-cpus and --vm-mem size the VM a command boots, and only that: the
 // node reserves for it only what it reserves for any command.
 func TestCommandVMSizeSizesItsVMOnly(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-sz", *now)
 	ctx := t.Context()
@@ -566,6 +571,7 @@ func TestCommandVMSizeSizesItsVMOnly(t *testing.T) {
 // on each unless it asks fewer, once the node is isolated; more than there
 // are is refused, as they would share them.
 func TestBenchCommandBootsItsVMOnTheMeasurementCPUs(t *testing.T) {
+	t.Parallel()
 	iso := fake.NewIsolation("4-7,12-15", 8)
 	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) { c.Bench = iso })
 	ctx := t.Context()
@@ -613,6 +619,7 @@ func TestBenchCommandBootsItsVMOnTheMeasurementCPUs(t *testing.T) {
 // even with a shell open in it, and no other measurement starts until it
 // has (its stop failing at first).
 func TestMeasuredVMStopsBeforeAnotherMeasurement(t *testing.T) {
+	t.Parallel()
 	iso := fake.NewIsolation("4-7", 4)
 	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) { c.Bench = iso })
 	ctx := t.Context()
@@ -679,6 +686,7 @@ func TestMeasuredVMStopsBeforeAnotherMeasurement(t *testing.T) {
 
 // A command asks of its VM only what its workspace and node can give.
 func TestExecRefusesVMRequestsItCannotMeet(t *testing.T) {
+	t.Parallel()
 	e, _, _, _ := parkEngine(t) // host runtime: no VMs
 	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{WorkspaceId: "a", VmCpus: 2, Args: []string{"true"}}); err == nil ||
 		err.Error() != "INVALID_ARGS: workspace a runs commands on the host: --vm-cpus and --vm-mem need the vm runtime" {
@@ -703,6 +711,7 @@ func TestExecRefusesVMRequestsItCannotMeet(t *testing.T) {
 // A VM a sync, file read or shell is using is not stopped under it, even one
 // whose command ended: it stops once they let it go.
 func TestVMInUseIsNotStopped(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-use", *now)
 	eng.mu.Lock()
@@ -731,6 +740,7 @@ func TestVMInUseIsNotStopped(t *testing.T) {
 // and one asking a size of its own waits rather than reboot it under the
 // shell.
 func TestSizedCommandWaitsForAShellsVM(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-sh", *now)
 	eng.mu.Lock()
@@ -766,6 +776,7 @@ func TestSizedCommandWaitsForAShellsVM(t *testing.T) {
 // A node profile reads the profiles of VMs that are up, and boots none: most
 // workspaces' VMs are down between commands.
 func TestNodeProfileBootsNoVM(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-down", *now)
 	if err := resolver.StopVM(t.Context(), "ws-down"); err != nil {
@@ -786,6 +797,7 @@ func TestNodeProfileBootsNoVM(t *testing.T) {
 // A stop that errs but leaves the VM gone (its guest's sync failed) counts
 // as a stop: the workspace's next command does not wait a minute for it.
 func TestVMGoneDespiteStopErrorCountsAsStopped(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-err", *now)
 	resolver.mu.Lock()
@@ -809,6 +821,7 @@ func TestVMGoneDespiteStopErrorCountsAsStopped(t *testing.T) {
 // waits while a sync, file read or shell uses the VM, and starts once it is
 // let go.
 func TestSizedCommandWaitsWhileItsVMIsInUse(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-busy", *now)
 	ctx := t.Context()
@@ -831,6 +844,7 @@ func TestSizedCommandWaitsWhileItsVMIsInUse(t *testing.T) {
 
 // The VM of a failed workspace, in which nothing will run, stops.
 func TestFailedWorkspaceVMStops(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-failed", *now)
 	eng.mu.Lock()
@@ -850,6 +864,7 @@ func TestFailedWorkspaceVMStops(t *testing.T) {
 // freshVMGrace: holding its RAM would keep that room from coming. The
 // command boots its own VM once admitted.
 func TestFreshVMDoesNotIdleForAQueuedCommand(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-q", *now)
 	eng.mu.Lock()
@@ -914,6 +929,7 @@ func (r *proactiveReclaimSpyRuntime) count() int {
 }
 
 func TestMeasurementWaitsForPreviousGuestReclaim(t *testing.T) {
+	t.Parallel()
 	e := &Engine{vmCacheReclaim: map[string]vmCacheReclaimState{"ws": {inFlight: true}}}
 	w := &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "ws"}}}
 	c := &command{rec: &pb.CommandRecord{Command: &pb.Command{WorkspaceId: "ws", Bench: true, State: queued}}}
@@ -927,6 +943,7 @@ func TestMeasurementWaitsForPreviousGuestReclaim(t *testing.T) {
 }
 
 func TestProactiveGuestCacheReclaimUnderHostPressure(t *testing.T) {
+	t.Parallel()
 	spy := &proactiveReclaimSpyRuntime{ch: make(chan reclaimCall, 8)}
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
@@ -1113,6 +1130,7 @@ func TestProactiveGuestCacheReclaimUnderHostPressure(t *testing.T) {
 // VM workspaces behind: the index would otherwise grow with every workspace
 // the node ever held.
 func TestForgottenVMWorkspaceLeavesTheVMIndex(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	const wsID = "ws-forget"
 	seedTestVMWorkspace(t, eng, resolver, wsID, *now)
@@ -1135,6 +1153,7 @@ func TestForgottenVMWorkspaceLeavesTheVMIndex(t *testing.T) {
 // ReleaseWorkspace must coordinate with w.vm so it never calls Teardown or
 // deletes a workspace's storage while retireVMs is stopping the same VM.
 func TestReleaseWorkspaceWaitsForInFlightRetireVM(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	const wsID = "ws-rel-retire"
 	seedTestVMWorkspace(t, eng, resolver, wsID, *now)
@@ -1204,6 +1223,7 @@ func TestReleaseWorkspaceWaitsForInFlightRetireVM(t *testing.T) {
 // vouch for) catches up on its setup all the same: that VM stops, the setup
 // command boots one of its own, and the run queued behind it follows.
 func TestSetupCatchUpRunsInAVMWorkspaceWhoseVMWasUsed(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-setup", *now)
 	eng.mu.Lock()
@@ -1255,6 +1275,7 @@ func TestSetupCatchUpRunsInAVMWorkspaceWhoseVMWasUsed(t *testing.T) {
 // controller hands the session a new one rather than every later run failing
 // to start in it.
 func TestLostWorkspaceCellFailsTheWorkspace(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-lost", *now)
 	resolver.mu.Lock()
@@ -1293,6 +1314,7 @@ func TestLostWorkspaceCellFailsTheWorkspace(t *testing.T) {
 }
 
 func TestWedgedCellBusyFailsTheWorkspace(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-busy", *now)
 	resolver.mu.Lock()
@@ -1347,6 +1369,7 @@ func TestWedgedCellBusyFailsTheWorkspace(t *testing.T) {
 }
 
 func TestConsecutiveGuestdBootTimeoutsRetireWorkspace(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-hung", *now)
 	resolver.mu.Lock()
@@ -1387,6 +1410,7 @@ func TestConsecutiveGuestdBootTimeoutsRetireWorkspace(t *testing.T) {
 // refused when it is run, saying so, not queued to fail at boot with
 // "TooManyVcpus { requested: 40, max: 32 }" (a 48-CPU cloud node).
 func TestRunAskingFirecrackerForTooManyVCPUsIsRefused(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
 		c.System.(*fake.System).CPUs = 48 // vultr-ams-9926's
 	})
@@ -1405,6 +1429,7 @@ func TestRunAskingFirecrackerForTooManyVCPUsIsRefused(t *testing.T) {
 // rebooting every time, then retires after warmVMIdleTTL or immediately if
 // host memory headroom tightens or a custom-sized/throwaway command runs.
 func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *testing.T) {
+	t.Parallel()
 	const hostRAM int64 = 192 << 30
 	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
 		sys := c.System.(*fake.System)
@@ -1531,6 +1556,7 @@ func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *te
 // still be reused across consecutive commands while RAM headroom is >= 25% of
 // admitLimit and evicted immediately when RAM tightens below that headroom.
 func TestWarmVMReusedOnMediumRAMHostLikeUbu1(t *testing.T) {
+	t.Parallel()
 	const hostRAM int64 = 24 << 30
 	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
 		sys := c.System.(*fake.System)
@@ -1589,6 +1615,7 @@ func TestWarmVMReusedOnMediumRAMHostLikeUbu1(t *testing.T) {
 // command actually queues on memory, the warm VM retires immediately with a
 // specific deny reason.
 func TestWarmVMIgnoresSpeculativeReservationWhenActualRAMPlentiful(t *testing.T) {
+	t.Parallel()
 	const hostRAM int64 = 192 << 30
 	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
 		sys := c.System.(*fake.System)
@@ -1693,6 +1720,7 @@ func TestWarmVMIgnoresSpeculativeReservationWhenActualRAMPlentiful(t *testing.T)
 // base capture) must not freeze Engine.step() for other workspaces, nor allow a
 // new command on the retiring workspace to race Teardown (board #17038).
 func TestSlowRetireVMDoesNotBlockStepForOtherWorkspaces(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	ctx := t.Context()
 	seedTestVMWorkspace(t, eng, resolver, "ws-slow-retire", *now)
@@ -1766,6 +1794,7 @@ func TestSlowRetireVMDoesNotBlockStepForOtherWorkspaces(t *testing.T) {
 
 // Automatic setup boots separately from the command that requested it (#17883).
 func TestAutomaticSetupVMSize(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"sync", "catch-up"} {
 		t.Run(path, func(t *testing.T) {
 			eng, resolver, _, now := newLifecycleTestEngine(t)
@@ -1812,6 +1841,7 @@ func TestAutomaticSetupVMSize(t *testing.T) {
 }
 
 func TestAutomaticVMSetupReservesBaseBuildMemory(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		peak, vm, want int64
@@ -1855,6 +1885,7 @@ func TestAutomaticVMSetupReservesBaseBuildMemory(t *testing.T) {
 }
 
 func TestAutomaticVMSetupLearnsOnlyMatchingSuccessfulInstallers(t *testing.T) {
+	t.Parallel()
 	e, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, e, resolver, "ws-setup", *now)
 	e.mu.Lock()
@@ -1897,6 +1928,7 @@ func TestAutomaticVMSetupLearnsOnlyMatchingSuccessfulInstallers(t *testing.T) {
 // background freshens must see active user work, and throwaway reaping must
 // leave it alone. A fast-skip Sync must also refresh LastActiveAt.
 func TestSyncReceiveProtectsFreshVMAndRestartAndThrowaway(t *testing.T) {
+	t.Parallel()
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-sync", *now)
 	eng.mu.Lock()

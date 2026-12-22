@@ -32,6 +32,7 @@ func outcome(files int, err error) applyOutcome {
 // fields included: Sync treats a mutated checkout as failed and an
 // unmutated one as untouched.
 func TestApplyInARootfsReportsWhatApplyReturned(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		n   int
 		err error
@@ -57,6 +58,7 @@ func TestApplyInARootfsReportsWhatApplyReturned(t *testing.T) {
 // What an apply in a rootfs says is read only so far, and to its end: the
 // apply is never left blocked writing.
 func TestReadAtMost(t *testing.T) {
+	t.Parallel()
 	r := strings.NewReader(strings.Repeat("a", maxSaid*3))
 	if got := readAtMost(r, maxSaid); len(got) != maxSaid || r.Len() != 0 {
 		t.Errorf("kept %d bytes, left %d unread; want %d kept, none left", len(got), r.Len(), maxSaid)
@@ -65,6 +67,7 @@ func TestReadAtMost(t *testing.T) {
 
 // A sync's bundle is owned on disk by what applies it.
 func TestBundleOwner(t *testing.T) {
+	t.Parallel()
 	spec := baseimage.Spec{User: "dev", UID: 1001, GID: 1002}
 	type owner struct {
 		uid, gid int

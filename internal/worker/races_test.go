@@ -184,6 +184,7 @@ func startTestEngine(t *testing.T, cfg EngineConfig) *Engine {
 // (which unlocks e.mu for git ls-remote). Only one may succeed; all others
 // must fail with CodeConflict without overwriting e.workspaces[id] (board 7886).
 func TestCreateWorkspaceDuplicateIDRace(t *testing.T) {
+	t.Parallel()
 	eng := startTestEngine(t, EngineConfig{})
 	project := &pb.HostedProject{
 		Name:  "app",
@@ -248,6 +249,7 @@ func TestCreateWorkspaceDuplicateIDRace(t *testing.T) {
 // only invoke Store.Clone once and leave the workspace IDLE, never FAILED
 // (board 7886).
 func TestCreateWorkspaceDoubleForkRace(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := newHookStore(filepath.Join(dir, "volumes"))
 	store.onClone = func(ctx context.Context, snap, name string) error {
@@ -331,6 +333,7 @@ func TestCreateWorkspaceDoubleForkRace(t *testing.T) {
 // after release, and concurrent ReleaseWorkspace calls must emit at most one
 // "released" event (board 7886).
 func TestSyncVsReleaseWorkspaceRace(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := newHookStore(filepath.Join(dir, "volumes"))
 	var destroyed atomic.Bool
@@ -459,6 +462,7 @@ func (n *notifyReader) Read(p []byte) (int, error) {
 // Units.Start) must clean up the freshly created tmpDir instead of leaking it
 // (board 7886).
 func TestStopVsAdmitTmpDirRace(t *testing.T) {
+	t.Parallel()
 	t.Run("stop during Units.Start cleans tmpDir", func(t *testing.T) {
 		dir := t.TempDir()
 		store := &fake.Store{Root: filepath.Join(dir, "volumes")}
@@ -607,6 +611,7 @@ func TestStopVsAdmitTmpDirRace(t *testing.T) {
 // must keep base.State == BUILDING until Snapshot completes so CreateWorkspace
 // cannot race cloning an unfinished snapshot (board 8013).
 func TestFreshenedDoesNotHoldEngineLockDuringSnapshot(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := newHookStore(filepath.Join(dir, "volumes"))
 	snapStarted := make(chan struct{})
@@ -714,6 +719,7 @@ func TestFreshenedDoesNotHoldEngineLockDuringSnapshot(t *testing.T) {
 // as output arrives, and drains trailing bytes cleanly when the command ends
 // (board 8013).
 func TestFollowLogStreamsGrowingLogAndDrainsOnExit(t *testing.T) {
+	t.Parallel()
 	eng, _ := outputEngine(t, DefaultLogLimit)
 	// Seed a live command whose log file does not exist yet (queued).
 	eng.mu.Lock()
@@ -817,6 +823,7 @@ func TestFollowLogStreamsGrowingLogAndDrainsOnExit(t *testing.T) {
 // TestOutputPusherHoldsBytesUntilStamped). Once the command ended, what is
 // left goes as it is.
 func TestFollowLogWithTimestampsHoldsBytesUntilStamped(t *testing.T) {
+	t.Parallel()
 	eng, _ := outputEngine(t, DefaultLogLimit)
 	eng.mu.Lock()
 	c := eng.newCommand(&pb.CommandRecord{
@@ -899,6 +906,7 @@ func TestFollowLogWithTimestampsHoldsBytesUntilStamped(t *testing.T) {
 // produces no output, FollowLog emits periodic empty keepalive chunks so edge
 // proxies keep the stream open and clients can detect silent stalls.
 func TestFollowLogEmitsKeepaliveWhileQueued(t *testing.T) {
+	t.Parallel()
 	eng, _ := outputEngine(t, DefaultLogLimit)
 	eng.cfg.StreamKeepalive = 30 * time.Millisecond
 	eng.mu.Lock()
@@ -940,6 +948,7 @@ func TestFollowLogEmitsKeepaliveWhileQueued(t *testing.T) {
 // rejecting oversized uploads with CodeInvalidArgs and leaving no temp bundle
 // files behind (board 8015).
 func TestSyncRejectsOversizedBundle(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	eng := startTestEngine(t, EngineConfig{
 		Dir:                dir,
@@ -1066,6 +1075,7 @@ func (r *countingInfiniteReader) Read(p []byte) (int, error) {
 // in-flight teardown to finish and propagate its failure rather than returning
 // CodeNotFound prematurely.
 func TestConcurrentReleaseWorkspaceWaitsAndPropagatesFailure(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := newHookStore(filepath.Join(dir, "volumes"))
 	inDestroy := make(chan struct{})
@@ -1158,6 +1168,7 @@ func TestConcurrentReleaseWorkspaceWaitsAndPropagatesFailure(t *testing.T) {
 // waiting on forkDone, and ReleaseWorkspace then fails (e.g. Destroy error),
 // the workspace must NOT be stranded in PREPARING.
 func TestFailedReleaseDoesNotStrandCompletedForkInPreparing(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := newHookStore(filepath.Join(dir, "volumes"))
 	inClone := make(chan struct{})
@@ -1261,6 +1272,7 @@ func TestFailedReleaseDoesNotStrandCompletedForkInPreparing(t *testing.T) {
 // must reflect the new checkout so a subsequent Sync back to the old tree does
 // not falsely skip.
 func TestFailedReleasePreservesSyncMetadata(t *testing.T) {
+	t.Parallel()
 	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
@@ -1429,6 +1441,7 @@ func TestFailedReleasePreservesSyncMetadata(t *testing.T) {
 // Stop must return the error, preserve tmpDir, and keep the command non-terminal
 // so a retry of Stop calls Units.Stop again and cleans up tmpDir once stopped.
 func TestStopDuringAdmitFailedUnitsStopPreservesTmpAndAllowsRetry(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	inStart := make(chan struct{})
@@ -1548,6 +1561,7 @@ func TestStopDuringAdmitFailedUnitsStopPreservesTmpAndAllowsRetry(t *testing.T) 
 // Finding #92 (board 8291): baseFor must clone a building base while still
 // holding e.mu so concurrent freshened() mutations do not data-race.
 func TestBaseForVsFreshenedRace(t *testing.T) {
+	t.Parallel()
 	origin := testOriginRepo(t)
 	project := &pb.HostedProject{
 		Name:  "app",
@@ -1626,6 +1640,7 @@ func TestBaseForVsFreshenedRace(t *testing.T) {
 // spawned by freshened) before closing e.db so commits never hit
 // "sql: database is closed" (board 7971).
 func TestCloseWaitsForInFlightForkPrepared(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := newHookStore(filepath.Join(dir, "volumes"))
 	eng, err := NewEngine(t.Context(), EngineConfig{

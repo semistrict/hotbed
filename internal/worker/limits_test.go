@@ -71,6 +71,7 @@ func (e *Engine) state(id string) pb.CommandState {
 // The soft limit counts from the command's start, and again from each time
 // an agent starts waiting on it.
 func TestSoftLimitCountsFromTheLastWait(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	now = now.Add(8 * time.Minute)
@@ -102,6 +103,7 @@ func TestSoftLimitCountsFromTheLastWait(t *testing.T) {
 // as an orphan: its agent may come back for it until its hard limit, which
 // then stops it.
 func TestAPausedCommandWaitsForItsHardLimit(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	now = now.Add(11 * time.Minute)
@@ -121,6 +123,7 @@ func TestAPausedCommandWaitsForItsHardLimit(t *testing.T) {
 // A paused command holds no memory reservation: its memory went to swap,
 // and the agent it waits for may never come.
 func TestAPausedCommandReservesNoMemory(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	e.mu.Lock()
@@ -140,6 +143,7 @@ func TestAPausedCommandReservesNoMemory(t *testing.T) {
 // client's: it is left to its limits, and not stopped when the agent now
 // waiting on it goes.
 func TestAResumedCommandIsNotReaped(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	now = now.Add(11 * time.Minute)
@@ -157,6 +161,7 @@ func TestAResumedCommandIsNotReaped(t *testing.T) {
 // A worker that stopped between freezing a running command and recording
 // that thaws its unit when it starts again.
 func TestAStrayFrozenUnitIsThawed(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	if err := e.cfg.Units.Freeze(t.Context(), "hotbed-c-1"); err != nil {
@@ -182,6 +187,7 @@ func (u freezeHook) Freeze(ctx context.Context, name string) error {
 // An agent that begins waiting on a command as its soft limit pauses it
 // gets its wait: the command is not paused after all.
 func TestAWaitAsItPausesKeepsItRunning(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	var e *Engine // set before anything freezes
 	e = limited(t, &now, func(u Units) Units {
@@ -202,6 +208,7 @@ func TestAWaitAsItPausesKeepsItRunning(t *testing.T) {
 // and calling pause()) or while Freeze is in flight, pause() must not
 // overwrite cancelled with paused or append a paused event.
 func TestPauseDoesNotOverwriteCompletedStop(t *testing.T) {
+	t.Parallel()
 	t.Run("stop completes before pause runs", func(t *testing.T) {
 		now := time.Unix(1795300000, 0)
 		e := limited(t, &now)
@@ -275,6 +282,7 @@ func (u thawHook) Thaw(ctx context.Context, name string) error {
 // resumed before it ends: its session hears it resumed, then exited, and
 // never of an end without its resumption.
 func TestAResumedCommandThatEndsAtOnceWasResumed(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	var e *Engine // set before anything thaws
 	e = limited(t, &now, func(u Units) Units {
@@ -316,6 +324,7 @@ func (thawFails) Thaw(context.Context, string) error { return errors.New("cgroup
 // A paused command whose unit does not thaw stays paused, as it was, and
 // the wait on it fails.
 func TestAResumeThatCannotThawLeavesItPaused(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now, func(u Units) Units { return thawFails{u} })
 	now = now.Add(11 * time.Minute)
@@ -339,6 +348,7 @@ func TestAResumeThatCannotThawLeavesItPaused(t *testing.T) {
 // works verbatim from another session or thread context, while omitting -s when
 // SessionId is empty.
 func TestSessionScopedHintsIncludeSessionFlag(t *testing.T) {
+	t.Parallel()
 	t.Run("paused with session", func(t *testing.T) {
 		now := time.Unix(1795300000, 0)
 		e := limited(t, &now)
@@ -382,6 +392,7 @@ func TestSessionScopedHintsIncludeSessionFlag(t *testing.T) {
 // queued commands (regular commands, freshens, and deferred background freshens)
 // are cancelled with an error stating nothing can queue for more than 15m.
 func TestQueuedCommandCancelledAfter15Minutes(t *testing.T) {
+	t.Parallel()
 	t.Run("user command cancelled by admit and limit at 15m", func(t *testing.T) {
 		now := time.Unix(1795300000, 0)
 		e := limited(t, &now)
@@ -503,6 +514,7 @@ func TestQueuedCommandCancelledAfter15Minutes(t *testing.T) {
 // ~20m of it, and the run's command was cancelled at 15m with nothing run).
 // A workspace preparing for anything else still counts.
 func TestQueuedBehindItsWorkspaceSetupIsNotCancelledAt15Minutes(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	if err := os.MkdirAll(filepath.Join(e.cfg.Store.(*fake.Store).Path("v2"), "work", "app"), 0o755); err != nil {
@@ -573,6 +585,7 @@ func TestQueuedBehindItsWorkspaceSetupIsNotCancelledAt15Minutes(t *testing.T) {
 // node's server): what a restart would cut short, a base capture too, and
 // besides it dev servers and paused commands, which a restart keeps.
 func TestHeartbeatCountsTheWorkInFlight(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now) // c-1 runs in w
 	if a := e.Heartbeat("cl").GetActivity(); a.GetCommands() != 1 || a.GetCaptures() != 0 {
@@ -594,6 +607,7 @@ func TestHeartbeatCountsTheWorkInFlight(t *testing.T) {
 // keeps the owning session in Heartbeat().ActiveSessions so the controller does
 // not reap the session while a save is in progress.
 func TestHeartbeatKeepsSessionAliveDuringWorkspaceSave(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	e.mu.Lock()

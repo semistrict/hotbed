@@ -40,6 +40,7 @@ func signal(a *pb.Admission, name string) *pb.AdmissionSignal {
 // pressure is under 30% and has not reached 60% for 30 seconds. Every hold,
 // resume and wait is an event, and the heartbeat says why work waits.
 func TestCPUPressureHoldsNewWork(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	sys := e.cfg.System.(*fake.System)
@@ -103,6 +104,7 @@ func TestCPUPressureHoldsNewWork(t *testing.T) {
 // new work even when the work slice itself reports 0% memory PSI — preventing
 // new VMs from piling onto a node whose DAX cache is already starved.
 func TestCladefsMemoryStarvationHoldsNewWork(t *testing.T) {
+	t.Parallel()
 	const GiB = 1 << 30
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
@@ -180,6 +182,7 @@ func TestCladefsMemoryStarvationHoldsNewWork(t *testing.T) {
 }
 
 func TestFeedCommandLabel(t *testing.T) {
+	t.Parallel()
 	if got := feedCommandLabel(&pb.Command{Argv: "sleep 60"}); got != "sleep 60" {
 		t.Fatalf("short argv = %q, want %q", got, "sleep 60")
 	}

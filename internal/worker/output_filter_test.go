@@ -25,6 +25,7 @@ func withFilter(f *pb.OutputFilter) func(*pb.RunCommandRequest) {
 // A run's filter is how its output reads by default; unfiltered reads all
 // of it, and a query's own filter replaces the run's.
 func TestQueryOutputReadsTheRunsFilter(t *testing.T) {
+	t.Parallel()
 	run := &pb.OutputFilter{Grep: []string{"FAIL"}, Tail: 1}
 	e := jobEngine(t, "c-f", filterLog, withFilter(run))
 	cmd, _ := e.Command("c-f")
@@ -69,6 +70,7 @@ func TestQueryOutputReadsTheRunsFilter(t *testing.T) {
 // A filter that leaves no line says so, rather than look like an output
 // with nothing in it; nothing new after a line read is no such miss.
 func TestQueryOutputSaysAFilterMatchedNone(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-none", filterLog, withFilter(&pb.OutputFilter{Grep: []string{"test result"}}))
 	q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-none"})
 	if err != nil {
@@ -105,6 +107,7 @@ func TestQueryOutputSaysAFilterMatchedNone(t *testing.T) {
 // RunCommand refuses a filter a query could not apply, before the command
 // is queued; a filter of nothing is kept as none.
 func TestRunCommandChecksItsFilter(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-ok", "")
 	for _, f := range []*pb.OutputFilter{
 		{Grep: []string{"("}},
@@ -131,6 +134,7 @@ func TestRunCommandChecksItsFilter(t *testing.T) {
 // A run's filter is recorded beside its log as it starts, so its output
 // still reads filtered once the engine forgets the ended command.
 func TestRunFilterOutlivesTheCommand(t *testing.T) {
+	t.Parallel()
 	run := &pb.OutputFilter{Grep: []string{"FAIL"}, Exclude: []string{"y$"}}
 	e := jobEngine(t, "c-rec", filterLog, withFilter(run))
 	path, err := e.logPath("c-rec")
@@ -168,6 +172,7 @@ func TestRunFilterOutlivesTheCommand(t *testing.T) {
 // A run's end, as history keeps it, carries its filter: the cockpit reads
 // an ended command's filter from there.
 func TestFinishedCommandCarriesTheFilter(t *testing.T) {
+	t.Parallel()
 	run := &pb.OutputFilter{Grep: []string{"FAIL"}}
 	e := jobEngine(t, "c-end", filterLog, withFilter(run))
 	if _, err := e.Stop(t.Context(), "c-end", "done"); err != nil {
@@ -195,6 +200,7 @@ func TestFinishedCommandCarriesTheFilter(t *testing.T) {
 // A command whose filter cannot be recorded beside its log does not start:
 // once the engine forgot it, its output would read unfiltered.
 func TestCommandWhoseFilterCannotBeRecordedFails(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	e := newInterventionEngine(t, t.TempDir(), store, units, nil, &now)
@@ -217,6 +223,7 @@ func TestCommandWhoseFilterCannotBeRecordedFails(t *testing.T) {
 }
 
 func TestWorkerAdvertisesOutputFilters(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-cap", "")
 	if !slices.Contains(e.resources.Capabilities, CapOutputFilter) {
 		t.Errorf("capabilities %q lack %q: the controller would refuse every filter", e.resources.Capabilities, CapOutputFilter)

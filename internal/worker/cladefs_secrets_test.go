@@ -120,6 +120,7 @@ func awaitStore(t *testing.T, eng *Engine, ok func(*pb.CladefsStore) bool, what 
 // the files, restarts cladefsd, reports the cluster's, and forgets the cells
 // it recorded in the bucket it left, deleting none.
 func TestLinuxWorkerMovesCladefsdOntoTheClustersSecrets(t *testing.T) {
+	t.Parallel()
 	h := newHostCladefsd(t, oldCladefsEnv, "old-key")
 	dir := t.TempDir()
 	// A worker built before it read them recorded no bucket.
@@ -208,6 +209,7 @@ func TestLinuxWorkerMovesCladefsdOntoTheClustersSecrets(t *testing.T) {
 // A worker that cannot get the cluster's secrets stops nothing and restarts
 // nothing: it reports why, and asks again a while later, not each heartbeat.
 func TestLinuxWorkerReportsWhyItCannotMoveCladefsd(t *testing.T) {
+	t.Parallel()
 	h := newHostCladefsd(t, oldCladefsEnv, "old-key")
 	eng := openLinuxEngine(t, t.TempDir(), h)
 	defer eng.Close()
@@ -234,6 +236,7 @@ func TestLinuxWorkerReportsWhyItCannotMoveCladefsd(t *testing.T) {
 // change after, the worker cannot say what it runs with, so it reports no
 // digest (the controller's then differs, and the worker restarts it).
 func TestLinuxWorkerReportsNoDigestForFilesChangedSinceCladefsdStarted(t *testing.T) {
+	t.Parallel()
 	h := newHostCladefsd(t, oldCladefsEnv, "old-key")
 	h.started = time.Now().Add(-time.Hour)
 	eng := openLinuxEngine(t, t.TempDir(), h)

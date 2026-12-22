@@ -72,6 +72,7 @@ func sparseFile(t *testing.T, store *fake.Store, vol, name string, n int64) {
 // start a build that runs out of disk midway. A node under its disk hold
 // refuses even one that says nothing of its need.
 func TestANodeRefusesAWorkspaceItHasNoDiskFor(t *testing.T) {
+	t.Parallel()
 	e, store := diskEngine(t, 100<<30, 40<<30) // keeps 5 GiB free
 	// Made to need 30 GiB, holding 10 GiB of it so far: 20 GiB kept for it.
 	sparseFile(t, store, "ws/a", "target/big", 10<<30)
@@ -124,6 +125,7 @@ func TestANodeRefusesAWorkspaceItHasNoDiskFor(t *testing.T) {
 // still there: its project's next workspaces are expected to need as much
 // (issue 44). Its release says so, for the controller to learn it.
 func TestAWorkspaceKeepsTheMostDiskItHeld(t *testing.T) {
+	t.Parallel()
 	e, store := diskEngine(t, 100<<30, 60<<30)
 	e.mu.Lock()
 	e.workspaces["w"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w", Project: "app", State: idle}, Volume: "ws/w"}}
@@ -169,6 +171,7 @@ func TestAWorkspaceKeepsTheMostDiskItHeld(t *testing.T) {
 // a new workspace gets is the governor's when it is less, a node whose
 // governor allows nothing more holds new work, and both say which limit.
 func TestCladefsDiskGovernorLimitsANewWorkspace(t *testing.T) {
+	t.Parallel()
 	e, _ := diskEngine(t, 500<<30, 60<<30) // keeps 25 GiB free: 35 GiB past it
 	e.mu.Lock()
 	e.governed = &governedDisk{allowance: 34 << 30, committed: 24 << 30}
@@ -203,6 +206,7 @@ func TestCladefsDiskGovernorLimitsANewWorkspace(t *testing.T) {
 // than subtracted from the smaller OS root filesystem, which previously caused
 // vultr-cdg-e019 to reject new workspaces with NODES_BUSY despite 3 TiB free.
 func TestMultiDiskCladefsNodeMeasuresRoomFromGovernedPool(t *testing.T) {
+	t.Parallel()
 	// Small OS root filesystem: 400 GiB total, 350 GiB free (20 GiB kept -> 330 GiB).
 	e, _ := diskEngine(t, 400<<30, 350<<30)
 	e.mu.Lock()
@@ -246,6 +250,7 @@ func TestMultiDiskCladefsNodeMeasuresRoomFromGovernedPool(t *testing.T) {
 // so an idle workspace created under an earlier larger estimate does not lock
 // out the node (board #16822).
 func TestStaleDiskReserveExpiresWhenIdle(t *testing.T) {
+	t.Parallel()
 	e, _ := diskEngine(t, 400<<30, 350<<30)
 	now := e.nowMs()
 	e.mu.Lock()

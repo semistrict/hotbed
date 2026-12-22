@@ -120,6 +120,7 @@ func startMockControllerTunnel(t *testing.T, pipes pipeOpener) (send func(tunnel
 }
 
 func TestWorkerHTTPProxyOverTunnel(t *testing.T) {
+	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/echo":
@@ -255,6 +256,7 @@ func TestWorkerHTTPProxyOverTunnel(t *testing.T) {
 }
 
 func TestWorkerWSProxyOverTunnel(t *testing.T) {
+	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/auth-fail" {
 			w.Header().Set("X-Why", "bad-token")

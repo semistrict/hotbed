@@ -19,6 +19,7 @@ import (
 )
 
 func TestPickBase(t *testing.T) {
+	t.Parallel()
 	p := &pb.HostedProject{
 		Name:  "demo",
 		Repos: []*pb.Repo{{Id: "app", Url: "https://example.invalid/app.git", Branch: "main"}},
@@ -145,6 +146,7 @@ func demoProject(steps ...*pb.Step) *pb.HostedProject {
 // built, not from the base image, and the next node builds on that in turn:
 // one chain of bases for the arch.
 func TestNodesBuildOnEachOthersBases(t *testing.T) {
+	t.Parallel()
 	p := demoProject(&pb.Step{Name: "build", Hash: "h1", EveryPull: true})
 	a, b := newSharingNode(t, 100), newSharingNode(t, 200)
 
@@ -189,6 +191,7 @@ func TestNodesBuildOnEachOthersBases(t *testing.T) {
 // A node that just built a base builds on it while the controller, which has
 // not heard of it yet, still hands out an older one.
 func TestNodeBuildsOnItsOwnFreshBase(t *testing.T) {
+	t.Parallel()
 	p := demoProject()
 	a, b := newSharingNode(t, 100), newSharingNode(t, 200)
 	a.ensure(t, p, "c1", nil)
@@ -203,6 +206,7 @@ func TestNodeBuildsOnItsOwnFreshBase(t *testing.T) {
 // A node with no base of its own hands out the cluster's base at once, and
 // holds it, when a freshen to the new commit may wait for the background.
 func TestNodeHandsOutSharedBaseWhileFreshenWaits(t *testing.T) {
+	t.Parallel()
 	p := demoProject()
 	a, b := newSharingNode(t, 100), newSharingNode(t, 200)
 	a.ensure(t, p, "c1", nil)
@@ -226,6 +230,7 @@ func TestNodeHandsOutSharedBaseWhileFreshenWaits(t *testing.T) {
 // The base to build on is gone (retired while a stale copy of it was still to
 // hand): a node builds on the base it holds, not from the base image.
 func TestBuildOnHeldBaseWhenSharedBaseIsGone(t *testing.T) {
+	t.Parallel()
 	p := demoProject()
 	a, b := newSharingNode(t, 100), newSharingNode(t, 200)
 	a.ensure(t, p, "c1", nil)
@@ -250,6 +255,7 @@ func TestBuildOnHeldBaseWhenSharedBaseIsGone(t *testing.T) {
 // A held base whose cell is gone is forgotten: the node builds from the base
 // image, and no longer tells the controller it holds the gone one.
 func TestHeldBaseWhoseCellIsGoneIsForgotten(t *testing.T) {
+	t.Parallel()
 	p := demoProject()
 	n := newSharingNode(t, 100)
 	gone := n.ensure(t, p, "c1", nil)
@@ -274,6 +280,7 @@ func TestHeldBaseWhoseCellIsGoneIsForgotten(t *testing.T) {
 // holds no longer, never one it holds, and reports each deletion until a
 // heartbeat delivers it.
 func TestHeldBasesRetireOnlyUnheldCells(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := &fakeRetireCladefsClient{}
 	store, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: filepath.Join(t.TempDir(), "cells")}, api, nil, nil)
@@ -307,6 +314,7 @@ func TestHeldBasesRetireOnlyUnheldCells(t *testing.T) {
 // against an older base picked before it was built; an up-to-date base, or
 // any once the controller has heard of the fresh one, replaces it.
 func TestHoldKeepsAFreshBaseAgainstOlderPicks(t *testing.T) {
+	t.Parallel()
 	var h heldBases
 	ref := func(cell uint64) *projectBase {
 		return &projectBase{Ref: cladefs.CellRef{Cell: cell, Version: 1}, BaseID: "b"}
@@ -333,6 +341,7 @@ func TestHoldKeepsAFreshBaseAgainstOlderPicks(t *testing.T) {
 // doubling from a minute, and once given up on it is reported retired, so the
 // controller stops asking.
 func TestRetireBacksOffACellThatWillNotDelete(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := &fakeRetireCladefsClient{deleteErr: func(*cladefsdv1.DeleteCellRequest) error {
 		return status.Error(codes.DeadlineExceeded, "context deadline exceeded")
@@ -381,6 +390,7 @@ func TestRetireBacksOffACellThatWillNotDelete(t *testing.T) {
 }
 
 func TestMissingSharedVersionCannotBeReadopted(t *testing.T) {
+	t.Parallel()
 	p := demoProject()
 	source := newSharingNode(t, 100)
 	gone := source.ensure(t, p, "c1", nil)
@@ -401,6 +411,7 @@ func TestMissingSharedVersionCannotBeReadopted(t *testing.T) {
 }
 
 func TestMissingVersionPreservesNewerHeldVersion(t *testing.T) {
+	t.Parallel()
 	p := demoProject()
 	n := newSharingNode(t, 100)
 	current := n.ensure(t, p, "c1", nil)
@@ -413,6 +424,7 @@ func TestMissingVersionPreservesNewerHeldVersion(t *testing.T) {
 }
 
 func TestMissingWorkspaceBaseRequiresDefinitiveForkFailure(t *testing.T) {
+	t.Parallel()
 	if missingWorkspaceBase(status.Error(codes.NotFound, "boot file missing")) {
 		t.Fatal("boot failure invalidated the base")
 	}
@@ -423,6 +435,7 @@ func TestMissingWorkspaceBaseRequiresDefinitiveForkFailure(t *testing.T) {
 
 // A shared freshen must survive the release of its first workspace (#18017).
 func TestWorkspaceBaseDemand(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"finish", "release last", "different recipe", "worker stop"} {
 		t.Run(mode, func(t *testing.T) {
 			var h heldBases
@@ -508,6 +521,7 @@ func TestWorkspaceBaseDemand(t *testing.T) {
 }
 
 func TestAdoptForBuildSettlesCancelledDuplicateCleanly(t *testing.T) {
+	t.Parallel()
 	p := demoProject()
 	p.ScratchEpoch = 2
 	p.Steps = []*pb.Step{{Name: "build", Hash: "h-step-1"}}

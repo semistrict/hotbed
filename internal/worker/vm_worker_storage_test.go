@@ -13,6 +13,7 @@ import (
 
 // Workers require the VM + cladefs runtime: a config without vm.enabled is not runnable.
 func TestRuntimeEnabledRequiresVM(t *testing.T) {
+	t.Parallel()
 	if runtimeEnabled(statedir.WorkerConfig{}) {
 		t.Fatal("empty config should not enable a runtime")
 	}
@@ -28,6 +29,7 @@ func TestRuntimeEnabledRequiresVM(t *testing.T) {
 // directory, without a local base image: its rootfs identity is BaseSpec,
 // and a chroot base, which only a local base image could start, fails hard.
 func TestVMEngineRunsWithoutLocalBaseImage(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	spec := baseimage.Spec{User: "dev", UID: 1001, GID: 1002}
 	eng, err := NewEngine(t.Context(), EngineConfig{
@@ -55,6 +57,7 @@ func TestVMEngineRunsWithoutLocalBaseImage(t *testing.T) {
 // BaseSpec comes from BaseImage when only it is set, and an engine given
 // both, differing, refuses to guess which one its rootfs is.
 func TestNewEngineBaseSpecFollowsBaseImage(t *testing.T) {
+	t.Parallel()
 	store := &fake.Store{Root: t.TempDir()}
 	img := fake.BaseImage(store)
 	eng, err := NewEngine(t.Context(), EngineConfig{

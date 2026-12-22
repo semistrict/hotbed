@@ -12,6 +12,7 @@ import (
 )
 
 func TestBoundMachinedCgroup(t *testing.T) {
+	t.Parallel()
 	// Missing directory (non-VM host) is a no-op.
 	if err := boundMachinedCgroup(filepath.Join(t.TempDir(), "missing"), unit.Backstop{High: 1 << 30, Max: 2 << 30}); err != nil {
 		t.Fatalf("missing cgroup dir returned err: %v", err)

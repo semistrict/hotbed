@@ -167,6 +167,7 @@ func (c *stallingConn) resume() {
 }
 
 func TestShellPTYResizeAndInteractive(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	eng, srv, wsID := startShellTestEngine(t, &now)
 
@@ -233,6 +234,7 @@ func TestShellPTYResizeAndInteractive(t *testing.T) {
 }
 
 func TestShellSecurityTicketsAndGate(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	eng, srv, wsID := startShellTestEngine(t, &now)
 
@@ -293,6 +295,7 @@ func TestShellSecurityTicketsAndGate(t *testing.T) {
 }
 
 func TestShellValidationAndReleaseStopsShell(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	eng, srv, wsID := startShellTestEngine(t, &now)
 
@@ -356,6 +359,7 @@ func TestShellValidationAndReleaseStopsShell(t *testing.T) {
 // immediately (which races OpenSSH's SSH_MSG_DISCONNECT and causes exit 255
 // "Connection reset by peer" / "Broken pipe": board 8025, board 8316).
 func TestShellTeardownWaitsForClientDisconnect(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 
 	t.Run("exec waits for client disconnect before closing transport", func(t *testing.T) {
@@ -589,6 +593,7 @@ func TestShellTeardownWaitsForClientDisconnect(t *testing.T) {
 // A throwaway workspace holds its one command and nothing else: no shell
 // opens in it.
 func TestShellRefusesAThrowawayWorkspace(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	eng, _, wsID := startShellTestEngine(t, &now)
 	eng.mu.Lock()

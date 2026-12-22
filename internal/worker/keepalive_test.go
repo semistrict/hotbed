@@ -26,6 +26,7 @@ func keepaliveClient(t *testing.T) (hotbedv1connect.WorkspaceServiceClient, *Eng
 // A WatchWorkspace of a workspace that does not change sends it again, as
 // its keepalive.
 func TestWatchWorkspaceSendsKeepalivesWhileQuiet(t *testing.T) {
+	t.Parallel()
 	client, _ := keepaliveClient(t)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -54,6 +55,7 @@ func TestWatchWorkspaceSendsKeepalivesWhileQuiet(t *testing.T) {
 // while the resume waits on the command's freeze, which pushing its memory
 // to swap can hold for long.
 func TestFollowLogSendsKeepalivesWhileItsWaitResumes(t *testing.T) {
+	t.Parallel()
 	client, eng := keepaliveClient(t)
 	eng.mu.Lock()
 	c := eng.newCommand(&pb.CommandRecord{
@@ -89,6 +91,7 @@ func TestFollowLogSendsKeepalivesWhileItsWaitResumes(t *testing.T) {
 // again: it must be back before the worker stops its attached command as
 // orphaned, with room for a controller deploy's reconnect (issue #20).
 func TestStreamSilenceLeavesRoomBeforeOrphanAfter(t *testing.T) {
+	t.Parallel()
 	if room := orphanAfter - api.StreamSilence; room < 10*time.Second {
 		t.Errorf("orphanAfter %s leaves %s past api.StreamSilence %s to follow again, want at least 10s", orphanAfter, room, api.StreamSilence)
 	}

@@ -62,6 +62,7 @@ func (e *Engine) start(t *testing.T, units *fake.Units, now *time.Time, id, ws, 
 // session, and when a focus session finishes a command while it already has
 // more work queued on the node, it drains its queued work before switching.
 func TestFocusSessionContinuityUnderConstraint(t *testing.T) {
+	t.Parallel()
 	t.Run("focus session drains its queued work before switching, but higher priority still wins", func(t *testing.T) {
 		e, units, _, now := parkEngine(t)
 		e.workspaces["a"].ws().SessionId = "sess-1"
@@ -221,6 +222,7 @@ func TestFocusSessionContinuityUnderConstraint(t *testing.T) {
 // memory pressure hysteresis (holds at 22%, stays held at 15%, resumes below
 // 12%) so brief dips do not flap admission.
 func TestBusyNodeAdmitsUnderFullAtAndMemoryPressureHysteresis(t *testing.T) {
+	t.Parallel()
 	e, units, sys, now := parkEngine(t)
 	_ = e.start(t, units, now, "run-1", "a", "build")
 
@@ -377,6 +379,7 @@ func (u *countingUnits) StatusMany(ctx context.Context, names []string) (map[str
 // Engine.step must query all live commands in one batched StatusMany call
 // instead of N sequential Status calls per tick (board 8013).
 func TestStepBatchesStatusMany(t *testing.T) {
+	t.Parallel()
 	baseUnits := &fake.Units{}
 	units := &countingUnits{Units: baseUnits}
 	sys := fake.NewSystem()
@@ -453,6 +456,7 @@ func TestStepBatchesStatusMany(t *testing.T) {
 // into a full swap cap. Once swap headroom returns (or the node goes idle),
 // queued work admits immediately.
 func TestSwapFullHoldsNewWorkWhenRAMAboveAdmitLimit(t *testing.T) {
+	t.Parallel()
 	e, units, sys, clk := parkEngine(t)
 	e.start(t, units, clk, "c-run", "a", "build")
 	// 75% RAM used (>= thawBelow 70%, < admitMemory 86%) and 98% slice swap full.
@@ -504,6 +508,7 @@ func TestSwapFullHoldsNewWorkWhenRAMAboveAdmitLimit(t *testing.T) {
 // was removed) is thawed on a node that takes no measurements: nothing else
 // would ever thaw it.
 func TestALeftoverParkedCommandIsThawed(t *testing.T) {
+	t.Parallel()
 	e, units, _, now := parkEngine(t)
 	c := e.start(t, units, now, "left-1", "a", "build")
 	if err := units.Freeze(t.Context(), c.unitName()); err != nil {

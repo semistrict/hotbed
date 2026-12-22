@@ -67,6 +67,7 @@ func (u *cancelOnStartUnits) Start(ctx context.Context, s unit.Spec) error {
 // the command must stay queued for the next worker process rather than being
 // marked permanently FAILED with "could not start: context canceled".
 func TestAdmitLeavesCommandQueuedOnWorkerShutdown(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "store")}
@@ -140,6 +141,7 @@ func TestAdmitLeavesCommandQueuedOnWorkerShutdown(t *testing.T) {
 // admit() must not start any newly queued command in the TOCTOU window before
 // ctx is canceled; cancelRestart re-enables admission if the swap fails.
 func TestBeginRestartBlocksNewAdmitAtomically(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "store")}

@@ -25,6 +25,7 @@ func (s *spaceStore) Space(context.Context) (storage.Space, error) {
 // walk read, minutes old (issue 43: freed space showed, and held work, two
 // minutes on).
 func TestReportedDiskFreeIsTheFilesystemsNow(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st := &spaceStore{Store: &fake.Store{Root: filepath.Join(dir, "volumes")}}
 	st.free.Store(1 << 30)

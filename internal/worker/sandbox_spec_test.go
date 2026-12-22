@@ -18,6 +18,7 @@ import (
 // and tracefs so builds, tests, and measurements all have perf, cgroups, and
 // passwordless sudo to root.
 func TestCommandsRunChrootedWithPerfmonAndTraceFS(t *testing.T) {
+	t.Parallel()
 	store := &fake.Store{Root: t.TempDir()}
 	e, err := NewEngine(t.Context(), EngineConfig{
 		Dir: t.TempDir(), NodeID: "n", Host: "ubu1", Bench: fake.NewIsolation("7-10", 7),
@@ -55,6 +56,7 @@ func TestCommandsRunChrootedWithPerfmonAndTraceFS(t *testing.T) {
 // the worker runs the same helpers on the host, and root of a sandbox may
 // write a read-write idmapped bind of root's files.
 func TestGitAuthIsReadOnlyInARootfs(t *testing.T) {
+	t.Parallel()
 	e := &Engine{gitAuth: stubGitAuth{dir: "/var/lib/hotbed/git-auth"}}
 	var spec unit.Spec
 	e.inRootfs(&spec, "/vol/ws/a")
@@ -77,6 +79,7 @@ func (s stubGitAuth) Close() error        { return nil }
 // backend rather than silently falling back to host-root execution (board
 // 7872).
 func TestNewEngineRequiresBaseImage(t *testing.T) {
+	t.Parallel()
 	store := &fake.Store{Root: t.TempDir()}
 	if _, err := NewEngine(t.Context(), EngineConfig{
 		Dir: t.TempDir(), NodeID: "n", Host: "ubu1",
@@ -91,6 +94,7 @@ func TestNewEngineRequiresBaseImage(t *testing.T) {
 // configuring cgroupfs + file event logging so rootless podman and buildah
 // work without a systemd user session (board 10735).
 func TestCommandsAndShellsGetRuntimeDirAndContainersConf(t *testing.T) {
+	t.Parallel()
 	store := &fake.Store{Root: t.TempDir()}
 	stateDir := t.TempDir()
 	e, err := NewEngine(t.Context(), EngineConfig{

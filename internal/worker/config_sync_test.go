@@ -34,6 +34,7 @@ func sha256Hex(b []byte) string {
 }
 
 func TestVMBaseKeyDecoupledFromGuestdAndInvalidatesOnConfigChange(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	guestd := filepath.Join(dir, "hotbed-guestd")
 	if err := os.WriteFile(guestd, []byte("guestd-v1"), 0o755); err != nil {
@@ -95,6 +96,7 @@ func TestVMBaseKeyDecoupledFromGuestdAndInvalidatesOnConfigChange(t *testing.T) 
 }
 
 func TestArtifactStoreEnsureAndVerify(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	payload := []byte("fake-vmlinux-with-nested-kvm-enabled")
 	payloadSHA := sha256Hex(payload)
@@ -165,6 +167,7 @@ func TestArtifactStoreEnsureAndVerify(t *testing.T) {
 }
 
 func TestMergeWorkerConfigAndRequiresRestart(t *testing.T) {
+	t.Parallel()
 	local := statedir.WorkerConfig{
 		ClusterID: "c1",
 		User:      "ramon",
@@ -218,6 +221,7 @@ func TestMergeWorkerConfigAndRequiresRestart(t *testing.T) {
 }
 
 func TestConfigSyncerHotReloadsManagedArtifactsAndRestartsOnStructuralChange(t *testing.T) {
+	t.Parallel()
 	kernelBytes := []byte("nested-kvm-vmlinux-v2")
 	guestdBytes := []byte("hotbed-guestd-with-dev-0666")
 	kernelSHA := sha256Hex(kernelBytes)
@@ -353,6 +357,7 @@ func TestConfigSyncerHotReloadsManagedArtifactsAndRestartsOnStructuralChange(t *
 // cluster config must NOT switch a Firecracker worker's kernel until
 // `hotbed system upgrade` installs the matching cladefsd and Firecracker.
 func TestConfigSyncerDefersKernelPinUntilInstalledSystemMatches(t *testing.T) {
+	t.Parallel()
 	k1 := []byte("vmlinux-v1")
 	k2 := []byte("vmlinux-v2")
 	cladefsdV1 := []byte("cladefsd-v1")
@@ -467,6 +472,7 @@ func TestConfigSyncerDefersKernelPinUntilInstalledSystemMatches(t *testing.T) {
 // must not overwrite it during startup (ApplyCachedArtifacts) or heartbeats
 // (ConfigSyncer.Reconcile).
 func TestConfigSyncerKeepsMachinedPairedKernelPath(t *testing.T) {
+	t.Parallel()
 	remoteKernel := []byte("cluster-arm64-kernel-v2")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(remoteKernel)
@@ -535,6 +541,7 @@ func TestConfigSyncerKeepsMachinedPairedKernelPath(t *testing.T) {
 }
 
 func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
+	t.Parallel()
 	const GiB = int64(1) << 30
 	cases := []struct {
 		name       string
@@ -685,6 +692,7 @@ func TestFileMatchesSHA256StatCache(t *testing.T) {
 }
 
 func TestNestedKVMHeartbeatFollowsWorkerConfig(t *testing.T) {
+	t.Parallel()
 	if goruntime.GOOS != "linux" || goruntime.GOARCH != "amd64" {
 		t.Skip("Linux amd64 only")
 	}

@@ -11,6 +11,7 @@ import (
 )
 
 func TestHostBoot(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	dir := t.TempDir()
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
@@ -61,6 +62,7 @@ func TestHostBoot(t *testing.T) {
 // The host can disappear before Start returns, even before the queued
 // command is durable in SQLite. The node warning must stand on its own.
 func TestHostBootDuringLaunch(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	dir := t.TempDir()
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
@@ -89,6 +91,7 @@ func TestHostBootDuringLaunch(t *testing.T) {
 }
 
 func TestHostBootAfterMigration(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	dir := t.TempDir()
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}

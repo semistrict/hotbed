@@ -58,6 +58,7 @@ func (stubTunnelService) TraceCommand(ctx context.Context, req *pb.TraceCommandR
 }
 
 func TestWorkerWebSocketTunnel(t *testing.T) {
+	t.Parallel()
 	srv := httpx.NewServer()
 	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, stubTunnelService{})
 	mux := http.NewServeMux()
@@ -231,6 +232,7 @@ func TestWorkerWebSocketTunnel(t *testing.T) {
 }
 
 func TestWorkerWebSocketTunnelReadTimeoutOnSilentServer(t *testing.T) {
+	t.Parallel()
 	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -281,6 +283,7 @@ func (h heldPipes) OpenPipe(context.Context, string, string, int) (net.Conn, err
 // closed, so the worker dials again: the pipe drains what the client sent
 // until the read loop closes it, which it must do before waiting for it.
 func TestTunnelEndsWithAPipeOpen(t *testing.T) {
+	t.Parallel()
 	opened := make(chan struct{})
 	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
@@ -347,6 +350,7 @@ func (q quitOnCancel) FollowLog(ctx context.Context, _ *pb.FollowLogRequest, _ h
 // stream as if it had ended as it should instead of failing it as
 // WorkerUnreachable for the client to ride out.
 func TestTunnelEndingConnectionSendsNothingMore(t *testing.T) {
+	t.Parallel()
 	svc := quitOnCancel{started: make(chan struct{})}
 	srv := httpx.NewServer()
 	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, svc)
@@ -411,6 +415,7 @@ func downloadReq(window int64) tunnelDownMessage {
 // those before: the controller keeps a stream's unread messages, and a
 // download of gigabytes outran its buffer.
 func TestTunnelStreamWindowHoldsMessagesUntilAcked(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
 		var msgs []int
@@ -461,6 +466,7 @@ func TestTunnelStreamWindowHoldsMessagesUntilAcked(t *testing.T) {
 // A message larger than the window goes alone, once nothing is
 // unacknowledged, rather than never.
 func TestTunnelStreamWindowPassesAMessageLargerThanIt(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
 		var types []string
@@ -491,6 +497,7 @@ func TestTunnelStreamWindowPassesAMessageLargerThanIt(t *testing.T) {
 // A call whose caller goes while its window is full ends, its handler
 // told so, rather than waiting for an ack that never comes.
 func TestTunnelStreamWindowEndsWithItsCall(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
@@ -510,6 +517,7 @@ func TestTunnelStreamWindowEndsWithItsCall(t *testing.T) {
 // controller deploys first and calls new procedures on old workers. (Before
 // asHTTP2 a stream got INTERNAL "HTTP Version Not Supported".)
 func TestTunnelUnknownProcedureIsUnimplemented(t *testing.T) {
+	t.Parallel()
 	handler := Handler(httpx.Peer{NodeID: "cf:cluster-1", Hostname: "controller"}, nil)
 	for _, stream := range []bool{false, true} {
 		var got []tunnelUpMessage
@@ -563,6 +571,7 @@ func (s *stalledSyncService) Sync(ctx context.Context, stream hotbedv1connect.Wo
 // unary RPCs (like QueryOutput / GetWorkspace), even when more than 64 frames
 // arrive while it is stalled (board 14591).
 func TestTunnelStalledClientStreamDoesNotBlockUnaryRPC(t *testing.T) {
+	t.Parallel()
 	svc := &stalledSyncService{
 		started: make(chan struct{}),
 		release: make(chan struct{}),
@@ -718,6 +727,7 @@ func TestTunnelStalledClientStreamDoesNotBlockUnaryRPC(t *testing.T) {
 // neither block unrelated unary RPCs when >64 pipe_data frames arrive nor
 // deadlock tunnel teardown when the connection closes (board 14591).
 func TestTunnelStalledPipeDoesNotBlockUnaryRPC(t *testing.T) {
+	t.Parallel()
 	srv := httpx.NewServer()
 	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, stubTunnelService{})
 	mux := http.NewServeMux()
@@ -821,6 +831,7 @@ func TestTunnelStalledPipeDoesNotBlockUnaryRPC(t *testing.T) {
 // call is aborted with a retryable WORKER_UNREACHABLE error; the shared tunnel
 // stays alive for unrelated RPCs.
 func TestTunnelOverflowingClientStreamAbortsOnlyThatCall(t *testing.T) {
+	t.Parallel()
 	svc := &stalledSyncService{
 		started: make(chan struct{}),
 		release: make(chan struct{}),
@@ -938,6 +949,7 @@ func TestTunnelOverflowingClientStreamAbortsOnlyThatCall(t *testing.T) {
 // When a stalled pipe exceeds its receive buffer cap, only that pipe closes
 // with a clear error while the tunnel stays alive for unrelated RPCs.
 func TestTunnelOverflowingPipeClosesOnlyThatPipe(t *testing.T) {
+	t.Parallel()
 	srv := httpx.NewServer()
 	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, stubTunnelService{})
 	mux := http.NewServeMux()
@@ -1041,6 +1053,7 @@ func TestTunnelOverflowingPipeClosesOnlyThatPipe(t *testing.T) {
 }
 
 func TestWorkerTunnelAdvertisesAndAnswersTunnelPingDuringStalledSync(t *testing.T) {
+	t.Parallel()
 	stalled := &stalledSyncService{
 		started: make(chan struct{}),
 		release: make(chan struct{}),
@@ -1143,6 +1156,7 @@ func TestWorkerTunnelAdvertisesAndAnswersTunnelPingDuringStalledSync(t *testing.
 }
 
 func TestTunnelStreamWriterDrainsSplitAndCoalescedFrames(t *testing.T) {
+	t.Parallel()
 	var sent []tunnelUpMessage
 	w := &tunnelStreamWriter{
 		ctx:    t.Context(),

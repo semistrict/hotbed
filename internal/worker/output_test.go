@@ -28,6 +28,7 @@ func outputOf(t *testing.T, log string) *output {
 }
 
 func TestOutputSortsFailures(t *testing.T) {
+	t.Parallel()
 	one := int32(1)
 	for _, tc := range []struct {
 		name, log, kind string
@@ -63,6 +64,7 @@ func TestOutputSortsFailures(t *testing.T) {
 // Output catches up from where it left off as the log grows, and a line
 // split across catch-ups counts once, whole.
 func TestOutputReadsAGrowingLog(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "c.log")
 	f, err := os.Create(path)
 	if err != nil {
@@ -89,6 +91,7 @@ func TestOutputReadsAGrowingLog(t *testing.T) {
 // A line far longer than any scan buffer neither stops the scan nor hides
 // what follows it.
 func TestOutputSurvivesAHugeLine(t *testing.T) {
+	t.Parallel()
 	log := "   Compiling a v1\n" + strings.Repeat("x", 8<<20) + "\nerror: after the long line\n   Compiling b v1\n"
 	units, failure := outputOf(t, log).result(failed, new(int32), "build")
 	if units != 2 || failure != "compile" {
@@ -120,6 +123,7 @@ func outputEngine(t *testing.T, limit cmdlog.Limit) (*Engine, *fake.Units) {
 // too though it lacks a newline, read as the command ran and after its unit
 // is gone, not from the whole log under the engine's lock.
 func TestEndedCommandIsSortedByItsOutput(t *testing.T) {
+	t.Parallel()
 	e, units := outputEngine(t, cmdlog.Limit{})
 	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
 		Id: "c-1", WorkspaceId: "w", Kind: "build",
@@ -154,6 +158,7 @@ func TestEndedCommandIsSortedByItsOutput(t *testing.T) {
 // its disk use stays near the limit, the command says how much it dropped,
 // and its end records it.
 func TestRunningCommandsLogKeepsToTheLimit(t *testing.T) {
+	t.Parallel()
 	e, units := outputEngine(t, cmdlog.Limit{Head: 1 << 20, Tail: 2 << 20})
 	// 20 MiB of output, then it waits to be stopped.
 	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
@@ -210,6 +215,7 @@ func eventuallyTrue(t *testing.T, what string, cond func() bool) {
 // before the rest is read, so the read is at most the limit, and its end
 // records what was dropped.
 func TestEndedCommandsLogIsCompactedBeforeItIsRead(t *testing.T) {
+	t.Parallel()
 	e, units := outputEngine(t, cmdlog.Limit{Head: 1 << 20, Tail: 2 << 20})
 	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
 		Id: "c-1", WorkspaceId: "w",
@@ -234,6 +240,7 @@ func TestEndedCommandsLogIsCompactedBeforeItIsRead(t *testing.T) {
 }
 
 func TestNewEngineRefusesALogLimitWithNoTail(t *testing.T) {
+	t.Parallel()
 	store := &fake.Store{Root: t.TempDir()}
 	_, err := NewEngine(t.Context(), EngineConfig{
 		Dir: t.TempDir(), NodeID: "n", Host: "asahimbp", Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
@@ -248,6 +255,7 @@ func TestNewEngineRefusesALogLimitWithNoTail(t *testing.T) {
 // still wraps space-padded progress rows even after the command is forgotten
 // from live engine memory, and cmdlog.Remove cleans the sidecar up.
 func TestQueryOutputUsesTTYSidecarAfterCommandForgotten(t *testing.T) {
+	t.Parallel()
 	e, _ := outputEngine(t, cmdlog.Limit{})
 	path := filepath.Join(e.logsDir(), "c-tty.log")
 	pad := func(s string) string {
@@ -281,6 +289,7 @@ func TestQueryOutputUsesTTYSidecarAfterCommandForgotten(t *testing.T) {
 // change notifications on exit, pause, and live-migration freeze without
 // polling, and --until still matches newly written output incrementally.
 func TestWaitOutputWakesEventDrivenOnStateAndMigration(t *testing.T) {
+	t.Parallel()
 	e, _ := outputEngine(t, cmdlog.Limit{})
 
 	addRunning := func(wsID, cmdID string) (*workspace, *command, string) {
@@ -396,6 +405,7 @@ func TestWaitOutputWakesEventDrivenOnStateAndMigration(t *testing.T) {
 }
 
 func TestOutputNonMatchingLinesZeroAllocsAndGitProgressParsed(t *testing.T) {
+	// Serial: testing.AllocsPerRun panics in parallel tests.
 	o := newOutput("")
 	boring := []byte("2026-12-20T22:00:00Z INFO running integration test suite step 42 of 100")
 	if allocs := testing.AllocsPerRun(200, func() {

@@ -70,6 +70,7 @@ func (f *fakeLinkCladefsd) DecommissionHost(_ context.Context, req *cladefsdv1.D
 // incarnation and apply the scoped peer mesh again via SetScopedPeers (never
 // legacy SetPeers), and decommission again what only the old daemon had done.
 func TestCladefsdLinkFollowsARestartedDaemon(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := &fakeLinkCladefsd{incarnation: 7}
 	st, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: t.TempDir()}, api, nil, nil)
@@ -123,6 +124,7 @@ func TestCladefsdLinkFollowsARestartedDaemon(t *testing.T) {
 // Standalone zero-ingress nodes set CladefsPeerSite without CladefsPeerAddr
 // and must never invoke SetScopedPeers or SetPeers.
 func TestCladefsdLinkSkipsSetScopedPeersOnStandaloneNode(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := &fakeLinkCladefsd{incarnation: 9}
 	st, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: t.TempDir()}, api, nil, nil)
@@ -144,6 +146,7 @@ func TestCladefsdLinkSkipsSetScopedPeersOnStandaloneNode(t *testing.T) {
 }
 
 func TestCladefsdLinkBacksOffFailedDecommissionHost(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	now := time.Date(2026, 12, 8, 21, 0, 0, 0, time.UTC)
 	api := &fakeLinkCladefsd{
@@ -196,6 +199,7 @@ func (f *fakeLinkCladefsd) GetCellDiskUsage(_ context.Context, req *cladefsdv1.G
 }
 
 func TestCladefsdLinkProbesDiskUsage(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	calls := make(chan uint64, 8)
 	replies := make(chan codes.Code, 8)

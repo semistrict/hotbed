@@ -59,6 +59,7 @@ func wantStoppedAsIdle(t *testing.T, e *Engine, id, over, held, cores string) {
 // diagnostics taken first: it keeps other work queued for nothing. One busy
 // enough runs on.
 func TestACommandIdleOnMuchMemoryIsStopped(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		cores float64
 		want  pb.CommandState
@@ -94,6 +95,7 @@ func TestACommandIdleOnMuchMemoryIsStopped(t *testing.T) {
 // weighing CPU against memory (a core for each 6 GiB) stopped such builds
 // at 0.92 and 1.23 cores.
 func TestSteadySingleThreadedWorkIsNotIdle(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		held  int64
 		cores float64
@@ -118,6 +120,7 @@ func TestSteadySingleThreadedWorkIsNotIdle(t *testing.T) {
 // admission reserves for it: the most it once held, its estimate or the
 // memory it was guaranteed. Stopping one that holds little frees little.
 func TestWhatACommandHoldsCounts(t *testing.T) {
+	t.Parallel()
 	t.Run("not the most it held", func(t *testing.T) {
 		e, units, _, now := parkEngine(t)
 		e.start(t, units, now, "tests-1", "a", "test")
@@ -153,6 +156,7 @@ func TestWhatACommandHoldsCounts(t *testing.T) {
 // Its average is taken over the last five minutes: once one that computed
 // stops, it is stopped as soon as that average falls below half a core.
 func TestACommandThatStopsComputingIsStoppedOnceItsAverageFalls(t *testing.T) {
+	t.Parallel()
 	e, units, _, now := parkEngine(t)
 	e.start(t, units, now, "hang-1", "a", "build")
 	units.SetAnon("hotbed-hang-1", 12<<30)
@@ -174,6 +178,7 @@ func TestACommandThatStopsComputingIsStoppedOnceItsAverageFalls(t *testing.T) {
 // which may rightly wait on what they hold, as a base's freshen, the node's
 // own work (issue 49), or when its run asked to be kept.
 func TestUsingLittleCPUForMuchMemoryExemptions(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		setup func(units *fake.Units, c *command)
@@ -208,6 +213,7 @@ func TestUsingLittleCPUForMuchMemoryExemptions(t *testing.T) {
 // A unit seen frozen while its command is recorded running (mid-pause, or
 // a stray freeze) uses no CPU by design: it starts the watch over.
 func TestUsingLittleCPUIgnoresAFrozenUnit(t *testing.T) {
+	t.Parallel()
 	e, units, _, now := parkEngine(t)
 	c := e.start(t, units, now, "frozen-1", "a", "test")
 	at := now.Add(30 * time.Second)
@@ -226,6 +232,7 @@ func TestUsingLittleCPUIgnoresAFrozenUnit(t *testing.T) {
 // A CPU time that goes back (its unit replaced) starts the watch over, so
 // the window never spans two counters.
 func TestIdleWatchStartsOverWhenCPUTimeGoesBack(t *testing.T) {
+	t.Parallel()
 	var w idleWatch
 	t0 := time.Unix(1795400000, 0)
 	mark := func(d time.Duration, cpu time.Duration) cpuMark {

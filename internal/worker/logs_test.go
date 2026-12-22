@@ -53,6 +53,7 @@ func logsLeft(t *testing.T, e *Engine) []string {
 // old, and a pruned log's reader hears why it is gone. A sidecar whose log
 // is gone goes an hour on: one may be written before its log begins.
 func TestPruneLogs(t *testing.T) {
+	t.Parallel()
 	e, _ := outputEngine(t, cmdlog.Limit{})
 	now := time.Now()
 	writeLogAt(t, e, "expired", 10, now.Add(-8*24*time.Hour))
@@ -106,6 +107,7 @@ func TestPruneLogs(t *testing.T) {
 // A compacted log is budgeted by its kept bytes (excluding its punched hole),
 // not its logical file size (board 7650).
 func TestPruneLogsCountsCompactedLogByKeptBytes(t *testing.T) {
+	t.Parallel()
 	e, _ := outputEngine(t, cmdlog.Limit{})
 	now := time.Now()
 	writeLogAt(t, e, "compacted", 10<<20, now.Add(-2*time.Hour))

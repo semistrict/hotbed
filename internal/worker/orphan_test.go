@@ -84,6 +84,7 @@ func (s *zfsStrictStore) DestroySnapshot(ctx context.Context, snap string) error
 // base volumes newest generation first, preserves all DB-tracked live records,
 // and never touches shared baseimage volumes/snapshots/units (board 7923).
 func TestSweepOrphansOrderAndPreservation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := newZFSStrictStore(t.TempDir())
@@ -237,6 +238,7 @@ func TestSweepOrphansOrderAndPreservation(t *testing.T) {
 
 // One busy orphaned volume must not block sweeping the remaining orphans.
 func TestSweepOrphansBestEffortOnBusyVolume(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := &fake.Store{Root: t.TempDir()}
 	units := &fake.Units{}
@@ -276,6 +278,7 @@ func TestSweepOrphansBestEffortOnBusyVolume(t *testing.T) {
 // preserve its BaseSnapshot even if its base record is no longer in e.bases,
 // whereas a released workspace must not keep an otherwise-orphaned snapshot alive.
 func TestSweepOrphansPreservesLiveWorkspaceBaseSnapshot(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := &fake.Store{Root: t.TempDir()}

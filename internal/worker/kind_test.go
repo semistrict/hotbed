@@ -15,6 +15,7 @@ import (
 // and "shell" otherwise — argv substrings such as " run " or "nextest" never
 // silently reclassify a command as a server or build (board 7876).
 func TestCommandKindDefaultsWithoutArgvInference(t *testing.T) {
+	t.Parallel()
 	e, _, _, _ := parkEngine(t)
 
 	for _, tc := range []struct {
@@ -60,6 +61,7 @@ func TestCommandKindDefaultsWithoutArgvInference(t *testing.T) {
 // under memory pressure and count toward bench CPU accounting, while Port > 0
 // and explicit Kind: "server" commands remain excluded from both (board 7876).
 func TestNonServerRunCommandsCountInBenchAndKeepRunningWhenMemoryIsFull(t *testing.T) {
+	t.Parallel()
 	units, sys := &fake.Units{}, fake.NewSystem()
 	store := &fake.Store{Root: t.TempDir()}
 	now := time.Unix(1795400000, 0)

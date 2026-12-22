@@ -7,6 +7,7 @@ import (
 )
 
 func TestParseLegacyCladefsdServiceAndRenderMachined(t *testing.T) {
+	t.Parallel()
 	const ubu1Unit = `[Unit]
 Description=cladefs extent daemon (cladefsd)
 After=network-online.target tailscaled.service mnt-fxdax\x2dscratch.mount mnt-fxdax\x2dscratch\x2dnvme1.mount
@@ -90,6 +91,7 @@ Environment=CLADEFSD_DRAIN=60
 }
 
 func TestPatchMachinedUnitCapabilities(t *testing.T) {
+	t.Parallel()
 	oldUnit := strings.Join([]string{
 		"[Unit]",
 		"Description=cladefs microVM and extent daemon (machined)",

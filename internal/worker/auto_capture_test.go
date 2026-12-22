@@ -34,6 +34,7 @@ import (
 )
 
 func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -147,6 +148,7 @@ func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
 }
 
 func TestPickAutoCaptureBase(t *testing.T) {
+	t.Parallel()
 	p := &pb.HostedProject{Name: "hotbed", ScratchEpoch: 2}
 	oldEpoch := &projectBase{Ref: cladefs.CellRef{Tenant: 1, Cell: 1, Version: 1}, BaseKey: "k1", ScratchEpoch: 1, CapturedAt: 500}
 	wrongKey := &projectBase{Ref: cladefs.CellRef{Tenant: 1, Cell: 2, Version: 1}, BaseKey: "k2", ScratchEpoch: 2, CapturedAt: 600}
@@ -188,6 +190,7 @@ func TestPickAutoCaptureBase(t *testing.T) {
 }
 
 func TestEngineAutoCapturesAfterSuccessAndSwapsToEphemeral(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -325,6 +328,7 @@ func TestEngineAutoCapturesAfterSuccessAndSwapsToEphemeral(t *testing.T) {
 // bucket-backed fork, capture drops its local copy and moves the workspace
 // onto an ephemeral child, and releasing it deletes the child alone.
 func TestVMBackendOnMachinedCapturesIntoTheBucket(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -396,6 +400,7 @@ func onMachined(b *VMBackend) {
 // auto-capture, and a --fresh workspace forked from the bare OS image must
 // never auto-capture and poison the project's warm base.
 func TestSteppedProjectPreservesStepsOnCaptureAndRefusesBareOSCapture(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -541,6 +546,7 @@ func TestSteppedProjectPreservesStepsOnCaptureAndRefusesBareOSCapture(t *testing
 // worker reports the bases it holds, as every node's does, and forks the
 // one the controller hands it from another node.
 func TestVMBackendOnMachinedReportsAndAdoptsSharedBases(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -628,6 +634,7 @@ func TestVMBackendOnMachinedReportsAndAdoptsSharedBases(t *testing.T) {
 // cancel its in-flight prepare context immediately instead of hanging until
 // ReleaseWorkspace times out.
 func TestReleaseCancelsSlowCladefsPrepareAndDoesNotPoisonHeldBase(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	forkStarted := make(chan struct{}, 1)
@@ -715,6 +722,7 @@ func TestReleaseCancelsSlowCladefsPrepareAndDoesNotPoisonHeldBase(t *testing.T) 
 // forked; the workspace's base build reads the project again instead (here
 // it cannot: its repo has no URL, which the failure says).
 func TestFastPathGoesByWhatTheNodeKnowsOfTheProject(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		known func(e *Engine) projectKnown
@@ -778,6 +786,7 @@ func TestFastPathGoesByWhatTheNodeKnowsOfTheProject(t *testing.T) {
 // What the node knows, the shared base agrees with: it is forked, reading
 // no remote.
 func TestFastPathForksABaseThatHasWhatTheNodeKnows(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -821,6 +830,7 @@ func TestFastPathForksABaseThatHasWhatTheNodeKnows(t *testing.T) {
 // honored on the resulting workspace fork rather than silently creating an
 // ephemeral cell that can never capture.
 func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -950,6 +960,7 @@ func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
 }
 
 func TestCompilerCacheEnvAndPath(t *testing.T) {
+	t.Parallel()
 	env := cacheEnv()
 	for _, want := range []string{
 		"CCACHE_DIR=/work/.hotbed/ccache",
@@ -983,6 +994,7 @@ func TestCompilerCacheEnvAndPath(t *testing.T) {
 }
 
 func TestVMBackendCaptureWorkspaceBasePromotesEphemeralCell(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -1015,6 +1027,7 @@ func TestVMBackendCaptureWorkspaceBasePromotesEphemeralCell(t *testing.T) {
 }
 
 func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -1161,6 +1174,7 @@ func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 }
 
 func TestVMBackendPreservedCaptureDropAndResume(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -1238,6 +1252,7 @@ func TestVMBackendPreservedCaptureDropAndResume(t *testing.T) {
 }
 
 func TestEngineResumableCaptureAcrossCrashAndRelease(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -1428,6 +1443,7 @@ func TestEngineResumableCaptureAcrossCrashAndRelease(t *testing.T) {
 }
 
 func TestEngineThrowawayCaptureBaseCapturesBeforeRelease(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -1513,6 +1529,7 @@ func TestEngineThrowawayCaptureBaseCapturesBeforeRelease(t *testing.T) {
 }
 
 func TestAutoCaptureRefusesStaleEpochOrBaseKey(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -1619,6 +1636,7 @@ func TestAutoCaptureRefusesStaleEpochOrBaseKey(t *testing.T) {
 }
 
 func TestSyncDrainsBundleBeforeCaptureWaitAndSkipsWithoutBlocking(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "store")}
@@ -1725,6 +1743,7 @@ func TestSyncDrainsBundleBeforeCaptureWaitAndSkipsWithoutBlocking(t *testing.T) 
 // non-capturing command), while skipping any extra boot when StopVMForCapture
 // already normalized that exact cell.
 func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -1857,6 +1876,7 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 }
 
 func TestVMBackendStopVMForDiscardRespectsPreservedCell(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -1977,6 +1997,7 @@ func (f *failingCaptureTeardownRuntime) TeardownForCapture(context.Context, stri
 // a workspace VM (even though the VM stopped), retireVMs must NOT proceed to
 // auto-capture the potentially un-normalized/unsynced cell.
 func TestRetireVMsSkipsAutoCaptureWhenTeardownForCaptureFails(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -2083,6 +2104,7 @@ func TestRetireVMsSkipsAutoCaptureWhenTeardownForCaptureFails(t *testing.T) {
 // if a subsequent command fails, and finalize capture once warmVMIdleTTL elapses.
 // Explicit --capture-base workspaces must still retire and capture immediately.
 func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -2271,6 +2293,7 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 }
 
 func TestWorkDiskTooFullForAutoCapture(t *testing.T) {
+	t.Parallel()
 	const gib = uint64(1 << 30)
 	if workDiskTooFullForAutoCapture(0, 0) {
 		t.Fatal("unknown disk size must not block auto-capture")
@@ -2289,6 +2312,7 @@ func TestWorkDiskTooFullForAutoCapture(t *testing.T) {
 }
 
 func TestAutoPromoteSkipsNearlyFullWorkDisk(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	e, _, _, _ := parkEngine(t)
 
@@ -2316,6 +2340,7 @@ func TestAutoPromoteSkipsNearlyFullWorkDisk(t *testing.T) {
 // A stale controller advertisement can outlive the worker that built it.
 // Only the first workspace should attempt to fork the missing version.
 func TestMissingCaptureSkippedAcrossWorkspaceRequests(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	var attempts atomic.Int32
@@ -2374,6 +2399,7 @@ func TestMissingCaptureSkippedAcrossWorkspaceRequests(t *testing.T) {
 // over a newer warm base (fhdngris), regressing the cluster's shared base back
 // to a stale step hash and forcing another full freshen.
 func TestAutoCaptureRejectsStaleStepHashes(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	vmb, _ := newTestVMBackend(t, newStrictVMCladefsClient(), newFakeVMLauncher())
 	dir := t.TempDir()
@@ -2454,6 +2480,7 @@ func TestAutoCaptureRejectsStaleStepHashes(t *testing.T) {
 }
 
 func TestAutoPromoteSameCommitRequiresLargerDeltaWithinHour(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
@@ -2573,6 +2600,7 @@ func TestAutoPromoteSameCommitRequiresLargerDeltaWithinHour(t *testing.T) {
 // became stale relative to the project's held base must NOT latch capturePending or
 // kill its warm VM on every command exit 0 (only to skip capture 1ms later).
 func TestStaleCaptureBaseKeepsWarmVMAlive(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	now := time.Unix(1_797_890_000, 0)
 	capi := newStrictVMCladefsClient()

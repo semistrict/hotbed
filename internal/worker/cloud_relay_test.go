@@ -14,6 +14,7 @@ import (
 // A worker relays the controller's provider calls only to the providers'
 // hosts: over https, or plain http to a host named with its port.
 func TestRelayCloudRequestOnlyToProviderHosts(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer k" || r.Method != http.MethodPost {
 			http.Error(w, "bad", http.StatusBadRequest)

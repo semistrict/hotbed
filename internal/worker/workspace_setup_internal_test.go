@@ -14,6 +14,7 @@ import (
 // of the project's steps as the project has it, else the base's, which a
 // base built before bases recorded one does not know.
 func TestForkedSetupRevision(t *testing.T) {
+	t.Parallel()
 	p := &pb.HostedProject{SetupRevision: 9, Steps: []*pb.Step{{Name: "a", Hash: "ha"}, {Name: "b", Hash: "hb"}}}
 	for _, tc := range []struct {
 		name string
@@ -42,6 +43,7 @@ func TestForkedSetupRevision(t *testing.T) {
 // preparing for as long as the setup command lives, and readies it, its
 // revision unchanged, when that command did not survive.
 func TestReconcileLoadedKeepsOrEndsAWorkspacesSetup(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 
@@ -84,6 +86,7 @@ func TestReconcileLoadedKeepsOrEndsAWorkspacesSetup(t *testing.T) {
 // leaves that workspace as it is: only a workspace preparing for it is
 // readied.
 func TestSetupEndLeavesAReleasedOrFailedWorkspace(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	e.mu.Lock()

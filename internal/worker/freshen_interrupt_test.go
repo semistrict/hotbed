@@ -25,6 +25,7 @@ import (
 // and a freshen's result counted any step it had begun and not finished as
 // failed, however its command ended.
 func TestAManagedFreshenStoppedPartWayLeavesItsBaseUnbuiltNotFailed(t *testing.T) {
+	t.Parallel()
 	const blocked = `echo "::hotbed:: step 1/1 guest-kernel"; exec sleep 300`
 	for _, tc := range []struct {
 		name   string
@@ -177,6 +178,7 @@ func stepUntil(t *testing.T, e *Engine, what string, cond func() bool) {
 // and the next run builds the base at once rather than failing on the step
 // the freshen was stopped in.
 func TestAnInterruptedBaseBuildIsBuiltAgainByTheNextRun(t *testing.T) {
+	t.Parallel()
 	b, spec := stubbedVMBackend(t, &fakeRetireCladefsClient{nextCell: 1000, nextVersion: 10}, 900)
 	now := time.Unix(1795600000, 0)
 	opts := ensureBaseOpts{Budget: newFreshenBudget(nil, nil), Now: func() time.Time { return now }}
@@ -221,6 +223,7 @@ func TestAnInterruptedBaseBuildIsBuiltAgainByTheNextRun(t *testing.T) {
 // on it (whose run is told why) without holding the step against the next
 // run; one stopped by its hard time limit failed at its step.
 func TestALocalFreshenStoppedPartWayLeavesItsBaseUnbuiltNotFailed(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		timedOut bool

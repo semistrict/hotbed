@@ -13,6 +13,7 @@ import (
 // command came for it within the grace. It keeps one whose command runs,
 // or that still waits, within the grace, for its command.
 func TestStepReleasesAThrowawayOnceItIsDoneWith(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		ran     string          // its throwaway command

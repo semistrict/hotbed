@@ -22,6 +22,7 @@ import (
 // command in the workspace's VM, and stops and deletes it; then captures a
 // workspace's cell as a base and forks a workspace from that.
 func TestLiveMachinedVMBackend(t *testing.T) {
+	t.Parallel()
 	m := machinedtest.Start(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()

@@ -18,6 +18,7 @@ import (
 // bucket: one told none refuses to start, before it reaches machined, rather
 // than keep cells in a bucket of machined's own.
 func TestOpenVMBackendRefusesMachinedOffTheClustersBucket(t *testing.T) {
+	t.Parallel()
 	_, err := openVMBackendForOS(t.Context(), t.TempDir(), statedir.VMConfig{
 		Enabled: true, MachinedSock: "/nonexistent/machined.sock", MachinedImages: t.TempDir(),
 	}, "", "", "darwin")
@@ -27,6 +28,7 @@ func TestOpenVMBackendRefusesMachinedOffTheClustersBucket(t *testing.T) {
 }
 
 func TestMachinedVMConfigDisablesDAXOnlyOnDarwin(t *testing.T) {
+	t.Parallel()
 	linuxCfg := machinedVMConfig(statedir.VMConfig{Enabled: true}, "linux")
 	if linuxCfg.DisableDAX {
 		t.Fatal("machinedVMConfig(linux) must keep DAX enabled")
@@ -73,6 +75,7 @@ func TestMachinedVMConfigDisablesDAXOnlyOnDarwin(t *testing.T) {
 }
 
 func TestVMBackendUpdateConfigPreservesMachinedPaths(t *testing.T) {
+	t.Parallel()
 	b := newVMBackend(t.TempDir(), statedir.VMConfig{
 		Enabled:            true,
 		CladefsControlSock: "/Users/u/.cladefs/cladefsd.sock",
@@ -120,6 +123,7 @@ func TestVMBackendUpdateConfigPreservesMachinedPaths(t *testing.T) {
 // ID may be another node's cell in the cluster's bucket). It does so once:
 // what it holds on the new bucket stays across its restarts.
 func TestWorkerForgetsTheCellsOfTheBucketItsDaemonLeft(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	cl := newStrictVMCladefsClient()
 	vmb, _ := newTestVMBackend(t, cl, newFakeVMLauncher())

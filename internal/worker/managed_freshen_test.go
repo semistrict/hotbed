@@ -20,6 +20,7 @@ import (
 )
 
 func TestManagedFreshenAdmissionHoldProgressAndCompletion(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 
@@ -233,6 +234,7 @@ waited:
 }
 
 func TestManagedFreshenCancelWhileQueuedSkipsBeforeStartAndRollsBackOnStartFail(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 
@@ -331,6 +333,7 @@ func TestManagedFreshenCancelWhileQueuedSkipsBeforeStartAndRollsBackOnStartFail(
 }
 
 func TestReconcileLoadedEndsInterruptedCladefsBasesAndWorkspaces(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 
@@ -384,6 +387,7 @@ func TestReconcileLoadedEndsInterruptedCladefsBasesAndWorkspaces(t *testing.T) {
 // executor as what it runs in: nothing smuggles the VM into its
 // environment.
 func TestManagedVMFreshenLaunchesInItsBuildVM(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	c := e.newCommand(&pb.CommandRecord{
@@ -431,6 +435,7 @@ func TestManagedVMFreshenLaunchesInItsBuildVM(t *testing.T) {
 }
 
 func TestCommandRuntimeSetForWorkspacesAndFreshens(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	e.mu.Lock()
@@ -536,6 +541,7 @@ func (s *stubWorkspaceRuntime) StreamLogs(_ context.Context, _, _ string, _ int6
 }
 
 func TestOutputParsesGitPhaseAndLiveStepSnapshot(t *testing.T) {
+	t.Parallel()
 	out := newOutput("")
 	out.add([]byte("::hotbed:: phase-done git 1250000"))
 	out.add([]byte("::hotbed:: step 1/2 deps"))
@@ -586,6 +592,7 @@ func (f *followingRuntime) StreamLogs(ctx context.Context, _, _ string, _ int64,
 // Closing the guest executor ends the log pumps of guest commands that run
 // on, started or re-attached, and waits for them: none outlives the engine.
 func TestGuestExecutorCloseEndsEveryLogPump(t *testing.T) {
+	t.Parallel()
 	rt := &followingRuntime{streaming: make(chan struct{}, 2)}
 	ru := newGuestExecutor(t.Context(), rt, &fake.Units{}, 0, 0)
 	if err := ru.Start(t.Context(), launch{
@@ -620,6 +627,7 @@ func TestGuestExecutorCloseEndsEveryLogPump(t *testing.T) {
 // preparation to its end, and the preparation tracks it no more once it has
 // queued (issue 47).
 func TestManagedFreshenKeepsThePreparedBasesCommandAndGeneration(t *testing.T) {
+	t.Parallel()
 	e, _, _, _ := newLifecycleTestEngine(t)
 	proj := &pb.HostedProject{Name: "demo", Repos: []*pb.Repo{{Id: "app"}}}
 	spec := managedFreshenSpec{Project: proj, BaseID: "demo-vm-12345678", Recipe: "12345678abcdef", Runtime: runtime.KindVM, Cold: true}
@@ -653,6 +661,7 @@ func TestManagedFreshenKeepsThePreparedBasesCommandAndGeneration(t *testing.T) {
 // as one stopped while its command ran is (issue 49): nothing holds it
 // against the project's steps.
 func TestPreparedBaseCancelledIsUnbuiltNotFailed(t *testing.T) {
+	t.Parallel()
 	e, _, _, _ := newLifecycleTestEngine(t)
 	spec := managedFreshenSpec{Project: &pb.HostedProject{Name: "demo"}, BaseID: "demo-vm-87654321", Runtime: runtime.KindVM}
 	prep := e.beginManagedBase(spec)
@@ -674,6 +683,7 @@ func TestPreparedBaseCancelledIsUnbuiltNotFailed(t *testing.T) {
 // the project it lists in the project's order, then the others (a repo's,
 // which the unresolved project does not list), never one it did not run.
 func TestAdoptedBaseRecordsTheStepsItRan(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	proj := &pb.HostedProject{
@@ -702,6 +712,7 @@ func TestAdoptedBaseRecordsTheStepsItRan(t *testing.T) {
 // recordWarmCladefsBase must still populate b.Repos from pbBase.Repos so
 // `hotbed project bases` shows repo@commit instead of a blank commit field.
 func TestRecordWarmCladefsBasePreservesCapturedRepoCommits(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	e.recordWarmCladefsBase(&pb.HostedProject{Name: "cladefs", ScratchEpoch: 1}, &projectBase{
@@ -722,6 +733,7 @@ func TestRecordWarmCladefsBasePreservesCapturedRepoCommits(t *testing.T) {
 
 // A capture replaces the local base but never measures a local build (#14974).
 func TestFreshenGuaranteeSurvivesCaptureAndRestart(t *testing.T) {
+	t.Parallel()
 	e, _, _, _ := parkEngine(t)
 	p := &pb.HostedProject{Name: "app"}
 	b := &pb.Base{Id: "app-vm-local", Project: p.Name, Command: "f-local", State: building}
@@ -755,6 +767,7 @@ func TestFreshenGuaranteeSurvivesCaptureAndRestart(t *testing.T) {
 }
 
 func TestCollectBasesPrunesSupersededFailedCladefsBases(t *testing.T) {
+	t.Parallel()
 	e, _, _, _ := parkEngine(t)
 	p := &pb.HostedProject{Name: "cladefs"}
 	e.mu.Lock()

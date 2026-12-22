@@ -30,6 +30,7 @@ func (f *fakeConfigCluster) GetWorkerConfig(_ context.Context, req *pb.GetWorker
 // and so never heartbeats to learn better: it asks the controller instead,
 // and caches what it is told as a heartbeat would.
 func TestRefreshControllerConfigTurnsOnARuntime(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	off := false
 	if err := SaveControllerConfig(dir, &pb.WorkerConfig{Vm: &pb.WorkerVMConfig{Enabled: &off}}); err != nil {

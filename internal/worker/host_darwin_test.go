@@ -10,6 +10,7 @@ import (
 )
 
 func TestDarwinSystemCPU(t *testing.T) {
+	t.Parallel()
 	var sys darwinSystem
 	cpu, err := sys.CPU()
 	if err != nil {
@@ -31,6 +32,7 @@ func TestDarwinSystemCPU(t *testing.T) {
 }
 
 func TestDarwinMemoryPressurePercent(t *testing.T) {
+	t.Parallel()
 	if got := darwinMemoryPressurePercent(1, 78, true); got != 0 {
 		t.Fatalf("normal/78 = %v, want 0", got)
 	}
@@ -49,6 +51,7 @@ func TestDarwinMemoryPressurePercent(t *testing.T) {
 }
 
 func TestParseDarwinLoadavg(t *testing.T) {
+	t.Parallel()
 	makeRaw := func(ld0 uint32, fscale int64) []byte {
 		raw := make([]byte, 24)
 		binary.LittleEndian.PutUint32(raw[0:4], ld0)

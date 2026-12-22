@@ -34,6 +34,7 @@ func sampleOnce(t *testing.T, e *Engine, req *pb.SampleCommandRequest, host stri
 }
 
 func TestSampleCommandKeepsNumberedSamples(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	insp := &fakeInspector{sample: &pb.ProcessSample{CommandId: "c-s", DurationMs: 3000}}
@@ -76,6 +77,7 @@ func TestSampleCommandKeepsNumberedSamples(t *testing.T) {
 }
 
 func TestSampleCommandTrimsOversizedSample(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	frames := make([]*pb.ProfileFrame, 8)
@@ -113,6 +115,7 @@ func TestSampleCommandTrimsOversizedSample(t *testing.T) {
 }
 
 func TestSampleCommandDoesNotKeepUnshrinkableSample(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	insp := &fakeInspector{sample: &pb.ProcessSample{CommandId: "c-huge", Cgroup: strings.Repeat("x", maxSampleBytes+1)}}
@@ -146,6 +149,7 @@ func (f *endingInspector) Sample(ctx context.Context, target inspect.Target, req
 }
 
 func TestSampleCommandDoesNotKeepSampleOfEndedCommand(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	insp := &endingInspector{fakeInspector: fakeInspector{sample: &pb.ProcessSample{CommandId: "c-end"}}}
@@ -187,6 +191,7 @@ func (c *sampleDeliveryCluster) SaveCommandSample(_ context.Context, req *pb.Sav
 }
 
 func TestKeptSamplesDeliveredWithAcknowledgement(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	insp := &fakeInspector{sample: &pb.ProcessSample{CommandId: "c-deliv"}}
@@ -228,6 +233,7 @@ func TestKeptSamplesDeliveredWithAcknowledgement(t *testing.T) {
 }
 
 func TestSampleCommandDoesNotKeepSampleItCannotSave(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	insp := &fakeInspector{sample: &pb.ProcessSample{CommandId: "c-unsaved"}}

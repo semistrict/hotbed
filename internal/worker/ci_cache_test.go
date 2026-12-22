@@ -15,6 +15,7 @@ import (
 // Two CI commands have different tokens and workspaces. Only the project
 // and controller-supplied repository should determine cache visibility.
 func TestCIWorkerCacheAcrossWorkspaces(t *testing.T) {
+	t.Parallel()
 	e := &Engine{ciCache: cicache.New(t.TempDir())}
 	p, err := cmdprogress.Start(cmdprogress.Config{StateDir: t.TempDir(), Handler: engineProgressHandler{e: e}})
 	if err != nil {
@@ -90,6 +91,7 @@ func (w cacheRestartRecorder) Write(data []byte) (int, error) {
 }
 
 func TestCIWorkerCacheRestart(t *testing.T) {
+	t.Parallel()
 	e := &Engine{ciCache: cicache.New(t.TempDir())}
 	p, err := cmdprogress.Start(cmdprogress.Config{StateDir: t.TempDir(), Handler: engineProgressHandler{e: e}})
 	if err != nil {

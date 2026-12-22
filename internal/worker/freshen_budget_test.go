@@ -27,6 +27,7 @@ func floatPtr(v float64) *float64 { return &v }
 func boolPtr(v bool) *bool        { return &v }
 
 func TestFreshenBudgetDutyCycleAndMinInterval(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795600000, 0)
 	b := newFreshenBudget(nil, nil)
 
@@ -107,6 +108,7 @@ func TestFreshenBudgetDutyCycleAndMinInterval(t *testing.T) {
 }
 
 func TestFreshenBudgetFailureBackoffAndSetupChangeClear(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795600000, 0)
 	b := newFreshenBudget(nil, nil)
 
@@ -166,6 +168,7 @@ func TestFreshenBudgetFailureBackoffAndSetupChangeClear(t *testing.T) {
 }
 
 func TestFreshenBudgetPersistsAcrossWorkerRestart(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	now := time.Unix(1795600000, 0)
 	store := &fake.Store{Root: t.TempDir()}
@@ -236,6 +239,7 @@ func stubbedVMBackend(t *testing.T, apiClient *fakeRetireCladefsClient, imageCel
 }
 
 func TestVMBackendFreshenCapFallbackAndDedupe(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b, spec := stubbedVMBackend(t, &fakeRetireCladefsClient{nextCell: 1000, nextVersion: 10}, 900)
 
@@ -403,6 +407,7 @@ func TestVMBackendFreshenCapFallbackAndDedupe(t *testing.T) {
 }
 
 func TestBackgroundOptionalFreshenIdleGated(t *testing.T) {
+	t.Parallel()
 	var nowMu sync.Mutex
 	curNow := time.Unix(1795600000, 0)
 	nowFn := func() time.Time {
@@ -551,6 +556,7 @@ func TestBackgroundOptionalFreshenIdleGated(t *testing.T) {
 }
 
 func TestOptionalFreshenHardDurationLimit(t *testing.T) {
+	t.Parallel()
 	var nowMu sync.Mutex
 	curNow := time.Unix(1795600000, 0)
 	nowFn := func() time.Time {
@@ -651,6 +657,7 @@ func TestOptionalFreshenHardDurationLimit(t *testing.T) {
 }
 
 func TestCommandActiveSecondsExcludesParkedAndPaused(t *testing.T) {
+	t.Parallel()
 	t0 := int64(1_000_000)
 	startedAt := t0 + 5_000 // queued for 5s
 	cmd := &pb.Command{
@@ -710,6 +717,7 @@ func gitInDir(t *testing.T, dir string, args ...string) {
 }
 
 func TestFreshenMemoryOnlyShrinksOnMeasuredSuccess(t *testing.T) {
+	t.Parallel()
 	b := newFreshenBudget(nil, nil)
 	b.recordHeld("app", 9<<30, true)
 	b.recordHeld("app", 12<<30, false)

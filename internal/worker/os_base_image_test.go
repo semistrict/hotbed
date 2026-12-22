@@ -15,6 +15,7 @@ import (
 )
 
 func TestVMBackendDarwinProvisionBaseImageFetchesRemoteXFSAndRetriesGone(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	cl := newStrictVMCladefsClient()
 	vmb, _ := newTestVMBackend(t, cl, newFakeVMLauncher())
@@ -72,6 +73,7 @@ func TestVMBackendDarwinProvisionBaseImageFetchesRemoteXFSAndRetriesGone(t *test
 }
 
 func TestPickAutoCaptureBaseRejectsLegacyUnkeyedBase(t *testing.T) {
+	t.Parallel()
 	p := &pb.HostedProject{Name: "cladefs", ScratchEpoch: 2}
 	legacyUnkeyed := &projectBase{
 		Ref:          cladefs.CellRef{Cell: 10, Version: 1},

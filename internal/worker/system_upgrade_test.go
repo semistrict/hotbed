@@ -28,6 +28,7 @@ func sha256HexBytes(b []byte) string {
 }
 
 func TestSetCladefsTOMLPeerSite(t *testing.T) {
+	t.Parallel()
 	// 1. Standalone config with no [peers] section: appends [peers] + site only (zero ingress).
 	noPeers := "[bucket]\nurl = \"s3://hotbed-cladefs\"\n"
 	got, changed := setCladefsTOMLPeerSite(noPeers, "vultr-cdg")
@@ -67,6 +68,7 @@ func newTestUpgradeServer(t *testing.T, files map[string][]byte) *httptest.Serve
 }
 
 func TestUpgradeSystemStagingFailureLeavesWorkUntouched(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	srv := newTestUpgradeServer(t, map[string][]byte{
@@ -128,6 +130,7 @@ func TestUpgradeSystemStagingFailureLeavesWorkUntouched(t *testing.T) {
 }
 
 func TestUpgradeSystemUpToDateAndForce(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	payload := []byte("cladefsd-v1")
@@ -193,6 +196,7 @@ func TestUpgradeSystemUpToDateAndForce(t *testing.T) {
 }
 
 func TestUpgradeSystemDryRunAndFullLifecycle(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	units := &fake.Units{}
@@ -368,6 +372,7 @@ func TestUpgradeSystemDryRunAndFullLifecycle(t *testing.T) {
 // EnsureProjectBase cleanup calling DeleteCell) receive a clean error rather
 // than panicking on a nil *cladefs.Store.
 func TestBackendStoreRemainsNonNilAcrossStopAllForUpgrade(t *testing.T) {
+	t.Parallel()
 	st := &cladefs.Store{}
 	vmb := newVMBackend("", statedir.VMConfig{})
 	vmb.store.Store(st)
@@ -384,6 +389,7 @@ func TestBackendStoreRemainsNonNilAcrossStopAllForUpgrade(t *testing.T) {
 // cladefsd left ubu1 running a cladefsd of wire version 19 that refused
 // every new VM's Firecracker of 21.
 func TestASystemUpgradeHoldsTheWorkersRestart(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	payload := []byte("cladefsd-v2")
@@ -440,6 +446,7 @@ func TestASystemUpgradeHoldsTheWorkersRestart(t *testing.T) {
 // --force must detect the stale running daemon and restart it rather than
 // reporting "up-to-date".
 func TestUpgradeSystemRestartsStaleRunningCladefsdWithoutForce(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	payload := []byte("cladefsd-v2")
@@ -506,6 +513,7 @@ func TestUpgradeSystemRestartsStaleRunningCladefsdWithoutForce(t *testing.T) {
 // and healthy) must apply atomically for future VMs without stopping running
 // commands, closing shells, releasing workspaces, or restarting cladefsd.
 func TestUpgradeSystemFirecrackerAndKernelOnlySkipsDrain(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	binDir := filepath.Join(dir, "usr-local-bin")

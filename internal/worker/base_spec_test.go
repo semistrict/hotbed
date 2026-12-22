@@ -59,6 +59,7 @@ func (s *identitySpyRuntime) ApplySync(_ context.Context, _ string, spec runtime
 // Workers whose commands run as different host users build the same OS base
 // image, and so share project bases.
 func TestWorkersShareTheirBaseImageWhateverTheirHostUser(t *testing.T) {
+	t.Parallel()
 	vm := statedir.WorkerConfig{VM: &statedir.VMConfig{Enabled: true}}
 	ubu1, cloud, mac := vm, vm, vm
 	ubu1.User, cloud.User, mac.User = "ramon", "hotbed", "ramon"

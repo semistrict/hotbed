@@ -61,6 +61,7 @@ func texts(q *pb.OutputQuery) []string {
 }
 
 func TestQueryOutput(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-q", "compile a\n\x1b[31merror\x1b[0m: one\ncompile b\n")
 	q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-q", Grep: []string{"^error"}, Context: 1})
 	if err != nil {
@@ -81,6 +82,7 @@ func TestQueryOutput(t *testing.T) {
 }
 
 func TestQueryOutputWaits(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-w", "starting\n")
 	go func() {
 		time.Sleep(300 * time.Millisecond)
@@ -118,6 +120,7 @@ func TestQueryOutputWaits(t *testing.T) {
 }
 
 func TestQueryOutputWaitDrainsOnShutdown(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-drain", "running\n")
 	errCh := make(chan error, 1)
 	go func() {
@@ -138,6 +141,7 @@ func TestQueryOutputWaitDrainsOnShutdown(t *testing.T) {
 }
 
 func TestQueryOutputSinceSync(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-s", "booted\nGET /old\n")
 	e.mu.Lock()
 	e.markSyncedLocked("w")
@@ -153,6 +157,7 @@ func TestQueryOutputSinceSync(t *testing.T) {
 }
 
 func TestDetach(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-d", "")
 	got, err := e.Detach("c-d")
 	if err != nil {
@@ -183,6 +188,7 @@ func TestDetach(t *testing.T) {
 }
 
 func TestSendInputNeedsATerminal(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-i", "")
 	err := e.SendInput(t.Context(), "c-i", []byte("y\n"))
 	if api.CodeOf(err) != api.CodeConflict || !strings.Contains(err.Error(), "does not read its input from a terminal") {
@@ -191,6 +197,7 @@ func TestSendInputNeedsATerminal(t *testing.T) {
 }
 
 func TestTerminalOnTheHost(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-t", "")
 	// A detached command on the host runtime gets no terminal; one asked
 	// for is refused.
@@ -207,6 +214,7 @@ func TestTerminalOnTheHost(t *testing.T) {
 // Admission charges a quick (attached) command little, a long one what it
 // estimated, and one with neither the default.
 func TestReservationsByKind(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-quick", "")
 	startTestCommand(t, e, "c-long", func(r *pb.RunCommandRequest) {
 		r.Attached = false
@@ -230,6 +238,7 @@ func TestReservationsByKind(t *testing.T) {
 }
 
 func TestEstimateComparedAtTheEnd(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-e", "", func(r *pb.RunCommandRequest) {
 		r.Estimate = &pb.CommandEstimate{MemoryBytes: 4 << 30, Seconds: 60}
 	})
@@ -250,6 +259,7 @@ func TestEstimateComparedAtTheEnd(t *testing.T) {
 
 // Waiting --until a line since the last sync ignores lines from before it.
 func TestQueryOutputUntilSinceSync(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-us", "listening on :1\n")
 	e.mu.Lock()
 	e.markSyncedLocked("w")
@@ -274,6 +284,7 @@ func TestQueryOutputUntilSinceSync(t *testing.T) {
 // A row still being drawn is not passed by next_line: waiting --after it
 // sees how it ends.
 func TestNextLineStopsBeforeTheRowBeingDrawn(t *testing.T) {
+	t.Parallel()
 	e := jobEngine(t, "c-n", "start\nbuilding |")
 	q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-n"})
 	if err != nil {

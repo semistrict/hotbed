@@ -15,6 +15,7 @@ import (
 // Opening a fresh worker database is idempotent, preserves its epoch across
 // restarts, and refuses a schema version newer than this binary.
 func TestWorkerDBOpenIdempotentAndRefusesFutureVersion(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "worker.db")
 
@@ -53,6 +54,7 @@ func TestWorkerDBOpenIdempotentAndRefusesFutureVersion(t *testing.T) {
 // through openDB: outbox is dropped while the existing epoch and records are
 // preserved (board 9388).
 func TestWorkerDBUpgradesLiveV2AndDropsOutbox(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "worker.db")
 	raw, err := sql.Open("sqlite", "file:"+path)

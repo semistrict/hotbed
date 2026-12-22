@@ -14,6 +14,7 @@ import (
 // steps, its base image) stands for knownFor: the paths that read no remote
 // go by it, and past it, or never read, read again.
 func TestNodeKnowsAProjectsSetupForAWhile(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	e.cfg.AllowLocalRepos = true
@@ -63,6 +64,7 @@ func TestNodeKnowsAProjectsSetupForAWhile(t *testing.T) {
 // A cache repo a killed fetch left locked is made again: it holds nothing
 // that cannot be fetched again.
 func TestRepoStepsCacheLeftLockedIsMadeAgain(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	e.cfg.AllowLocalRepos = true
@@ -123,6 +125,7 @@ func TestRepoStepsCacheLeftLockedIsMadeAgain(t *testing.T) {
 // base/provision.sh runs after hotbed's provisioning; a project without a
 // config repo goes back to the node's own.
 func TestConfigRepoSetsTheBaseImage(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	e.cfg.AllowLocalRepos = true

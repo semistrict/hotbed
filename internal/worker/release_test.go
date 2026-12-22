@@ -16,6 +16,7 @@ import (
 // the workspace is released, and its volume goes once it is let go, even
 // across a restart of the worker (board 7210).
 func TestReleaseOfBusyVolume(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	start := func() (*worker.Engine, func()) {

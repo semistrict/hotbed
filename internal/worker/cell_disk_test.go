@@ -15,6 +15,7 @@ import (
 // A workspace is charged for reserves as well as bytes held. StatCell would
 // recover the whole workspace, and its own extents cannot substitute for charge.
 func TestCellDiskIsWhatCladefsdCharges(t *testing.T) {
+	t.Parallel()
 	api := newStrictVMCladefsClient()
 	api.cells[7] = true
 	api.cellOwn = map[uint64]uint64{7: 1 << 30}
@@ -70,6 +71,7 @@ func TestMeasureCellsRunsConcurrentlyWithinBudget(t *testing.T) {
 }
 
 func TestMeasureCellsSkipsGoneWorkspacesOnNotFound(t *testing.T) {
+	t.Parallel()
 	cells := map[string]*pb.CladefsCell{
 		"live": {Tenant: 0, Cell: 1},
 		"gone": {Tenant: 0, Cell: 2},

@@ -132,6 +132,7 @@ func TestRejectRootCommandUser(t *testing.T) {
 
 // Verify the real OS user lookup (without stubbing) rejects "root".
 func TestRejectRealOSRootUser(t *testing.T) {
+	t.Parallel()
 	if _, err := user.Lookup("root"); err != nil {
 		t.Skipf("no root user on this host: %v", err)
 	}
@@ -145,6 +146,7 @@ func TestRejectRealOSRootUser(t *testing.T) {
 // time out before eng.Close cancels bgCtx), while leaving bgCtx live during
 // the graceful drain window for in-flight unary RPCs.
 func TestServerShutdownDrainsStreamsImmediately(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	eng, err := NewEngine(t.Context(), EngineConfig{

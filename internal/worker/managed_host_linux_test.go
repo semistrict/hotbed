@@ -14,6 +14,7 @@ import (
 )
 
 func TestReconcileManagedHostWritesAndReloadsOnlyOnChange(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	unitDir := filepath.Join(root, "systemd")
 	setupBin := filepath.Join(root, "sbin", "hotbed-setup-host")

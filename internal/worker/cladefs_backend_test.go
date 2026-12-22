@@ -56,6 +56,7 @@ func succeedingFreshen(_ context.Context, s managedFreshenSpec) (*managedFreshen
 // (a VM's virtio-extent session): the backend retries making its version
 // rather than throw a finished build away.
 func TestProjectBaseBuildRetriesABusyMakeVersion(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{runtime.KindVM} {
 		t.Run(kind, func(t *testing.T) {
 			busy := 2
@@ -89,6 +90,7 @@ func TestProjectBaseBuildRetriesABusyMakeVersion(t *testing.T) {
 // wait_closed EBUSY timeout so slow R2-upload closes on macOS nodes get
 // retried instead of discarding a finished base image build after one retry.
 func TestVersionAndSyncBusyWaitExceedsSlowCloseTimeout(t *testing.T) {
+	t.Parallel()
 	if versionAndSyncBusyWait <= 20*time.Second {
 		t.Fatalf("versionAndSyncBusyWait = %v, must exceed cladefsd's 20s wait_closed EBUSY timeout", versionAndSyncBusyWait)
 	}
@@ -110,6 +112,7 @@ func TestVersionAndSyncBusyWaitExceedsSlowCloseTimeout(t *testing.T) {
 // other way to run a build's freshen (the VM backend once had one, never
 // reached).
 func TestProjectBaseBuildNeedsAFreshenRunner(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{runtime.KindVM} {
 		t.Run(kind, func(t *testing.T) {
 			api := &fakeRetireCladefsClient{nextCell: 700, nextVersion: 10}
@@ -362,6 +365,7 @@ func (b *ctxCheckDropBackend) DeleteWorkspace(ctx context.Context, _ string) err
 // reconnect or caller timeout) must not abort VM teardown or skip deleting
 // the workspace's cladefs cell and orphan it on disk.
 func TestDropCladefsWorkspaceDetachesFromCallerCancel(t *testing.T) {
+	t.Parallel()
 	eng, _, _, now := newLifecycleTestEngine(t)
 	rt := &ctxCheckRuntime{GuestRuntime: runtime.NewGuestRuntime(nil)}
 	eng.cfg.Runtime = rt
@@ -388,6 +392,7 @@ func TestDropCladefsWorkspaceDetachesFromCallerCancel(t *testing.T) {
 // Regression test: transient EBUSY right after a VM stops (while cladefsd
 // finishes closing the cell session) must be retried instead of leaking the cell.
 func TestDeleteWorkspaceCellRetriesTransientBusy(t *testing.T) {
+	t.Parallel()
 	attempts := 0
 	api := &fakeRetireCladefsClient{
 		deleteErr: func(*cladefsdv1.DeleteCellRequest) error {
@@ -412,6 +417,7 @@ func TestDeleteWorkspaceCellRetriesTransientBusy(t *testing.T) {
 // returned to the waiting workspace and the stored Base.FailureReason must name
 // the failing step and exit code rather than falling back to "freshen failed".
 func TestProjectBaseBuildFailureNamesFailedStep(t *testing.T) {
+	t.Parallel()
 	exit1 := int32(1)
 	exit2 := int32(2)
 	cases := []struct {

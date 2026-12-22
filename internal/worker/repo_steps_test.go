@@ -51,6 +51,7 @@ func repoLogStep(line string) string { return "echo " + line + " >> steps.log\n"
 // order. A commit that changes or adds a step file has the next base run
 // just those, as it would a changed project step.
 func TestBaseRunsTheStepsItsReposCarryAtTheirHead(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	url := origin(t)
 	commitFiles(t, url, map[string]string{
@@ -87,6 +88,7 @@ func TestBaseRunsTheStepsItsReposCarryAtTheirHead(t *testing.T) {
 // why: workspaces get the newest warm base meanwhile, as with any broken
 // step, and fail only when there is none.
 func TestBaseFailsAtARepoStepFileItCannotRun(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	url := origin(t)
 	commitFiles(t, url, map[string]string{".hotbed/steps/10-a.sh": repoLogStep("a")})
@@ -121,6 +123,7 @@ func TestBaseFailsAtARepoStepFileItCannotRun(t *testing.T) {
 // lacks before its next command, as a base would. A step that failed in it
 // is not run again until its script changes.
 func TestSyncRunsTheStepsItsTreeCarriesThatTheWorkspaceLacks(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	ctx := t.Context()
 	url := origin(t)
@@ -251,6 +254,7 @@ func waitState(t *testing.T, eng *worker.Engine, id string, state pb.WorkspaceSt
 // workspace runs those still lacking. One whose tree is another is refused,
 // and so are steps not as the CLI makes them.
 func TestStepsOnlySyncRunsStepsThatDidNotFinish(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	ctx := t.Context()
 	url := origin(t)
@@ -314,6 +318,7 @@ func TestStepsOnlySyncRunsStepsThatDidNotFinish(t *testing.T) {
 // hold them (projects/<project>/steps): a base runs them after the
 // project's own and before the repos', in /work, named .hotbed/<name>.
 func TestBaseRunsTheStepsTheConfigRepoKeepsForItsProject(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	url := origin(t)
 	commitFiles(t, url, map[string]string{".hotbed/steps/10-a.sh": repoLogStep("a")})

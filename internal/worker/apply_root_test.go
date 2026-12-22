@@ -25,6 +25,7 @@ import (
 // bound read-only where the rootfs sees it, owned so its user can read it, and
 // the checkout is updated inside the chroot.
 func TestSyncAppliesInTheChroot(t *testing.T) {
+	t.Parallel()
 	name := os.Getenv("HOTBED_TEST_USER")
 	if name == "" {
 		t.Fatal("set HOTBED_TEST_USER to the user commands run as")

@@ -48,6 +48,7 @@ func seqs(events []*pb.Event) []int64 {
 // never none: several finished commands' profiles together outgrow what the
 // controller reads in one message.
 func TestPushesFitTheirEventsInPushBytes(t *testing.T) {
+	t.Parallel()
 	events := sizedEvents(900, 900, 900, 10)
 	if got := seqs(firstFitting(events, pushBytes)); !slices.Equal(got, []int64{1, 2}) {
 		t.Fatalf("first fitting = %v, want [1 2]", got)
@@ -111,6 +112,7 @@ func (c *sizeLimitedCluster) PushEvents(_ context.Context, req *pb.PushEventsReq
 // profiles are shed first, and if a single event is still refused as
 // resource_exhausted, the pusher sends a checkpoint to skip past it (board 7232).
 func TestPusherNeverWedgesOnOversizedEvent(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	eng, err := NewEngine(t.Context(), EngineConfig{
@@ -216,6 +218,7 @@ func (c *flakyCheckpointCluster) PushEvents(_ context.Context, req *pb.PushEvent
 // dirty until PushEvents succeeds, and a concurrent save failure while a push
 // is in flight must trigger a follow-up checkpoint (board 7888).
 func TestUnsavedCheckpointRetriedAfterPushFailure(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	eng, err := NewEngine(t.Context(), EngineConfig{
@@ -309,6 +312,7 @@ func TestUnsavedCheckpointRetriedAfterPushFailure(t *testing.T) {
 // Checkpoint() must still read from live in-memory state so the unsaved
 // workspace is never dropped by stale SQLite (Finding #9).
 func TestUnsavedMemoryCheckpointPreservesDurableEventsAndFollowupCheckpoints(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	eng, err := NewEngine(t.Context(), EngineConfig{
@@ -391,6 +395,7 @@ func TestUnsavedMemoryCheckpointPreservesDurableEventsAndFollowupCheckpoints(t *
 // Sample() updates in-memory telemetry sent via Heartbeat; when admission hold
 // state does not change, it must not redundantly wake the event pusher (board 7888).
 func TestSampleDoesNotRedundantlyKickEventPusher(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	eng, err := NewEngine(t.Context(), EngineConfig{
@@ -420,6 +425,7 @@ func TestSampleDoesNotRedundantlyKickEventPusher(t *testing.T) {
 // startFreshen must wake the engine loop via stepSoon() so freshens start
 // immediately rather than waiting up to 1s for the next tick (board 7888).
 func TestStartFreshenWakesStepSoon(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	eng, err := NewEngine(t.Context(), EngineConfig{
@@ -453,6 +459,7 @@ func TestStartFreshenWakesStepSoon(t *testing.T) {
 // it immediately — otherwise a burst of events while the controller is down
 // drives failures straight to the 30s backoff cap (board 8280).
 func TestKeepIgnoresKicksDuringBackoff(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	kicked := make(chan struct{}, 1)
@@ -493,6 +500,7 @@ func TestKeepIgnoresKicksDuringBackoff(t *testing.T) {
 // sleeping in failure backoff wakes immediately rather than waiting out an
 // independent backoff timer, while healthy loops never ping-pong (boards 7927, 7929).
 func TestKeepPeerRecoveryWakesBackoffWithoutPingPong(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -591,6 +599,7 @@ func (*upgradeCluster) PushEvents(context.Context, *pb.PushEventsRequest) (*pb.P
 // fork. Paused commands and long-lived server commands (Kind == "server") do
 // not hold upgrades (board 7989, issue 58).
 func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
+	t.Parallel()
 	payloadFor := func(text string) ([]byte, string) {
 		b := updatetest.Binary(text)
 		s := sha256.Sum256(b)
@@ -995,6 +1004,7 @@ func (c *releaseHeartbeatCluster) Heartbeat(_ context.Context, _ *pb.HeartbeatRe
 }
 
 func TestHeartbeatOnceDoesNotBlockOnPreparingWorkspaceRelease(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	eng, err := NewEngine(t.Context(), EngineConfig{
@@ -1038,6 +1048,7 @@ func TestHeartbeatOnceDoesNotBlockOnPreparingWorkspaceRelease(t *testing.T) {
 }
 
 func TestKeepWithFailureHookResetsTransportOnTimeout(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -1076,6 +1087,7 @@ func TestKeepWithFailureHookResetsTransportOnTimeout(t *testing.T) {
 }
 
 func TestFollowDownloadsDirectlyFromGitHubAndNeverDowngrades(t *testing.T) {
+	t.Parallel()
 	payload := updatetest.Binary("hotbed build 172 direct from github")
 	sumBytes := sha256.Sum256(payload)
 	sum := hex.EncodeToString(sumBytes[:])
@@ -1295,6 +1307,7 @@ func (c *recordingOutboxCluster) SaveCommandSample(_ context.Context, req *pb.Sa
 // and outbox clean), while still immediately delivering new events, diagnostics,
 // samples, and detecting controller-ahead-of-db epochs.
 func TestPusherIdleSkipsSQLiteAndDeliversNewEventsAndOutbox(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
 	eng, err := NewEngine(t.Context(), EngineConfig{

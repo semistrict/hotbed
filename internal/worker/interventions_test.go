@@ -117,6 +117,7 @@ func startTestCommand(t *testing.T, e *Engine, id string, reqMut ...func(*pb.Run
 }
 
 func TestStopWithCommentAndDiagnose(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	insp := &fakeInspector{
@@ -199,6 +200,7 @@ func TestStopWithCommentAndDiagnose(t *testing.T) {
 }
 
 func TestStopWithDiagnosticsErrorsDoNotBlockStop(t *testing.T) {
+	t.Parallel()
 	t.Run("inspector fails completely", func(t *testing.T) {
 		now := time.Unix(1795300000, 0)
 		units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
@@ -250,6 +252,7 @@ func TestStopWithDiagnosticsErrorsDoNotBlockStop(t *testing.T) {
 }
 
 func TestPauseWithCommentDiagnoseAndWaitOnDoesNotResume(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	insp := &fakeInspector{
@@ -313,6 +316,7 @@ func TestPauseWithCommentDiagnoseAndWaitOnDoesNotResume(t *testing.T) {
 }
 
 func TestPauseRejectsQueuedAndEnded(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	e := newInterventionEngine(t, t.TempDir(), store, units, nil, &now)
@@ -346,6 +350,7 @@ func TestPauseRejectsQueuedAndEnded(t *testing.T) {
 }
 
 func TestResumeThawsHandPausedAndSoftPausedAndResetsSoftLimit(t *testing.T) {
+	t.Parallel()
 	t.Run("hand-paused resumed and soft limit reset", func(t *testing.T) {
 		now := time.Unix(1795300000, 0)
 		units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
@@ -449,6 +454,7 @@ func TestResumeThawsHandPausedAndSoftPausedAndResetsSoftLimit(t *testing.T) {
 }
 
 func TestHandPauseSurvivesWorkerRestart(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	dir := t.TempDir()
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
@@ -487,6 +493,7 @@ func TestHandPauseSurvivesWorkerRestart(t *testing.T) {
 }
 
 func TestServiceInterventionHostIdentityAndValidation(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	e := newInterventionEngine(t, t.TempDir(), store, units, nil, &now, func(cfg *EngineConfig) {
@@ -586,6 +593,7 @@ func (u *blockingFreezeUnits) Freeze(ctx context.Context, name string) error {
 // freeze/thaw per command so a losing soft-limit freeze can never thaw a unit
 // that manual Pause paused.
 func TestConcurrentSoftLimitPauseAndManualPauseKeepUnitFrozen(t *testing.T) {
+	t.Parallel()
 	t.Run("soft-limit enters Freeze first, manual Pause wins", func(t *testing.T) {
 		now := time.Unix(1795300000, 0)
 		baseUnits, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
@@ -705,6 +713,7 @@ func (b *blockingInspector) Capabilities() []*pb.ToolCapability { return nil }
 // board 9784: Hard-limit expiry must take precedence over c.intervening,
 // cancel an in-flight diagnostic capture promptly, and stop the command.
 func TestHardLimitExpiryCancelsInFlightDiagnosticsAndStops(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	insp := &blockingInspector{entered: make(chan struct{})}
@@ -749,6 +758,7 @@ func TestHardLimitExpiryCancelsInFlightDiagnosticsAndStops(t *testing.T) {
 // holds, transitioning PAUSED -> PARKED (unit stays frozen) and letting the
 // scheduler thaw automatically once the hold clears.
 func TestManualResumeHonorsOnlyTheMeasurementHold(t *testing.T) {
+	t.Parallel()
 	t.Run("active bench on ZFS pool keeps resumed command parked until bench ends", func(t *testing.T) {
 		iso := fake.NewIsolation("4-7", 4)
 		e, units := quietEngine(t, iso)
@@ -860,6 +870,7 @@ func (c *diagDeliveryCluster) SaveCommandDiagnostics(_ context.Context, req *pb.
 // persisted as pending_diag in worker.db, and delivered independently via
 // SaveCommandDiagnostics with ack/retry even when checkpoints skip events.
 func TestDiagnosticsBoundedAndDeliveredIndependentlyOfCheckpoints(t *testing.T) {
+	t.Parallel()
 	t.Run("oversized diagnostics truncated to <= 1 MiB", func(t *testing.T) {
 		now := time.Unix(1795300000, 0)
 		units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
@@ -1000,6 +1011,7 @@ func TestDiagnosticsBoundedAndDeliveredIndependentlyOfCheckpoints(t *testing.T) 
 // board 9794: FollowLog emits a terminal LogChunk carrying State and EndedBy
 // when following ends, even if a hand pause is immediately followed by Resume.
 func TestFollowLogEmitsTerminalChunkOnQuickPauseResume(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	e := newInterventionEngine(t, t.TempDir(), store, units, nil, &now)
@@ -1082,6 +1094,7 @@ func TestFollowLogEmitsTerminalChunkOnQuickPauseResume(t *testing.T) {
 // with CodeInvalidArgs, timeline detail stays concise, and retained
 // Command.Interventions is capped with monotonic Seq.
 func TestInterventionCommentBoundAndTimelineConcise(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
 	e := newInterventionEngine(t, t.TempDir(), store, units, nil, &now)
@@ -1157,6 +1170,7 @@ func (f *failingFreezeRuntime) StatusMany(context.Context, string, []string) (ma
 // state under memory pressure), Pause wraps the error as a retryable
 // WORKER_UNREACHABLE error with VM console clues and a `hotbed stop` suggestion.
 func TestPauseUnreachableGuestVMReturnsStructuredErrorWithConsoleHint(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	dir := t.TempDir()
 	vmBackend := newVMBackend(dir, statedir.VMConfig{})

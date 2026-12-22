@@ -380,6 +380,7 @@ func wantStopping(t *testing.T, out <-chan ensureOutcome) {
 // left over (issue 58). The worker used to cancel the freshen and throw the
 // build away.
 func TestABaseBuildCarriesOnAcrossARestartWhileItsFreshenRuns(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	p := stepProject()
 	out := r.ensure(p)
@@ -397,6 +398,7 @@ func TestABaseBuildCarriesOnAcrossARestartWhileItsFreshenRuns(t *testing.T) {
 // A freshen that ends while the worker is down is finished by the worker
 // that comes up.
 func TestABaseBuildWhoseFreshenEndedWhileTheWorkerWasDownIsFinished(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	p := stepProject()
 	out := r.ensure(p)
@@ -414,6 +416,7 @@ func TestABaseBuildWhoseFreshenEndedWhileTheWorkerWasDownIsFinished(t *testing.T
 // A restart while a build versions its cell (its freshen done, its VM
 // stopped) versions it again once the worker is back.
 func TestABaseBuildRestartedWhileItVersionsItsCellVersionsItAgain(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	p := stepProject()
 	out := r.ensure(p)
@@ -445,6 +448,7 @@ func TestABaseBuildRestartedWhileItVersionsItsCellVersionsItAgain(t *testing.T) 
 // A restart once a build's cell is versioned and synced to the bucket
 // finishes the build without versioning it again.
 func TestABaseBuildRestartedOnceItsCellSyncedIsNotVersionedAgain(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	p := stepProject()
 	out := r.ensure(p)
@@ -482,6 +486,7 @@ func TestABaseBuildRestartedOnceItsCellSyncedIsNotVersionedAgain(t *testing.T) {
 // interrupted, not failed: its base unbuilt, its cell deleted, nothing of
 // it left over; the next run builds the base again.
 func TestABaseBuildWhoseVMDidNotOutliveTheRestartIsInterrupted(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	p := stepProject()
 	out := r.ensure(p)
@@ -568,6 +573,7 @@ func (r *restartRig) wantReady(id, baseID string) {
 // worker used to fail the workspace ("interrupted by worker restart while
 // preparing workspace").
 func TestAWorkspaceWaitingForItsBaseRidesOutARestart(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	p := stepProject()
 	r.createVMWorkspace("ws1", p, "")
@@ -628,6 +634,7 @@ func (r *restartRig) blockForks() <-chan struct{} {
 // A workspace the worker stopped while it forked prepares again, from the
 // start, once the worker is back.
 func TestAWorkspaceRestartedWhileItForksPreparesAgain(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	forking := r.blockForks()
 	if _, err := r.eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{
@@ -646,6 +653,7 @@ func TestAWorkspaceRestartedWhileItForksPreparesAgain(t *testing.T) {
 // built again once the worker is back: the build is marked unbuilt, not
 // failed, and the workspace prepares again.
 func TestAWorkspaceWhoseBaseWasPreparingGetsItBuiltAfterARestart(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	forking := r.blockForks()
 	p := stepProject()
@@ -690,6 +698,7 @@ func (c *restartGitAuthClient) ProxyGitHubAPI(_ context.Context, _ *pb.ProxyGitH
 // failing with "could not read Username ... terminal prompts disabled" or
 // racing on Engine.gitAuth.
 func TestResumedPrepareStartsGitAuthBeforeResuming(t *testing.T) {
+	t.Parallel()
 	src := initTestOriginRepo(t)
 	bare := filepath.Join(t.TempDir(), "config.git")
 	if out, err := exec.Command("git", "clone", "--bare", "--quiet", src, bare).CombinedOutput(); err != nil {
@@ -776,6 +785,7 @@ func TestResumedPrepareStartsGitAuthBeforeResuming(t *testing.T) {
 // A base build still preparing (forking what it builds on) does not
 // outlive the worker: a restart waits for it.
 func TestARestartWaitsForABaseBuildPreparing(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	forking := make(chan struct{})
 	release := make(chan struct{})
@@ -821,6 +831,7 @@ func (r *restartRig) baseChange(id, what string) *pb.BaseChange {
 // its build for the next worker, and a build of the same base would take
 // that build's record over, so the next worker would drop it.
 func TestAWaiterForAProjectsLockAsTheWorkerStopsPlansNothing(t *testing.T) {
+	t.Parallel()
 	var h heldBases
 	p := stepProject()
 	ctx, stop := context.WithCancelCause(context.Background())
@@ -854,6 +865,7 @@ func TestAWaiterForAProjectsLockAsTheWorkerStopsPlansNothing(t *testing.T) {
 // in-flight base build must unblock ensure immediately without waiting for the
 // lock holder to finish (otherwise ReleaseWorkspace times out).
 func TestEnsureCancelsWhileWaitingForProjectLock(t *testing.T) {
+	t.Parallel()
 	var h heldBases
 	p := stepProject()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -887,6 +899,7 @@ func TestEnsureCancelsWhileWaitingForProjectLock(t *testing.T) {
 // Releasing a second workspace that is queued behind another workspace's
 // in-flight base freshen must succeed immediately instead of timing out.
 func TestReleaseWorkspaceCancelsWaiterBehindBaseBuild(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ release, keep string }{{"wsb", "wsa"}, {"wsa", "wsb"}} {
 		t.Run("release-"+tc.release, func(t *testing.T) {
 			r := newRestartRig(t)
@@ -923,6 +936,7 @@ func TestReleaseWorkspaceCancelsWaiterBehindBaseBuild(t *testing.T) {
 // Two runs waiting for the same base both ride out a restart: the second
 // waits for the build the first's restart left running.
 func TestTwoWorkspacesWaitingForOneBaseRideOutARestart(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	p := stepProject()
 	r.createVMWorkspace("wsa", p, "")
@@ -943,6 +957,7 @@ func TestTwoWorkspacesWaitingForOneBaseRideOutARestart(t *testing.T) {
 // in-flight building base record, otherwise the restarted worker drops the
 // resumable build and reaps its live build VM as an orphan.
 func TestShutdownNeverClobbersLiveBaseBuildRecord(t *testing.T) {
+	t.Parallel()
 	r := newRestartRig(t)
 	p := stepProject()
 	r.createVMWorkspace("wsa", p, "")
@@ -1003,6 +1018,7 @@ func TestShutdownNeverClobbersLiveBaseBuildRecord(t *testing.T) {
 // freshen still: a build the project needs cancels it, as before the
 // restart, rather than wait behind it.
 func TestAResumedOptionalBuildIsCancelledByARequiredOne(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
 	ctx, done := e.resumedBuildContext(t.Context(), "demo", &pb.BaseBuildRecord{BaseId: "demo-vm-1", Required: false})
@@ -1023,6 +1039,7 @@ func TestAResumedOptionalBuildIsCancelledByARequiredOne(t *testing.T) {
 // build's cell, keeps the cell from being deleted when the build is given
 // up.
 func TestAnUnadoptedBuildVMThatMayRunKeepsItsCell(t *testing.T) {
+	t.Parallel()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
 	b, _ := newTestVMBackend(t, api, fl)

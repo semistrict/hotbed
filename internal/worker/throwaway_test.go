@@ -11,6 +11,7 @@ import (
 // second one, and is released once that command ends, however it ends,
 // while a workspace that is not throwaway stays.
 func TestThrowawayWorkspaceRunsOneCommandAndGoesWhenItEnds(t *testing.T) {
+	t.Parallel()
 	eng := engine(t, t.TempDir())
 	project := &pb.HostedProject{Name: "app", Repos: []*pb.Repo{{Id: "app", Url: origin(t)}}}
 	ctx := t.Context()

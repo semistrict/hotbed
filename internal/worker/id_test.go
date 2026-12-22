@@ -7,6 +7,7 @@ import (
 )
 
 func TestCommandSlug(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   string
 		want string
@@ -37,6 +38,7 @@ func TestCommandSlug(t *testing.T) {
 }
 
 func TestValidateDescription(t *testing.T) {
+	t.Parallel()
 	got, err := ValidateDescription("  run tests  ")
 	if err != nil || got != "run tests" {
 		t.Fatalf("ValidateDescription trimmed = (%q, %v), want (%q, nil)", got, err, "run tests")
@@ -52,6 +54,7 @@ func TestValidateDescription(t *testing.T) {
 }
 
 func TestNewCommandID(t *testing.T) {
+	t.Parallel()
 	slugRe := regexp.MustCompile(`^vite-dev-server-[a-z2-7]{4}$`)
 	id := NewCommandID("Vite Dev Server")
 	if !slugRe.MatchString(id) {

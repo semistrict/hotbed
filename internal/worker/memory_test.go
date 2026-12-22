@@ -21,6 +21,7 @@ import (
 // (anon and swap, not cache), and keeps reserving it once it holds less,
 // until it ends (board 9128).
 func TestAdmissionReservesWhatCommandsHeld(t *testing.T) {
+	t.Parallel()
 	e, units, _, now := parkEngine(t)
 	e.start(t, units, now, "build-1", "a", "build")
 	// 17 GiB of a 16 GiB slice: past the 16.0 GiB reservations may take.
@@ -84,6 +85,7 @@ func TestAdmissionReservesWhatCommandsHeld(t *testing.T) {
 // it to fit. Its guarantee is never more than reservations may take, so
 // it can always start once the node drains (board 9128).
 func TestABaseBuildIsGuaranteedWhatTheLastOneHeld(t *testing.T) {
+	t.Parallel()
 	e, units, _, now := parkEngine(t)
 	project := &pb.HostedProject{Name: "app", Repos: []*pb.Repo{{Id: "app", Url: "https://example.com/app.git"}}}
 	h := heads{"app": strings.Repeat("a", 40)}
@@ -169,6 +171,7 @@ func TestABaseBuildIsGuaranteedWhatTheLastOneHeld(t *testing.T) {
 // still hold when the node is genuinely past parkAt (93%) or admitPressure
 // (board 11078).
 func TestFreshenAdmitsWhenIdleEvenIfGuaranteeExceedsMemAvailable(t *testing.T) {
+	t.Parallel()
 	t.Run("freshen capped at admitLimit admits on idle node with lower MemAvailable", func(t *testing.T) {
 		e, units, sys, now := parkEngine(t)
 		// Default fake.NewSystem: 16 GiB total, 12 GiB available (25% used),
@@ -381,6 +384,7 @@ func TestFreshenAdmitsWhenIdleEvenIfGuaranteeExceedsMemAvailable(t *testing.T) {
 // Memory full or tasks stalling for it freezes nothing already running: it
 // swaps, and new work waits until the pressure falls.
 func TestMemoryPressureFreezesNothing(t *testing.T) {
+	t.Parallel()
 	e, units, sys, now := parkEngine(t)
 	cmds := []*command{
 		e.start(t, units, now, "old-1", "a", "build"),
@@ -409,6 +413,7 @@ func TestMemoryPressureFreezesNothing(t *testing.T) {
 }
 
 func TestCommandAndShellMemoryBudgetEnv(t *testing.T) {
+	t.Parallel()
 	const GiB = 1 << 30
 	e, _, _, _ := parkEngine(t)
 	e.mu.Lock()
@@ -500,6 +505,7 @@ func TestCommandAndShellMemoryBudgetEnv(t *testing.T) {
 // explicit --mem-low (want == 0) must NOT sneak onto the node, whatever its
 // priority: it waits, and nothing running is preempted for it.
 func TestFullAdmitLimitReservationBlocksZeroReservationWork(t *testing.T) {
+	t.Parallel()
 	t.Run("same-priority want==0 waits behind reservation == admitLimit", func(t *testing.T) {
 		e, units, _, now := parkEngine(t)
 		project := &pb.HostedProject{Name: "cladefs", Repos: []*pb.Repo{{Id: "cladefs", Url: "https://example.com/cladefs.git"}}}
@@ -596,6 +602,7 @@ func TestFullAdmitLimitReservationBlocksZeroReservationWork(t *testing.T) {
 // pooled (the root of the sum of its squares), not summed: room for the
 // largest to grow, and others beside it, not for all to peak at once.
 func TestAdmissionAssumesADefaultReservationThatOnlyGrows(t *testing.T) {
+	t.Parallel()
 	e, units, sys, now := parkEngine(t)
 	sys.SetUsed(0)
 	// Three default 2 GiB growths pool to 2√3 = 3.46 GiB; a fourth would
@@ -651,6 +658,7 @@ func TestAdmissionAssumesADefaultReservationThatOnlyGrows(t *testing.T) {
 // pooled. As on ubu1, where 16 GiB of estimates held 8 GiB and kept the
 // node from admitting a 2 GiB run.
 func TestAdmissionPoolsTheGrowthEstimatesStillExpect(t *testing.T) {
+	t.Parallel()
 	e, units, sys, now := parkEngine(t)
 	sys.SetUsed(0)
 	e.mu.Lock()
@@ -734,6 +742,7 @@ func TestAdmissionPoolsTheGrowthEstimatesStillExpect(t *testing.T) {
 // heartbeat usage must credit reclaimable DAX cache above floor, while cgroup
 // slice-domain readings (which exclude cladefsd) must not double-credit it.
 func TestReclaimableCladefsDAXCacheCreditedOnHostDomain(t *testing.T) {
+	t.Parallel()
 	const GiB = int64(1 << 30)
 	e, units, sys, now := parkEngine(t)
 
@@ -833,6 +842,7 @@ func runInVMs(t *testing.T, e *Engine) {
 // for what it cannot start without, such as its workspace being ready. A
 // measurement, or one not queued, cannot be started so.
 func TestStartByHandGoesPastTheNodesHolds(t *testing.T) {
+	t.Parallel()
 	e, units, _, now := parkEngine(t)
 	e.start(t, units, now, "build-1", "a", "build")
 	units.SetAnon("hotbed-build-1", 17<<30) // past the 16 GiB limit
@@ -905,6 +915,7 @@ func TestStartByHandGoesPastTheNodesHolds(t *testing.T) {
 }
 
 func TestAttachedVMCommandReservesDefaultMemory(t *testing.T) {
+	t.Parallel()
 	e, _, _, _ := parkEngine(t)
 	e.mu.Lock()
 	e.workspaces["w-chroot"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-chroot", Runtime: "cladefs", State: idle}}}
@@ -925,6 +936,7 @@ func TestAttachedVMCommandReservesDefaultMemory(t *testing.T) {
 }
 
 func TestWorkDiskFullNote(t *testing.T) {
+	t.Parallel()
 	// Healthy disks produce no warning.
 	if got := workDiskFullNote(0, 0); got != "" {
 		t.Fatalf("zero total = %q, want empty", got)
@@ -953,6 +965,7 @@ func TestWorkDiskFullNote(t *testing.T) {
 // admitted all 6 VMs in 19s, thrashing host swap for 25 minutes. Charging a
 // linear steady-state baseline for VM commands prevents the burst stampede.
 func TestVMAdmissionChargesLinearSteadyStateBaseline(t *testing.T) {
+	t.Parallel()
 	e, _, _, _ := parkEngine(t)
 	const gib = int64(1 << 30)
 	limit := 18*gib + 492<<20 // ~18.48 GiB (ubu1's admitLimit)
@@ -1005,6 +1018,7 @@ func gibStr(b int64) string { return gib(b) }
 // On macOS two lightly loaded guests can each grow to the entire worker
 // budget before pressure telemetry catches up (#16823).
 func TestDarwinVMAdmissionBudgetsDistinctGuests(t *testing.T) {
+	t.Parallel()
 	e, _, _, _ := parkEngine(t)
 	e.mu.Lock()
 	defer e.mu.Unlock()

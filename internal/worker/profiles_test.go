@@ -11,6 +11,7 @@ import (
 // The sweep removes profile files last written before its cutoff, unless
 // their command is one the engine still has; other files are left alone.
 func TestRemoveStaleProfiles(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	now := time.Now()
 	files := map[string]time.Time{

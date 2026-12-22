@@ -12,6 +12,7 @@ import (
 )
 
 func TestToRunIsMigrationsPlusEveryPull(t *testing.T) {
+	t.Parallel()
 	p := &pb.HostedProject{
 		Repos: []*pb.Repo{{Id: "app"}, {Id: "lib"}},
 		Steps: []*pb.Step{
@@ -51,6 +52,7 @@ func TestToRunIsMigrationsPlusEveryPull(t *testing.T) {
 // A recipe changes with any repo's commit or the shared base image key, so a
 // freshen that failed for one set of inputs is tried again once any moves.
 func TestRecipeCoversEveryRepo(t *testing.T) {
+	t.Parallel()
 	p := &pb.HostedProject{Repos: []*pb.Repo{{Id: "app"}, {Id: "lib"}}, Steps: []*pb.Step{{Name: "build", Hash: "b1"}}}
 	base := recipe(p, heads{"app": "a1", "lib": "l1"}, "baseimg-v1")
 	if again := recipe(p, heads{"app": "a1", "lib": "l1"}, "baseimg-v1"); again != base {
@@ -71,6 +73,7 @@ func TestRecipeCoversEveryRepo(t *testing.T) {
 // The freshen checks out every repo side by side in /work, takes out the
 // checkouts of repos the project no longer holds, and runs the steps in /work.
 func TestFreshenScriptChecksOutEveryRepoInWork(t *testing.T) {
+	t.Parallel()
 	repos := []*pb.Repo{{Id: "app", Url: "https://example.com/app.git"}, {Id: "lib", Url: "https://example.com/lib.git"}}
 	got := freshenScript(repos, heads{"app": "a1", "lib": "l1"}, []string{"app", "gone", "../etc"}, []*pb.Step{{Name: "build", Script: "make"}})
 	for _, want := range []string{
@@ -101,6 +104,7 @@ func TestFreshenScriptChecksOutEveryRepoInWork(t *testing.T) {
 // freshen takes out the checkout of a repo the project dropped. Every VM,
 // cladefs and host base builds with this one script.
 func TestFreshenScriptRunsMetacharacterURLsLiterallyAndDropsRemovedRepos(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	marker1, marker2 := filepath.Join(tmp, "pwn1"), filepath.Join(tmp, "pwn2")
 	origin := filepath.Join(tmp, fmt.Sprintf("origin $(touch %s) `touch %s` 'q\"", marker1, marker2))
@@ -153,6 +157,7 @@ func TestFreshenScriptRunsMetacharacterURLsLiterallyAndDropsRemovedRepos(t *test
 // instead of letting `git cat-file -e` silently trigger an unfiltered promisor
 // fetch.
 func TestFreshenScriptIncrementalPartialCloneUsesExplicitFetch(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	origin := filepath.Join(tmp, "origin.git")
 	src := filepath.Join(tmp, "src")
@@ -205,6 +210,7 @@ func TestFreshenScriptIncrementalPartialCloneUsesExplicitFetch(t *testing.T) {
 }
 
 func TestSettleStepsFromALogThatFailed(t *testing.T) {
+	t.Parallel()
 	steps := []*pb.AppliedStep{
 		{Name: "tool", Hash: "t1", Ok: true}, // inherited
 		{Name: "deps", Hash: "d1", Ran: true},
@@ -236,6 +242,7 @@ func TestSettleStepsFromALogThatFailed(t *testing.T) {
 // in order and stops at the first failure, so those before the last one it
 // started are done, and all are once it says its steps are done.
 func TestSettleStepsWhoseMarkersWereDropped(t *testing.T) {
+	t.Parallel()
 	planned := func() []*pb.AppliedStep {
 		return []*pb.AppliedStep{
 			{Name: "tool", Hash: "t1", Ok: true}, // inherited
@@ -265,6 +272,7 @@ func TestSettleStepsWhoseMarkersWereDropped(t *testing.T) {
 // stepsScript so bash never evaluates command substitutions, quotes, or
 // variable expansions during base setup (board 8001).
 func TestStepsScriptQuotesMetacharacterStepNames(t *testing.T) {
+	t.Parallel()
 	markerDir := t.TempDir()
 	marker1 := filepath.Join(markerDir, "pwn1")
 	marker2 := filepath.Join(markerDir, "pwn2")
@@ -302,6 +310,7 @@ func TestStepsScriptQuotesMetacharacterStepNames(t *testing.T) {
 }
 
 func TestOutputParsesGitPhaseAndCarriageProgress(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "freshen.log")
 	o := newOutput(path)
 
