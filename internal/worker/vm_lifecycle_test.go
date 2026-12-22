@@ -1002,16 +1002,70 @@ func TestProactiveGuestCacheReclaimUnderHostPressure(t *testing.T) {
 		t.Fatalf("reclaims within cooldown = %d, want 1", got)
 	}
 
-	// 4. Past cooldown, cladefsd memory pressure triggers reclaim even at 0% PSI.
+	// 4a. Past cooldown, steady-state cladefsd MemoryPressure=true while the DAX
+	// cache allowance is comfortably above floor (> 1.5x floor, e.g. 7 GiB limit
+	// vs 1.5 GiB floor in IdleOnly cache trimming) must NOT drop guest page cache
+	// or deny keeping warm VMs.
 	sys.Psi = 0
 	sys.SetUsed(4 << 30)
 	eng.mu.Lock()
-	eng.objectStore = &pb.ObjectStoreStats{MemoryPressure: true}
+	eng.objectStore = &pb.ObjectStoreStats{
+		ExtentCacheBytes:      7 << 30,
+		ExtentCacheLimitBytes: 7 << 30,
+		ExtentCacheFloorBytes: 1536 << 20, // 1.5 GiB -> 1.5x floor = 2.25 GiB
+		MemoryPressure:        true,
+	}
 	eng.mu.Unlock()
 	now = now.Add(2 * time.Second)
 	eng.Sample()
+	eng.bg.Wait()
+	if got := spy.count(); got != 1 {
+		t.Fatalf("steady-state cladefsd cache trimming above 1.5x floor false-triggered reclaim: count = %d, want 1", got)
+	}
+	eng.mu.Lock()
+	if deny := eng.keepWarmDenyReasonLocked(); deny != "" {
+		eng.mu.Unlock()
+		t.Fatalf("keepWarmDenyReasonLocked under comfortable cladefsd cache limit = %q, want empty", deny)
+	}
+	eng.mu.Unlock()
+
+	// 4b. Once cladefsd's DAX cache allowance is squeezed to <= 1.5x floor while
+	// pressured, both guest cache reclaim and warm-VM eviction trigger at 0% PSI.
+	eng.mu.Lock()
+	eng.objectStore = &pb.ObjectStoreStats{
+		ExtentCacheBytes:      2 << 30,
+		ExtentCacheLimitBytes: 2 << 30, // <= 2.25 GiB (1.5x floor)
+		ExtentCacheFloorBytes: 1536 << 20,
+		MemoryPressure:        true,
+	}
+	if deny := eng.keepWarmDenyReasonLocked(); !strings.Contains(deny, "cladefsd memory tight") {
+		eng.mu.Unlock()
+		t.Fatalf("keepWarmDenyReasonLocked under tight cladefsd cache = %q, want cladefsd memory tight", deny)
+	}
+	eng.mu.Unlock()
+	eng.Sample()
 	waitCall("ws-hot")
 	eng.bg.Wait()
+
+	// 4c. Legacy cladefsd stats without floor/limit gauges still fall back to
+	// MemoryPressure, and MemoryFull always triggers regardless of limit/floor.
+	eng.mu.Lock()
+	eng.objectStore = &pb.ObjectStoreStats{MemoryPressure: true}
+	if deny := eng.keepWarmDenyReasonLocked(); deny != "cladefsd memory pressure" {
+		eng.mu.Unlock()
+		t.Fatalf("keepWarmDenyReasonLocked legacy MemoryPressure = %q, want cladefsd memory pressure", deny)
+	}
+	eng.objectStore = &pb.ObjectStoreStats{
+		ExtentCacheBytes:      7 << 30,
+		ExtentCacheLimitBytes: 7 << 30,
+		ExtentCacheFloorBytes: 1536 << 20,
+		MemoryFull:            true,
+	}
+	if deny := eng.keepWarmDenyReasonLocked(); deny != "cladefsd memory full" {
+		eng.mu.Unlock()
+		t.Fatalf("keepWarmDenyReasonLocked MemoryFull = %q, want cladefsd memory full", deny)
+	}
+	eng.mu.Unlock()
 
 	// 5. Effective memory >= 80% of admitLimit triggers reclaim, but evictable
 	// cladefsd DAX cache above floor does NOT false-trigger.

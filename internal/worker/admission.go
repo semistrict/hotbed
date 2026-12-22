@@ -102,6 +102,34 @@ func (e *Engine) cladefsMemoryStarved() (bool, string) {
 	return false, ""
 }
 
+// cladefsMemoryTight reports whether cladefsd's memory governor is full or
+// actively pressured with its DAX cache allowance squeezed close to its floor
+// (<= 1.5x floor, ahead of cladefsMemoryStarved's 1.125x admission-hold band).
+// Steady-state cache trimming at a comfortable allowance well above floor sets
+// cladefsd_memory_pressure=1 (held > base.bytes in IdleOnly mode) and must not
+// drop running guests' page caches or evict warm VMs. Call with e.mu held.
+func (e *Engine) cladefsMemoryTight() (bool, string) {
+	os := e.objectStore
+	if os == nil {
+		return false, ""
+	}
+	if os.GetMemoryFull() {
+		return true, "cladefsd memory full"
+	}
+	if !os.GetMemoryPressure() {
+		return false, ""
+	}
+	floor := os.GetExtentCacheFloorBytes()
+	limit := os.GetExtentCacheLimitBytes()
+	if floor > 0 && limit > 0 {
+		if limit > floor+floor/2 {
+			return false, ""
+		}
+		return true, fmt.Sprintf("cladefsd memory tight (DAX cache limit %s, floor %s)", gib(int64(limit)), gib(int64(floor)))
+	}
+	return true, "cladefsd memory pressure"
+}
+
 // swapFullLocked reports whether a fixed swap cap (non-dynamic swap) is
 // >= 95% full while effective RAM is >= swapFullRAM and work is running.
 // Call with e.mu held.

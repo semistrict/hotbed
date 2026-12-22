@@ -229,13 +229,8 @@ func (e *Engine) keepWarmDenyReasonLocked() string {
 	if p := e.usage.GetMemoryPressure(); p >= guestCacheReclaimPressure {
 		return fmt.Sprintf("host memory pressure %.1f%%", p)
 	}
-	if e.objectStore != nil {
-		if e.objectStore.GetMemoryFull() {
-			return "cladefsd memory full"
-		}
-		if e.objectStore.GetMemoryPressure() {
-			return "cladefsd memory pressure"
-		}
+	if tight, why := e.cladefsMemoryTight(); tight {
+		return why
 	}
 	for _, c := range e.commands {
 		if c.cmd().State == queued && (c.waiting == "memory" || c.waiting == "pressure" || c.waiting == "cladefs-memory") {
@@ -653,8 +648,8 @@ func (e *Engine) guestCacheReclaimReasonLocked(mem sysinfo.Mem, memP float64) st
 	if memP >= guestCacheReclaimPressure {
 		return fmt.Sprintf("host memory pressure %.1f%%", memP)
 	}
-	if e.objectStore != nil && (e.objectStore.GetMemoryFull() || e.objectStore.GetMemoryPressure()) {
-		return "cladefsd memory pressure"
+	if tight, why := e.cladefsMemoryTight(); tight {
+		return why
 	}
 	if limit := e.admitLimit(); limit > 0 && mem.Total > 0 {
 		used := e.reportedMemUsedLocked(mem)

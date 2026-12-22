@@ -506,9 +506,14 @@ func (g *guestExecutor) StatusMany(ctx context.Context, refs []cmdRef) (map[stri
 		}
 		byWS[rc.wsID][r.unit] = rc
 	}
+	type vmStatusErr struct {
+		wsID  string
+		count int
+		err   error
+	}
 	var (
 		outMu    sync.Mutex
-		firstErr error
+		failed   []vmStatusErr
 		answered int
 		wg       sync.WaitGroup
 	)
@@ -522,11 +527,8 @@ func (g *guestExecutor) StatusMany(ctx context.Context, refs []cmdRef) (map[stri
 			defer cancel()
 			m, err := g.rt.StatusMany(vctx, wsID, ids)
 			if err != nil {
-				slog.Warn("read VM commands", "workspace", wsID, "count", len(ids), "err", err)
 				outMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
+				failed = append(failed, vmStatusErr{wsID: wsID, count: len(ids), err: err})
 				outMu.Unlock()
 				return
 			}
@@ -545,10 +547,17 @@ func (g *guestExecutor) StatusMany(ctx context.Context, refs []cmdRef) (map[stri
 		})
 	}
 	wg.Wait()
-	if firstErr != nil && answered == 0 {
-		// Not one VM could be asked: say so rather than leave its commands
-		// out unexplained.
-		return nil, time.Time{}, firstErr
+	if len(failed) > 0 && answered == 0 {
+		// Not one VM could be asked: return the workspace-tagged errors so the
+		// caller logs once with context rather than duplicating per-VM warnings.
+		errs := make([]error, 0, len(failed))
+		for _, f := range failed {
+			errs = append(errs, fmt.Errorf("vm %s: %w", f.wsID, f.err))
+		}
+		return nil, time.Time{}, errors.Join(errs...)
+	}
+	for _, f := range failed {
+		slog.Warn("read VM commands", "workspace", f.wsID, "count", f.count, "err", f.err)
 	}
 	return out, time.Time{}, nil
 }
