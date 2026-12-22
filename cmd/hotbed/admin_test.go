@@ -43,9 +43,9 @@ func TestAdminCommands(t *testing.T) {
 			_, _ = w.Write([]byte(`{
 				"ok": true,
 				"scope": {"controllerDoName": "org:org_alpha", "orgId": "org_alpha", "clusterId": "clu-alpha", "cladefsTenantId": 7},
-				"gcWorkerConfigured": true,
-				"bindings": ["CONTROLLER", "COMMAND"],
+				"bindings": ["CONTROLLER", "COMMAND", "WORKER"],
 				"controllers": [{"name": "org:org_alpha", "orgKey": "org_alpha", "tenantId": "7"}],
+				"workers": [{"nodeId": "n-1", "hostname": "ubu1", "doName": "worker:clu-alpha:n-1", "controller": "org:org_alpha"}],
 				"recentCommands": [{"commandId": "cmd-1", "doName": "cmd:clu-alpha:cmd-1", "controller": "org:org_alpha"}]
 			}`))
 		case "/api/admin-agent/schema":
@@ -136,8 +136,11 @@ func TestAdminCommands(t *testing.T) {
 	if last.Path != "/api/admin-agent/status" || last.Query != "limit=5" || last.Auth != "Bearer tok_owner" {
 		t.Fatalf("unexpected discover request: %+v", last)
 	}
-	if !strings.Contains(out, "org_alpha") || !strings.Contains(out, "cmd:clu-alpha:cmd-1") {
+	if !strings.Contains(out, "org_alpha") || !strings.Contains(out, "worker:clu-alpha:n-1") || !strings.Contains(out, "cmd:clu-alpha:cmd-1") {
 		t.Fatalf("unexpected discover output:\n%s", out)
+	}
+	if strings.Contains(out, "gc:") {
+		t.Fatalf("discover output should not print stale gc: line:\n%s", out)
 	}
 
 	// 2. schema with --command shorthand and 403 on disallowed TENANT_REGISTRY

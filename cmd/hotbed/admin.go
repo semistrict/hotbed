@@ -42,6 +42,13 @@ type adminControllerEntry struct {
 	TenantID *string `json:"tenantId"`
 }
 
+type adminWorkerEntry struct {
+	NodeID     string `json:"nodeId"`
+	Hostname   string `json:"hostname"`
+	DOName     string `json:"doName"`
+	Controller string `json:"controller"`
+}
+
 type adminRecentCommand struct {
 	CommandID  string `json:"commandId"`
 	DOName     string `json:"doName"`
@@ -49,12 +56,12 @@ type adminRecentCommand struct {
 }
 
 type adminDiscoverResult struct {
-	OK                 bool                   `json:"ok"`
-	Scope              adminOrgScope          `json:"scope"`
-	GCWorkerConfigured bool                   `json:"gcWorkerConfigured"`
-	Bindings           []string               `json:"bindings"`
-	Controllers        []adminControllerEntry `json:"controllers"`
-	RecentCommands     []adminRecentCommand   `json:"recentCommands"`
+	OK             bool                   `json:"ok"`
+	Scope          adminOrgScope          `json:"scope"`
+	Bindings       []string               `json:"bindings"`
+	Controllers    []adminControllerEntry `json:"controllers"`
+	Workers        []adminWorkerEntry     `json:"workers,omitempty"`
+	RecentCommands []adminRecentCommand   `json:"recentCommands"`
 }
 
 func (c *adminDiscoverCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -341,7 +348,15 @@ func formatAdminDiscover(r adminDiscoverResult) string {
 		fmt.Fprintf(&b, "tenant:   %d\n", *r.Scope.CladeFSTenantID)
 	}
 	fmt.Fprintf(&b, "bindings: %s\n", strings.Join(r.Bindings, ", "))
-	fmt.Fprintf(&b, "gc:       %v\n", r.GCWorkerConfigured)
+	if len(r.Workers) > 0 {
+		b.WriteString("\nWorker Durable Objects:\n")
+		tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "HOST\tNODE\tDO NAME")
+		for _, w := range r.Workers {
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", w.Hostname, w.NodeID, w.DOName)
+		}
+		_ = tw.Flush()
+	}
 	if len(r.RecentCommands) > 0 {
 		b.WriteString("\nRecent Command Durable Objects:\n")
 		tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)

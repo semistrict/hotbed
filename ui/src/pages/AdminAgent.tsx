@@ -156,6 +156,7 @@ function SqlExplorerPanel({
     setAddressMode("name");
     if (next === "CONTROLLER") setTargetName(defaultCtrlName);
     else if (next === "COMMAND") setTargetName(statusInfo?.recentCommands[0]?.doName ?? "");
+    else if (next === "WORKER") setTargetName(statusInfo?.workers?.[0]?.doName ?? "");
   }
 
   const columns = useMemo(() => {
@@ -250,7 +251,13 @@ function SqlExplorerPanel({
               <Input
                 value={targetName}
                 onChange={(e) => setTargetName(e.target.value)}
-                placeholder={binding === "COMMAND" ? "cmd:<clusterId>:<commandId>" : defaultCtrlName}
+                placeholder={
+                  binding === "COMMAND"
+                    ? "cmd:<clusterId>:<commandId>"
+                    : binding === "WORKER"
+                      ? "worker:<clusterId>:<nodeId>"
+                      : defaultCtrlName
+                }
                 className="h-8.5 font-mono text-[12px]"
               />
             ) : (
@@ -281,6 +288,29 @@ function SqlExplorerPanel({
                   {c.name}
                 </Button>
               ))}
+            </div>
+          )}
+
+          {binding === "WORKER" && statusInfo?.workers && statusInfo.workers.length > 0 && (
+            <div className="space-y-1">
+              <div className="font-mono text-[10px] text-faint uppercase">Workers</div>
+              <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                {statusInfo.workers.map((w) => (
+                  <Button
+                    key={w.doName}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 font-mono text-[10px]"
+                    onClick={() => {
+                      setAddressMode("name");
+                      setTargetName(w.doName);
+                    }}
+                  >
+                    {w.hostname || w.nodeId}
+                  </Button>
+                ))}
+              </div>
             </div>
           )}
 

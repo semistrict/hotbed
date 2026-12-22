@@ -291,6 +291,7 @@ export async function handleAdminAgentRoute(
 			},
 			bindings: allowedBindingsForScope(),
 			controllers: targets.controllers,
+			workers: targets.workers,
 			recentCommands: targets.recentCommands,
 		});
 	}

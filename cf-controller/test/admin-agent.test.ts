@@ -178,9 +178,14 @@ describe("Per-organization tenant isolation (strict for ALL orgs, including defa
 			e,
 		);
 		expect(statusRes?.status).toBe(200);
-		const status = (await statusRes!.json()) as { ok: boolean; bindings: string[] };
+		const status = (await statusRes!.json()) as {
+			ok: boolean;
+			bindings: string[];
+			workers: Array<{ nodeId: string; hostname: string; doName: string }>;
+		};
 		expect(status.ok).toBe(true);
 		expect(status.bindings).toEqual(["CONTROLLER", "COMMAND", "WORKER"]);
+		expect(Array.isArray(status.workers)).toBe(true);
 
 		// TENANT_REGISTRY schema & SQL are strictly denied (403) even for default owner
 		const regSchemaRes = await handleAdminAgentRoute(
