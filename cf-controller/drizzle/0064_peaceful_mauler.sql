@@ -1,0 +1,1 @@
+CREATE INDEX `base_freshens_ended` ON `base_freshens` (`ended_at`);

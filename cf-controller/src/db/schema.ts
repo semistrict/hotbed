@@ -781,6 +781,7 @@ export const baseFreshens = sqliteTable(
 	},
 	(t) => [
 		index("base_freshens_created").on(t.createdAt),
+		index("base_freshens_ended").on(t.endedAt),
 		index("base_freshens_project_created").on(t.project, t.createdAt),
 		index("base_freshens_node_created").on(t.nodeId, t.createdAt),
 		index("base_freshens_base").on(t.baseId, t.nodeId),

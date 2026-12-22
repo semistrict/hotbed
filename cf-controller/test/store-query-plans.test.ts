@@ -284,7 +284,7 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.recentCompletedJobCommandIds).not.toContain("TEMP B-TREE");
 		expect(plans.listRunsAll).toContain("ci_runs_created");
 		expect(plans.listRunsAll).not.toContain("TEMP B-TREE");
-		expect(plans.pruneFreshens).toContain("base_freshens_created");
+		expect(plans.pruneFreshens).toContain("base_freshens_ended");
 		expect(plans.pruneFreshens).not.toContain("SCAN");
 		expect(plans.pruneCommands).toContain("commands_created");
 		expect(plans.pruneCommands).toContain("node_state_kind_id");
@@ -1487,5 +1487,84 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.oldDone).toBe(true);
 		expect(res.plan.join(" | ")).not.toContain("SCAN s");
 		expect(res.plan.join(" | ")).toContain("sessions_ended");
+	});
+
+	it("SessionStore.recent(sinceMs, project) seeks both ended_at ranges on sessions_project and FreshenStore.list avoids full table scan", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("query-plan-recent-and-freshens"),
+			(instance) => {
+				const { store } = instance as unknown as { store: ControllerStore };
+				const now = 1_760_000_000_000;
+				const oldAt = now - 7 * 86_400_000;
+				const recentAt = now - 60_000;
+				const sinceMs = now - 86_400_000;
+				const stamp = create(StampSchema, { at: BigInt(oldAt), session: "s1", host: "h1" });
+				store.projects.add("cladefs", [], stamp);
+				store.projects.add("hotbed", [], stamp);
+
+				store.sessions.start("s-old", "a", "cladefs", { id: "", url: "" }, oldAt);
+				store.sessions.endAndWorkspaces("s-old", "ended", oldAt);
+				store.sessions.start("s-recent", "a", "cladefs", { id: "", url: "" }, recentAt);
+				store.sessions.endAndWorkspaces("s-recent", "ended", recentAt);
+				store.sessions.start("s-live", "a", "cladefs", { id: "", url: "" }, oldAt);
+				store.sessions.start("s-other", "a", "hotbed", { id: "", url: "" }, recentAt);
+
+				const pid = store.projects.idByName("cladefs");
+				const sessPlan = store.kernel
+					.rows(
+						`EXPLAIN QUERY PLAN
+						 SELECT s.id, s.agent, ? AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
+						 FROM (
+						   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+						   FROM sessions INDEXED BY sessions_project
+						   WHERE project_id = ? AND ended_at IS NULL
+						   UNION ALL
+						   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+						   FROM sessions INDEXED BY sessions_project
+						   WHERE project_id = ? AND ended_at >= ?
+						 ) s
+						 ORDER BY s.last_active_at DESC
+						 LIMIT 500`,
+						"cladefs",
+						pid,
+						pid,
+						sinceMs,
+					)
+					.map((r) => str(r.detail));
+
+				const recentIds = store.sessions.recent(sinceMs, "cladefs", "").map((s) => s.id);
+				const missingProject = store.sessions.recent(sinceMs, "no-such-project", "");
+
+				const freshenPlan = store.kernel
+					.rows(
+						`EXPLAIN QUERY PLAN
+						 SELECT doc FROM (
+						   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_ended
+						   WHERE ended_at IS NULL
+						   UNION ALL
+						   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_ended
+						   WHERE ended_at >= ?
+						   UNION ALL
+						   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_created
+						   WHERE created_at >= ? AND ended_at IS NOT NULL AND ended_at < ?
+						 )
+						 ORDER BY created_at DESC`,
+						sinceMs,
+						sinceMs,
+						sinceMs,
+					)
+					.map((r) => str(r.detail));
+
+				return { sessPlan, recentIds, missingProject: missingProject.length, freshenPlan };
+			},
+		);
+		expect(res.recentIds).toEqual(["s-recent", "s-live"]);
+		expect(res.missingProject).toBe(0);
+		expect(res.sessPlan.join(" | ")).toContain("sessions_project (project_id=? AND ended_at=?)");
+		expect(res.sessPlan.join(" | ")).toContain("sessions_project (project_id=? AND ended_at>?)");
+		expect(res.freshenPlan.join(" | ")).not.toContain("SCAN base_freshens");
+		expect(res.freshenPlan.join(" | ")).toContain("base_freshens_ended (ended_at=?)");
+		expect(res.freshenPlan.join(" | ")).toContain("base_freshens_ended (ended_at>?)");
+		expect(res.freshenPlan.join(" | ")).toContain("base_freshens_created (created_at>?)");
 	});
 });

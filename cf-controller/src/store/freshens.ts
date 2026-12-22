@@ -141,9 +141,18 @@ export class FreshenStore {
 			effectiveSince > 0
 				? this.sql
 						.exec(
-							`SELECT doc FROM base_freshens
-							 WHERE ended_at IS NULL OR created_at >= ? OR ended_at >= ?
+							`SELECT doc FROM (
+							   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_ended
+							   WHERE ended_at IS NULL
+							   UNION ALL
+							   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_ended
+							   WHERE ended_at >= ?
+							   UNION ALL
+							   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_created
+							   WHERE created_at >= ? AND ended_at IS NOT NULL AND ended_at < ?
+							 )
 							 ORDER BY created_at DESC`,
+							effectiveSince,
 							effectiveSince,
 							effectiveSince,
 						)
@@ -158,8 +167,8 @@ export class FreshenStore {
 
 	prune(nowMs: number): void {
 		const cutoff = nowMs - KEEP_HISTORY_MS;
-		// created_at <= ended_at for every freshen, so bounding created_at < cutoff
-		// lets SQLite use base_freshens_created instead of a full table scan.
+		// Bounds both ended_at and created_at so SQLite seeks on base_freshens_ended
+		// (or base_freshens_created) instead of scanning the table.
 		const res = this.sql.exec(
 			"DELETE FROM base_freshens WHERE created_at < ? AND ended_at IS NOT NULL AND ended_at < ?",
 			cutoff,

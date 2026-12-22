@@ -140,8 +140,12 @@ export class ProjectStore {
 		);
 	}
 
+	tryIdByName(name: string): number | undefined {
+		return this.loadProjects().idsByName.get(name);
+	}
+
 	idByName(name: string): number {
-		const pid = this.loadProjects().idsByName.get(name);
+		const pid = this.tryIdByName(name);
 		if (pid === undefined) {
 			throw hotbedError(ErrorCode.NotFound, `no project ${name}`).withSuggestion(
 				"hotbed project ls",

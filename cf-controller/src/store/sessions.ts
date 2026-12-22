@@ -499,6 +499,35 @@ export class SessionStore {
 			};
 			return hydrated.map((s) => clone(SessionSchema, s));
 		}
+		if (project && !t3codeThreadId && sinceMs > 0) {
+			const pid = this.projects.tryIdByName(project);
+			if (pid === undefined) return [];
+			// SQLite ignores sessions_project's ended_at column under
+			// `project_id = ? AND (ended_at IS NULL OR ended_at >= ?)` and scans every
+			// historical session in the project. Splitting the two disjoint ranges into
+			// UNION ALL lets both branches range-seek on sessions_project(project_id, ended_at).
+			const rows = this.sql
+				.exec(
+					`SELECT s.id, s.agent, ? AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
+					 FROM (
+					   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+					   FROM sessions INDEXED BY sessions_project
+					   WHERE project_id = ? AND ended_at IS NULL
+					   UNION ALL
+					   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+					   FROM sessions INDEXED BY sessions_project
+					   WHERE project_id = ? AND ended_at >= ?
+					 ) s
+					 ORDER BY s.last_active_at DESC
+					 LIMIT 500`,
+					project,
+					pid,
+					pid,
+					sinceMs,
+				)
+				.toArray();
+			return this.hydrateAll(rows);
+		}
 		const clauses: string[] = ["(s.ended_at IS NULL OR s.ended_at >= ?)"];
 		const args: unknown[] = [sinceMs];
 		if (project) {
