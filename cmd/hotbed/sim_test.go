@@ -32,6 +32,7 @@ import (
 // HOTBED_SIM_SEED replays a run (the log names its seed);
 // HOTBED_SIM_STEPS sets how many steps it takes.
 func TestSimulation(t *testing.T) {
+	t.Parallel()
 	seed := time.Now().UnixNano()
 	if s := os.Getenv("HOTBED_SIM_SEED"); s != "" {
 		var err error

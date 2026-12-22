@@ -365,6 +365,7 @@ func TestAttachFollowLogDoesNotSpinWhenWorkerReturnsNotFoundAndControllerRunning
 // retryable, saying what to do: no room came for it in time, which is the
 // cluster being busy, not hotbed failing (it once ended INTERNAL).
 func TestQueueExpiredRunIsBusyNotInternal(t *testing.T) {
+	t.Parallel()
 	var stderr bytes.Buffer
 	_, err := followStatus("c1", &pb.Command{
 		State:  pb.CommandState_COMMAND_STATE_CANCELLED,

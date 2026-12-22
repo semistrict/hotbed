@@ -264,6 +264,7 @@ func (h *hydrateSyncHandler) Sync(ctx context.Context, stream hotbedv1connect.Wo
 }
 
 func TestSyncToHydratesMissingPromisorObjects(t *testing.T) {
+	t.Parallel()
 	runGit := func(dir string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", args...)

@@ -390,6 +390,7 @@ func TestPinnedControllerVersionUpdatesWorkerDirectlyFromGitHub(t *testing.T) {
 // A second CLI finishing its command must return while the first is still
 // downloading, including when the two clients use different executable paths.
 func TestAutomaticUpgradeSingleDownloader(t *testing.T) {
+	t.Parallel()
 	exe := writeExe(t, "old")
 	link := exe + "-link"
 	if err := os.Symlink(exe, link); err != nil {

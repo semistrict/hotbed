@@ -156,6 +156,7 @@ func TestPutLocalDirUploadsTree(t *testing.T) {
 
 // Controller-side chunking happens too late for request body limits (#17952).
 func TestPutLocalDirBoundsUploadRequests(t *testing.T) {
+	t.Parallel()
 	src := t.TempDir()
 	data := bytes.Repeat([]byte{0, 0xff, 7}, 2<<20)
 	if err := os.WriteFile(filepath.Join(src, "large"), data, 0o644); err != nil {
@@ -179,6 +180,7 @@ func TestPutLocalDirBoundsUploadRequests(t *testing.T) {
 }
 
 func TestWorkspacePutStream(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		append   bool
@@ -208,6 +210,7 @@ func TestWorkspacePutStream(t *testing.T) {
 }
 
 func TestReadOnlyNativePutChecksBeforeReplacing(t *testing.T) {
+	t.Parallel()
 	for _, direct := range []bool{false, true} {
 		limit := 512 << 10
 		if direct {

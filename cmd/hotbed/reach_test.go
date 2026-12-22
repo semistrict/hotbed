@@ -447,6 +447,7 @@ func (c *changingBusyWorkspaceClient) CreateWorkspace(context.Context, *pb.Creat
 }
 
 func TestCreateQueuedPrintsUpdatedBusyReasons(t *testing.T) {
+	t.Parallel()
 	var stderr bytes.Buffer
 	client := &changingBusyWorkspaceClient{
 		msgs: []string{
@@ -474,6 +475,7 @@ func TestCreateQueuedPrintsUpdatedBusyReasons(t *testing.T) {
 }
 
 func TestCreateQueuedWithWaitDetachedFailsFastOnNodesBusy(t *testing.T) {
+	t.Parallel()
 	var stderr bytes.Buffer
 	client := &busyWorkspaceClient{delay: 5 * time.Millisecond}
 	_, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr}, client, &pb.CreateWorkspaceRequest{
@@ -648,6 +650,7 @@ func TestCreateQueuedWithWaitFailsFastOnPermanentMismatch(t *testing.T) {
 }
 
 func TestCreateQueuedWithoutWaitFailsFastWhenInitiallyOffline(t *testing.T) {
+	t.Parallel()
 	var stderr bytes.Buffer
 	client := &scriptedWorkspaceClient{
 		errs: []error{

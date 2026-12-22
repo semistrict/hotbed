@@ -68,6 +68,7 @@ func leastCostMini(reason string) bool {
 }
 
 func TestPlacementDiagnostics(t *testing.T) {
+	t.Parallel()
 	const progress = "hotbed: waiting for workspace abc on mini...\n"
 	for _, where := range []string{"abc", "throwaway workspace abc"} {
 		if got := runningNode(progress + "hotbed: xyz running in " + where + " on asahimbp (hotbed stop -s s xyz)\n"); got != "asahimbp" {

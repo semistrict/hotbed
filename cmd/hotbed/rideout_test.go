@@ -347,6 +347,7 @@ func writeConnectStreamEnd(w http.ResponseWriter) {
 // stream), api.HearKeepalives ends the silent stream, and followLog finds the
 // command ended, drains any output, and returns promptly.
 func TestFollowLogStreamExitsWhenCommandFinishedOnWedgedStream(t *testing.T) {
+	t.Parallel()
 	var followCalls, resets atomic.Int64
 	exitCode := int32(1)
 	srv := startHandlerPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -410,6 +411,7 @@ func TestFollowLogStreamExitsWhenCommandFinishedOnWedgedStream(t *testing.T) {
 // edge), api.HearKeepalives ends it and followLogStream reconnects before
 // orphanAfter cancels the command.
 func TestFollowLogStreamReconnectsWedgedSilentStream(t *testing.T) {
+	t.Parallel()
 	var followCalls, resets atomic.Int64
 	var done atomic.Bool
 	exitCode := int32(0)
@@ -473,6 +475,7 @@ func TestFollowLogStreamReconnectsWedgedSilentStream(t *testing.T) {
 }
 
 func TestSendSyncRetriesRetryableWorkerUnreachable(t *testing.T) {
+	t.Parallel()
 	var syncCalls, resets atomic.Int64
 	var receivedBytes atomic.Int64
 	errInfoBytes, err := proto.Marshal(&pb.ErrorInfo{
@@ -588,6 +591,7 @@ func (s *blockedSyncProgress) Write(p []byte) (int, error) {
 }
 
 func TestSyncWaitsForProgressBeforeReturningStderr(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		s := &blockedSyncProgress{writing: make(chan struct{}), release: make(chan struct{})}
 		returned := make(chan struct{})
@@ -629,6 +633,7 @@ func (p *startConflictPeer) GetCommand(context.Context, *pb.GetCommandRequest) (
 }
 
 func TestRunCommandRetryConflict(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		drop           bool
@@ -659,6 +664,7 @@ func TestRunCommandRetryConflict(t *testing.T) {
 // A controller can stall before even returning the first capacity response.
 // Both forms of run need a visible wait before a command exists (#17887).
 func TestRunReportsSlowPlacementBeforeRegistration(t *testing.T) {
+	t.Parallel()
 	for name, detached := range map[string]bool{"attached": false, "detached": true} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -728,6 +734,7 @@ func (s *interruptedLog) GetCommand(context.Context, *pb.GetCommandRequest) (*pb
 }
 
 func TestFollowLogResumesAfterControllerNetworkLoss(t *testing.T) {
+	t.Parallel()
 	s := &interruptedLog{}
 	server := connect.NewServer()
 	hotbedv1connect.RegisterWorkspaceServiceHandler(server, s)

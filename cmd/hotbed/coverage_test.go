@@ -139,6 +139,7 @@ func TestMain(m *testing.M) {
 
 // The node protocol names calls that exist.
 func TestNodeProtocolIsInTheAPI(t *testing.T) {
+	t.Parallel()
 	all := procedures()
 	for _, p := range nodeProtocol {
 		if !slices.Contains(all, p) {

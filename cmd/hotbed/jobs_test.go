@@ -485,6 +485,7 @@ func TestRunPrintsAllOfItsOutputToAPipeByDefault(t *testing.T) {
 }
 
 func TestRunMaxOutputZeroAndLogsResumeOnRetryableStreamBreak(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t)
 	c.cli.rideOut = 5 * time.Second
 	c.addRepo(upstream(t))

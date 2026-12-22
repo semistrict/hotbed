@@ -270,6 +270,7 @@ func (s *stopRecorder) StopCommand(_ context.Context, req *pb.StopCommandRequest
 // show all of the output as if filtered: the run fails, its command
 // stopped.
 func TestRunFailsWhenItsWorkerDropsTheFilter(t *testing.T) {
+	t.Parallel()
 	rec := &stopRecorder{}
 	w := workerClients{calls: rec}
 	req := &pb.RunCommandRequest{Filter: &pb.OutputFilter{Grep: []string{"FAIL"}}}
@@ -300,6 +301,7 @@ func TestRunFailsWhenItsWorkerDropsTheFilter(t *testing.T) {
 
 // What a run says is kept is what is kept: past its log's limit, not all.
 func TestKeptNoteSaysWhatTheLogDropped(t *testing.T) {
+	t.Parallel()
 	if got := keptNote(&pb.OutputQuery{TotalLines: 40}); got != "all 40 lines are kept" {
 		t.Errorf("whole log: %q", got)
 	}
@@ -313,6 +315,7 @@ func TestKeptNoteSaysWhatTheLogDropped(t *testing.T) {
 // is refused before it runs unless the controller lists that worker as
 // keeping output filters.
 func TestKeepsOutputFiltersReadsTheWorkspacesNode(t *testing.T) {
+	t.Parallel()
 	nodes := []*pb.Node{
 		{Id: "n-old", Hostname: "old", Resources: &pb.Resources{Capabilities: []string{"http-proxy"}}},
 		{Id: "n-new", Hostname: "new", Resources: &pb.Resources{Capabilities: []string{"http-proxy", worker.CapOutputFilter}}},

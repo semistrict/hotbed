@@ -334,6 +334,7 @@ func newCloudCluster(t *testing.T) (*cluster, *fakeVultr) {
 // token, and its deletion once it had no work for its idle_destroy_after,
 // which retires its node.
 func TestCloudNodeLifecycle(t *testing.T) {
+	t.Parallel()
 	c, vultr := newCloudCluster(t)
 
 	if code, out, stderr := c.hotbed("cloud", "secrets"); code != 0 || out != "vultr                 not set\ncladefsd-env          not set\ncladefs-master-key    not set\nssh-authorized-keys   not set\ncladefs-peer-ca       not set\ncladefs-peer-cert     not set\ncladefs-peer-key      not set\n" {
@@ -581,6 +582,7 @@ const (
 // address, which becomes its VM config and, once its worker beats with it,
 // every node's cladefs peer.
 func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
+	t.Parallel()
 	c, vultr := newCloudCluster(t)
 	c.setCloudSecrets()
 	c.okIn(cloudSystemConfig, nil, "config", "set")
@@ -682,6 +684,7 @@ func checkBootPython(t *testing.T, script string) {
 // once went for "no work for 30m" while it spent 15m provisioning a base
 // image). Once nothing runs there, it goes after idle_destroy_after.
 func TestCloudNodeStaysWhileWorkRunsOnIt(t *testing.T) {
+	t.Parallel()
 	c, vultr := newCloudCluster(t)
 	c.setCloudSecrets()
 	c.okIn(cloudSystemConfig, nil, "config", "set")
@@ -737,6 +740,7 @@ func TestCloudNodeStaysWhileWorkRunsOnIt(t *testing.T) {
 // first boot that fails says why and keeps its server for a look until its
 // idle_destroy_after passes.
 func TestCloudNodeDestroyAndFailedBoot(t *testing.T) {
+	t.Parallel()
 	c, vultr := newCloudCluster(t)
 	c.setCloudSecrets()
 	c.okIn(cloudSystemConfig, nil, "config", "set")
@@ -794,6 +798,7 @@ func TestCloudNodeDestroyAndFailedBoot(t *testing.T) {
 // until the server is gone, and the Vultr key cannot change while servers
 // it made run.
 func TestCloudServersNeverLeftRunning(t *testing.T) {
+	t.Parallel()
 	c, vultr := newCloudCluster(t)
 	c.setCloudSecrets()
 	c.okIn(cloudSystemConfig, nil, "config", "set")
@@ -854,6 +859,7 @@ func TestCloudServersNeverLeftRunning(t *testing.T) {
 // Vultr refuses the controller's own network, so every call to it goes
 // through a worker; with none online, cloud commands say so.
 func TestCloudNeedsAWorkerToReachVultr(t *testing.T) {
+	t.Parallel()
 	c, _ := newCloudCluster(t)
 	c.setCloudSecrets()
 	c.nodes[0].halt()
@@ -867,6 +873,7 @@ func TestCloudNeedsAWorkerToReachVultr(t *testing.T) {
 // Mac's daemon asks for them before starting machined): its own cluster's,
 // and once they are set; no one else gets them.
 func TestJoinedWorkerGetsTheCladefsSecrets(t *testing.T) {
+	t.Parallel()
 	c, _ := newCloudCluster(t)
 	ctx := t.Context()
 	addr := strings.TrimPrefix(c.ctrlSrv.URL, "http://")
@@ -923,6 +930,7 @@ func TestJoinedWorkerGetsTheCladefsSecrets(t *testing.T) {
 // reports another bucket shows it, in hotbed nodes and node show, until it
 // reports the cluster's.
 func TestNodesShowWhoseCladefsDaemonIsNotOnTheClustersBucket(t *testing.T) {
+	t.Parallel()
 	c, _ := newCloudCluster(t)
 	ctx := t.Context()
 	addr := strings.TrimPrefix(c.ctrlSrv.URL, "http://")
@@ -1016,6 +1024,7 @@ func TestNodesShowWhoseCladefsDaemonIsNotOnTheClustersBucket(t *testing.T) {
 // lowering it below elapsed idle deletes it on the next pass). Updating a
 // missing, invalid, or already destroying/destroyed node fails cleanly.
 func TestCloudNodeUpdateIdleDestroyAfter(t *testing.T) {
+	t.Parallel()
 	c, vultr := newCloudCluster(t)
 	c.setCloudSecrets()
 	c.okIn(cloudSystemConfig, nil, "config", "set")

@@ -11,6 +11,7 @@ import (
 // with no scope: that is for the get call to say. Only names that clash get
 // their scope, so the ref still reads the one meant.
 func TestBriefingNamesScopeOnlyWhenNamesClash(t *testing.T) {
+	t.Parallel()
 	sess := &pb.Session{
 		Skills: &pb.SkillBriefing{Skills: []*pb.SkillDescriptor{
 			{Name: "hotbed", Scope: pb.SkillScope_SKILL_SCOPE_BUILTIN, Description: "Built in."},
@@ -42,6 +43,7 @@ func TestBriefingNamesScopeOnlyWhenNamesClash(t *testing.T) {
 }
 
 func TestBriefingIncludesPersistentAgentsSelfAndRoster(t *testing.T) {
+	t.Parallel()
 	sess := &pb.Session{
 		Memories: &pb.MemoryBriefing{
 			Entries: []*pb.MemoryIndexEntry{
