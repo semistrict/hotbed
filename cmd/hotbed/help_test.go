@@ -166,3 +166,35 @@ func TestBoardLsAliasAndActionableParseErrorSuggestions(t *testing.T) {
 		t.Errorf("hotbed ci ls --no-such-flag stderr missing specific help hint:\n%s", stderr.String())
 	}
 }
+
+func TestLimitFlagShortAliasConsistent(t *testing.T) {
+	t.Parallel()
+	cases := [][]string{
+		{"ps", "-n", "5"},
+		{"freshen", "ls", "-n", "5"},
+		{"daemon-logs", "-n", "5"},
+		{"node", "show", "ubu1", "-n", "5"},
+		{"placements", "-n", "5"},
+		{"events", "-n", "5"},
+		{"question", "ls", "-n", "5"},
+		{"review", "ls", "-n", "5"},
+		{"memory", "ls", "-n", "5"},
+		{"skills", "ls", "-n", "5"},
+		{"session", "search", "thread-1", "-n", "5"},
+		{"agent", "ls", "-n", "5"},
+		{"agent", "messages", "hotbed-fixer", "-n", "5"},
+		{"ci", "ls", "-n", "5"},
+		{"ci", "skips", "-n", "5"},
+		{"board", "ls", "-n", "5"},
+		{"board", "read", "-n", "5"},
+		{"board", "wait", "-n", "5"},
+		{"board", "task", "ls", "-n", "5"},
+		{"profile", "cmd-1", "-n", "5"},
+		{"admin", "discover", "-n", "5"},
+	}
+	for _, args := range cases {
+		if _, _, _, _, err := parse(args, &bytes.Buffer{}, noEnv); err != nil {
+			t.Errorf("parse %v failed: %v", args, err)
+		}
+	}
+}

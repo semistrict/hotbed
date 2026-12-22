@@ -228,7 +228,7 @@ A node with how it decides whether to start new work (its admission: whether it 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `NODE` |  | Its host name or ID. |
-| `--limit` |  | At most this many of its recent events and placements (default 30). |
+| `-n`, `--limit` |  | At most this many of its recent events and placements (default 30). |
 
 ### `hotbed node retire NODE`
 
@@ -275,7 +275,7 @@ Placement decisions, newest first: each candidate node with its cost in parts, o
 | --- | --- | --- |
 | `--node` |  | Only placements that weighed this node (host name or ID). |
 | `--session` |  | Only this session's. |
-| `--limit` |  | At most this many (default 50). |
+| `-n`, `--limit` |  | At most this many (default 50). |
 
 ## `events`
 
@@ -289,7 +289,7 @@ The cluster's events, newest first: what workers did (admitted, held, made wait,
 | --- | --- | --- |
 | `--node` |  | Only this node's (host name or ID). |
 | `--kind` |  | Only these kinds (repeatable): admit, wait, hold, unhold, park, thaw, fork, release, finish, fail, base, ... |
-| `--limit` |  | At most this many (default 100). |
+| `-n`, `--limit` |  | At most this many (default 100). |
 
 ## `config`
 
@@ -598,7 +598,7 @@ A project's questions, every session's (every state but deleted), newest first u
 | `--state` |  | Only questions in this state (repeatable); none means every state but deleted. |
 | `--sort` |  | newest or oldest asked first, the most recently changed (updated) first, or the user's order (rank). |
 | `--asked-by` |  | Only the questions this session asked. |
-| `--limit` |  | At most this many; 0 for all. |
+| `-n`, `--limit` |  | At most this many; 0 for all. |
 | `-p`, `--project` | `HOTBED_PROJECT` | Only this project's questions (default: HOTBED_PROJECT, else the session's project, else the one holding this checkout's repo). |
 | `--all-projects` |  | Every project's questions. |
 | `--t3code-thread-id` |  | Only questions associated with this T3 Code thread ID (across every session of that thread). When set without -p/--project, --all-projects, -s, or a checkout remote, lists across every project. |
@@ -735,7 +735,7 @@ A project's reviews (default: this session's project, or the one holding this ch
 | `-p`, `--project` | `HOTBED_PROJECT` | Only this project's (default: HOTBED_PROJECT, else the session's project, else the one holding this checkout's repo). |
 | `--all-projects` |  | Every project's reviews. |
 | `--state` |  | Only reviews in this state (repeatable); none for all. |
-| `--limit` |  | At most this many, newest first; 0 for all. |
+| `-n`, `--limit` |  | At most this many, newest first; 0 for all. |
 
 ### `hotbed review show ID`
 
@@ -1525,7 +1525,7 @@ List recent CI workflow runs for the project (or every project with --all).
 | --- | --- | --- |
 | `-p`, `--project` | `HOTBED_PROJECT` | Project to scope runs to (omit with --all for every project). |
 | `-a`, `--all` |  | List runs across all projects. |
-| `--limit` |  | Maximum runs to return (default: 50). |
+| `-n`, `--limit` |  | Maximum runs to return (default: 50). |
 | `--sha` |  | Optional git commit SHA (full or prefix) to filter runs by. |
 
 ### `hotbed ci show RUN-ID`
@@ -1767,7 +1767,7 @@ List recorded CI job skip rules for the project (or all projects with --all).
 | `-p`, `--project` | `HOTBED_PROJECT` | Project to scope skip rules to (omit with --all for every project). |
 | `-a`, `--all` |  | List skip rules across all projects. |
 | `--sha` |  | Optional commit or tree SHA (full or prefix) to filter skip rules by. |
-| `--limit` |  | Maximum skip rules to return (default: 50). |
+| `-n`, `--limit` |  | Maximum skip rules to return (default: 50). |
 
 ### `hotbed ci unskip ID`
 

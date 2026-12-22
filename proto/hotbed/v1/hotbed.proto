@@ -4242,7 +4242,7 @@ message GetNodeRequest {
   // Its host name or ID.
   string node = 1 [(param) = {positional: true}];
   // At most this many of its recent events and placements (default 30).
-  int32 limit = 2;
+  int32 limit = 2 [(param) = {short: "n"}];
 }
 
 message NodeDetail {
@@ -4260,7 +4260,7 @@ message ListPlacementsRequest {
   // Only this session's.
   string session = 2;
   // At most this many (default 50).
-  int32 limit = 3;
+  int32 limit = 3 [(param) = {short: "n"}];
 }
 
 message ListPlacementsResponse {
@@ -4274,7 +4274,7 @@ message ListEventsRequest {
   // fork, release, finish, fail, base, ...
   repeated string kinds = 2 [(param) = {name: "kind"}];
   // At most this many (default 100).
-  int32 limit = 3;
+  int32 limit = 3 [(param) = {short: "n"}];
 }
 
 message ListEventsResponse {
@@ -5616,7 +5616,7 @@ message ListQuestionsRequest {
   // Only the questions this session asked.
   string asked_by = 3;
   // At most this many; 0 for all.
-  int32 limit = 4;
+  int32 limit = 4 [(param) = {short: "n"}];
   // Whose questions: one project's or every project's.
   oneof scope {
     // Only this project's questions (default: HOTBED_PROJECT, else the
@@ -6504,7 +6504,7 @@ message ListReviewsRequest {
   // Only reviews in this state (repeatable); none for all.
   repeated ReviewState states = 2 [(param) = {name: "state"}];
   // At most this many, newest first; 0 for all.
-  int32 limit = 3;
+  int32 limit = 3 [(param) = {short: "n"}];
 }
 
 message ListReviewsResponse {
@@ -10096,7 +10096,10 @@ message ListCIRunsRequest {
   // List runs across all projects.
   bool all = 2 [(param) = {short: "a"}];
   // Maximum runs to return (default: 50).
-  int32 limit = 3 [(param) = {default: "50"}];
+  int32 limit = 3 [(param) = {
+    short: "n"
+    default: "50"
+  }];
   string session_id = 4 [(param) = {
     default: "session"
     hidden: true
@@ -10671,7 +10674,10 @@ message ListCISkipsRequest {
   // Optional commit or tree SHA (full or prefix) to filter skip rules by.
   string sha = 3;
   // Maximum skip rules to return (default: 50).
-  int32 limit = 4 [(param) = {default: "50"}];
+  int32 limit = 4 [(param) = {
+    short: "n"
+    default: "50"
+  }];
   string session_id = 5 [(param) = {
     default: "session"
     hidden: true

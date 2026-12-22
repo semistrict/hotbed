@@ -805,7 +805,7 @@ type profileCmd struct {
 	Comm      string        `help:"Filter by process name (comm)."`
 	FromMs    int64         `name:"from" help:"Start of time window (unix ms)."`
 	ToMs      int64         `name:"to" help:"End of time window (unix ms)."`
-	Limit     int32         `default:"200" help:"Maximum stacks / top functions to return."`
+	Limit     int32         `short:"n" default:"200" help:"Maximum stacks / top functions to return."`
 	Format    string        `enum:",json,folded,top" default:"" help:"Output format: json (envelope), folded (flamegraph format), or top (table)."`
 }
 

@@ -229,7 +229,7 @@ type boardReadCmd struct {
 	Text        string   `help:"Case-insensitive text search."`
 	After       int64    `help:"Only threads/replies with activity after this cursor or message ID."`
 	Before      string   `help:"Opaque pagination cursor ('older') from a previous list."`
-	Limit       int32    `help:"Maximum threads or replies to return."`
+	Limit       int32    `short:"n" help:"Maximum threads or replies to return."`
 }
 
 func (c *boardReadCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -589,7 +589,7 @@ type boardWaitCmd struct {
 	After   int64  `help:"Start reading events strictly after this cursor."`
 	Last    int32  `help:"Return the newest N matching events when --after is 0."`
 	Timeout string `default:"30s" help:"How long to wait for a matching event (e.g. 30s, 5m)."`
-	Limit   int32  `default:"50" help:"Maximum events to return."`
+	Limit   int32  `short:"n" default:"50" help:"Maximum events to return."`
 }
 
 func (c *boardWaitCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -1112,7 +1112,7 @@ type boardTaskLsCmd struct {
 	For         string   `help:"Filter by assignee ('me', handle, or actor ID)."`
 	Needs       int64    `help:"Only tasks that depend on this prerequisite task ID."`
 	After       int64    `help:"Only tasks with activity after this cursor."`
-	Limit       int32    `help:"Maximum tasks to return."`
+	Limit       int32    `short:"n" help:"Maximum tasks to return."`
 	Latest      bool     `help:"Order by newest activity first instead of oldest first."`
 }
 

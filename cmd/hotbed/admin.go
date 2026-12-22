@@ -26,7 +26,7 @@ type adminCmd struct {
 
 type adminDiscoverCmd struct {
 	controllerClient
-	Limit int `default:"15" help:"Max recent Command Durable Objects to include (1-50)."`
+	Limit int `short:"n" default:"15" help:"Max recent Command Durable Objects to include (1-50)."`
 }
 
 type adminOrgScope struct {
