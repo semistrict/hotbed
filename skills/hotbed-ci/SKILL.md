@@ -20,7 +20,7 @@ hotbed ci unregister NAME -p PROJECT
 hotbed ci run -p PROJECT -r REPO --workflow .github/workflows/ci.yml [--exclude-job JOB_KEY ...] [--input KEY=VALUE ...] [--fresh]
 hotbed ci ls -p PROJECT [--sha SHA]
 hotbed ci show RUN_ID
-hotbed ci log RUN_ID --job-id RUN_ID/test
+hotbed ci log RUN_ID --job-id RUN_ID/test [--tail 100]
 hotbed ci output RUN_ID --job-id RUN_ID/build
 hotbed ci artifacts RUN_ID
 hotbed ci download RUN_ID NAME [-o DIR] [--list] [--file PATH] [--raw]

@@ -35,6 +35,7 @@ import {
 	gzipBytes,
 	readGzippedR2Bytes,
 	readGzippedR2Slice,
+	readGzippedR2Tail,
 	sweepCIObjects,
 } from "../ci-gc.ts";
 import {
@@ -5891,6 +5892,13 @@ export function createCIService(
 			const job = resolveJobInRun(req.runId, req.jobId, { allowDefaultFirst: true });
 			const afterOff = Math.max(0, Number(req.afterOffset));
 			const maxBytes = req.maxBytes > 0 ? Math.min(req.maxBytes, 4 << 20) : 262144;
+			const tailLines = req.tail;
+			if (tailLines < 0) {
+				throw hotbedError(ErrorCode.InvalidArgs, "tail must be non-negative");
+			}
+			if (tailLines > 0 && afterOff > 0) {
+				throw hotbedError(ErrorCode.InvalidArgs, "cannot combine --tail with --after-offset");
+			}
 			const requestedSource = req.source.trim().toLowerCase();
 			if (requestedSource !== "" && requestedSource !== "live" && requestedSource !== "r2") {
 				throw hotbedError(
@@ -5910,6 +5918,22 @@ export function createCIService(
 				const knownTotalBytes =
 					Number.isFinite(metaRaw) && metaRaw > 0 ? metaRaw : Math.max(0, job.logBytesRaw);
 				const src = obj.body ?? new Uint8Array(await obj.arrayBuffer());
+				if (tailLines > 0) {
+					const { text, totalBytes, eof } = await readGzippedR2Tail(src, tailLines, maxBytes);
+					return {
+						totalBytes,
+						response: create(GetCILogResponseSchema, {
+							runId: job.runId,
+							jobId: job.id,
+							source: "r2",
+							text,
+							nextOffset: BigInt(totalBytes),
+							eof,
+							totalBytes: BigInt(totalBytes),
+							expiresAt: BigInt(job.logExpiresAt),
+						}),
+					};
+				}
 				const { slice, start, totalBytes, eof } = await readGzippedR2Slice(
 					src,
 					afterOff,
@@ -5932,6 +5956,25 @@ export function createCIService(
 			};
 
 			const readLivePage = async (cmdId: string) => {
+				if (tailLines > 0) {
+					const res = await ctrl.commands.getOutputLines(cmdId, tailLines, maxBytes);
+					const text = res.lines.length > 0 ? `${res.lines.join("\n")}\n` : "";
+					const byteLen = new TextEncoder().encode(text).byteLength;
+					return {
+						hasOutput: res.hasOutput,
+						hasBytes: byteLen > 0,
+						response: create(GetCILogResponseSchema, {
+							runId: job.runId,
+							jobId: job.id,
+							source: "live",
+							text,
+							nextOffset: BigInt(byteLen),
+							eof: res.eof,
+							totalBytes: BigInt(byteLen),
+							expiresAt: 0n,
+						}),
+					};
+				}
 				// Ask for at least 4 bytes so a 2..4-byte UTF-8 sequence starting at
 				// afterOff can complete intact even when maxBytes < 4 (#16599).
 				const readBudget = Math.max(maxBytes, 4);

@@ -1582,6 +1582,7 @@ Read logs for a CI job: streams live output while running or decompresses direct
 | `--after-offset` |  | Byte offset to start reading from. |
 | `--max-bytes` |  | Maximum uncompressed bytes to return (default: 262144). |
 | `--source` |  | Pin the read source across pages ("live" or "r2"); pass the previous response's source so cursor offsets stay valid if the job archives mid-paging. Empty picks archived "r2" when available, else "live". |
+| `-n`, `--tail` |  | Return only the last N lines of the log (bounded by max_bytes) instead of paging forward from after_offset. Mutually exclusive with after_offset > 0. |
 
 ### `hotbed ci output RUN-ID`
 

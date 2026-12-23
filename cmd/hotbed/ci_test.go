@@ -90,9 +90,11 @@ jobs:
 		t.Fatalf("unexpected attempts after downstream rerun: %#v", attempts)
 	}
 
-	// Read log & outputs + sweep expired R2 objects + cancel.
+	// Read log (including --tail / -n) & outputs + sweep expired R2 objects + cancel.
 	var logResp pb.GetCILogResponse
 	c.ok(&logResp, "ci", "log", run.GetId(), "--job-id", run.GetId()+"/build")
+	c.ok(&logResp, "ci", "log", run.GetId(), "--job-id", run.GetId()+"/build", "--tail", "10")
+	c.ok(&logResp, "ci", "log", run.GetId(), "--job-id", run.GetId()+"/build", "-n", "5")
 
 	var outResp pb.GetCIOutputResponse
 	c.ok(&outResp, "ci", "output", run.GetId(), "--job-id", run.GetId()+"/build")

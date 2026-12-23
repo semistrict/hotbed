@@ -36,6 +36,7 @@ import type { WorkspaceHelpers } from "../src/services/workspaces.ts";
 import type { CIBlobRow, CIJobRow, CIRunRow } from "../src/store/ci.ts";
 import { workspaceReleasedError, type WorkspaceRow } from "../src/store/index.ts";
 import { ErrorCode, hotbedError } from "../src/errors.ts";
+import { extractLogLines } from "../src/settle.ts";
 
 function fakeR2Bucket(
 	entries: Array<{
@@ -438,6 +439,20 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 					const s = opts.streamByCmd.get(cmdId);
 					return { eof: s?.eof ?? false, hasOutput: s?.hasOutput ?? false };
 				},
+				getOutputLines: async (cmdId: string, tail = 2000, maxBytes = 1 << 20) => {
+					const s = opts.streamByCmd.get(cmdId);
+					if (!s || !s.hasOutput) {
+						return { lines: [], lineTimestamps: [], cut: false, eof: false, hasOutput: false };
+					}
+					const extracted = extractLogLines(s.chunks, tail, maxBytes, false);
+					return {
+						lines: extracted.lines,
+						lineTimestamps: extracted.lineTimestamps,
+						cut: extracted.cut,
+						eof: s.eof,
+						hasOutput: true,
+					};
+				},
 			},
 			store: {
 				fleet: { isMember: (id: string) => !opts.retiredNodes?.has(id) },
@@ -726,6 +741,89 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		expect(pages.at(-1)).toEqual({ at: 510n, eof: true });
 		expect(pages.slice(0, -1).every((p) => !p.eof)).toBe(true);
 		expect(pageSizes.every((n) => n <= 4)).toBe(true);
+	});
+
+	it("returns the last N lines via --tail for both archived R2 and live logs", async () => {
+		const enc = (t: string) => new TextEncoder().encode(t);
+		const fullLog = ["line-1", "line-2", "line-3 €", "line-4 🚀", "line-5 final"].join("\n") + "\n";
+		const fullBytes = enc(fullLog);
+		const gz = await gzipBytes(fullBytes);
+
+		// Archived R2 log with tail=2.
+		const r2H = makeSettleHarness({
+			nowMs: 2100,
+			run: baseRun(),
+			jobs: [
+				baseJob({
+					status: "completed",
+					conclusion: "success",
+					logObjectKey: "_ci/logs/tail.log.gz",
+					logBytesRaw: fullBytes.byteLength,
+				}),
+			],
+			finishedByCmd: new Map(),
+			streamByCmd: new Map(),
+		});
+		r2H.store.set("_ci/logs/tail.log.gz", gz);
+		const r2Tail = (await r2H.impl.getCILog(
+			create(GetCILogRequestSchema, { runId: "ci-test1", tail: 2 }),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(r2Tail.source).toBe("r2");
+		expect(r2Tail.text).toBe("line-4 🚀\nline-5 final\n");
+		expect(r2Tail.eof).toBe(true);
+		expect(r2Tail.totalBytes).toBe(BigInt(fullBytes.byteLength));
+		expect(r2Tail.nextOffset).toBe(BigInt(fullBytes.byteLength));
+
+		// Archived R2 log where maxBytes cuts inside a multi-byte UTF-8 character
+		// at the front of the rolling window must never emit U+FFFD.
+		const r2Capped = (await r2H.impl.getCILog(
+			create(GetCILogRequestSchema, { runId: "ci-test1", tail: 10, maxBytes: 22 }),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(r2Capped.text).not.toContain("\uFFFD");
+		expect(r2Capped.text).toContain("line-5 final\n");
+
+		// Live CommandDO log with tail=2.
+		const liveH = makeSettleHarness({
+			nowMs: 2100,
+			run: baseRun(),
+			jobs: [baseJob()],
+			finishedByCmd: new Map(),
+			streamByCmd: new Map([
+				[
+					"cmd-1",
+					{
+						chunks: [
+							{ offset: 0, nextOffset: fullBytes.byteLength, receivedAt: 1, data: fullBytes },
+						],
+						eof: false,
+						hasOutput: true,
+					},
+				],
+			]),
+		});
+		const liveTail = (await liveH.impl.getCILog(
+			create(GetCILogRequestSchema, { runId: "ci-test1", tail: 2 }),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(liveTail.source).toBe("live");
+		expect(liveTail.text).toBe("line-4 🚀\nline-5 final\n");
+		expect(liveTail.eof).toBe(false);
+
+		// Invalid combinations: negative tail, or tail combined with afterOffset > 0.
+		await expect(
+			r2H.impl.getCILog(
+				create(GetCILogRequestSchema, { runId: "ci-test1", tail: -1 }),
+				{} as never,
+			),
+		).rejects.toThrow(/non-negative/);
+		await expect(
+			r2H.impl.getCILog(
+				create(GetCILogRequestSchema, { runId: "ci-test1", tail: 5, afterOffset: 10n }),
+				{} as never,
+			),
+		).rejects.toThrow(/cannot combine/);
 	});
 
 	it("pages UTF-8 live and archived R2 logs without corrupting multi-byte characters (#16599)", async () => {

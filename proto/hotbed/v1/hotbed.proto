@@ -10242,6 +10242,12 @@ message GetCILogRequest {
   // response's source so cursor offsets stay valid if the job archives
   // mid-paging. Empty picks archived "r2" when available, else "live".
   string source = 5 [(param) = {name: "source"}];
+  // Return only the last N lines of the log (bounded by max_bytes) instead of
+  // paging forward from after_offset. Mutually exclusive with after_offset > 0.
+  int32 tail = 6 [(param) = {
+    name: "tail"
+    short: "n"
+  }];
 }
 
 message GetCILogResponse {

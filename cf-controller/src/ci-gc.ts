@@ -241,6 +241,87 @@ export async function readGzippedR2Slice(
 }
 
 /**
+ * Returns the last `tailLines` newline-delimited lines of `text`, preserving
+ * whether `text` ended with a trailing newline.
+ */
+export function sliceTailLines(text: string, tailLines: number): string {
+	if (tailLines <= 0 || text.length === 0) return "";
+	const hasTrailingNewline = text.endsWith("\n");
+	const body = hasTrailingNewline ? text.slice(0, -1) : text;
+	const lines = body.split("\n");
+	if (lines.length <= tailLines) return text;
+	const kept = lines.slice(lines.length - tailLines).join("\n");
+	return hasTrailingNewline ? `${kept}\n` : kept;
+}
+
+/**
+ * Streams a gzipped R2 body through DecompressionStream, keeping only a bounded
+ * rolling window of the last `maxBytes` bytes in memory, and returns the last
+ * `tailLines` lines cleanly aligned on a UTF-8 character boundary.
+ */
+export async function readGzippedR2Tail(
+	source: ReadableStream<Uint8Array> | Uint8Array,
+	tailLines: number,
+	maxBytes: number,
+): Promise<{
+	text: string;
+	totalBytes: number;
+	eof: boolean;
+}> {
+	const windowBudget = Math.max(maxBytes, 4);
+	// Keep up to 3 extra bytes so advancing past a sliced multi-byte UTF-8
+	// sequence at the front still leaves up to `maxBytes` intact.
+	const keepBytes = windowBudget + 3;
+	const chunks: Uint8Array[] = [];
+	let buffered = 0;
+	let totalBytes = 0;
+
+	await pumpDecompress(source, (value) => {
+		totalBytes += value.byteLength;
+		if (value.byteLength >= keepBytes) {
+			const tail = value.subarray(value.byteLength - keepBytes).slice();
+			chunks.length = 0;
+			chunks.push(tail);
+			buffered = tail.byteLength;
+			return true;
+		}
+		chunks.push(value.slice());
+		buffered += value.byteLength;
+		while (chunks.length > 1 && buffered - chunks[0]!.byteLength >= keepBytes) {
+			buffered -= chunks.shift()!.byteLength;
+		}
+		return true;
+	});
+
+	if (buffered === 0) {
+		return { text: "", totalBytes, eof: true };
+	}
+	const merged = new Uint8Array(buffered);
+	let off = 0;
+	for (const c of chunks) {
+		merged.set(c, off);
+		off += c.byteLength;
+	}
+	let startIdx = Math.max(0, merged.byteLength - maxBytes);
+	const trimmedFront = totalBytes > merged.byteLength - startIdx;
+	if (trimmedFront) {
+		// Skip up to 3 leading UTF-8 continuation bytes (10xxxxxx) if the front
+		// cut landed inside a multi-byte character.
+		let skipped = 0;
+		while (startIdx < merged.byteLength && skipped < 3 && (merged[startIdx]! & 0xc0) === 0x80) {
+			startIdx++;
+			skipped++;
+		}
+	}
+	const decoded = new TextDecoder().decode(merged.subarray(startIdx));
+	return {
+		text: sliceTailLines(decoded, tailLines),
+		totalBytes,
+		eof: true,
+	};
+}
+
+/**
  * Sweeps expired CI logs, large outputs, and artifacts under `_ci/` in R2.
  * Honors custom `expiresAt` R2 metadata when present, falling back to `uploaded + maxAgeDays`.
  */

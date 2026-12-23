@@ -49668,7 +49668,10 @@ type GetCILogRequest struct {
 	// Pin the read source across pages ("live" or "r2"); pass the previous
 	// response's source so cursor offsets stay valid if the job archives
 	// mid-paging. Empty picks archived "r2" when available, else "live".
-	Source        string `protobuf:"bytes,5,opt,name=source,proto3" json:"source,omitempty"`
+	Source string `protobuf:"bytes,5,opt,name=source,proto3" json:"source,omitempty"`
+	// Return only the last N lines of the log (bounded by max_bytes) instead of
+	// paging forward from after_offset. Mutually exclusive with after_offset > 0.
+	Tail          int32 `protobuf:"varint,6,opt,name=tail,proto3" json:"tail,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -49736,6 +49739,13 @@ func (x *GetCILogRequest) GetSource() string {
 		return x.Source
 	}
 	return ""
+}
+
+func (x *GetCILogRequest) GetTail() int32 {
+	if x != nil {
+		return x.Tail
+	}
+	return 0
 }
 
 type GetCILogResponse struct {
@@ -61270,7 +61280,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0ekeep_workspace\x18\v \x01(\bB\x14\x82\xb5\x18\x10\n" +
 	"\x0ekeep-workspaceR\rkeepWorkspace\"5\n" +
 	"\x12CancelCIRunRequest\x12\x1f\n" +
-	"\x06run_id\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x05runId\"\xea\x01\n" +
+	"\x06run_id\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x05runId\"\x8d\x02\n" +
 	"\x0fGetCILogRequest\x12\x1f\n" +
 	"\x06run_id\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x05runId\x12#\n" +
 	"\x06job_id\x18\x02 \x01(\tB\f\x82\xb5\x18\b\n" +
@@ -61280,7 +61290,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tmax_bytes\x18\x04 \x01(\x05B\x17\x82\xb5\x18\x13\n" +
 	"\tmax-bytes*\x06262144R\bmaxBytes\x12$\n" +
 	"\x06source\x18\x05 \x01(\tB\f\x82\xb5\x18\b\n" +
-	"\x06sourceR\x06source\"\xdf\x01\n" +
+	"\x06sourceR\x06source\x12!\n" +
+	"\x04tail\x18\x06 \x01(\x05B\r\x82\xb5\x18\t\n" +
+	"\x04tail\x12\x01nR\x04tail\"\xdf\x01\n" +
 	"\x10GetCILogResponse\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x15\n" +
 	"\x06job_id\x18\x02 \x01(\tR\x05jobId\x12\x16\n" +
