@@ -15,6 +15,7 @@ import (
 
 	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
 	"github.com/semistrict/hotbed/internal/guestd"
+	"github.com/semistrict/hotbed/internal/storage"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -733,5 +734,70 @@ func TestMachinedBootServesFreshMemorySocketAfterStopAndOnRetries(t *testing.T) 
 	}
 	if booted.MemoryBackendSock != s3 {
 		t.Fatalf("booted.MemoryBackendSock = %q, want final attempt socket %q", booted.MemoryBackendSock, s3)
+	}
+}
+
+type deleteHookMemStore struct {
+	fakeMemMigrator
+	deleteFn func(context.Context, string) error
+}
+
+func (s *deleteHookMemStore) DeleteMemoryCell(ctx context.Context, cellID string) error {
+	return s.deleteFn(ctx, cellID)
+}
+
+func TestMachinedSweepRetriesFailedMemoryCellDelete(t *testing.T) {
+	var attempts int
+	var deleted []string
+	mem := &deleteHookMemStore{
+		deleteFn: func(_ context.Context, cellID string) error {
+			attempts++
+			deleted = append(deleted, cellID)
+			switch attempts {
+			case 1:
+				return context.DeadlineExceeded
+			case 2:
+				return storage.ErrBusy
+			default:
+				return nil
+			}
+		},
+	}
+
+	vmm := NewMachined(&fakeMachinedClient{}, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
+	vmm.Free(t.Context(), Machine{ID: "7fdkhnxj", Unit: "hotbed-vm-7fdkhnxj"}, Booted{MemoryCell: "0/528752685615967"})
+	if attempts != 1 {
+		t.Fatalf("initial Free delete attempts = %d, want 1", attempts)
+	}
+
+	// Cancelled Sweep context must not drop the queued cell.
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	vmm.Sweep(cancelledCtx, nil)
+	if attempts != 1 {
+		t.Fatalf("cancelled Sweep attempts = %d, want 1", attempts)
+	}
+
+	// First live Sweep fails with ErrBusy and retains the cell in the queue.
+	vmm.Sweep(t.Context(), nil)
+	if attempts != 2 {
+		t.Fatalf("after failed Sweep attempts = %d, want 2", attempts)
+	}
+
+	// Second live Sweep succeeds and clears the queue.
+	vmm.Sweep(t.Context(), nil)
+	if attempts != 3 {
+		t.Fatalf("after succeeding Sweep attempts = %d, want 3", attempts)
+	}
+
+	// Subsequent Sweep is a no-op once deleted.
+	vmm.Sweep(t.Context(), nil)
+	if attempts != 3 {
+		t.Fatalf("after drained Sweep attempts = %d, want 3", attempts)
+	}
+	for i, got := range deleted {
+		if got != "0/528752685615967" {
+			t.Fatalf("deleted[%d] = %q, want 0/528752685615967", i, got)
+		}
 	}
 }

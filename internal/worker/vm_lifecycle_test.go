@@ -37,7 +37,8 @@ type lifecycleTestResolver struct {
 	stoppedErr error
 	// onStop, if set, runs before StopVM acquires r.mu so tests can coordinate
 	// concurrent Teardown/ReleaseWorkspace timing.
-	onStop func(wsID string)
+	onStop    func(wsID string)
+	onStopCtx func(ctx context.Context, wsID string)
 	// sizes is the size each VM was last asked for.
 	sizes map[string]unit.VMBoot
 	// cellLost names workspaces whose cell this node no longer knows, which
@@ -105,10 +106,14 @@ func (r *lifecycleTestResolver) ClientFor(wsID string) (*guestd.Client, error) {
 	return c, nil
 }
 
-func (r *lifecycleTestResolver) StopVM(_ context.Context, wsID string) error {
+func (r *lifecycleTestResolver) StopVM(ctx context.Context, wsID string) error {
 	r.mu.Lock()
 	hook := r.onStop
+	ctxHook := r.onStopCtx
 	r.mu.Unlock()
+	if ctxHook != nil {
+		ctxHook(ctx, wsID)
+	}
 	if hook != nil {
 		hook(wsID)
 	}
@@ -2046,3 +2051,42 @@ func TestSyncReceiveProtectsFreshVMAndRestartAndThrowaway(t *testing.T) {
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// Regular (non-capture) VM retirement still calls Teardown -> Stop(syncFS=true)
+// so dirty guest build outputs flush cleanly to cladefsd. Its context deadline
+// must cover vm.DefaultSyncShutdownTimeout instead of truncating at 30s.
+func TestRetireOneVMAllowsFullSyncShutdownBudget(t *testing.T) {
+	t.Parallel()
+	eng, resolver, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, eng, resolver, "ws-sync-budget", *now)
+
+	eng.mu.Lock()
+	eng.workspaces["ws-sync-budget"].vmUsed = true
+	eng.mu.Unlock()
+
+	gotRemaining := make(chan time.Duration, 1)
+	resolver.mu.Lock()
+	resolver.onStopCtx = func(ctx context.Context, id string) {
+		if id != "ws-sync-budget" {
+			return
+		}
+		if d, ok := ctx.Deadline(); ok {
+			gotRemaining <- time.Until(d)
+		} else {
+			gotRemaining <- -1
+		}
+	}
+	resolver.mu.Unlock()
+
+	eng.step(t.Context())
+	waitForVMRetireIdle(t, eng)
+
+	select {
+	case rem := <-gotRemaining:
+		if rem < vm.DefaultSyncShutdownTimeout {
+			t.Fatalf("non-capture Teardown deadline budget = %v, want >= %v", rem, vm.DefaultSyncShutdownTimeout)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ws-sync-budget never entered Teardown")
+	}
+}

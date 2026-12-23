@@ -254,7 +254,7 @@ func (s vmMemoryCellStore) ServeMemoryCell(ctx context.Context, cellID, socketPa
 func (s vmMemoryCellStore) DeleteMemoryCell(ctx context.Context, cellID string) error {
 	st := s.b.currentStore()
 	if st == nil {
-		return nil
+		return errors.New("cladefs store unavailable")
 	}
 	tenant, cell, ok := cladefs.ParseCellID(cellID)
 	if !ok || cell == 0 {

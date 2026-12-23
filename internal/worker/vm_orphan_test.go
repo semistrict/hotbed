@@ -908,3 +908,11 @@ func TestVMAllocationBenchmarkKeepsPlace(t *testing.T) {
 		t.Fatalf("later command got %v %q", got.State, got.Reason)
 	}
 }
+
+func TestVMMemoryCellStoreDeleteReturnsErrorWhenStoreNil(t *testing.T) {
+	t.Parallel()
+	b := &VMBackend{}
+	if err := (vmMemoryCellStore{b: b}).DeleteMemoryCell(t.Context(), "0/42"); err == nil {
+		t.Fatal("DeleteMemoryCell with nil store = nil, want error so Machined queues Sweep retry")
+	}
+}

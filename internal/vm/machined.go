@@ -166,20 +166,22 @@ type Machined struct {
 	killPID     func(pid int) error
 	helperState func(int) (string, bool)
 
-	mu          sync.Mutex
-	consoles    map[string]*consoleTail // unit -> its console's copy
-	benchLeaves map[string]string       // unit -> bench cgroup leaf dir to remove in Free
+	mu                sync.Mutex
+	consoles          map[string]*consoleTail // unit -> its console's copy
+	benchLeaves       map[string]string       // unit -> bench cgroup leaf dir to remove in Free
+	pendingMemDeletes map[string]string       // cellID -> vmID for ephemeral memory cells awaiting Sweep retry
 }
 
 // NewMachined runs VMs on the machined client talks to, whose images
 // directory is images.
 func NewMachined(client machinedv1.MachinedClient, images string, opts ...MachinedOption) *Machined {
 	d := &Machined{
-		client:      client,
-		helperState: unit.HelperProcessState,
-		images:      images,
-		consoles:    map[string]*consoleTail{},
-		benchLeaves: map[string]string{},
+		client:            client,
+		helperState:       unit.HelperProcessState,
+		images:            images,
+		consoles:          map[string]*consoleTail{},
+		benchLeaves:       map[string]string{},
+		pendingMemDeletes: map[string]string{},
 	}
 	for _, opt := range opts {
 		opt(d)
@@ -670,7 +672,41 @@ func (d *Machined) Free(ctx context.Context, m Machine, b Booted) {
 	}
 }
 
-func (d *Machined) Sweep(context.Context, map[string]bool) {}
+// Sweep retries deleting any ephemeral VM memory cells whose earlier cleanup
+// failed (for example after DeadlineExceeded, Unavailable, or sustained EBUSY
+// under host memory pressure or during a cladefsd restart).
+func (d *Machined) Sweep(ctx context.Context, _ map[string]bool) {
+	if d.memCells == nil {
+		return
+	}
+	d.mu.Lock()
+	if len(d.pendingMemDeletes) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	pending := make(map[string]string, len(d.pendingMemDeletes))
+	for cellID, vmID := range d.pendingMemDeletes {
+		pending[cellID] = vmID
+	}
+	d.mu.Unlock()
+
+	for cellID, vmID := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		cctx, cancel := context.WithTimeout(ctx, deleteMemCellTimeout)
+		err := d.memCells.DeleteMemoryCell(cctx, cellID)
+		cancel()
+		if err == nil || errors.Is(err, storage.ErrNotFound) {
+			d.mu.Lock()
+			delete(d.pendingMemDeletes, cellID)
+			d.mu.Unlock()
+			slog.Info("deleted deferred ephemeral VM memory cell", "vm", vmID, "cell", cellID)
+			continue
+		}
+		slog.Warn("retry delete ephemeral VM memory cell failed", "vm", vmID, "cell", cellID, "err", err)
+	}
+}
 
 // SupportsLiveMigration reports whether this Machined instance is wired with a
 // MemoryCellMigrator and socket directory for live cross-node migration.
@@ -980,7 +1016,10 @@ func (d *Machined) deleteMemoryCell(ctx context.Context, vmID, cellID string) {
 	var lastErr error
 	for {
 		err := d.memCells.DeleteMemoryCell(ctx, cellID)
-		if err == nil {
+		if err == nil || errors.Is(err, storage.ErrNotFound) {
+			d.mu.Lock()
+			delete(d.pendingMemDeletes, cellID)
+			d.mu.Unlock()
 			return
 		}
 		lastErr = err
@@ -996,7 +1035,13 @@ func (d *Machined) deleteMemoryCell(ctx context.Context, vmID, cellID string) {
 		}
 	}
 logErr:
-	slog.Warn("delete ephemeral VM memory cell failed", "vm", vmID, "cell", cellID, "err", lastErr)
+	d.mu.Lock()
+	if d.pendingMemDeletes == nil {
+		d.pendingMemDeletes = map[string]string{}
+	}
+	d.pendingMemDeletes[cellID] = vmID
+	d.mu.Unlock()
+	slog.Warn("delete ephemeral VM memory cell failed; queued for sweep retry", "vm", vmID, "cell", cellID, "err", lastErr)
 }
 
 // Placement and boot must agree, including after a per-node config change.

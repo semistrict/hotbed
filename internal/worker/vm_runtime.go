@@ -432,13 +432,10 @@ func (w *workspace) finishRetirementLocked() {
 // retireOneVM tears down a single workspace VM in the background while holding
 // w.vm exclusively, then clears w.vmRetiring and wakes Engine.step().
 func (e *Engine) retireOneVM(ctx context.Context, w *workspace, wsID, why string, forCapture bool, vmUp func(string) bool) {
-	stopTimeout := 30 * time.Second
-	if forCapture {
-		// Allow full guest /work ownership normalization + syscall.Sync()
-		// (SyncShutdownTimeout = 3m) plus poweroff and systemd unit cleanup,
-		// matching stopBuildVM.
-		stopTimeout = vm.DefaultSyncShutdownTimeout + 30*time.Second
-	}
+	// Both Teardown and TeardownForCapture run guestd.Shutdown(SyncFs: true),
+	// which has a SyncShutdownTimeout (3m) budget so dirty build outputs flush
+	// cleanly even under host memory pressure, plus poweroff and unit cleanup.
+	stopTimeout := vm.DefaultSyncShutdownTimeout + 30*time.Second
 	tctx, cancel := context.WithTimeout(ctx, stopTimeout)
 	var err error
 	if forCapture {

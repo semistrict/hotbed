@@ -979,6 +979,13 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 			syncErr = errors.New("guest sync skipped: no guestd client")
 		default:
 			rpcTimeout := max(m.cfg.SyncShutdownTimeout, m.cfg.ShutdownTimeout)
+			syncStart := time.Now()
+			effectiveTimeout := rpcTimeout
+			if deadline, ok := ctx.Deadline(); ok {
+				if rem := time.Until(deadline); rem < effectiveTimeout {
+					effectiveTimeout = max(rem, 0)
+				}
+			}
 			sctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 			if err := inst.Client.Shutdown(sctx, &guestdv1.ShutdownRequest{
 				SyncFs:             true,
@@ -987,7 +994,8 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 				NormalizeWorkOwner: opts.NormalizeWorkOwner,
 			}); err != nil {
 				syncErr = fmt.Errorf("guest shutdown/sync failed: %w", err)
-				slog.Error("vm guest sync/shutdown failed before stop", "vm", id, "timeout", rpcTimeout, "err", err)
+				slog.Error("vm guest sync/shutdown failed before stop",
+					"vm", id, "timeout", effectiveTimeout, "elapsed", time.Since(syncStart), "err", err)
 			}
 			cancel()
 		}
