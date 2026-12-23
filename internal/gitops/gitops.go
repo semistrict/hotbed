@@ -448,9 +448,96 @@ func (s Snap) PinSubs(ctx context.Context, prefix string) error {
 	return nil
 }
 
+// gitmodulesPaths extracts declared submodule `path = ...` values from
+// <dir>/.gitmodules directly in Go so submodule inspection and populated-
+// submodule checks can scope `git ls-files --stage -z -- <paths...>` to those
+// entries instead of streaming the entire tracked index on large repositories
+// (e.g. 80k-file kernel trees). Returns ok=false on missing/unreadable files,
+// config includes, line continuations, or escapes so callers fall back to an
+// unscoped index scan.
+func gitmodulesPaths(dir string) ([]string, bool) {
+	raw, err := os.ReadFile(filepath.Join(dir, ".gitmodules"))
+	if err != nil {
+		return nil, false
+	}
+	var paths []string
+	seen := map[string]bool{}
+	inSubmodule := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimRight(line, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || trimmed[0] == '#' || trimmed[0] == ';' {
+			continue
+		}
+		if strings.HasSuffix(trimmed, `\`) {
+			return nil, false
+		}
+		if trimmed[0] == '[' {
+			end := strings.IndexByte(trimmed, ']')
+			if end < 0 {
+				return nil, false
+			}
+			rest := strings.TrimSpace(trimmed[end+1:])
+			if rest != "" && rest[0] != '#' && rest[0] != ';' {
+				return nil, false
+			}
+			header := strings.TrimSpace(trimmed[1:end])
+			lower := strings.ToLower(header)
+			if lower == "include" || strings.HasPrefix(lower, "include ") || strings.HasPrefix(lower, "include\t") ||
+				lower == "includeif" || strings.HasPrefix(lower, "includeif ") || strings.HasPrefix(lower, "includeif\t") {
+				return nil, false
+			}
+			inSubmodule = lower == "submodule" || strings.HasPrefix(lower, "submodule ") || strings.HasPrefix(lower, "submodule\t")
+			continue
+		}
+		if !inSubmodule {
+			continue
+		}
+		k, v, hasEq := strings.Cut(trimmed, "=")
+		if !hasEq || !strings.EqualFold(strings.TrimSpace(k), "path") {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if strings.ContainsAny(v, `\#;`) {
+			return nil, false
+		}
+		if strings.HasPrefix(v, `"`) {
+			if len(v) < 2 || !strings.HasSuffix(v, `"`) || strings.Contains(v[1:len(v)-1], `"`) {
+				return nil, false
+			}
+			v = v[1 : len(v)-1]
+		} else if strings.Contains(v, `"`) {
+			return nil, false
+		}
+		v = strings.TrimRight(v, "/")
+		if v == "" || strings.HasPrefix(v, "/") || strings.Contains(v, "..") {
+			return nil, false
+		}
+		if !seen[v] {
+			seen[v] = true
+			paths = append(paths, v)
+		}
+	}
+	return paths, true
+}
+
 // populatedSubmodules lists the submodules checked out in g.Dir's worktree:
 // the gitlinks in its index whose directory holds a repo.
 func populatedSubmodules(ctx context.Context, g Git) ([]string, error) {
+	if declared, ok := gitmodulesPaths(g.Dir); ok && len(declared) > 0 {
+		var present []string
+		for _, p := range declared {
+			if _, statErr := os.Lstat(filepath.Join(g.Dir, filepath.FromSlash(p), ".git")); statErr == nil {
+				present = append(present, p)
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return nil, statErr
+			}
+		}
+		if len(present) == 0 {
+			return nil, nil
+		}
+		return scanIndexPaths(ctx, g, false, present)
+	}
 	return scanIndex(ctx, g, false)
 }
 
@@ -460,9 +547,22 @@ func populatedSubmodules(ctx context.Context, g Git) ([]string, error) {
 // `git add`), and returns the paths of populated submodules (160000 gitlinks
 // whose directory holds `.git`).
 func scanIndex(ctx context.Context, g Git, refuseHidden bool) ([]string, error) {
-	args := []string{"ls-files", "--stage", "-z"}
+	return scanIndexPaths(ctx, g, refuseHidden, nil)
+}
+
+func scanIndexPaths(ctx context.Context, g Git, refuseHidden bool, scopePaths []string) ([]string, error) {
+	var args []string
+	if len(scopePaths) > 0 {
+		args = append(args, "--literal-pathspecs")
+	}
 	if refuseHidden {
-		args = []string{"ls-files", "-v", "--stage", "-z"}
+		args = append(args, "ls-files", "-v", "--stage", "-z")
+	} else {
+		args = append(args, "ls-files", "--stage", "-z")
+	}
+	if len(scopePaths) > 0 {
+		args = append(args, "--")
+		args = append(args, scopePaths...)
 	}
 	var paths []string
 	var scanErr error
@@ -2170,6 +2270,15 @@ func runSubmoduleUpdate(ctx context.Context, g Git, paths []string, recursive bo
 // Returns ok=false on any git/parse error or conflicted gitlink so callers
 // fall back to an unscoped `git submodule update`.
 func inspectSubmodules(ctx context.Context, g Git) (mismatched []submoduleGitlink, nestedDirs []string, ok bool) {
+	args := []string{"ls-files", "--stage", "-z"}
+	if declared, parsed := gitmodulesPaths(g.Dir); parsed {
+		if len(declared) == 0 {
+			return nil, nil, true
+		}
+		args = make([]string, 0, len(declared)+5)
+		args = append(args, "--literal-pathspecs", "ls-files", "--stage", "-z", "--")
+		args = append(args, declared...)
+	}
 	var links []submoduleGitlink
 	var parseFailed bool
 	err := g.stream(ctx, func(r io.Reader) error {
@@ -2201,7 +2310,7 @@ func inspectSubmodules(ctx context.Context, g Git) (mismatched []submoduleGitlin
 				return err
 			}
 		}
-	}, "ls-files", "--stage", "-z")
+	}, args...)
 	if err != nil || parseFailed {
 		return nil, nil, false
 	}
@@ -3113,6 +3222,9 @@ func deinitDroppedWithGitDir(ctx context.Context, g Git, gitDir, commit string) 
 	// Fast path for repositories without submodules: if neither .gitmodules nor
 	// <gitDir>/modules exists, there are no initialized submodules to deinit,
 	// avoiding a full `git ls-files --stage -z` index scan on every sync.
+	if gitDir == "" {
+		gitDir = resolveGitDir(g.Dir)
+	}
 	if gitDir != "" {
 		_, gmErr := os.Lstat(filepath.Join(g.Dir, ".gitmodules"))
 		_, modErr := os.Lstat(filepath.Join(gitDir, "modules"))

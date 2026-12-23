@@ -2215,9 +2215,16 @@ func TestUpdateSubmodulesScopesToMismatchedAndUsesFastGitFlags(t *testing.T) {
 		t.Fatalf("sub-a/a.txt was overwritten: %q", got)
 	}
 
-	var sawNoTagsFetch, sawDirectCheckout bool
+	var sawNoTagsFetch, sawDirectCheckout, sawScopedLsFiles bool
 	subBDir := filepath.Join(ws, "sub-b")
 	for _, call := range calls {
+		if slices.Contains(call.args, "ls-files") {
+			if !slices.Contains(call.args, "--") {
+				t.Errorf("inspectSubmodules ran unscoped full-index ls-files: %v", call.args)
+			} else {
+				sawScopedLsFiles = true
+			}
+		}
 		if slices.Contains(call.args, "submodule") && slices.Contains(call.args, "update") {
 			t.Errorf("initialized submodule update should not invoke git submodule update: %v", call.args)
 		}
@@ -2231,8 +2238,8 @@ func TestUpdateSubmodulesScopesToMismatchedAndUsesFastGitFlags(t *testing.T) {
 			sawDirectCheckout = true
 		}
 	}
-	if !sawNoTagsFetch || !sawDirectCheckout {
-		t.Fatalf("expected direct --no-tags fetch + fast checkout for sub-b, calls=%v", calls)
+	if !sawNoTagsFetch || !sawDirectCheckout || !sawScopedLsFiles {
+		t.Fatalf("expected direct --no-tags fetch + fast checkout + scoped ls-files, calls=%v", calls)
 	}
 
 	// Advance sub-a itself (NOT sub-a/nested) while sub-a/nested has a local modification:
@@ -2863,6 +2870,77 @@ func TestCompactRepoPacksIfMultiple(t *testing.T) {
 		syncIter(4)
 		if got, err := os.ReadFile(filepath.Join(ws, "a.txt")); err != nil || string(got) != "full-4\n" {
 			t.Fatalf("a.txt after post-compaction sync = %q (err=%v), want %q", got, err, "full-4\n")
+		}
+	})
+}
+
+func TestGitmodulesPathsParsingAndPopulatedSubmodulesFastPath(t *testing.T) {
+	t.Parallel()
+
+	t.Run("parses standard and quoted entries and bails on ambiguous syntax", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		if _, ok := gitmodulesPaths(dir); ok {
+			t.Fatal("missing .gitmodules should return ok=false")
+		}
+
+		write(t, filepath.Join(dir, ".gitmodules"), "# comment\r\n[submodule \"a\"]\r\n\tpath = vendor/a/\r\n\turl = https://example.com/a.git\r\n[submodule \"b\"]\n\tpath = \"third_party/sub b\"\n[other]\n\tpath = ignored/dir\n")
+		got, ok := gitmodulesPaths(dir)
+		if !ok || !slices.Equal(got, []string{"vendor/a", "third_party/sub b"}) {
+			t.Fatalf("gitmodulesPaths = (%v, %v), want ([vendor/a third_party/sub b], true)", got, ok)
+		}
+
+		for name, content := range map[string]string{
+			"include":      "[include]\n\tpath = extra\n[submodule \"a\"]\n\tpath = a\n",
+			"continuation": "[submodule \"a\"]\n\tpath = foo\\\nbar\n",
+			"escape":       "[submodule \"a\"]\n\tpath = \"a\\\"b\"\n",
+			"bad_header":   "[submodule \"a\"] path = a\n",
+		} {
+			d := t.TempDir()
+			write(t, filepath.Join(d, ".gitmodules"), content)
+			if p, ok := gitmodulesPaths(d); ok {
+				t.Errorf("%s: gitmodulesPaths = (%v, true), want ok=false", name, p)
+			}
+		}
+	})
+
+	t.Run("populatedSubmodules avoids git when unpopulated and scopes ls-files when populated", func(t *testing.T) {
+		t.Parallel()
+		subOrigin := origin(t, map[string]string{"s.txt": "s1\n"})
+		appOrigin := origin(t, map[string]string{"root.txt": "r1\n"})
+		addSubmodule(t, appOrigin, "file://"+subOrigin, "vendor/sub")
+
+		// Clone without --recurse-submodules: .gitmodules declares vendor/sub,
+		// but vendor/sub/.git does not exist on disk.
+		ws := t.TempDir()
+		subGit(t, ws, "clone", "--quiet", "file://"+appOrigin, ".")
+
+		var calls [][]string
+		g := Git{
+			Dir: ws,
+			Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
+				calls = append(calls, slices.Clone(args))
+				c := exec.CommandContext(ctx, "git", append([]string{"-c", "protocol.file.allow=always"}, args...)...)
+				c.Dir = dir
+				return c, nil
+			},
+		}
+		pop, err := populatedSubmodules(t.Context(), g)
+		if err != nil || len(pop) != 0 {
+			t.Fatalf("unpopulated populatedSubmodules = (%v, %v), want (nil, nil)", pop, err)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("unpopulated populatedSubmodules spawned git %d times (%v), want 0", len(calls), calls)
+		}
+
+		// Initialize the submodule and verify populatedSubmodules scopes ls-files.
+		subGit(t, ws, "submodule", "update", "--init", "--quiet")
+		pop, err = populatedSubmodules(t.Context(), g)
+		if err != nil || !slices.Equal(pop, []string{"vendor/sub"}) {
+			t.Fatalf("populatedSubmodules = (%v, %v), want ([vendor/sub], nil)", pop, err)
+		}
+		if len(calls) != 1 || !slices.Contains(calls[0], "--literal-pathspecs") || !slices.Contains(calls[0], "vendor/sub") {
+			t.Fatalf("populatedSubmodules git calls = %v, want 1 scoped ls-files call for vendor/sub", calls)
 		}
 	})
 }
