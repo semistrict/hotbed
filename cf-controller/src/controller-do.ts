@@ -1169,8 +1169,10 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			// Proto3 JSON omits default uint64 value 0, so cladefsCell.tenant is NULL for tenant 0.
 			add(r.tenant ?? 0, r.cell);
 		}
+		// Use exact ASCII range bounds (`:` = 0x3a, `;` = 0x3b) instead of LIKE so
+		// SQLite seeks kv_meta's primary key B-tree instead of full-scanning kv_meta.
 		for (const r of sql
-			.exec("SELECT value FROM kv_meta WHERE key LIKE 'os-base-image:%'")
+			.exec("SELECT value FROM kv_meta WHERE key >= 'os-base-image:' AND key < 'os-base-image;'")
 			.toArray()) {
 			if (typeof r.value !== "string") continue;
 			try {

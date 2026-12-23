@@ -727,9 +727,10 @@ export class CIStore {
 	}
 
 	pruneExpiredBlobs(nowMs: number): CIBlobRow[] {
-		const expired = this.sql.db.select().from(ciBlobs).where(lte(ciBlobs.expiresAt, nowMs)).all();
+		const cond = and(gt(ciBlobs.expiresAt, 0), lte(ciBlobs.expiresAt, nowMs));
+		const expired = this.sql.db.select().from(ciBlobs).where(cond).all();
 		if (expired.length > 0) {
-			this.sql.db.delete(ciBlobs).where(lte(ciBlobs.expiresAt, nowMs)).run();
+			this.sql.db.delete(ciBlobs).where(cond).run();
 		}
 		return expired;
 	}

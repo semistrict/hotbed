@@ -22,6 +22,8 @@ import {
 	ReviewerState,
 	ReviewSchema,
 	ReviewState,
+	ScheduledCommandSchema,
+	ScheduledRunSchema,
 	SessionEventSchema,
 	SharedBaseSchema,
 	SkillFileMetaSchema,
@@ -30,6 +32,7 @@ import {
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { str } from "../src/sql-values.ts";
 import type { ControllerStore } from "../src/store/index.ts";
+import { KEEP_RUNS } from "../src/store/schedules.ts";
 
 const inController = <T>(fn: (store: ControllerStore) => T) =>
 	runInDurableObject(
@@ -1677,5 +1680,154 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.freshenPlan.join(" | ")).toContain("base_freshens_ended (ended_at=?)");
 		expect(res.freshenPlan.join(" | ")).toContain("base_freshens_ended (ended_at>?)");
 		expect(res.freshenPlan.join(" | ")).toContain("base_freshens_created (created_at>?)");
+	});
+
+	it("ScheduleStore.prune, os-base-image kv_meta lookup, and CIStore.pruneExpiredBlobs avoid full scans and preserve live/no-expiry rows", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("query-plan-sched-osimg-blobs"),
+			(instance) => {
+				const { store } = instance as unknown as { store: ControllerStore };
+				const now = 1_760_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(now), session: "s1", host: "h1" });
+				store.projects.add("hotbed", [], stamp);
+
+				store.schedules.put(
+					create(ScheduledCommandSchema, {
+						name: "nightly",
+						project: "hotbed",
+						cron: "0 3 * * *",
+						nextAt: BigInt(now + 60_000),
+					}),
+				);
+				// Insert an older still-live run plus KEEP_RUNS + 5 finished runs.
+				const liveRun = create(ScheduledRunSchema, {
+					schedule: "nightly",
+					sessionId: "s-live",
+					startedAt: BigInt(now),
+				});
+				store.schedules.addRun(liveRun);
+				const liveRunId = Number(liveRun.id);
+				for (let i = 0; i < KEEP_RUNS + 5; i++) {
+					const r = create(ScheduledRunSchema, {
+						schedule: "nightly",
+						sessionId: `s-${i}`,
+						startedAt: BigInt(now + i + 1),
+						endedAt: BigInt(now + i + 2),
+					});
+					store.schedules.addRun(r);
+				}
+
+				// Insert runs for a deleted schedule (one finished, one still live).
+				const deletedFinished = create(ScheduledRunSchema, {
+					schedule: "removed",
+					sessionId: "s-del-done",
+					startedAt: BigInt(now),
+					endedAt: BigInt(now + 1),
+				});
+				store.schedules.addRun(deletedFinished);
+				const deletedLive = create(ScheduledRunSchema, {
+					schedule: "removed",
+					sessionId: "s-del-live",
+					startedAt: BigInt(now + 2),
+				});
+				store.schedules.addRun(deletedLive);
+
+				const schedDistinctPlan = store.kernel
+					.rows("EXPLAIN QUERY PLAN SELECT DISTINCT schedule FROM schedule_runs")
+					.map((r) => str(r.detail));
+				const schedCutoffPlan = store.kernel
+					.rows(
+						"EXPLAIN QUERY PLAN SELECT id FROM schedule_runs INDEXED BY schedule_runs_schedule WHERE schedule = ? ORDER BY id DESC LIMIT 1 OFFSET ?",
+						"nightly",
+						KEEP_RUNS,
+					)
+					.map((r) => str(r.detail));
+				const osBaseImagePlan = store.kernel
+					.rows(
+						"EXPLAIN QUERY PLAN SELECT value FROM kv_meta WHERE key >= 'os-base-image:' AND key < 'os-base-image;'",
+					)
+					.map((r) => str(r.detail));
+
+				store.schedules.prune();
+
+				const nightlyCount = store.kernel.rows(
+					"SELECT id FROM schedule_runs WHERE schedule = 'nightly'",
+				).length;
+				const liveStillPresent =
+					store.kernel.first("SELECT id FROM schedule_runs WHERE id = ?", liveRunId) !== undefined;
+				const removedRemaining = store.kernel
+					.rows("SELECT id, ended_at FROM schedule_runs WHERE schedule = 'removed'")
+					.map((r) => ({ id: Number(r.id), live: r.ended_at === null }));
+
+				// Verify CIStore.pruneExpiredBlobs skips expiresAt === 0 while removing expired rows.
+				store.ci.upsertBlob({
+					objectKey: "_ci/c/logs/r1/never-expires.log.gz",
+					kind: "log",
+					runId: "r1",
+					jobId: "r1/j1",
+					name: "attempt-1",
+					bucket: "b",
+					bytesRaw: 10,
+					bytesStored: 5,
+					contentType: "application/gzip",
+					createdAt: now - 10_000,
+					expiresAt: 0,
+				});
+				store.ci.upsertBlob({
+					objectKey: "_ci/c/logs/r1/expired.log.gz",
+					kind: "log",
+					runId: "r1",
+					jobId: "r1/j2",
+					name: "attempt-1",
+					bucket: "b",
+					bytesRaw: 10,
+					bytesStored: 5,
+					contentType: "application/gzip",
+					createdAt: now - 10_000,
+					expiresAt: now - 1,
+				});
+				store.ci.upsertBlob({
+					objectKey: "_ci/c/logs/r1/fresh.log.gz",
+					kind: "log",
+					runId: "r1",
+					jobId: "r1/j3",
+					name: "attempt-1",
+					bucket: "b",
+					bytesRaw: 10,
+					bytesStored: 5,
+					contentType: "application/gzip",
+					createdAt: now - 1000,
+					expiresAt: now + 60_000,
+				});
+				const prunedBlobs = store.ci.pruneExpiredBlobs(now).map((b) => b.objectKey);
+				const remainingBlobs = store.ci.listRunBlobs("r1").map((b) => b.objectKey);
+
+				return {
+					schedDistinctPlan,
+					schedCutoffPlan,
+					osBaseImagePlan,
+					nightlyCount,
+					liveStillPresent,
+					removedRemaining,
+					prunedBlobs,
+					remainingBlobs,
+				};
+			},
+		);
+
+		expect(res.schedDistinctPlan.join(" | ")).toContain(
+			"USING COVERING INDEX schedule_runs_schedule",
+		);
+		expect(res.schedCutoffPlan.join(" | ")).toContain("schedule_runs_schedule (schedule=?)");
+		expect(res.osBaseImagePlan.join(" | ")).not.toContain("SCAN kv_meta");
+		// Kept newest KEEP_RUNS finished runs + the 1 older in-flight run.
+		expect(res.nightlyCount).toBe(KEEP_RUNS + 1);
+		expect(res.liveStillPresent).toBe(true);
+		expect(res.removedRemaining).toEqual([{ id: expect.any(Number), live: true }]);
+		expect(res.prunedBlobs).toEqual(["_ci/c/logs/r1/expired.log.gz"]);
+		expect(res.remainingBlobs.sort()).toEqual([
+			"_ci/c/logs/r1/fresh.log.gz",
+			"_ci/c/logs/r1/never-expires.log.gz",
+		]);
 	});
 });

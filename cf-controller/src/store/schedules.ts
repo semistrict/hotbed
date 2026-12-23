@@ -329,14 +329,37 @@ export class ScheduleStore {
 
 	/** Drops finished runs past each schedule's newest KEEP_RUNS, and those of deleted schedules. */
 	prune(): void {
-		const res = this.sql.exec(
-			`DELETE FROM schedule_runs WHERE ended_at IS NOT NULL AND (
-				schedule NOT IN (SELECT name FROM schedules) OR
-				id NOT IN (SELECT id FROM schedule_runs r WHERE r.schedule = schedule_runs.schedule ORDER BY id DESC LIMIT ?)
-			)`,
-			KEEP_RUNS,
+		const liveSchedules = new Set(
+			this.sql.rows("SELECT name FROM schedules").map((r) => str(r.name)),
 		);
-		if (res.rowsWritten > 0) {
+		// Covering index scan on schedule_runs_schedule instead of scanning every run
+		// row with a correlated `ORDER BY id DESC LIMIT KEEP_RUNS` subquery per row.
+		const runSchedules = this.sql
+			.rows("SELECT DISTINCT schedule FROM schedule_runs")
+			.map((r) => str(r.schedule));
+		let deleted = 0;
+		for (const sched of runSchedules) {
+			if (!liveSchedules.has(sched)) {
+				deleted += this.sql.exec(
+					"DELETE FROM schedule_runs WHERE schedule = ? AND ended_at IS NOT NULL",
+					sched,
+				).rowsWritten;
+				continue;
+			}
+			const cutoff = this.sql.first(
+				"SELECT id FROM schedule_runs INDEXED BY schedule_runs_schedule WHERE schedule = ? ORDER BY id DESC LIMIT 1 OFFSET ?",
+				sched,
+				KEEP_RUNS,
+			);
+			if (cutoff) {
+				deleted += this.sql.exec(
+					"DELETE FROM schedule_runs WHERE schedule = ? AND id <= ? AND ended_at IS NOT NULL",
+					sched,
+					num(cutoff.id),
+				).rowsWritten;
+			}
+		}
+		if (deleted > 0) {
 			this.recentRunsAllCache = null;
 			this.allLiveRunsCache = null;
 			this.onScheduleRunChanged?.();
