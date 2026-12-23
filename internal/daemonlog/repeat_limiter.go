@@ -1,7 +1,9 @@
 package daemonlog
 
 import (
+	"context"
 	"log/slog"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -50,15 +52,31 @@ func (r *RepeatLimiter) logger() *slog.Logger {
 	return slog.Default()
 }
 
+func emitWithCaller(logger *slog.Logger, now time.Time, level slog.Level, msg string, args []any) {
+	if !logger.Enabled(context.Background(), level) {
+		return
+	}
+	var pcs [1]uintptr
+	// Frame 0: runtime.Callers, 1: emitWithCaller, 2: warnAt/recoverAt, 3: Warn/WarnAt/Recover/RecoverAt, 4: external caller.
+	runtime.Callers(4, pcs[:])
+	rec := slog.NewRecord(now, level, msg, pcs[0])
+	rec.Add(args...)
+	_ = logger.Handler().Handle(context.Background(), rec)
+}
+
 // Warn records err at the current time and logs a WARN record if this is the
 // first failure, the error text changed, or Interval has elapsed since the last
 // warning. It returns true when a record was emitted.
 func (r *RepeatLimiter) Warn(msg string, err error, attrs ...any) bool {
-	return r.WarnAt(r.nowTime(), msg, err, attrs...)
+	return r.warnAt(r.nowTime(), msg, err, attrs...)
 }
 
 // WarnAt is like Warn using an explicit timestamp now.
 func (r *RepeatLimiter) WarnAt(now time.Time, msg string, err error, attrs ...any) bool {
+	return r.warnAt(now, msg, err, attrs...)
+}
+
+func (r *RepeatLimiter) warnAt(now time.Time, msg string, err error, attrs ...any) bool {
 	if err == nil {
 		return false
 	}
@@ -101,7 +119,7 @@ func (r *RepeatLimiter) WarnAt(now time.Time, msg string, err error, attrs ...an
 	if suppressed > 0 {
 		args = append(args, "suppressed", suppressed)
 	}
-	logger.Warn(msg, args...)
+	emitWithCaller(logger, now, slog.LevelWarn, msg, args)
 	return true
 }
 
@@ -109,11 +127,15 @@ func (r *RepeatLimiter) WarnAt(now time.Time, msg string, err error, attrs ...an
 // recovery record with downFor (and suppressed, if any warnings were skipped).
 // It returns true when transitioning from failing to healthy.
 func (r *RepeatLimiter) Recover(msg string, attrs ...any) bool {
-	return r.RecoverAt(r.nowTime(), msg, attrs...)
+	return r.recoverAt(r.nowTime(), msg, attrs...)
 }
 
 // RecoverAt is like Recover using an explicit timestamp now.
 func (r *RepeatLimiter) RecoverAt(now time.Time, msg string, attrs ...any) bool {
+	return r.recoverAt(now, msg, attrs...)
+}
+
+func (r *RepeatLimiter) recoverAt(now time.Time, msg string, attrs ...any) bool {
 	r.mu.Lock()
 	if !r.active {
 		r.mu.Unlock()
@@ -135,6 +157,6 @@ func (r *RepeatLimiter) RecoverAt(now time.Time, msg string, attrs ...any) bool 
 	if suppressed > 0 {
 		args = append(args, "suppressed", suppressed)
 	}
-	logger.Info(msg, args...)
+	emitWithCaller(logger, now, slog.LevelInfo, msg, args)
 	return true
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 type capturedRecord struct {
 	level slog.Level
 	msg   string
+	file  string
 	attrs map[string]any
 }
 
@@ -28,8 +31,13 @@ func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
 		attrs[a.Key] = a.Value.Any()
 		return true
 	})
+	var file string
+	if r.PC != 0 {
+		frame, _ := runtime.CallersFrames([]uintptr{r.PC}).Next()
+		file = frame.File
+	}
 	h.mu.Lock()
-	h.records = append(h.records, capturedRecord{level: r.Level, msg: r.Message, attrs: attrs})
+	h.records = append(h.records, capturedRecord{level: r.Level, msg: r.Message, file: file, attrs: attrs})
 	h.mu.Unlock()
 	return nil
 }
@@ -127,7 +135,18 @@ func TestRepeatLimiterThrottlesIdenticalErrorsAndLogsRecovery(t *testing.T) {
 
 	// After recovery, the next error logs immediately again.
 	now = now.Add(5 * time.Second)
-	if !l.Warn("read incarnation", errDown) {
-		t.Fatal("first Warn after recovery should emit immediately")
+	if !l.WarnAt(now, "read incarnation", errDown) {
+		t.Fatal("first WarnAt after recovery should emit immediately")
+	}
+	if !l.RecoverAt(now.Add(time.Second), "incarnation recovered") {
+		t.Fatal("RecoverAt should emit recovery")
+	}
+
+	// Every emitted record must attribute its source location to this caller,
+	// not internal/daemonlog/repeat_limiter.go.
+	for i, rec := range h.records {
+		if !strings.HasSuffix(rec.file, "repeat_limiter_test.go") {
+			t.Errorf("record[%d] (%s) source file = %q, want suffix repeat_limiter_test.go", i, rec.msg, rec.file)
+		}
 	}
 }
