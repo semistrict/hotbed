@@ -87,9 +87,9 @@ lists them first; `hotbed step set -p PROJECT` / `step rm` edit them): bases run
   (`reason`) that names the failed step. Fix the step and the next run retries. A base build
   stopped part way (by hand, by the node, its run gone) is no failed step: the base is left stale
   and unbuilt, and the next run builds it again.
-- Steps run chrooted as the build user with passwordless `sudo` to root: a step installs OS
+- On Linux VMs, steps run inside the workspace VM as the build user with passwordless `sudo` to root: a step installs OS
   packages with `sudo apt-get install -y PKG`, and they are in every base after it. Commands and
-  shells have the same `sudo`.
+  shells have the same `sudo`. (On macOS `host` runtime workspaces, steps run directly as the host user.)
 - In a vm workspace, a command profiles itself without `sudo`: `perf record -g -- CMD` (kernel
   stacks included) and `perf report` work as the workspace user, since the guest boots with
   `kernel.perf_event_paranoid=-1` and `kptr_restrict=0`.

@@ -99,8 +99,12 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   cached project base and start from the bare OS base image. A run starts in `/work/REPO` of the repo
   it is for, or in `/work` when it is for none (outside any checkout, no `-r`). Each workspace keeps
   its state between the commands run in it.
-  On the vm runtime each command runs in a fresh VM booted on the workspace's disk and stopped when
-  it ends, so a second command of the session on that node waits until the first ends.
+  On the vm runtime, each workspace runs its commands inside a VM on its disk. While host RAM
+  headroom is plentiful, the VM stays warm between consecutive commands (up to 10 minutes idle) to
+  avoid reboots across edit/compile/test loops, and retires immediately when host memory tightens,
+  pressure rises, a different VM size or measurement is needed, or an explicit `--capture-base`
+  finishes. Only one command runs in a workspace's VM at a time (a second command of the session on
+  that node waits until the first ends; pass `--fork` to run concurrently in a throwaway workspace).
 - **Your checkout is the truth.** Run from a checkout of the repo and each run first sends its
   state to the workspace it runs in, uncommitted and untracked files included, ignored files not.
   Only files that differ are rewritten, so builds stay incremental. Anything a command writes

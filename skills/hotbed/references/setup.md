@@ -1,6 +1,6 @@
 # Setting up a hotbed cluster
 
-The controller is a Cloudflare Worker (`cf-controller/`, deployed by CI) at an HTTPS URL; it also
+The controller is a Cloudflare Worker (`cf-controller/`, deployed via `./scripts/release-local.sh` or CI) at an HTTPS URL; it also
 serves the cockpit. Workers listen on no network address: each connects out to the controller
 over an authenticated WebSocket tunnel, so a machine needs only outbound HTTPS. Auth is Bouncer
 sign-in for people and org-scoped tokens for machines (`hbj_` join, `hbw_` worker, `hbu_` personal
@@ -73,7 +73,7 @@ nothing again, for when incremental state has gone bad.
 A cloud node is a worker on a Vultr bare-metal server rented by the hour (ordinary cloud VMs have
 no nested virtualization, so no `/dev/kvm` for Firecracker). The cockpit's Nodes page adds one
 ("Add cloud node") and destroys it; `hotbed cloud` does the same from the CLI. The controller orders
-the server with a first-boot script that installs cladefsd, Firecracker and hotbed, guards the
+the server with a first-boot script that installs machined, Firecracker and hotbed, guards the
 public interface (nothing listens) and the metadata service (root only), takes the cladefs secrets
 from the controller with a join token of its own (never in the server's user data), joins and
 reports each step (`hotbed cloud ls`, its log `/var/log/hotbed-bootstrap.log` on the server). Its
@@ -98,10 +98,10 @@ The cladefs secrets are every node's, not only cloud nodes': each node's cladefs
 with them, so all cells are in one bucket. `hotbed node show NAME` prints the bucket a node's
 daemon keeps its cells in (`cladefs bucket ...`), and `hotbed nodes` flags a node that is "not on
 the cluster's cladefs bucket"; the controller places no work on it until it is. A Linux host's
-worker (root) moves its `cladefsd.service` onto the cluster's secrets itself: it writes them over
+worker (root) moves its `machined.service` (or legacy `cladefsd.service`) onto the cluster's secrets itself: it writes them over
 `/etc/cladefs/cladefsd.env` (keeping the host's own variables, those other than `CLADEFSD_BUCKET`,
 `CLADEFSD_TOKEN` and `AWS_*`) and `master-key`, waits up to 10 minutes for its commands to end, and
-restarts cladefsd. On macOS, the worker shares `CladeFS.app`'s single `cladefsd` service and cache
+restarts the service. On macOS, the worker shares `CladeFS.app`'s single `cladefsd` service and cache
 under `~/.cladefs/` (`~/.cladefs/cladefsd.sock`): stopping `CladeFS.app` cleanly stops the Mac
 worker until `CladeFS.app` runs again, and saving a new config in `CladeFS.app` (which drains and
 relaunches its daemon) brings the Mac worker back up on the new config; `hotbed node show NAME`

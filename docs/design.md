@@ -5,32 +5,41 @@ Silicon laptops on Linux, Apple Silicon Macs running macOS natively) that dial o
 controller. Its one trick: every workspace is a copy-on-write fork of
 a **warm base**, a checkout of main that is already built, so a branch compiles only what it changed.
 
-Scope comes from two ends: the agent experience (the CLI, `hotbed skills get hotbed`) and the human
-experience (the cockpit in `ui/`, whose `src/api/types.ts` is the API it needs). The cockpit
-watches the cluster and is where the user answers agents' questions; whatever it does, the CLI
-does too.
+Scope comes from two ends: the agent experience (the CLI, `hotbed skills get hotbed`, and MCP) and
+the human experience (the web cockpit in `ui/` and mobile app in `mobile/`, sharing protobuf types,
+Connect-RPC clients, and view models through `@hotbed/core` in `packages/core/`). Whatever the
+cockpit does, the CLI does too, generated directly from `proto/hotbed/v1/hotbed.proto`.
 
 ## Pieces
 
-Two programs: the `hotbed` Go binary (every worker, and the client agents and people use) and the
-controller, a Cloudflare Worker.
+Three binaries plus the controller and frontends:
 
-- **Controller** (`cf-controller/`, deployed to Cloudflare Workers by CI): the truth about what
-  spans nodes: repos, projects and their steps, sessions, placement, schedules, history. One
-  SQLite Durable Object per organization (`ControllerDO`, schema in `cf-controller/src/db/schema.ts`,
-  Drizzle migrations that run at startup) holds it; heavy per-command data (profiles,
-  diagnostics, cached output) lives in a `CommandDO` per command, and a global `TenantRegistryDO`
-  gives each organization its cladefs tenant ID. It places workspaces on nodes, serves the
-  ConnectRPC API and the cockpit (the React app in `ui/`, served by Workers Static Assets), and
-  keeps a view of each worker folded from its events (below). It is not the truth about any
-  worker's own state.
-- **Worker** (the `hotbed` binary: `hotbed serve` as root on Linux, `macworker` under `hotbed
-  daemon` with `machined` on a Mac): the truth about its own bases, workspaces and commands, in
-  its SQLite (`worker.db`), so it picks everything up again after a restart. Admits commands,
-  parks them under memory pressure, and builds bases. It listens on no network address: it
-  connects out to the controller, which relays clients' calls about its workspaces (below).
-- **Client**: agents and people. Every command prints concise plain text by default, or one JSON
-  envelope with `--json`.
+- **Controller** (`cf-controller/`, deployed to Cloudflare Workers via `./scripts/release-local.sh`
+  or CI): the truth about what spans nodes — repos, projects and their steps, sessions, placement,
+  CI workflows, board & tasks, questions, reviews, memories, skills, persistent agents, schedules,
+  cloud nodes, and history. One SQLite Durable Object per organization (`ControllerDO`, schema in
+  `cf-controller/src/db/schema.ts`, Drizzle migrations that run at startup) holds control-plane
+  state; heavy per-command data (profiles, diagnostics, samples, cached output) lives in a
+  `CommandDO` per command; per-worker telemetry (slog logs, 5 s samples, feed events) lives in a
+  `WorkerDO` per worker; each worker's persistent `/ws/worker` tunnel, `/proxy/*` HTTP/WS proxy,
+  and `/ws/pipe` byte pipes terminate in a dedicated zero-SQLite `WorkerTunnelDO`; and a global
+  `TenantRegistryDO` gives each organization its CladeFS tenant ID. The controller serves the
+  ConnectRPC API, hosted HTTP MCP (`/mcp`), and the cockpit (`ui/`, served by Workers Static
+  Assets), and keeps a view of each worker folded from its events (below). It is not the truth
+  about any worker's own state.
+- **Worker** (the `hotbed` Go binary: `hotbed serve` as root on Linux, `macworker` under `hotbed
+  daemon` on macOS): the truth about its own bases, workspaces and commands, in its SQLite
+  (`worker.db`), so it picks everything up again after a restart. Admits commands, manages
+  Firecracker / `machined` VMs (and native `host` workspaces on macOS), captures/freshens bases,
+  and streams telemetry. It listens on no network address: it connects out to the controller,
+  which relays clients' calls about its workspaces (below).
+- **Guest agent** (`cmd/hotbed-guestd/`): the init and vsock agent baked into Linux VM images. It
+  executes commands and setup steps inside `/sys/fs/cgroup/hotbed/<id>`, applies synced git
+  bundles, serves interactive SSH shells, runs `internal/inspect` diagnostics, and runs the
+  always-on OpenTelemetry eBPF profiler inside the guest.
+- **Client** (`hotbed` CLI, `hotbed mcp`, `ui/`, and `mobile/`): agents and people. Every CLI
+  command prints concise plain text by default, or one JSON envelope with `--json` (`--jq` to
+  filter).
 
 Auth is Bouncer (bouncer.semistrict.com). People sign in to the cockpit and `hotbed login` (device
 login) with Bouncer, which keeps new users on a waitlist until an admin approves them and gives
@@ -186,9 +195,11 @@ so the reviewer can read it and git keeps it.
 
 ## Storage
 
-Every workspace and project base is a **cladefs** Fxfs cell run inside a VM (Firecracker microVMs on
-Linux via `cladefsd`, or `machined` on macOS). Workers keep no local ZFS or btrfs volumes: their
-state directory works on any host filesystem (`internal/storage.NewDir`).
+Every VM workspace and project base is a **CladeFS** Fxfs cell run inside a VM (Firecracker
+microVMs managed by `machined.service` on Linux, or Hypervisor.framework VMs managed by `machined`
+against `CladeFS.app`'s shared `cladefsd` on macOS). macOS workers also support a native `host`
+runtime whose workspaces live directly on the host filesystem. Workers keep no local ZFS or btrfs
+volumes: their state directory works on any host filesystem (`internal/storage.NewDir`).
 
 ## Bases and workspaces
 
@@ -317,74 +328,77 @@ cannot make a workspace when asked (out of the controller's reach, or unable to 
 remote: a machine without a repo's credentials) is passed over for the next node placement picks;
 with none left, the run fails as the last one did.
 
-A Mac is a worker natively (`internal/macworker`): hotbed's daemon runs the worker as the Mac's
-user and machined beside it, every workspace a VM of machined's booted from a cell of the cladefs
-daemon machined embeds, whose Cladefsd service the worker makes its cells with
-(`vm.Machined`). An idle VM gives its memory back through free page reporting, which machined
-frees on Hypervisor.framework, so nothing powers a Mac's worker off when idle.
+A Mac is a worker natively (`internal/macworker`): `hotbed daemon` runs the worker as the Mac's
+user and `machined` beside it, sharing `CladeFS.app`'s single `cladefsd` service and cache under
+`~/.cladefs/` (`~/.cladefs/cladefsd.sock`). VM workspaces boot under `machined` (Hypervisor.framework),
+while `host`-runtime workspaces run directly on macOS (e.g. macOS CI jobs). An idle VM gives its
+memory back through free page reporting, which `machined` frees on Hypervisor.framework, so nothing
+powers a Mac's worker off when idle.
 
 ## What a command sees
 
-A chrooted rootfs (`systemd` `RootDirectory=`, `MountAPIVFS=yes`) cloned from one shared worker
-base rootfs image, on the host's kernel and network—with no dependence on host-installed toolchains
-or tracing packages.
+On Linux, every workspace runs inside a **Firecracker microVM** on its CladeFS disk cell, managed
+by `machined` and driven over vsock by `hotbed-guestd` — with no dependence on host-installed
+toolchains or tracing packages. On macOS, `vm`-runtime workspaces run inside `machined` Linux VMs
+while `host`-runtime workspaces run directly on macOS.
 
-- **Chroot with passwordless `sudo` for the build user.** Every command runs in a transient
-  systemd service unit (`RootDirectory=`, `MountAPIVFS=yes`, `AmbientCapabilities=CAP_PERFMON`,
-  `/sys/kernel/tracing` and `/sys/fs/cgroup` bound) as the worker's configured build user, with no
-  user namespaces or idmapped mounts. The base image configures passwordless `sudo`
+- **Firecracker microVMs with `hotbed-guestd` (Linux `vm` runtime).** Every command, setup step,
+  sync apply, and interactive SSH shell runs inside the workspace's VM under `hotbed-guestd` (with
+  each command isolated in `/sys/fs/cgroup/hotbed/<id>` inside the guest and backed by host
+  systemd cgroups for the VMM). The base image configures passwordless `sudo`
   (`/etc/sudoers.d/hotbed-user`) for the build user so setup steps, commands, and interactive shells
-  can run `sudo` as real root inside the chroot (e.g. `sudo apt-get install -y PKG`, adjusting
-  cgroup limits, etc.). Interactive shells (`hotbed shell`) and worker-invoked checkout operations
-  (`git`, `hotbed __sync-apply`) run chrooted inside a transient systemd scope (`unshare --mount
-  --propagation slave` + `chroot`). The chroot is a build-environment isolation boundary for trusted
-  code on machines one owner controls, not an adversarial sandbox against hostile code.
-
+  can run `sudo` inside the guest (e.g. `sudo apt-get install -y PKG`), and supports on-demand
+  Docker / BuildKit daemons inside the VM. Treat workspaces as a build-environment isolation
+  boundary for trusted code on machines one owner controls, not an adversarial sandbox against
+  hostile code.
+- **Warm VM reuse and boot/sync overlap.** A workspace's disk is an ephemeral CladeFS cell (local
+  SSD only unless capturing or snapshotting). While host RAM headroom is plentiful, a workspace VM
+  stays warm between consecutive commands (`warmVMIdleTTL = 10m`) so edit/compile/test loops avoid
+  multi-second reboots; it retires immediately when host memory tightens, memory pressure rises,
+  another command waits for RAM, or a different VM size, measurement (`--bench`), throwaway fork, or
+  explicit `--capture-base` is needed. When a synced run targets a stopped VM, `Engine.Sync`
+  overlaps Firecracker VM boot (`PrewarmVM`) with bundle streaming so the VM is ready as the bundle
+  lands. A VM booted ahead of a command (to prepare, sync, or list files) waits `freshVMGrace`
+  (30 s) before retiring if no command follows. Two commands still do not share a workspace VM
+  concurrently: a second command waits until the first ends, or uses `--fork` for a throwaway
+  workspace of its own forked from the base (see Placement). By default each VM gets all usable host
+  CPUs (up to 64 on Firecracker, all CPUs on macOS) and usable host RAM; `--vm-cpus` and `--vm-mem`
+  override a command's VM size, and admission goes by measured use.
+- **Auto-capture, snapshots, and live migration.** Routine workspaces run on ephemeral local cells
+  with zero R2 uploads. When a project's shared R2 base is missing or stale (or a workspace writes
+  >= 64 MiB of build/cache output and passes its build), the worker promotes and publishes the disk
+  as the project's new shared base in the background (or on demand via `hotbed workspace capture` /
+  `--capture-base`). Workspaces also support durable CladeFS snapshots (`hotbed workspace snapshot`)
+  and live VM migration across compatible nodes (`hotbed workspace migrate`, `hotbed node drain`).
 - **Shared base rootfs image (`internal/baseimage`).** Each worker pulls a minimal Debian OCI
   rootfs (`public.ecr.aws/debian/debian:trixie-slim`) for its architecture, provisions it once with
-  core build utilities (`git`, `gh`, `curl`, `build-essential`, `pkg-config`, `python3`), latest
-  stable Rust (`rustup`/`cargo` in `/work/.hotbed`), and all five Linux tracing tools (`strace`,
-  wrapper-free `linux-perf`, `bpftrace`, `elfutils`/`eu-stack`, `gdb`), and caches it as a
-  read-only CoW snapshot (`baseimg-<hash>`). Cold project bases and `hotbed project rebuild` clone
-  from this snapshot; project-specific toolchains belong to each project's setup steps.
-- **A VM per command (vm runtime).** A workspace's disk is a CladeFS cell, and each command boots
-  a Firecracker VM of its own on it, which stops as the command ends: no VM idles between
-  commands or is reused by another, so the next command starts from a clean guest on the same
-  disk. Two VMs cannot share a disk, so a command waits while another runs in its workspace, and
-  until the VM an earlier command ran in has stopped. A VM booted before any command ran in it (to
-  prepare the workspace, sync a checkout, list files or open a shell) is fresh: the next command
-  may run in it, and it stops after 30s unused, even for a command still queued for room, which
-  boots its own once admitted. By default each VM gets all usable host CPUs (up to 64 on
-  Firecracker, all CPUs on macOS) and all usable host RAM; `--vm-cpus` and `--vm-mem` optionally
-  override a command's VM size, and admission keeps going by measured use. A workspace's disk is an ephemeral cell, which cladefs never forks
-  (its doc-25), so a VM cannot run on a copy of it: a command that is not to wait runs with
-  `--fork`, in a throwaway workspace of its own forked from the base (see Placement).
-- **A fixed path.** Inside its root, every project's repos sit at `/work/<repo>`
-  and commands start in their repo's checkout (or `/work`). Each command gets a private `/tmp` and
-  `/var/tmp` (`<volume>/.tmp/<command>/tmp`) and a private `0700` `XDG_RUNTIME_DIR` at
-  `/run/user/<uid>` (`<volume>/.tmp/<command>/run`), removed when it ends and before a base is
-  snapshotted, with `TMPDIR=/tmp`, `/etc/resolv.conf` bound read-only for DNS, and a read-only
-  `/etc/containers/containers.conf.d/50-hotbed.conf` setting `cgroup_manager = "cgroupfs"` and
-  `events_logger = "file"` so rootless `podman` and `buildah` run cleanly without a systemd user
-  session while keeping containers inside the command's own cgroup.
-- **Its tools and caches inside the workspace.** Everything a build would put in the home
-  directory goes under `/work/.hotbed` instead, so the base carries it and every fork starts with
-  it: `RUSTUP_HOME` and `CARGO_HOME` (toolchains from `rust-toolchain.toml`, the registry),
-  `GOMODCACHE`, `GOCACHE` and Go toolchains (`GOTOOLCHAIN`), `XDG_CACHE_HOME`, `XDG_DATA_HOME`
-  (pnpm's store), `COREPACK_HOME`, `npm_config_cache`, and `HOTBED_BIN` (`/work/.hotbed/bin`).
-- **Deterministic environment and ephemeral freshen auth.** Commands run with a fixed `PATH`
-  (no host login shell or host `PathSuffix`). Only `freshen` units receive ephemeral read-only bind
-  mounts of the worker user's host git/gh/ssh credentials so private repos clone without baking
-  host credentials into the base snapshot.
-- **In-rootfs and in-VM active tracing (`internal/inspect`) and always-on profiling (`internal/profiler`).** For chroot workspaces, the worker
-  resolves and runs `strace`, `perf`, `bpftrace`, `eu-stack`, and `gdb` as the host's root inside
-  the shared base image's rootfs via a private mount namespace with host `/proc`, `/sys`, and `/dev`
-  rbind-mounted, so zero host tracer packages are required and DWARF/library paths match the traced
-  processes directly. For Firecracker VM workspaces, `hotbed-guestd` runs `internal/inspect` and the
-  always-on OpenTelemetry eBPF profiler directly inside the guest against `/sys/fs/cgroup/hotbed/<id>`,
-  streams live diagnostics and profile queries back over vsock, and persists a snapshot to worker disk
-  and controller storage when each command exits. In both modes it finds a command's processes in every
-  cgroup below its unit's.
+  core build utilities (`git`, `gh`, `curl`, `build-essential`, `pkg-config`, `python3`), compiler
+  caches (`ccache` in `/work/.hotbed/ccache`, `sccache` in `/work/.hotbed/sccache`), latest stable
+  Rust (`rustup`/`cargo` in `/work/.hotbed`), and Linux tracing tools (`strace`, wrapper-free
+  `linux-perf`, `bpftrace`, `elfutils`/`eu-stack`, `gdb`), and caches it as a read-only CladeFS
+  base image cell. Cold project bases and `hotbed project rebuild` fork from this image;
+  project-specific toolchains belong to each project's `.hotbed/steps`.
+- **A fixed path.** Inside its root, every project's repos sit at `/work/<repo>` and commands start
+  in their repo's checkout (or `/work`). Each command gets a private `/tmp`, `/var/tmp`, and `0700`
+  `XDG_RUNTIME_DIR` at `/run/user/<uid>`, removed when it ends and before a base is captured, with
+  `TMPDIR=/tmp`.
+- **Its tools and caches inside the workspace.** Everything a build would put in the home directory
+  goes under `/work/.hotbed` instead, so captured bases carry it and every fork starts with it:
+  `RUSTUP_HOME` and `CARGO_HOME` (toolchains from `rust-toolchain.toml`, the registry), `CCACHE_DIR`
+  and `SCCACHE_DIR`, `GOMODCACHE`, `GOCACHE` and Go toolchains (`GOTOOLCHAIN`), `XDG_CACHE_HOME`,
+  `XDG_DATA_HOME` (pnpm's store), `COREPACK_HOME`, `npm_config_cache`, and `HOTBED_BIN`
+  (`/work/.hotbed/bin`).
+- **Deterministic environment and controller-delegated auth.** Commands run with a fixed `PATH` (no
+  host login shell). GitHub (`hotbed auth login`) and Cloudflare (`hotbed auth cf login`) credentials
+  live centrally on the controller: workers inject short-lived git/gh credential helpers and a local
+  proxying Cloudflare API endpoint into commands so private repos, `gh`, and `cf`/`wrangler`
+  deploys work across all nodes without baking long-lived secrets into base disks or VMs.
+- **In-VM active tracing (`internal/inspect`) and always-on profiling (`internal/profiler`).**
+  Inside Firecracker VM workspaces, `hotbed-guestd` runs `internal/inspect` (`strace`, `perf`,
+  `bpftrace`, `eu-stack`, `gdb`) and the always-on OpenTelemetry eBPF profiler directly against
+  `/sys/fs/cgroup/hotbed/<id>` (with `kernel.perf_event_paranoid=-1` and `kptr_restrict=0`),
+  streams live diagnostics and profile queries back over vsock, and persists a snapshot to worker
+  disk and `CommandDO` when each command exits.
 
 ## Getting code in
 
@@ -414,15 +428,19 @@ carry the laptop's mtimes, which can be older than the base's build and make car
 
 ## Commands
 
-Each command is a transient systemd unit (`systemd-run`) in `hotbed.slice`, so it survives a worker
-restart: `CPUWeight=` for its share, `MemoryLow=` for its guarantee, `MemoryHigh=` as a soft
-ceiling, no `MemoryMax=`. The work slice runs at idle CPU and minimum IO weight (`CPUWeight=idle`,
-`IOWeight=1`), and non-measurement commands default to `Nice=19` and `IOSchedulingClass=idle`, so
-normal work yields to desktop and system processes while still sharing spare CPU among commands by
-their `CPUWeight=`. Output goes to a log file in the state directory. There is no time limit:
-dev servers run until stopped or their workspace is released. An attached `hotbed exec` stops its
-command if the client goes away; `--detach` leaves it running (`hotbed logs`, `hotbed stop`).
-`hotbed exec` exits with the command's status; its own failures print an envelope and exit 1 or 2.
+On Linux, each Firecracker VM runs in a host systemd scope under `hotbed.slice` (surviving worker
+restarts), while `hotbed-guestd` runs each command in its own guest cgroup
+`/sys/fs/cgroup/hotbed/<id>` (with `CPUWeight=` / `MemoryLow=` / `MemoryHigh=` applied on the host
+slice and VMM scope). The work slice runs at idle CPU and minimum IO weight (`CPUWeight=idle`,
+`IOWeight=1`), and non-measurement commands run at low priority so normal work yields to desktop and
+system processes while sharing spare CPU among commands. Output goes to a log file in the worker's
+state directory (and is cached to `CommandDO` on exit). There is no hard time limit on user
+commands: dev servers run until stopped or their workspace is released; attached `hotbed run` uses a
+soft limit (default 10 m) that pauses the command for inspection unless `--soft-limit` is adjusted.
+An attached `hotbed run` stops its command if the client goes away (unless detached with `hotbed
+detach`); `--detach` leaves it running (`hotbed output`, `hotbed logs`, `hotbed stop`). `hotbed
+run` exits with the command's status (124 when paused); its own failures print an error (or JSON
+envelope with `--json`) and exit 1 or 2.
 
 The worker admits a queued command when its reservation fits within the work slice's memory budget
 (`MemoryHigh`) beside those of running and parked commands, base builds among them, effective RAM in
@@ -523,36 +541,59 @@ come.
   workspace and command; one left with no command is recorded as not started by the next tick.
 - A schedule keeps its last 200 runs, however old.
 
+## Board, CI, Cloud, Memories, Skills & Persistent Agents
+
+Beyond interactive workspaces, the controller owns several higher-level coordination subsystems
+(each exposed identically in the CLI, MCP, and cockpit; see the built-in `skills/hotbed-*/SKILL.md`
+guides for command references):
+
+- **Board & leased DAG task queue (`hotbed board`):** Project-scoped threads, replies, optimistic-CAS
+  labels, emoji reactions, `@mentions`, structured JSON blocks, chunked file attachments, and a
+  first-class task DAG with leases (`claim`, `renew`, `complete`, `fail`, `block`, `needs`).
+- **GitHub-compatible CI (`hotbed ci`):** Runs `.github/workflows/*.yml` DAGs on CoW workspaces with
+  Git-tree pass reuse, automatic branch batching, shared worker Bazel action caches, PR priority over
+  scheduled jobs, surgical node/matrix reruns (`single`/`downstream`/`failed`), commit-scoped skips
+  (`hotbed ci skip`), GitHub webhook triggers and status/Check Run reporting, and R2 archival of
+  completed logs, outputs, and `upload-artifact` bundles (`hotbed ci artifacts` / `download`).
+- **On-demand bare-metal cloud nodes (`hotbed cloud`):** Rents Vultr bare-metal servers (which have
+  `/dev/kvm` for Firecracker), bootstraps `machined`, Firecracker, and `hotbed`, joins them to the
+  organization, and auto-drains/destroys them after an idle timeout. Vultr API calls are relayed
+  through a non-cloud worker (`RelayCloudRequest`) because Vultr blocks Cloudflare Workers egress.
+- **Memories, Skills & Persistent Agents (`hotbed memory`, `hotbed skills`, `hotbed agent`):**
+  Global, project, and agent-scoped memories surfaced at `hotbed session start`; an `npx
+  skills`-compatible Agent Skills registry served over CLI and MCP (SEP-2640); and long-lived named
+  T3 Code threads (**persistent agents**) whose roster and notifications sync live to running
+  threads via the local `hotbed daemon` bridge.
+
 ## Updates
 
-Nothing is deployed by hand. Every push to main is tested and built by CI
-(`.github/workflows/build.yml`) for each platform hotbed runs on (linux/amd64, linux/arm64,
-darwin/arm64), stamped with its build number (`internal/version`), and published as the GitHub
-release `build-N` with the binaries' `SHA256SUMS`. CI then deploys `cf-controller` with that
-release's metadata (`HOTBED_BUILD_NUMBER`, `HOTBED_GIT_COMMIT`, `HOTBED_BUILD_SHA256SUMS`
-compiled into the Worker), so the controller knows its own build and every platform's checksum.
+Releases are shipped either locally via `./scripts/release-local.sh` (`make release-local`) or by
+GitHub Actions (`.github/workflows/build.yml`) on pushes to `main`. Both cross-compile all 5 Go
+binaries (`hotbed-linux-{amd64,arm64}`, `hotbed-darwin-arm64`, `hotbed-guestd-linux-{amd64,arm64}`),
+build `ui/dist`, stamp a monotonic build number (`internal/version`), upload the binaries and
+`SHA256SUMS` to Cloudflare R2 (`hotbed-builds/builds/<N>/`), and deploy `cf-controller` with that
+release's metadata (`HOTBED_BUILD_NUMBER`, `HOTBED_GIT_COMMIT`, `HOTBED_BUILD_SHA256SUMS`) compiled
+into the Worker. (GitHub Actions skips deploying if the live Worker already runs the pushed commit
+or a higher build number.)
 
-- **The controller is deployed by CI.** It is a Cloudflare Worker: there is nothing for it to
-  install or restart. A DO alarm also polls GitHub for the newest release.
-- **Everything else follows the controller.** Heartbeats and `GetBuild` hand each worker its
-  platform's build (number, download URL, sha256), and the controller serves `/builds/N/ASSET` as
-  a proxy for private repos. A worker on an older build downloads it, checks its sum, installs it
-  over itself and execs it (a newer one is never downgraded); its commands, systemd units, keep
-  running across the restart, as they do across any. A client on a CI build sees the controller's
-  build on every answer (`Hotbed-Build`). When behind, it starts a detached installer so callers
-  can read EOF and get the command's exit status immediately. One installer per executable
-  downloads the update. Background errors go to `hotbed/upgrade.log` under the user cache
-  directory. Run `hotbed upgrade` to wait for installation and see errors directly.
-  A dev build (built by
-  hand, build 0) stops following the controller: branches are tried in hotbed sessions, not on
-  the fleet's own nodes.
-- **What it keeps.** CI keeps the newest 20 releases.
-- A build that fails to start is not rolled back: CI's tests are what stand before the fleet.
-  The fleet skill's `hotbed/deploy.sh` installs a chosen release by hand.
+- **Everything follows the controller.** Heartbeats and `GetBuild` hand each worker its platform's
+  build (number, download URL, sha256), served from the Worker's `/builds/{build}/{asset}`
+  (authenticated) and `/builds/public/{build}/{asset}` (edge-served for `/worker-setup.sh`). A
+  worker on an older build downloads it, verifies SHA-256, atomically replaces its binary, and
+  `execve`s itself (a newer build is never downgraded); running VMs and commands survive the worker
+  restart. A client on a release build sees the controller's build on every answer (`Hotbed-Build`);
+  when behind, it starts a detached installer so callers get EOF and exit status immediately. Run
+  `hotbed upgrade` to wait for installation and see errors directly. A dev build (built by hand,
+  build 0) stops following the controller: branches are tried in hotbed sessions, not on the fleet's
+  own nodes.
+- **Host system upgrades.** Managed host components (`machined`/`cladefsd`, Firecracker, and guest
+  kernels) are stored in R2 under `/artifacts/...` (shipped via `./scripts/release-cladefs-local.sh`
+  or CI), configured in `hotbed config`, and rolled out across Linux workers with `hotbed system
+  upgrade [HOST] [--dry-run] [--force] [--wipe-data]`.
 
 ## Prior art
 
 crabbox (`~/src/crabbox`) leases remote boxes, rsyncs the worktree and runs commands over ssh.
-hotbed differs where warm builds need it to: copy-on-write forks of a built base instead of
-reused boxes, git-applied syncs that keep mtimes right, fixed paths, and commands as systemd units
-with admission and parking.
+hotbed differs where warm builds need it to: copy-on-write forks of a built base instead of reused
+boxes, git-applied syncs that keep mtimes right, fixed paths, and commands in Firecracker microVMs
+and cgroups with memory-aware admission and live migration.
