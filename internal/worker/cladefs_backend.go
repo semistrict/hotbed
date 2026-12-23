@@ -26,6 +26,7 @@ import (
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/cladefsconf"
+	"github.com/semistrict/hotbed/internal/daemonlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
@@ -240,8 +241,9 @@ type cladefsCore struct {
 	cladefsFlavor
 	peer      cladefsPeer
 	workerDir string
-	store     atomic.Pointer[cladefs.Store]
-	link      cladefsdLink
+	store       atomic.Pointer[cladefs.Store]
+	link        cladefsdLink
+	metricsWarn daemonlog.RepeatLimiter
 	// metricsURL is the host cladefsd's Prometheus endpoint, empty where
 	// none serves one (machined embeds its daemon; tests run none).
 	metricsURL string
@@ -376,7 +378,15 @@ func (c *cladefsCore) PeerSite() string {
 // the peer mesh this worker last applied.
 func (c *cladefsCore) SampleObjectStore(ctx context.Context) (*pb.ObjectStoreStats, error) {
 	s := c.peer.settings()
-	return sampleCladefsObjectStore(ctx, c.currentStore(), c.metricsURL, s.peerAddr, s.peerSite, c.link.Peers())
+	out, err := sampleCladefsObjectStore(ctx, c.currentStore(), c.metricsURL, s.peerAddr, s.peerSite, c.link.Peers())
+	if err != nil {
+		c.metricsWarn.Warn("sample cladefsd object-store counters", err)
+		return nil, err
+	}
+	if out != nil {
+		c.metricsWarn.Recover("cladefsd object-store counters recovered")
+	}
+	return out, nil
 }
 
 // ApplyHeartbeat reconciles cladefs peer mesh (SetScopedPeers), retired-host

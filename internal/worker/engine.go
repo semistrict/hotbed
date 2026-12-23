@@ -374,7 +374,8 @@ type Engine struct {
 	// governed is what cladefsd's disk governor allows the workspaces'
 	// cells, as last measured; nil where no cladefsd keeps them, or until
 	// measured.
-	governed    *governedDisk
+	governed     *governedDisk
+	governedWarn daemonlog.RepeatLimiter
 	oomKills    int64
 	objectStore *pb.ObjectStoreStats
 	// sampleObjectStore samples the node's cladefsd (cladefsBackend's
@@ -1536,10 +1537,11 @@ func (e *Engine) measureGoverned(ctx context.Context) *governedDisk {
 	g, err := b.GovernedDisk(cctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			slog.Warn("ask cladefsd what its disk governor allows the cells", "err", err)
+			e.governedWarn.WarnAt(e.now(), "ask cladefsd what its disk governor allows the cells", err)
 		}
 		return nil
 	}
+	e.governedWarn.RecoverAt(e.now(), "cladefsd disk governor recovered")
 	return &g
 }
 

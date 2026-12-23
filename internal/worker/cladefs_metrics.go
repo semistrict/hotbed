@@ -31,7 +31,6 @@ func sampleCladefsObjectStore(ctx context.Context, store *cladefs.Store, metrics
 	defer cancel()
 	resp, err := store.GetCounters(cctx)
 	if err != nil {
-		slog.Warn("sample cladefsd object-store counters", "err", err)
 		return nil, err
 	}
 	out := objectStoreStatsFromCounters(resp)

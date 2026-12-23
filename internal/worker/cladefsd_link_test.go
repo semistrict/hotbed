@@ -2,7 +2,9 @@ package worker
 
 import (
 	"context"
+	"log/slog"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/semistrict/hotbed/internal/cladefs"
+	"github.com/semistrict/hotbed/internal/daemonlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/statedir"
 )
@@ -33,6 +36,13 @@ func (f *fakeLinkCladefsd) GetStats(context.Context, *cladefsdv1.GetStatsRequest
 		return nil, status.Error(codes.Unavailable, "connection refused")
 	}
 	return &cladefsdv1.GetStatsResponse{Incarnation: f.incarnation}, nil
+}
+
+func (f *fakeLinkCladefsd) GetCounters(context.Context, *cladefsdv1.GetCountersRequest, ...grpc.CallOption) (*cladefsdv1.GetCountersResponse, error) {
+	if f.down {
+		return nil, status.Error(codes.Unavailable, "connection refused")
+	}
+	return &cladefsdv1.GetCountersResponse{}, nil
 }
 
 func (f *fakeLinkCladefsd) SetScopedPeers(_ context.Context, req *cladefsdv1.SetScopedPeersRequest, _ ...grpc.CallOption) (*cladefsdv1.SetPeersResponse, error) {
@@ -247,4 +257,111 @@ func TestCladefsdLinkProbesDiskUsage(t *testing.T) {
 	l.diskProbe.pending = late
 	api.incarnation++
 	check(codes.Unimplemented, false)
+}
+
+type testLogCapture struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (c *testLogCapture) Enabled(context.Context, slog.Level) bool { return true }
+func (c *testLogCapture) Handle(_ context.Context, r slog.Record) error {
+	c.mu.Lock()
+	c.records = append(c.records, r.Clone())
+	c.mu.Unlock()
+	return nil
+}
+func (c *testLogCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
+func (c *testLogCapture) WithGroup(string) slog.Handler      { return c }
+
+func (c *testLogCapture) count(level slog.Level, msg string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, r := range c.records {
+		if r.Level == level && r.Message == msg {
+			n++
+		}
+	}
+	return n
+}
+
+func TestCladefsdOutageRateLimitsWarningsAndSkipsPeerCalls(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 12, 23, 19, 0, 0, 0, time.UTC)
+	logs := &testLogCapture{}
+	logger := slog.New(logs)
+
+	api := &fakeLinkCladefsd{incarnation: 11, down: true}
+	st, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: t.TempDir()}, api, nil, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	const me = "10.0.0.1:9185"
+	const site = "home-lan"
+	scoped := []*pb.CladefsPeerEndpoint{{Address: me, Site: site}}
+
+	b := newVMBackend("", statedir.VMConfig{CladefsPeerAddr: me, CladefsPeerSite: site})
+	b.link = cladefsdLink{
+		incarnation: 11,
+		now:         func() time.Time { return now },
+		incarnationWarn: daemonlog.RepeatLimiter{
+			Interval: 5 * time.Minute,
+			Logger:   logger,
+		},
+	}
+	b.metricsWarn = daemonlog.RepeatLimiter{
+		Interval: 5 * time.Minute,
+		Now:      func() time.Time { return now },
+		Logger:   logger,
+	}
+	b.store.Store(st)
+
+	// 10 consecutive heartbeats while cladefsd is down: 1 warning each, and
+	// no SetScopedPeers or DecommissionHost calls attempted while Incarnation fails.
+	for range 10 {
+		b.ApplyHeartbeat(ctx, scoped, nil, []uint64{42}, nil)
+		_, _ = b.SampleObjectStore(ctx)
+		now = now.Add(5 * time.Second)
+	}
+	if len(api.setScopedPeers) != 0 || len(api.decommission) != 0 {
+		t.Fatalf("while down: setScopedPeers=%v decommission=%v, want none", api.setScopedPeers, api.decommission)
+	}
+	if got := logs.count(slog.LevelWarn, "read cladefsd incarnation"); got != 1 {
+		t.Fatalf("incarnation warnings = %d, want 1", got)
+	}
+	if got := logs.count(slog.LevelWarn, "sample cladefsd object-store counters"); got != 1 {
+		t.Fatalf("metrics warnings = %d, want 1", got)
+	}
+
+	// Past 5m: one reminder each.
+	now = now.Add(5 * time.Minute)
+	b.ApplyHeartbeat(ctx, scoped, nil, []uint64{42}, nil)
+	_, _ = b.SampleObjectStore(ctx)
+	if got := logs.count(slog.LevelWarn, "read cladefsd incarnation"); got != 2 {
+		t.Fatalf("incarnation warnings after reminder = %d, want 2", got)
+	}
+	if got := logs.count(slog.LevelWarn, "sample cladefsd object-store counters"); got != 2 {
+		t.Fatalf("metrics warnings after reminder = %d, want 2", got)
+	}
+
+	// Recovery logs INFO once and immediately applies peers + decommission
+	// (no backoff wasted during outage).
+	api.down = false
+	api.incarnation = 12
+	now = now.Add(5 * time.Second)
+	b.ApplyHeartbeat(ctx, scoped, nil, []uint64{42}, nil)
+	if _, err := b.SampleObjectStore(ctx); err != nil {
+		t.Fatalf("SampleObjectStore after recovery: %v", err)
+	}
+	if len(api.setScopedPeers) != 1 || !slices.Equal(api.decommission, []uint64{42}) {
+		t.Fatalf("after recovery: setScopedPeers=%v decommission=%v, want 1 and [42]", api.setScopedPeers, api.decommission)
+	}
+	if got := logs.count(slog.LevelInfo, "cladefsd incarnation recovered"); got != 1 {
+		t.Fatalf("incarnation recovery logs = %d, want 1", got)
+	}
+	if got := logs.count(slog.LevelInfo, "cladefsd object-store counters recovered"); got != 1 {
+		t.Fatalf("metrics recovery logs = %d, want 1", got)
+	}
 }

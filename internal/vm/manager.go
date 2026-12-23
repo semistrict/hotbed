@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/bench"
+	"github.com/semistrict/hotbed/internal/daemonlog"
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	"github.com/semistrict/hotbed/internal/guestd"
 )
@@ -159,6 +160,8 @@ type Manager struct {
 	stopping        map[string]*stopOp
 	usedCIDs        map[uint32]string
 	nextCID         uint32
+
+	listUnitsWarn daemonlog.RepeatLimiter
 }
 
 // ManagerOption overrides optional Manager collaborators.
@@ -1113,20 +1116,26 @@ func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool
 	cfg := m.configSnapshot()
 	candidates := map[string]struct{}{}
 
+	var listedAny, listFailed bool
 	for _, slice := range []string{cfg.Slice, cfg.BenchSlice} {
 		if slice == "" {
 			continue
 		}
 		units, err := m.vmm.List(ctx, slice)
 		if err != nil {
-			slog.Warn("vm reconcile orphans: list units failed", "slice", slice, "err", err)
+			listFailed = true
+			m.listUnitsWarn.Warn("vm reconcile orphans: list units failed", err, "slice", slice)
 			continue
 		}
+		listedAny = true
 		for _, u := range units {
 			if id, ok := strings.CutPrefix(u, "hotbed-vm-"); ok && id != "" {
 				candidates[id] = struct{}{}
 			}
 		}
+	}
+	if listedAny && !listFailed {
+		m.listUnitsWarn.Recover("vm reconcile orphans: list units recovered")
 	}
 
 	m.mu.Lock()

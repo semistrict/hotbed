@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/semistrict/hotbed/internal/cladefs"
+	"github.com/semistrict/hotbed/internal/daemonlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
@@ -45,6 +46,7 @@ type cladefsdLink struct {
 	peers               []cladefs.PeerEndpoint // as last applied (SetScopedPeers), sorted
 	decommissioned      map[uint64]bool
 	decommissionBackoff map[uint64]decommissionRetry
+	incarnationWarn     daemonlog.RepeatLimiter
 	now                 func() time.Time
 }
 
@@ -143,15 +145,17 @@ func normalizeScopedPeers(scoped []*pb.CladefsPeerEndpoint, legacy []string, fal
 // listener; standalone zero-ingress nodes omit peerAddr and need no call), and
 // decommissions the retired hosts not yet done.
 func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr, peerSite string, scopedPeers []*pb.CladefsPeerEndpoint, legacyPeers []string, decommission []uint64) {
-	if inc, err := st.Incarnation(ctx); err != nil {
+	inc, err := st.Incarnation(ctx)
+	if err != nil {
 		l.mu.Lock()
 		l.diskProbe = diskUsageProbe{}
 		l.mu.Unlock()
-		slog.Warn("read cladefsd incarnation", "err", err)
-	} else {
-		l.restarted(inc)
-		l.probeDiskUsage(st, inc)
+		l.incarnationWarn.WarnAt(l.nowTime(), "read cladefsd incarnation", err)
+		return
 	}
+	l.incarnationWarn.RecoverAt(l.nowTime(), "cladefsd incarnation recovered", "incarnation", inc)
+	l.restarted(inc)
+	l.probeDiskUsage(st, inc)
 	if strings.TrimSpace(peerAddr) != "" {
 		desired := normalizeScopedPeers(scopedPeers, legacyPeers, peerSite)
 		if len(desired) > 0 && !slices.Equal(l.scopedPeers(), desired) {
