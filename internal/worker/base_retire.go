@@ -208,6 +208,12 @@ const maxCachedBaseImages = 8
 type baseImageMeta struct {
 	Image      string `json:"image,omitempty"`
 	LastUsedAt int64  `json:"last_used_at,omitempty"`
+	// Shared is true when this base image cell is published in or adopted from
+	// the controller's cluster-wide os-base-image cache. Workers evict their
+	// local cache file without calling DeleteBucketCell so a single node can
+	// never delete a cell peer workers still reference; CladeFS R2 GC reclaims
+	// it once superseded in controller metadata and unreferenced.
+	Shared bool `json:"shared,omitempty"`
 }
 
 type cachedBaseImageRecord struct {
@@ -219,6 +225,7 @@ type supersededBaseImage struct {
 	key      string
 	ref      cladefs.CellRef
 	keepFile bool // true when key itself was overwritten with a newer cell
+	shared   bool // true when owned by the cluster-wide controller OS base image cache
 }
 
 // baseImageSlot groups base image keys belonging to the same logical OS image
@@ -257,7 +264,7 @@ func collectSupersededBaseImages(
 	}
 	var out []supersededBaseImage
 	if oldRef, ok := baseImages[keepKey]; ok && oldRef.Cell > 0 && oldRef.Cell != keepCell {
-		out = append(out, supersededBaseImage{key: keepKey, ref: oldRef, keepFile: true})
+		out = append(out, supersededBaseImage{key: keepKey, ref: oldRef, keepFile: true, shared: meta[keepKey].Shared})
 	}
 	keepSlot := baseImageSlot(keepImage)
 	var remaining []string
@@ -267,7 +274,7 @@ func collectSupersededBaseImages(
 		}
 		if keepSlot != "" && baseImageSlot(meta[oldKey].Image) == keepSlot {
 			if oldRef.Cell > 0 && oldRef.Cell != keepCell {
-				out = append(out, supersededBaseImage{key: oldKey, ref: oldRef})
+				out = append(out, supersededBaseImage{key: oldKey, ref: oldRef, shared: meta[oldKey].Shared})
 			}
 			delete(baseImages, oldKey)
 			delete(meta, oldKey)
@@ -285,7 +292,7 @@ func collectSupersededBaseImages(
 		for _, oldKey := range remaining[:excess] {
 			oldRef := baseImages[oldKey]
 			if oldRef.Cell > 0 && oldRef.Cell != keepCell {
-				out = append(out, supersededBaseImage{key: oldKey, ref: oldRef})
+				out = append(out, supersededBaseImage{key: oldKey, ref: oldRef, shared: meta[oldKey].Shared})
 			}
 			delete(baseImages, oldKey)
 			delete(meta, oldKey)
@@ -295,11 +302,14 @@ func collectSupersededBaseImages(
 }
 
 // retireSupersededBaseImages removes stale baseimage-<key>.json cache files and
-// enqueues their R2 cells for deferred deletion after the grace window.
+// enqueues non-shared R2 cells for deferred deletion after the grace window.
 func retireSupersededBaseImages(cacheDir string, superseded []supersededBaseImage, retirer *baseRetirer, now time.Time) {
 	for _, old := range superseded {
 		if cacheDir != "" && !old.keepFile {
 			_ = os.Remove(filepath.Join(cacheDir, "baseimage-"+old.key+".json"))
+		}
+		if old.shared {
+			continue
 		}
 		retirer.enqueue(old.ref.Tenant, old.ref.Cell, "baseimage-"+old.key, now)
 	}

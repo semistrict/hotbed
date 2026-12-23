@@ -57,12 +57,18 @@ service ClusterService {
   // cladefs_secrets_digest is not its own) writes them over its files and
   // restarts it. Its cells then live in the bucket every other node's do.
   rpc GetCladefsSecrets(GetCladefsSecretsRequest) returns (CladefsSecrets);
-  // EnsureOSBaseImage returns a versioned, bucket-synced unprovisioned XFS
-  // disk cell for (key, image_ref, arch, dns_servers, disk_bytes, tenant).
-  // macOS workers cannot format XFS images locally (cladefs returns ENOTSUP
-  // for non-raw imports outside Linux), so they ask the controller to return
-  // a cached raw XFS OS cell from the shared bucket or dispatch the format
-  // and raw import to an online Linux worker (WorkspaceService.ImportOSBaseImage).
+  // EnsureOSBaseImage returns or publishes a versioned, bucket-synced XFS OS
+  // disk cell for (key, arch, tenant):
+  //   - Default (lookup_only=false, publish_cell unset): returns a cached raw
+  //     unprovisioned XFS cell or dispatches WorkspaceService.ImportOSBaseImage
+  //     to an online Linux worker (used by macOS workers, which cannot format
+  //     XFS locally).
+  //   - lookup_only=true: returns the cached cell if present (or empty without
+  //     triggering a remote import), so same-arch workers adopt an already-built
+  //     provisioned OS base image ("baseimg-...") instead of rebuilding it.
+  //   - publish_cell set: stores a freshly provisioned, bucket-synced OS base
+  //     image cell in the shared cache (first-write-wins unless force_rebuild is
+  //     true) and returns the canonical cached cell.
   rpc EnsureOSBaseImage(EnsureOSBaseImageRequest) returns (EnsureOSBaseImageResponse);
   // List the cluster's workers.
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse) {
@@ -9606,20 +9612,31 @@ message GetCladefsSecretsRequest {
 message EnsureOSBaseImageRequest {
   // The cluster the worker joined: the controller refuses another's.
   string cluster_id = 1;
-  // Deterministic cache key covering image_ref, arch, dns_servers, disk_bytes, and filesystem.
+  // Deterministic cache key covering image_ref, arch, dns_servers, disk_bytes, and filesystem
+  // (raw-<arch>-... for unprovisioned XFS images, baseimg-... for provisioned OS base images).
   string key = 2;
-  // OCI image reference to import (e.g. debian:trixie-slim@sha256:...).
+  // OCI image reference to import (e.g. debian:trixie-slim@sha256:...). Required when
+  // triggering a remote raw import; optional for lookup_only and publish_cell.
   string image_ref = 3;
   // Target Linux architecture ("amd64" or "arm64").
   string arch = 4;
   // Nameservers written to /etc/resolv.conf inside the imported rootfs.
   repeated string dns_servers = 5;
-  // Sparse XFS disk capacity in bytes.
+  // Sparse XFS disk capacity in bytes. Required for remote raw import; optional for
+  // lookup_only and publish_cell.
   uint64 disk_bytes = 6;
   // Cladefs tenant ID (0 for default tenant).
   uint64 tenant = 7;
-  // Bypass the controller's cached cell entry (e.g. if the bucket cell was deleted).
+  // Bypass (or overwrite, with publish_cell) the controller's cached cell entry
+  // (e.g. if the previously cached bucket cell was deleted).
   bool force_rebuild = 8;
+  // When true, only look up the cached cell in controller metadata and return an
+  // empty response on miss without dispatching a remote raw XFS import.
+  bool lookup_only = 9;
+  // When set, publish this versioned, bucket-synced OS base image cell into the
+  // controller's shared cache (first-write-wins unless force_rebuild is true)
+  // and return the canonical cached cell.
+  CladefsCell publish_cell = 10;
 }
 
 message EnsureOSBaseImageResponse {

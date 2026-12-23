@@ -275,4 +275,182 @@ describe("EnsureOSBaseImage", () => {
 			await Promise.all([closeSocket(oldLinux.ws), closeSocket(newLinux.ws)]);
 		}
 	});
+
+	it("shares provisioned baseimg-* cells via lookupOnly/publishCell and prunes superseded slots", async () => {
+		const w1 = await joinWorker("linux-pub-1", { arch: "amd64", os: "linux" });
+		const w2 = await joinWorker("linux-pub-2", { arch: "amd64", os: "linux" });
+		const debianOld = "public.ecr.aws/debian/debian:trixie-slim@sha256:1111";
+		const debianNew = "public.ecr.aws/debian/debian:trixie-slim@sha256:2222";
+		const ubuntuImg = "public.ecr.aws/ubuntu/ubuntu:24.04@sha256:3333";
+
+		// Lookup miss returns empty without requiring diskBytes or a Linux import tunnel.
+		const miss = await w2.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w2.clusterId,
+				key: "baseimg-debian-old",
+				imageRef: debianOld,
+				arch: "amd64",
+				tenant: 0n,
+				lookupOnly: true,
+			}),
+		);
+		expect(miss.cell).toBeUndefined();
+
+		// Worker 1 publishes provisioned amd64 Debian cell + Ubuntu cell + arm64 Debian cell.
+		const pub1 = await w1.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w1.clusterId,
+				key: "baseimg-debian-old",
+				imageRef: debianOld,
+				arch: "amd64",
+				tenant: 0n,
+				publishCell: create(CladefsCellSchema, {
+					tenant: 0n,
+					cell: 801n,
+					version: 10n,
+					arch: "amd64",
+					runtime: "vm",
+				}),
+			}),
+		);
+		expect(pub1.cell?.cell).toBe(801n);
+		expect(pub1.cell?.version).toBe(10n);
+
+		await w1.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w1.clusterId,
+				key: "baseimg-ubuntu",
+				imageRef: ubuntuImg,
+				arch: "amd64",
+				tenant: 0n,
+				publishCell: create(CladefsCellSchema, {
+					tenant: 0n,
+					cell: 802n,
+					version: 11n,
+					arch: "amd64",
+					runtime: "vm",
+				}),
+			}),
+		);
+		await w1.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w1.clusterId,
+				key: "baseimg-debian-arm64",
+				imageRef: debianOld,
+				arch: "arm64",
+				tenant: 0n,
+				publishCell: create(CladefsCellSchema, {
+					tenant: 0n,
+					cell: 803n,
+					version: 12n,
+					arch: "arm64",
+					runtime: "vm",
+				}),
+			}),
+		);
+
+		// Worker 2 immediately adopts cell 801 via lookupOnly.
+		const hit = await w2.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w2.clusterId,
+				key: "baseimg-debian-old",
+				arch: "amd64",
+				tenant: 0n,
+				lookupOnly: true,
+			}),
+		);
+		expect(hit.cell?.cell).toBe(801n);
+		expect(hit.cell?.version).toBe(10n);
+
+		// Concurrent publish without forceRebuild is first-write-wins (returns canonical 801).
+		const raced = await w2.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w2.clusterId,
+				key: "baseimg-debian-old",
+				imageRef: debianOld,
+				arch: "amd64",
+				tenant: 0n,
+				publishCell: create(CladefsCellSchema, {
+					tenant: 0n,
+					cell: 899n,
+					version: 1n,
+					arch: "amd64",
+					runtime: "vm",
+				}),
+			}),
+		);
+		expect(raced.cell?.cell).toBe(801n);
+
+		// forceRebuild overwrites a gone cell.
+		const replaced = await w2.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w2.clusterId,
+				key: "baseimg-debian-old",
+				imageRef: debianOld,
+				arch: "amd64",
+				tenant: 0n,
+				forceRebuild: true,
+				publishCell: create(CladefsCellSchema, {
+					tenant: 0n,
+					cell: 804n,
+					version: 13n,
+					arch: "amd64",
+					runtime: "vm",
+				}),
+			}),
+		);
+		expect(replaced.cell?.cell).toBe(804n);
+
+		// Publishing a new Debian digest on amd64 prunes the superseded amd64 Debian slot,
+		// while preserving amd64 Ubuntu and arm64 Debian.
+		await w1.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w1.clusterId,
+				key: "baseimg-debian-new",
+				imageRef: debianNew,
+				arch: "amd64",
+				tenant: 0n,
+				publishCell: create(CladefsCellSchema, {
+					tenant: 0n,
+					cell: 805n,
+					version: 14n,
+					arch: "amd64",
+					runtime: "vm",
+				}),
+			}),
+		);
+
+		const oldGone = await w2.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w2.clusterId,
+				key: "baseimg-debian-old",
+				arch: "amd64",
+				tenant: 0n,
+				lookupOnly: true,
+			}),
+		);
+		expect(oldGone.cell).toBeUndefined();
+
+		const ubuntuKept = await w2.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w2.clusterId,
+				key: "baseimg-ubuntu",
+				arch: "amd64",
+				tenant: 0n,
+				lookupOnly: true,
+			}),
+		);
+		expect(ubuntuKept.cell?.cell).toBe(802n);
+
+		const armKept = await w2.cluster.ensureOSBaseImage(
+			create(EnsureOSBaseImageRequestSchema, {
+				clusterId: w2.clusterId,
+				key: "baseimg-debian-arm64",
+				arch: "arm64",
+				tenant: 0n,
+				lookupOnly: true,
+			}),
+		);
+		expect(armKept.cell?.cell).toBe(803n);
+	});
 });

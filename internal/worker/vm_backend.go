@@ -930,6 +930,78 @@ func (b *VMBackend) forkRemoteOSBase(ctx context.Context, fetch func(context.Con
 	return cladefs.CellRef{}, fmt.Errorf("fetch Linux-formatted XFS OS base image (%s): exhausted retries", rawKey)
 }
 
+const sharedBaseImageRPCTimeout = 10 * time.Second
+
+func (b *VMBackend) lookupSharedBaseImage(ctx context.Context, key string, spec baseimage.Spec) (cladefs.CellRef, bool) {
+	b.mu.Lock()
+	fetcher := b.ensureOSBaseImage
+	b.mu.Unlock()
+	if fetcher == nil || key == "" || spec.Arch == "" {
+		return cladefs.CellRef{}, false
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, sharedBaseImageRPCTimeout)
+	defer cancel()
+	cell, err := fetcher(rpcCtx, &pb.EnsureOSBaseImageRequest{
+		Key:        key,
+		ImageRef:   spec.Image,
+		Arch:       spec.Arch,
+		Tenant:     b.tenantID(),
+		LookupOnly: true,
+	})
+	if err != nil {
+		slog.Warn("look up shared provisioned base image from controller", "key", key, "arch", spec.Arch, "err", err)
+		return cladefs.CellRef{}, false
+	}
+	if cell == nil || cell.GetCell() == 0 || cell.GetVersion() == 0 {
+		return cladefs.CellRef{}, false
+	}
+	if cell.GetTenant() != b.tenantID() {
+		return cladefs.CellRef{}, false
+	}
+	return cladefs.CellRef{
+		Tenant:  cell.GetTenant(),
+		Cell:    cell.GetCell(),
+		Version: cell.GetVersion(),
+	}, true
+}
+
+func (b *VMBackend) publishSharedBaseImage(ctx context.Context, key string, spec baseimage.Spec, ref cladefs.CellRef, forceReplace bool) (cladefs.CellRef, bool) {
+	b.mu.Lock()
+	fetcher := b.ensureOSBaseImage
+	b.mu.Unlock()
+	if fetcher == nil || key == "" || spec.Arch == "" || ref.Cell == 0 || ref.Version == 0 {
+		return cladefs.CellRef{}, false
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, sharedBaseImageRPCTimeout)
+	defer cancel()
+	cell, err := fetcher(rpcCtx, &pb.EnsureOSBaseImageRequest{
+		Key:          key,
+		ImageRef:     spec.Image,
+		Arch:         spec.Arch,
+		Tenant:       b.tenantID(),
+		ForceRebuild: forceReplace,
+		PublishCell: &pb.CladefsCell{
+			Tenant:  ref.Tenant,
+			Cell:    ref.Cell,
+			Version: ref.Version,
+			Arch:    spec.Arch,
+			Runtime: "vm",
+		},
+	})
+	if err != nil {
+		slog.Warn("publish provisioned base image to controller", "key", key, "arch", spec.Arch, "cell", ref.Cell, "err", err)
+		return cladefs.CellRef{}, false
+	}
+	if cell == nil || cell.GetCell() == 0 || cell.GetVersion() == 0 || cell.GetTenant() != b.tenantID() {
+		return cladefs.CellRef{}, false
+	}
+	return cladefs.CellRef{
+		Tenant:  cell.GetTenant(),
+		Cell:    cell.GetCell(),
+		Version: cell.GetVersion(),
+	}, true
+}
+
 // provisionBaseImage imports spec's OS image into a new cell and, when spec
 // has a provisioning script, runs it (installing git, gh, build-essential,
 // rustup/cargo, tracers and the non-root user) in a VM booted on the cell.

@@ -183,6 +183,13 @@ type cladefsPeer interface {
 	// provisionBaseImage builds the base image key from spec, returning
 	// its cell unversioned and with nothing using it.
 	provisionBaseImage(ctx context.Context, key string, spec baseimage.Spec, prov baseimage.Provisioner) (cladefs.CellRef, error)
+	// lookupSharedBaseImage checks whether the controller already caches a
+	// provisioned OS base image cell for (key, spec.Arch) built by a peer worker.
+	lookupSharedBaseImage(ctx context.Context, key string, spec baseimage.Spec) (cladefs.CellRef, bool)
+	// publishSharedBaseImage publishes ref into the controller's shared OS base
+	// image cache (first-write-wins unless forceReplace is true) and returns the
+	// canonical cached cell when the controller accepted the publish.
+	publishSharedBaseImage(ctx context.Context, key string, spec baseimage.Spec, ref cladefs.CellRef, forceReplace bool) (cladefs.CellRef, bool)
 	// prepareBaseBuild readies the node to build base baseID.
 	prepareBaseBuild(ctx context.Context, baseID string) error
 	// openBaseBuild readies fork, a fresh fork in the bucket, to build b on,
@@ -242,9 +249,11 @@ type cladefsCore struct {
 	baseMu     ctxLock   // serializes base image provisioning (context-cancelable)
 	held       heldBases  // the project bases this node hands out
 	retirer    baseRetirer
-	imagesMu      sync.Mutex
-	baseImages    map[string]cladefs.CellRef // baseKey -> R2 base image cell; guarded by imagesMu
-	baseImageMeta map[string]baseImageMeta   // baseKey -> image slot + LRU timestamp; guarded by imagesMu
+	imagesMu            sync.Mutex
+	baseImages          map[string]cladefs.CellRef // baseKey -> R2 base image cell; guarded by imagesMu
+	baseImageMeta       map[string]baseImageMeta   // baseKey -> image slot + LRU timestamp; guarded by imagesMu
+	goneBaseImages      map[string]uint64          // baseKey -> cell ID observed gone from R2; guarded by imagesMu
+	publishedBaseImages map[string]uint64          // baseKey -> cell ID confirmed published to controller; guarded by imagesMu
 
 	promoMu        sync.Mutex
 	preparedPromo  map[promoCellKey]bool          // cells with an active cladefsd PrepareEphemeralPromotion
@@ -462,6 +471,8 @@ func (c *cladefsCore) forgetStore() {
 	c.imagesMu.Lock()
 	c.baseImages = map[string]cladefs.CellRef{}
 	c.baseImageMeta = map[string]baseImageMeta{}
+	c.goneBaseImages = nil
+	c.publishedBaseImages = nil
 	c.imagesMu.Unlock()
 	if c.workerDir == "" {
 		return
@@ -756,6 +767,13 @@ func (c *cladefsCore) forgetBaseImage(key string, cell uint64) {
 	if removed {
 		delete(c.baseImages, key)
 		delete(c.baseImageMeta, key)
+		delete(c.publishedBaseImages, key)
+	}
+	if cell > 0 {
+		if c.goneBaseImages == nil {
+			c.goneBaseImages = map[string]uint64{}
+		}
+		c.goneBaseImages[key] = cell
 	}
 	c.imagesMu.Unlock()
 	if removed && c.cacheDir() != "" {
@@ -763,8 +781,38 @@ func (c *cladefsCore) forgetBaseImage(key string, cell uint64) {
 	}
 }
 
+// storeBaseImage records ref under key in the local cache, retiring any
+// superseded local-only entries and persisting baseimage-<key>.json.
+func (c *cladefsCore) storeBaseImage(ctx context.Context, key, image string, ref cladefs.CellRef, shared bool, now time.Time) {
+	meta := baseImageMeta{Image: image, LastUsedAt: now.UnixMilli(), Shared: shared}
+	c.imagesMu.Lock()
+	if c.baseImages == nil {
+		c.baseImages = map[string]cladefs.CellRef{}
+	}
+	if c.baseImageMeta == nil {
+		c.baseImageMeta = map[string]baseImageMeta{}
+	}
+	superseded := collectSupersededBaseImages(c.baseImages, c.baseImageMeta, key, image, ref.Cell, maxCachedBaseImages)
+	c.baseImages[key] = ref
+	c.baseImageMeta[key] = meta
+	if shared {
+		if c.publishedBaseImages == nil {
+			c.publishedBaseImages = map[string]uint64{}
+		}
+		c.publishedBaseImages[key] = ref.Cell
+	}
+	if c.goneBaseImages[key] != ref.Cell {
+		delete(c.goneBaseImages, key)
+	}
+	c.imagesMu.Unlock()
+	c.saveCacheJSON("baseimage-"+key+".json", cachedBaseImageRecord{CellRef: ref, baseImageMeta: meta})
+	retireSupersededBaseImages(c.cacheDir(), superseded, &c.retirer, now)
+	c.retirer.sweep(ctx, c.currentStore(), now)
+}
+
 // EnsureProvisionedBaseImage returns the provisioned base image cell for
-// spec, versioned and synced to R2, building it unless the node has it.
+// spec, versioned and synced to R2, adopting a peer's shared cell from the
+// controller before building locally.
 func (c *cladefsCore) EnsureProvisionedBaseImage(ctx context.Context, spec baseimage.Spec, prov baseimage.Provisioner) (cladefs.CellRef, error) {
 	spec = spec.Normalized()
 	key := c.peer.baseKey(spec)
@@ -778,6 +826,7 @@ func (c *cladefsCore) EnsureProvisionedBaseImage(ctx context.Context, spec basei
 	c.imagesMu.Lock()
 	ref, ok := c.baseImages[key]
 	var persistHit *cachedBaseImageRecord
+	needPublish := false
 	if ok && ref.Cell > 0 && ref.Version > 0 {
 		if c.baseImageMeta == nil {
 			c.baseImageMeta = map[string]baseImageMeta{}
@@ -793,14 +842,43 @@ func (c *cladefsCore) EnsureProvisionedBaseImage(ctx context.Context, spec basei
 			rec := cachedBaseImageRecord{CellRef: ref, baseImageMeta: meta}
 			persistHit = &rec
 		}
+		needPublish = c.publishedBaseImages[key] != ref.Cell
 	}
+	goneCell := c.goneBaseImages[key]
 	c.imagesMu.Unlock()
 	if ok && ref.Cell > 0 && ref.Version > 0 {
+		if needPublish {
+			if canonical, published := c.peer.publishSharedBaseImage(ctx, key, spec, ref, false); published {
+				c.imagesMu.Lock()
+				if c.publishedBaseImages == nil {
+					c.publishedBaseImages = map[string]uint64{}
+				}
+				c.publishedBaseImages[key] = ref.Cell
+				if canonical.Cell == ref.Cell {
+					meta := c.baseImageMeta[key]
+					if !meta.Shared {
+						meta.Shared = true
+						c.baseImageMeta[key] = meta
+						rec := cachedBaseImageRecord{CellRef: ref, baseImageMeta: meta}
+						persistHit = &rec
+					}
+				}
+				c.imagesMu.Unlock()
+			}
+		}
 		if persistHit != nil {
 			c.saveCacheJSON("baseimage-"+key+".json", *persistHit)
 		}
 		c.retirer.sweep(ctx, c.currentStore(), now)
 		return ref, nil
+	}
+
+	// Check whether another worker of the same arch already built and uploaded
+	// this exact provisioned OS base image cell to the shared R2 bucket.
+	if shared, found := c.peer.lookupSharedBaseImage(ctx, key, spec); found && shared.Cell > 0 && shared.Version > 0 && shared.Cell != goneCell {
+		c.storeBaseImage(ctx, key, spec.Image, shared, true, time.Now())
+		slog.Info("adopted shared provisioned base image from controller", "runtime", c.kind, "key", key, "arch", spec.Arch, "cell", shared.Cell, "version", shared.Version)
+		return shared, nil
 	}
 
 	slog.Info("building base image", "runtime", c.kind, "key", key, "image", spec.Image)
@@ -821,22 +899,18 @@ func (c *cladefsCore) EnsureProvisionedBaseImage(ctx context.Context, spec basei
 	ref.Version = ver
 
 	now = time.Now()
-	meta := baseImageMeta{Image: spec.Image, LastUsedAt: now.UnixMilli()}
-	c.imagesMu.Lock()
-	if c.baseImages == nil {
-		c.baseImages = map[string]cladefs.CellRef{}
+	shared := false
+	if canonical, published := c.peer.publishSharedBaseImage(ctx, key, spec, ref, goneCell != 0); published && canonical.Cell > 0 && canonical.Version > 0 {
+		shared = true
+		if canonical.Cell != ref.Cell {
+			// A peer won a concurrent publish race: converge on the canonical
+			// shared cell and schedule our duplicate cell for deferred R2 retirement.
+			c.retirer.enqueue(ref.Tenant, ref.Cell, "baseimage-dup-"+key, now)
+			ref = canonical
+		}
 	}
-	if c.baseImageMeta == nil {
-		c.baseImageMeta = map[string]baseImageMeta{}
-	}
-	superseded := collectSupersededBaseImages(c.baseImages, c.baseImageMeta, key, spec.Image, ref.Cell, maxCachedBaseImages)
-	c.baseImages[key] = ref
-	c.baseImageMeta[key] = meta
-	c.imagesMu.Unlock()
-	c.saveCacheJSON("baseimage-"+key+".json", cachedBaseImageRecord{CellRef: ref, baseImageMeta: meta})
-	retireSupersededBaseImages(c.cacheDir(), superseded, &c.retirer, now)
-	c.retirer.sweep(ctx, c.currentStore(), now)
-	slog.Info("base image provisioned and synced to R2", "runtime", c.kind, "key", key, "cell", ref.Cell, "version", ref.Version)
+	c.storeBaseImage(ctx, key, spec.Image, ref, shared, now)
+	slog.Info("base image provisioned and synced to R2", "runtime", c.kind, "key", key, "cell", ref.Cell, "version", ref.Version, "shared", shared)
 	return ref, nil
 }
 

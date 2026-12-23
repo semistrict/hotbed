@@ -1568,11 +1568,8 @@ export function createClusterService(
 			const key = req.key.trim();
 			const imageRef = req.imageRef.trim();
 			const arch = req.arch.trim();
-			if (!key || !imageRef || (arch !== "amd64" && arch !== "arm64") || req.diskBytes <= 0n) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					"key, image_ref, arch (amd64|arm64), and positive disk_bytes are required",
-				);
+			if (!key || (arch !== "amd64" && arch !== "arm64")) {
+				throw hotbedError(ErrorCode.InvalidArgs, "key and arch (amd64|arm64) are required");
 			}
 			const tenant = ctrl.cladefsTenantId ?? req.tenant;
 			if (
@@ -1585,33 +1582,141 @@ export function createClusterService(
 					`requested cladefs tenant ${req.tenant} does not match this org's tenant ${ctrl.cladefsTenantId}`,
 				);
 			}
-			const metaKey = `os-base-image:${tenant.toString()}:${key}`;
-			if (!req.forceRebuild) {
-				const raw = ctrl.store.meta.get(metaKey);
-				if (raw) {
-					try {
-						const parsed = JSON.parse(raw) as {
-							tenant?: string;
-							cell?: string;
-							version?: string;
-						};
-						const cTenant = BigInt(parsed.tenant ?? "0");
-						const cCell = BigInt(parsed.cell ?? "0");
-						const cVer = BigInt(parsed.version ?? "0");
-						if (cCell > 0n && cVer > 0n) {
-							return create(EnsureOSBaseImageResponseSchema, {
-								cell: create(CladefsCellSchema, {
-									tenant: cTenant,
-									cell: cCell,
-									version: cVer,
-									arch,
-									runtime: "vm",
-								}),
-							});
-						}
-					} catch {
-						// Corrupt cache entry: fall through and re-import.
+			const metaPrefix = `os-base-image:${tenant.toString()}:`;
+			const metaKey = `${metaPrefix}${key}`;
+
+			const parseCachedCell = (raw: string | null): CladefsCell | null => {
+				if (!raw) return null;
+				try {
+					const parsed = JSON.parse(raw) as {
+						tenant?: string;
+						cell?: string;
+						version?: string;
+						arch?: string;
+						runtime?: string;
+					};
+					const cTenant = BigInt(parsed.tenant ?? "0");
+					const cCell = BigInt(parsed.cell ?? "0");
+					const cVer = BigInt(parsed.version ?? "0");
+					if (cCell > 0n && cVer > 0n && (!parsed.arch || parsed.arch === arch)) {
+						return create(CladefsCellSchema, {
+							tenant: cTenant,
+							cell: cCell,
+							version: cVer,
+							arch,
+							runtime: parsed.runtime || "vm",
+						});
 					}
+				} catch {
+					// Corrupt cache entry: ignore.
+				}
+				return null;
+			};
+
+			if (req.publishCell) {
+				const pub = req.publishCell;
+				if (pub.cell <= 0n || pub.version <= 0n) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						"publish_cell requires positive cell and version",
+					);
+				}
+				if (pub.tenant !== 0n && pub.tenant !== tenant) {
+					throw hotbedError(
+						ErrorCode.NotAuthorized,
+						`published cladefs tenant ${pub.tenant} does not match this org's tenant ${tenant}`,
+					);
+				}
+				if (!req.forceRebuild) {
+					const existing = parseCachedCell(ctrl.store.meta.get(metaKey));
+					if (existing) {
+						return create(EnsureOSBaseImageResponseSchema, { cell: existing });
+					}
+				}
+				const nowMs = ctrl.now();
+				const runtime = pub.runtime.trim() || "vm";
+				ctrl.store.meta.set(
+					metaKey,
+					JSON.stringify({
+						tenant: tenant.toString(),
+						cell: pub.cell.toString(),
+						version: pub.version.toString(),
+						arch,
+						runtime,
+						imageRef,
+						createdAt: nowMs,
+					}),
+				);
+				// Prune superseded provisioned OS base images (baseimg-*) for the same
+				// tenant & arch so CladeFS R2 GC can collect replaced OS base cells
+				// once no project base or workspace references them.
+				if (key.startsWith("baseimg-")) {
+					const imageSlot = (img: string) => {
+						const trimmed = img.trim();
+						const at = trimmed.indexOf("@");
+						return at > 0 ? trimmed.slice(0, at) : trimmed;
+					};
+					const keepSlot = imageSlot(imageRef);
+					const remaining: Array<{ key: string; createdAt: number }> = [];
+					for (const row of ctrl.store.meta.listPrefix(metaPrefix)) {
+						if (row.key === metaKey) continue;
+						const suffix = row.key.slice(metaPrefix.length);
+						if (!suffix.startsWith("baseimg-")) continue;
+						try {
+							const parsed = JSON.parse(row.value) as {
+								arch?: string;
+								imageRef?: string;
+								createdAt?: number;
+							};
+							if (parsed.arch && parsed.arch !== arch) continue;
+							if (keepSlot && parsed.imageRef && imageSlot(parsed.imageRef) === keepSlot) {
+								ctrl.store.meta.delete(row.key);
+								continue;
+							}
+							remaining.push({ key: row.key, createdAt: parsed.createdAt ?? 0 });
+						} catch {
+							ctrl.store.meta.delete(row.key);
+						}
+					}
+					const maxExtraPerArch = 7; // keep newest 8 total including metaKey
+					if (remaining.length > maxExtraPerArch) {
+						remaining.sort((a, b) => a.createdAt - b.createdAt);
+						for (const old of remaining.slice(0, remaining.length - maxExtraPerArch)) {
+							ctrl.store.meta.delete(old.key);
+						}
+					}
+				}
+				return create(EnsureOSBaseImageResponseSchema, {
+					cell: create(CladefsCellSchema, {
+						tenant,
+						cell: pub.cell,
+						version: pub.version,
+						arch,
+						runtime,
+					}),
+				});
+			}
+
+			if (req.lookupOnly) {
+				if (!req.forceRebuild) {
+					const existing = parseCachedCell(ctrl.store.meta.get(metaKey));
+					if (existing) {
+						return create(EnsureOSBaseImageResponseSchema, { cell: existing });
+					}
+				}
+				return create(EnsureOSBaseImageResponseSchema, {});
+			}
+
+			if (!imageRef || req.diskBytes <= 0n) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"key, image_ref, arch (amd64|arm64), and positive disk_bytes are required",
+				);
+			}
+			if (!req.forceRebuild) {
+				const existing = parseCachedCell(ctrl.store.meta.get(metaKey));
+				if (existing) {
+					return create(EnsureOSBaseImageResponseSchema, { cell: existing });
 				}
 			}
 

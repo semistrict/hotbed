@@ -69,6 +69,21 @@ export class MetaStore {
 		}
 	}
 
+	/** Lists every key starting with `prefix` (must end with `:` so ASCII range seeks the PK B-tree). */
+	listPrefix(prefix: string): Array<{ key: string; value: string }> {
+		if (!prefix.endsWith(":")) {
+			throw new Error(`listPrefix requires a ':'-terminated prefix, got ${JSON.stringify(prefix)}`);
+		}
+		const upper = `${prefix.slice(0, -1)};`;
+		return this.sql
+			.exec<{ key: string; value: string }>(
+				"SELECT key, value FROM kv_meta WHERE key >= ? AND key < ?",
+				prefix,
+				upper,
+			)
+			.toArray();
+	}
+
 	/** Deletes every key starting with `prefix` (must end with `:` so ASCII range seeks the PK B-tree). */
 	deletePrefix(prefix: string): number {
 		if (!prefix.endsWith(":")) {

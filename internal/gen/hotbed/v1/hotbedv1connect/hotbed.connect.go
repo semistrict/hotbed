@@ -1001,12 +1001,18 @@ type ClusterServiceClient interface {
 	// cladefs_secrets_digest is not its own) writes them over its files and
 	// restarts it. Its cells then live in the bucket every other node's do.
 	GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error)
-	// EnsureOSBaseImage returns a versioned, bucket-synced unprovisioned XFS
-	// disk cell for (key, image_ref, arch, dns_servers, disk_bytes, tenant).
-	// macOS workers cannot format XFS images locally (cladefs returns ENOTSUP
-	// for non-raw imports outside Linux), so they ask the controller to return
-	// a cached raw XFS OS cell from the shared bucket or dispatch the format
-	// and raw import to an online Linux worker (WorkspaceService.ImportOSBaseImage).
+	// EnsureOSBaseImage returns or publishes a versioned, bucket-synced XFS OS
+	// disk cell for (key, arch, tenant):
+	//   - Default (lookup_only=false, publish_cell unset): returns a cached raw
+	//     unprovisioned XFS cell or dispatches WorkspaceService.ImportOSBaseImage
+	//     to an online Linux worker (used by macOS workers, which cannot format
+	//     XFS locally).
+	//   - lookup_only=true: returns the cached cell if present (or empty without
+	//     triggering a remote import), so same-arch workers adopt an already-built
+	//     provisioned OS base image ("baseimg-...") instead of rebuilding it.
+	//   - publish_cell set: stores a freshly provisioned, bucket-synced OS base
+	//     image cell in the shared cache (first-write-wins unless force_rebuild is
+	//     true) and returns the canonical cached cell.
 	EnsureOSBaseImage(context.Context, *v1.EnsureOSBaseImageRequest) (*v1.EnsureOSBaseImageResponse, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)
@@ -1145,12 +1151,18 @@ type ClusterServiceHandler interface {
 	// cladefs_secrets_digest is not its own) writes them over its files and
 	// restarts it. Its cells then live in the bucket every other node's do.
 	GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error)
-	// EnsureOSBaseImage returns a versioned, bucket-synced unprovisioned XFS
-	// disk cell for (key, image_ref, arch, dns_servers, disk_bytes, tenant).
-	// macOS workers cannot format XFS images locally (cladefs returns ENOTSUP
-	// for non-raw imports outside Linux), so they ask the controller to return
-	// a cached raw XFS OS cell from the shared bucket or dispatch the format
-	// and raw import to an online Linux worker (WorkspaceService.ImportOSBaseImage).
+	// EnsureOSBaseImage returns or publishes a versioned, bucket-synced XFS OS
+	// disk cell for (key, arch, tenant):
+	//   - Default (lookup_only=false, publish_cell unset): returns a cached raw
+	//     unprovisioned XFS cell or dispatches WorkspaceService.ImportOSBaseImage
+	//     to an online Linux worker (used by macOS workers, which cannot format
+	//     XFS locally).
+	//   - lookup_only=true: returns the cached cell if present (or empty without
+	//     triggering a remote import), so same-arch workers adopt an already-built
+	//     provisioned OS base image ("baseimg-...") instead of rebuilding it.
+	//   - publish_cell set: stores a freshly provisioned, bucket-synced OS base
+	//     image cell in the shared cache (first-write-wins unless force_rebuild is
+	//     true) and returns the canonical cached cell.
 	EnsureOSBaseImage(context.Context, *v1.EnsureOSBaseImageRequest) (*v1.EnsureOSBaseImageResponse, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)
