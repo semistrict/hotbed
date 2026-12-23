@@ -474,7 +474,7 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `--keep-idle` |  | Keep it running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after five minutes: for a command that rightly holds much memory while idle. |
 | `--queue-limit` |  | How long the command may stay queued waiting for capacity before it is cancelled, such as 90m; 0 uses the default (15m). |
 | `--bench` |  | Run it as a measurement: alone among measurements on the node, once running work leaves it room, on CPUs no other command uses, isolated for its whole run, never swapped or parked. |
-| `--vm-cpus` |  | vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 32 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only. |
+| `--vm-cpus` |  | vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 64 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only. |
 | `--vm-mem` |  | Memory its VM's guest sees, such as 16G; 0 for all usable host RAM. It sizes the VM only, as vm_cpus does. vm runtime only. |
 | `--mem` |  | Memory it holds at its peak, such as 10G: reserved for it as it is admitted. |
 | `--no-capture` |  | Opt this command out of triggering an auto-capture of its workspace as the project's shared base. |
@@ -750,7 +750,7 @@ A review: its version, implementer, reviewers, findings (with locations, decisio
 
 ### `hotbed review link ID`
 
-The review's page in the cockpit, to send the user.
+The review's page in the cockpit, to share with the user in chat (never include Hotbed review links or review numbers in PR descriptions; describe reviews in general terms instead).
 
 *MCP tool: `review_link`*
 

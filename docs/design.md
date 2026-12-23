@@ -354,7 +354,7 @@ or tracing packages.
   until the VM an earlier command ran in has stopped. A VM booted before any command ran in it (to
   prepare the workspace, sync a checkout, list files or open a shell) is fresh: the next command
   may run in it, and it stops after 30s unused, even for a command still queued for room, which
-  boots its own once admitted. By default each VM gets all usable host CPUs (up to 32 on
+  boots its own once admitted. By default each VM gets all usable host CPUs (up to 64 on
   Firecracker, all CPUs on macOS) and all usable host RAM; `--vm-cpus` and `--vm-mem` optionally
   override a command's VM size, and admission keeps going by measured use. A workspace's disk is an ephemeral cell, which cladefs never forks
   (its doc-25), so a VM cannot run on a copy of it: a command that is not to wait runs with

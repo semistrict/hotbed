@@ -219,7 +219,7 @@ export const VM_COMPUTE_SECTION: SectionSpec = {
       label: "vCPUs per VM",
       kind: "int",
       orgHint: true,
-      note: "0 = all usable host CPUs (up to 32 on Firecracker)",
+      note: "0 = all usable host CPUs (up to 64 on Firecracker)",
       placeholder: "0",
     },
     {

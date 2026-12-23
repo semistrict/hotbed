@@ -896,6 +896,7 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 		});
 		// Its one finding was fixed while it ran: done with nothing to resolve, it closes by itself.
 		expect(finished.state).toBe(ReviewState.CLOSED);
+		expect(finished.reminder).toContain("do not include Hotbed review links or review numbers");
 
 		// Review walkthrough lifecycle (setWalkthrough / getWalkthrough + step/hunk response)
 		const savedWt = await owner.reviews.setWalkthrough({
@@ -5506,6 +5507,8 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		expect(r1.reminder).toContain(`git diff ${base} ${"1".repeat(40)}`);
 		expect(r1.reminder).toContain("Review round 1 of 4");
 		expect(r1.reminder).toContain("Every fix can introduce new bugs");
+		expect(r1.reminder).toContain("do not include Hotbed review links or review numbers");
+		expect(r1.reminder).toContain("describe the reviews in general terms instead");
 
 		const s1 = await owner.reviews.startReview({
 			id: r1.id,

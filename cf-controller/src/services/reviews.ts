@@ -41,6 +41,7 @@ import {
 	DEFAULT_REVIEW_MODEL,
 	MEMORY_FEEDBACK_REMINDER,
 	MEMORY_FIX_REMINDER,
+	REVIEW_PR_DESCRIPTION_REMINDER,
 	reviewRequestReminder,
 	reviewStartReminder,
 } from "../reminders.ts";
@@ -855,7 +856,11 @@ export function createReviewService(
 				);
 			}
 			if (r.requested?.session) ctrl.sessionWakes.wake(r.requested.session);
-			return ctrl.store.reviews.get(req.id, true);
+			const finished = ctrl.store.reviews.get(req.id, true);
+			if (finished.state === ReviewState.CLOSED) {
+				finished.reminder = REVIEW_PR_DESCRIPTION_REMINDER;
+			}
+			return finished;
 		},
 
 		cancelReview(req, ctx) {
@@ -901,6 +906,7 @@ export function createReviewService(
 			const current = ctrl.store.reviews.get(req.id, true);
 			if (current.state === ReviewState.CLOSED) {
 				inProject("review", current.id, current.project, project, by);
+				current.reminder = REVIEW_PR_DESCRIPTION_REMINDER;
 				return current;
 			}
 			const { identity: boardIdentity } = resolveBoardIdentity(ctrl, caller, {
@@ -956,7 +962,9 @@ export function createReviewService(
 			if (filedProject) {
 				board.wakeProjects([filedProject]);
 			}
-			return ctrl.store.reviews.get(req.id, true);
+			const closed = ctrl.store.reviews.get(req.id, true);
+			closed.reminder = REVIEW_PR_DESCRIPTION_REMINDER;
+			return closed;
 		},
 
 		decideFindings(req, ctx) {
@@ -1086,10 +1094,13 @@ export function createReviewService(
 						t3codeThreadId: req.t3codeThreadId,
 					}).identity,
 			);
+			const reminders: string[] = [];
+			if (req.decision === FindingDecision.FIXED) reminders.push(MEMORY_FIX_REMINDER);
+			if (reviewClosed) reminders.push(REVIEW_PR_DESCRIPTION_REMINDER);
 			return create(DecideFindingsResponseSchema, {
 				findings,
 				reviewClosed,
-				...(req.decision === FindingDecision.FIXED ? { reminder: MEMORY_FIX_REMINDER } : {}),
+				...(reminders.length > 0 ? { reminder: reminders.join("\n") } : {}),
 			});
 		},
 

@@ -1,11 +1,11 @@
 # hotbed
 
 > [!CAUTION]
-> ## WARNING: ALPHA SOFTWARE — REGULARLY CRASHES MY ENTIRE OS — TOTALLY UNSECURED
+> ## WARNING: ALPHA SOFTWARE — TRUSTED CODE ONLY
 >
-> 1. **This is ALPHA software that regularly crashes my entire OS.** Hotbed aggressively drives KVM/Firecracker microVMs, CladeFS copy-on-write storage, cgroups, memory pressure, swap/zram, and eBPF profiling. Expect kernel hangs, OOM lockups, and data loss on machines you run it on.
-> 2. **This software is TOTALLY UNSECURED — ONLY run it for your own trusted code on machines you exclusively control.**
->    - Linux workspaces run inside Firecracker microVMs, while macOS host-runtime workspaces run directly on the Mac with **no VM boundary** from the host. Treat neither as a security sandbox for untrusted code.
+> 1. **This is ALPHA software.** Hotbed is under active development and makes breaking changes without notice.
+> 2. **ONLY run it for your own trusted code on machines you exclusively control.**
+>    - Linux workspaces run inside Firecracker microVMs, while macOS host-runtime workspaces run directly on the Mac with **no VM boundary** from the host. Treat neither as a hardened multi-tenant sandbox for untrusted code.
 >    - Workers listen on no network address. They connect outbound over authenticated HTTPS/WSS tunnels to the Cloudflare Worker controller, which checks a Bouncer sign-in or an org-scoped token on every call.
 >    - **Never** run it on shared networks, multi-user machines, or for untrusted code.
 

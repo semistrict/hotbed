@@ -450,8 +450,8 @@ func TestLongWorkspaceRPCsUseStreamClientNotShortHTTPTimeout(t *testing.T) {
 	t.Parallel()
 
 	const (
-		headerTimeout = 40 * time.Millisecond
-		handlerDelay  = 140 * time.Millisecond
+		headerTimeout = 250 * time.Millisecond
+		handlerDelay  = 450 * time.Millisecond
 	)
 
 	writeProto := func(w http.ResponseWriter, r *http.Request, msg proto.Message) {

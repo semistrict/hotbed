@@ -32,7 +32,7 @@ type commandFlags struct {
 	SoftLimit   string   `help:"Pause the command (freeze it, its memory to swap) once it has run this long without ending, such as 10m: counted from its start and again each time you wait on it (attached run, hotbed logs -f), which resumes it. 0 for none (default: 10m attached — raised to at least --expect/--wait when longer — none detached, scheduled or --bench)."`
 	HardLimit   string   `help:"Stop the command this long after it started, paused or not, such as 2h; 0 for none, unless it has a soft limit (default: 2h attached or with a soft limit, else none)."`
 	KeepIdle    bool     `help:"Keep the command running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after 5 minutes: for one that rightly holds much memory while idle."`
-	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: all usable host CPUs, up to 32 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
+	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: all usable host CPUs, up to 64 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
 	VMMem       string   `name:"vm-mem" default:"0" help:"Memory its VM's guest sees, such as 16G (default: all usable host RAM). It sizes the VM only, as --vm-cpus does. vm runtime only."`
 	Description string   `name:"description" short:"d" help:"Short text description of what this command does (required for --detach / long-running commands; displayed in ps/poll/cockpit and used to generate the command's ID slug)."`
 }

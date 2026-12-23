@@ -13167,7 +13167,7 @@ type RunCommandRequest struct {
 	Bench bool `protobuf:"varint,9,opt,name=bench,proto3" json:"bench,omitempty"`
 	// The project's repo it starts in, at /work/<repo>; empty for /work.
 	Repo string `protobuf:"bytes,10,opt,name=repo,proto3" json:"repo,omitempty"`
-	// vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 32 on
+	// vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 64 on
 	// Firecracker). It sizes the VM only: admission goes by what commands are
 	// measured to use. vm runtime only.
 	VmCpus int32 `protobuf:"varint,11,opt,name=vm_cpus,json=vmCpus,proto3" json:"vm_cpus,omitempty"`
@@ -62486,7 +62486,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fAckQuestions\x12\x1e.hotbed.v1.AckQuestionsRequest\x1a\x1f.hotbed.v1.AckQuestionsResponse\"}\x82\xb5\x18y\n" +
 	"\fquestion ack\x18\x01bg{{range .questions}}#{{.id}}  {{state .state}}  rev={{.revision}}\n" +
 	"{{end}}{{with .reminder}}{{.}}{{end}}\x1aI\x82\xb5\x18E\n" +
-	"\bquestion\x129Ask the user questions and read answers from the cockpit.2\xfc%\n" +
+	"\bquestion\x129Ask the user questions and read answers from the cockpit.2\x81'\n" +
 	"\rReviewService\x12\xf6\x03\n" +
 	"\rRequestReview\x12\x1f.hotbed.v1.RequestReviewRequest\x1a\x11.hotbed.v1.Review\"\xb0\x03\x82\xb5\x18\xab\x03\n" +
 	"\x0ereview request\x18\x01:\x12PinReviewedVersionb\xe7\x02#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\n" +
@@ -62498,10 +62498,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{.}}{{end}}j\x04repoj\x06branchj\vsnapshot_of\x12\x8d\x02\n" +
 	"\vListReviews\x12\x1d.hotbed.v1.ListReviewsRequest\x1a\x1e.hotbed.v1.ListReviewsResponse\"\xbe\x01\x82\xb5\x18\xb6\x01\n" +
 	"\treview ls\x18\x01P\x01b\xa4\x01{{range .reviews}}#{{pad 4 .id}}  {{pad 12 (state .state)}}  impl={{pad 18 (or .implementerModel \"-\")}}  rev={{pad 24 (or .model \"-\")}}  {{short 60 .title}}\n" +
-	"{{end}}\x90\x02\x02\x12\xac\x01\n" +
-	"\tGetReview\x12\x1b.hotbed.v1.GetReviewRequest\x1a\x11.hotbed.v1.Review\"o\x82\xb5\x18\x0f\n" +
-	"\vreview showP\x01\x82\xb5\x18U\n" +
-	"\vreview link\x123The review's page in the cockpit, to send the user.P\x01b\x0f{{.cockpitUrl}}\x90\x02\x02\x12\xcf\x02\n" +
+	"{{end}}\x90\x02\x02\x12\xb1\x02\n" +
+	"\tGetReview\x12\x1b.hotbed.v1.GetReviewRequest\x1a\x11.hotbed.v1.Review\"\xf3\x01\x82\xb5\x18\x0f\n" +
+	"\vreview showP\x01\x82\xb5\x18\xd8\x01\n" +
+	"\vreview link\x12\xb5\x01The review's page in the cockpit, to share with the user in chat (never include Hotbed review links or review numbers in PR descriptions; describe reviews in general terms instead).P\x01b\x0f{{.cockpitUrl}}\x90\x02\x02\x12\xcf\x02\n" +
 	"\vStartReview\x12\x1d.hotbed.v1.StartReviewRequest\x1a\x11.hotbed.v1.Review\"\x8d\x02\x82\xb5\x18\x88\x02\n" +
 	"\freview start\x18\x01b\xf5\x01#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\n" +
 	"version  {{.base}}..{{.head}}{{else if .head}}\n" +

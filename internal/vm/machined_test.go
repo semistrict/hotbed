@@ -294,7 +294,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		}, LaunchSpec{
 			ID:           "ws-lin",
 			CellHostPath: "1/42",
-			VCPUs:        64,
+			VCPUs:        80,
 			MemMiB:       512 * 1024,
 		}, Config{
 			KernelPath:     kernelPath,
@@ -334,8 +334,8 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		if !strings.Contains(cmd, "HOTBED_ROOT=xfs:/dev/vext0:dax=always") {
 			t.Errorf("Linux cmdline = %q, want HOTBED_ROOT=xfs:/dev/vext0:dax=always", cmd)
 		}
-		if !strings.Contains(cmd, "HOTBED_VCPUS=32") {
-			t.Errorf("Linux cmdline = %q, want HOTBED_VCPUS=32", cmd)
+		if !strings.Contains(cmd, "HOTBED_VCPUS=64") {
+			t.Errorf("Linux cmdline = %q, want HOTBED_VCPUS=64", cmd)
 		}
 		if spec.GetMemoryBackendSocket() == "" || booted.MemoryCell != "1/77" {
 			t.Errorf("memory backend = (%q, %q), want non-empty socket and cell 1/77", spec.GetMemoryBackendSocket(), booted.MemoryCell)
@@ -371,7 +371,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		}, LaunchSpec{
 			ID:           "ws-mac",
 			CellHostPath: "0/9",
-			VCPUs:        40,
+			VCPUs:        80,
 			MemMiB:       2048,
 		}, Config{
 			KernelPath:  inImagesKernel,
@@ -389,8 +389,8 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		if spec.GetCpuTemplate() != "" {
 			t.Errorf("darwin MachineSpec.CpuTemplate = %q, want empty", spec.GetCpuTemplate())
 		}
-		if spec.GetVcpus() != 40 {
-			t.Errorf("darwin vcpus = %d, want 40 (unclamped)", spec.GetVcpus())
+		if spec.GetVcpus() != 80 {
+			t.Errorf("darwin vcpus = %d, want 80 (unclamped)", spec.GetVcpus())
 		}
 		if spec.GetBoot().GetKernel() != "Image" {
 			t.Errorf("darwin kernel = %q, want Image", spec.GetBoot().GetKernel())

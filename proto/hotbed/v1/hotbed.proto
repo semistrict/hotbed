@@ -2579,7 +2579,7 @@ message RunCommandRequest {
   bool bench = 9;
   // The project's repo it starts in, at /work/<repo>; empty for /work.
   string repo = 10;
-  // vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 32 on
+  // vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 64 on
   // Firecracker). It sizes the VM only: admission goes by what commands are
   // measured to use. vm runtime only.
   int32 vm_cpus = 11;
@@ -5869,7 +5869,7 @@ service ReviewService {
     };
     option (command) = {
       name: "review link"
-      help: "The review's page in the cockpit, to send the user."
+      help: "The review's page in the cockpit, to share with the user in chat (never include Hotbed review links or review numbers in PR descriptions; describe reviews in general terms instead)."
       read_only: true
       format: "{{.cockpitUrl}}"
     };

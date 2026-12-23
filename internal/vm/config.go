@@ -31,7 +31,7 @@ const (
 
 	// MaxFirecrackerVCPUs is the most vCPUs a Linux Firecracker VM takes
 	// (MAX_SUPPORTED_KVM_VCPUS): one asking for more fails validation.
-	MaxFirecrackerVCPUs = 32
+	MaxFirecrackerVCPUs = 64
 
 	// MaxFirecrackerMemMiB keeps Linux Firecracker guest RAM below its 64-bit
 	// MMIO window on amd64 (256 GiB minus the 1 GiB 32-bit MMIO hole and

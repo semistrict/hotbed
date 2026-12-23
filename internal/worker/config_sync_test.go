@@ -557,14 +557,20 @@ func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
 			wantMemMiB: 18*1024 + 512,
 		},
 		{
-			name:       "linux vultr 48c 188.5G clamped to 32 vCPUs",
+			name:       "linux vultr 48c 188.5G uses all 48 vCPUs",
 			res:        &pb.Resources{Cpus: 48, MemoryBytes: 188*GiB + 512<<20},
-			wantCPUs:   vm.MaxFirecrackerVCPUs,
+			wantCPUs:   48,
 			wantMemMiB: 188*1024 + 512,
 		},
 		{
-			name:       "linux 64c 300G clamped to Firecracker max",
+			name:       "linux 64c 300G uses 64 vCPUs and clamps RAM to Firecracker max",
 			res:        &pb.Resources{Cpus: 64, MemoryBytes: 300 * GiB},
+			wantCPUs:   64,
+			wantMemMiB: vm.MaxFirecrackerMemMiB,
+		},
+		{
+			name:       "linux 96c 300G clamped to Firecracker max 64 vCPUs",
+			res:        &pb.Resources{Cpus: 96, MemoryBytes: 300 * GiB},
 			wantCPUs:   vm.MaxFirecrackerVCPUs,
 			wantMemMiB: vm.MaxFirecrackerMemMiB,
 		},

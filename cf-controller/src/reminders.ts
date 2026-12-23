@@ -45,6 +45,9 @@ export const MEMORY_FEEDBACK_REMINDER = `Reminder: if this user answer or review
 
 export const MEMORY_FIX_REMINDER = `Reminder: if this defect exposed a reusable pitfall or invariant, ${LESSON_HOMES}`;
 
+export const REVIEW_PR_DESCRIPTION_REMINDER =
+	"PR descriptions: do not include Hotbed review links or review numbers (they are internal to Hotbed); describe the reviews in general terms instead.";
+
 export const MEMORY_SESSION_END_REMINDER = `Before wrapping up: if this session taught something reusable, ${LESSON_HOMES} Archive memories it made obsolete with \`hotbed memory archive ID --reason "..."\`.`;
 
 export function persistentAgentMemoryReminder(agentSlug?: string): string {
@@ -130,8 +133,9 @@ export function reviewRequestReminder(
 		`Next: conduct review #${r.id} using the T3 Code orchestrator sub-agent facility (default reviewer: ${label} \`${defModel}\`, unless the user asked for a different provider/model).`,
 		`1. Call \`orchestrator_capabilities\` (e.g. \`search: "${searchHint}"\`) to confirm available providers/models, then launch a reviewer sub-agent with \`delegate_task\` (via \`tool_search\` + \`tool_call\` if deferred, or \`acp-mcp-call delegate_task\` if T3 MCP tools are absent; never use native sub-agent tools for another provider/model): \`role: "review"\`, \`mode: "async"\`, \`target: { providerInstanceId: "${defProvider}", model: "${defModel}" }\` (keep default \`isolation: "shared"\` so the reviewer can read the pinned commits in this checkout).`,
 		`2. In \`task\`, give the reviewer review #${r.id}, this checkout path, the exact version to inspect (\`${version}\`)${instructionsNote}, and tell it to: inspect read-only (never edit files), run \`hotbed review start ${r.id} --model ${defModel}\`, report findings with \`hotbed review findings ${r.id}\` (JSON \`{"findings": [...]}\` with \`locations\` + \`excerpt\`; flag real out-of-diff bugs with \`severity: "pre_existing"\`; \`{"findings": []}\` if clean — or if hotbed is unreachable, end its report with a \`\`\`json hotbed-findings fenced block so you can submit it via \`--from-report\`), and finish with \`hotbed review finish ${r.id} --summary "..."\` (or \`hotbed review fail ${r.id} --reason "..."\`).`,
-		`3. When the delegated reviewer completes, inspect \`hotbed review show ${r.id}\`, verify and triage every finding (\`fixed\`, \`defer\`, \`invalid\`, \`wont-fix\`, \`dismiss\`; an \`accept\`ed one still waits on \`fixed\` or another of those), and share \`hotbed review link ${r.id}\`. The review closes by itself once no finding is left open or accepted, filing deferred ones as board issues.`,
+		`3. When the delegated reviewer completes, inspect \`hotbed review show ${r.id}\`, verify and triage every finding (\`fixed\`, \`defer\`, \`invalid\`, \`wont-fix\`, \`dismiss\`; an \`accept\`ed one still waits on \`fixed\` or another of those), and share \`hotbed review link ${r.id}\` with the user in chat. The review closes by itself once no finding is left open or accepted, filing deferred ones as board issues.`,
 		`4. Walkthrough (optional, recommended for human review): attach a hunk-based narrative PR walkthrough (with automatic noise filtering into the final "Other changes" step) via \`hotbed review walkthrough ${r.id} --from-commits\` (multi-commit PRs), \`--from-diff\` (auto-filtered baseline + hunk IDs), or \`--plan-file plan.json\` (custom hunk-level narrative).`,
+		REVIEW_PR_DESCRIPTION_REMINDER,
 		reviewRoundsGuidance(round),
 	].join("\n");
 }

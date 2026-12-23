@@ -425,7 +425,7 @@ func darwinUsableMemory(total int64) int64 {
 }
 
 // defaultVMSize computes the default VM size from the host's reported
-// resources: all usable CPUs (capped at Firecracker's 32-vCPU KVM limit on
+// resources: all usable CPUs (capped at Firecracker's 64-vCPU KVM limit on
 // Linux) and all usable host memory (on Linux, res.MemoryBytes is already
 // backstop.High after deducting OS headroom, cladefsd reserve, and zram
 // footprint; on macOS, darwinSystem.Resources already deducts OS/daemon
