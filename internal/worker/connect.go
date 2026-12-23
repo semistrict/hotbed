@@ -107,10 +107,12 @@ func connectWithReset(ctx context.Context, eng *Engine, cluster hotbedv1connect.
 		}
 	}
 	g.Go(func() error {
-		return keepWithFailureHook(ctx, "push events", eng.Kicked(), wakePush, func() {
-			signal(wakeBeat)
-			signal(wakeOutput)
-			signal(wakeLogs)
+		return keepWithFailureHook(ctx, "push events", eng.Kicked(), wakePush, func(recovered bool) {
+			if recovered {
+				signal(wakeBeat)
+				signal(wakeOutput)
+				signal(wakeLogs)
+			}
 			if follow.restartReady(eng) {
 				signal(beatKick)
 			}
@@ -119,10 +121,12 @@ func connectWithReset(ctx context.Context, eng *Engine, cluster hotbedv1connect.
 	g.Go(func() error {
 		var stage buildStage
 		defer stage.close()
-		return keepWithFailureHook(ctx, "heartbeat", beatKick, wakeBeat, func() {
-			signal(wakePush)
-			signal(wakeOutput)
-			signal(wakeLogs)
+		return keepWithFailureHook(ctx, "heartbeat", beatKick, wakeBeat, func(recovered bool) {
+			if recovered {
+				signal(wakePush)
+				signal(wakeOutput)
+				signal(wakeLogs)
+			}
 		}, onFail, func(ctx context.Context) (bool, error) {
 			return false, heartbeatOnce(ctx, eng, cluster, clusterID, follow, &stage)
 		})
@@ -146,10 +150,14 @@ func connectWithReset(ctx context.Context, eng *Engine, cluster hotbedv1connect.
 // While backing off (failures > 0), local kicks are ignored so event bursts
 // do not hammer a down controller, while peer recovery on wake retries at once.
 func keep(ctx context.Context, what string, kicked, wake <-chan struct{}, onOK func(), once func(context.Context) (bool, error)) error {
-	return keepWithFailureHook(ctx, what, kicked, wake, onOK, nil, once)
+	var okHook func(bool)
+	if onOK != nil {
+		okHook = func(bool) { onOK() }
+	}
+	return keepWithFailureHook(ctx, what, kicked, wake, okHook, nil, once)
 }
 
-func keepWithFailureHook(ctx context.Context, what string, kicked, wake <-chan struct{}, onOK func(), onFail func(error), once func(context.Context) (bool, error)) error {
+func keepWithFailureHook(ctx context.Context, what string, kicked, wake <-chan struct{}, onOK func(recovered bool), onFail func(error), once func(context.Context) (bool, error)) error {
 	failures := 0
 	timer := time.NewTimer(api.ReportInterval)
 	defer timer.Stop()
@@ -180,12 +188,13 @@ func keepWithFailureHook(ctx context.Context, what string, kicked, wake <-chan s
 			failures++
 			more, wait = false, min(time.Second<<min(failures-1, 4), maxRetryWait)
 		} else {
-			if failures > 0 {
+			recovered := failures > 0
+			if recovered {
 				slog.Info(what+" works again", "failures", failures)
 				failures = 0
 			}
 			if onOK != nil {
-				onOK()
+				onOK(recovered)
 			}
 		}
 		if more {

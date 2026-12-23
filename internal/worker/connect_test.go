@@ -1058,7 +1058,10 @@ func TestKeepWithFailureHookResetsTransportOnTimeout(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- keepWithFailureHook(ctx, "heartbeat", nil, nil, func() {
+		errCh <- keepWithFailureHook(ctx, "heartbeat", nil, nil, func(recovered bool) {
+			if !recovered {
+				t.Errorf("recovered = false after failure, want true")
+			}
 			close(done)
 			cancel()
 		}, func(err error) {
@@ -1083,6 +1086,60 @@ func TestKeepWithFailureHookResetsTransportOnTimeout(t *testing.T) {
 	}
 	if got := resets.Load(); got != 1 {
 		t.Fatalf("transport resets = %d, want 1", got)
+	}
+}
+
+func TestKeepWithFailureHookSignalsRecoveredOnlyAfterFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	kicked := make(chan struct{}, 4)
+	var recoveredFlags []bool
+	var mu sync.Mutex
+	var calls atomic.Int32
+	done := make(chan struct{})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- keepWithFailureHook(ctx, "heartbeat", kicked, nil, func(recovered bool) {
+			mu.Lock()
+			recoveredFlags = append(recoveredFlags, recovered)
+			n := len(recoveredFlags)
+			mu.Unlock()
+			switch n {
+			case 1, 2:
+				kicked <- struct{}{}
+			case 3:
+				close(done)
+				cancel()
+			}
+		}, nil, func(context.Context) (bool, error) {
+			switch calls.Add(1) {
+			case 1, 2:
+				return false, nil // steady-state healthy ticks
+			case 3:
+				return false, errors.New("transient outage")
+			default:
+				return false, nil // recovered
+			}
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for steady-state + recovery sequence")
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("keepWithFailureHook returned %v", err)
+	}
+	mu.Lock()
+	got := append([]bool(nil), recoveredFlags...)
+	mu.Unlock()
+	want := []bool{false, false, true}
+	if !slices.Equal(got, want) {
+		t.Fatalf("recovered sequence = %v, want %v", got, want)
 	}
 }
 

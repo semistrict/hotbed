@@ -519,42 +519,76 @@ export function createClusterService(
 			if (!ctrl.store.fleet.has(caller.nodeId)) {
 				throw hotbedError(ErrorCode.NotJoined, `node ${caller.nodeId} has not joined this cluster`);
 			}
-			// Persist per-command profiles and diagnostics to each command's own
-			// CommandDO via typed Workers RPC before advancing node.applied, so a
-			// transient RPC failure lets the worker retry without dropping data.
-			const commandWrites: Array<Promise<void>> = [];
+			const nowMs = ctrl.now();
+			const res = ctrl.store.nodeState.push(
+				caller.nodeId,
+				req,
+				nowMs,
+				ctrl.creatingWorkspacesSet(),
+			);
+			// Persist per-command profiles/diagnostics to CommandDO and feed events
+			// to WorkerDO in waitUntil (matching heartbeat's recordSample) so a single
+			// wedged or slow CommandDO/WorkerDO never stalls PushEvents, never blocks
+			// node.applied from advancing, and never drops session wakes or settlement.
 			for (const ev of req.events) {
 				if (ev.change.case !== "command") continue;
 				const cc = ev.change.value;
 				const cmd = cc.command;
 				if (!cmd || cc.what === "forgotten") continue;
 				if (cc.profile) {
-					commandWrites.push(
-						ctrl.commands.saveProfile(
-							caller.nodeId,
-							Number(cmd.endedAt ?? ev.at),
-							cc.profile,
-							ctrl.now(),
-						),
+					const commandId = cc.profile.commandId || cmd.id;
+					ctrl.waitUntil(
+						ctrl.commands
+							.saveProfile(caller.nodeId, Number(cmd.endedAt ?? ev.at), cc.profile, nowMs)
+							.catch((err) => {
+								ctrl.store.daemonLogs.log(
+									DaemonLogLevel.WARN,
+									"save command profile",
+									{
+										node: caller.hostname,
+										commandId,
+										err: err instanceof Error ? err.message : String(err),
+									},
+									ctrl.now(),
+								);
+							}),
 					);
 				}
 				if (cc.diagnostics) {
-					commandWrites.push(
-						ctrl.commands.saveDiagnostics(caller.nodeId, cc.diagnostics, Number(ev.at)),
+					const commandId = cc.diagnostics.commandId || cmd.id;
+					ctrl.waitUntil(
+						ctrl.commands
+							.saveDiagnostics(caller.nodeId, cc.diagnostics, Number(ev.at))
+							.catch((err) => {
+								ctrl.store.daemonLogs.log(
+									DaemonLogLevel.WARN,
+									"save command diagnostics",
+									{
+										node: caller.hostname,
+										commandId,
+										err: err instanceof Error ? err.message : String(err),
+									},
+									ctrl.now(),
+								);
+							}),
 					);
 				}
 			}
-			if (commandWrites.length > 0) {
-				await Promise.all(commandWrites);
-			}
-			const res = ctrl.store.nodeState.push(
-				caller.nodeId,
-				req,
-				ctrl.now(),
-				ctrl.creatingWorkspacesSet(),
-			);
 			if (res.feedEvents.length > 0) {
-				await ctrl.workers.appendEvents(caller.nodeId, caller.hostname, res.feedEvents);
+				ctrl.waitUntil(
+					ctrl.workers.appendEvents(caller.nodeId, caller.hostname, res.feedEvents).catch((err) => {
+						ctrl.store.daemonLogs.log(
+							DaemonLogLevel.WARN,
+							"append worker feed events",
+							{
+								node: caller.hostname,
+								count: res.feedEvents.length,
+								err: err instanceof Error ? err.message : String(err),
+							},
+							ctrl.now(),
+						);
+					}),
+				);
 			}
 			ctrl.sessionWakes.wakeAll(res.sessions);
 			if (res.sessions.size > 0) {
@@ -2022,15 +2056,29 @@ export function createClusterService(
 				if (res.restartedCladefsd) {
 					parts.push("restarted cladefsd");
 				}
-				await ctrl.workers.appendEvents(node.id, node.hostname, [
-					{
-						at: ctrl.now(),
-						kind: "upgrade",
-						text: `${node.hostname} system upgrade: ${parts.join(", ") || "complete"}`,
-						refType: "",
-						refId: "",
-					},
-				]);
+				ctrl.waitUntil(
+					ctrl.workers
+						.appendEvents(node.id, node.hostname, [
+							{
+								at: ctrl.now(),
+								kind: "upgrade",
+								text: `${node.hostname} system upgrade: ${parts.join(", ") || "complete"}`,
+								refType: "",
+								refId: "",
+							},
+						])
+						.catch((err) => {
+							ctrl.store.daemonLogs.log(
+								DaemonLogLevel.WARN,
+								"append upgrade feed event",
+								{
+									node: node.hostname,
+									err: err instanceof Error ? err.message : String(err),
+								},
+								ctrl.now(),
+							);
+						}),
+				);
 			};
 
 			// Cluster-wide breaking format upgrade with --wipe-data:

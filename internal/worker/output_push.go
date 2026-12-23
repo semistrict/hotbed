@@ -24,9 +24,11 @@ const (
 )
 
 type outputStream struct {
-	offset  int64
-	eofSent bool
-	tsIdx   *cmdlog.TimestampIndex
+	offset     int64
+	eofSent    bool
+	tsIdx      *cmdlog.TimestampIndex
+	failures   int
+	retryAfter time.Time
 }
 
 // outputPusher incrementally pushes command output chunks (with per-chunk
@@ -37,6 +39,7 @@ type outputPusher struct {
 	cluster     hotbedv1connect.ClusterServiceClient
 	streams     map[string]*outputStream
 	buf         []byte
+	now         func() time.Time
 	unsupported bool
 	active      bool
 }
@@ -47,6 +50,22 @@ func newOutputPusher(eng *Engine, cluster hotbedv1connect.ClusterServiceClient) 
 		cluster: cluster,
 		streams: map[string]*outputStream{},
 		buf:     make([]byte, outputPushBatchBytes),
+		now:     time.Now,
+	}
+}
+
+func (p *outputPusher) nowTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+// clearBackoff clears per-command failure backoff timers after a sibling loop
+// proves the controller has recovered from an outage.
+func (p *outputPusher) clearBackoff() {
+	for _, st := range p.streams {
+		st.retryAfter = time.Time{}
 	}
 }
 
@@ -83,8 +102,16 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 		}
 	}
 
+	type cmdFailure struct {
+		id  string
+		st  *outputStream
+		err error
+	}
 	var firstErr error
+	var failedCmds []cmdFailure
+	succeeded := 0
 	hasActive := false
+	now := p.nowTime()
 	for _, t := range targets {
 		st := p.streams[t.id]
 		if st == nil {
@@ -94,7 +121,11 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 		if st.eofSent {
 			continue
 		}
-		cmdMore, err := p.pushCommand(ctx, t, st)
+		if !st.retryAfter.IsZero() && now.Before(st.retryAfter) {
+			hasActive = true
+			continue
+		}
+		pushed, cmdMore, err := p.pushCommand(ctx, t, st)
 		if !t.ended || !st.eofSent {
 			hasActive = true
 		}
@@ -108,26 +139,49 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 				p.active = true
 				return false, err
 			}
+			failedCmds = append(failedCmds, cmdFailure{id: t.id, st: st, err: err})
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
+		st.failures = 0
+		st.retryAfter = time.Time{}
 		if p.unsupported {
 			p.active = hasActive
 			return false, nil
+		}
+		if pushed {
+			succeeded++
 		}
 		if cmdMore {
 			more = true
 		}
 	}
 	p.active = hasActive
+	// If at least one command pushed output cleanly, the controller is reachable
+	// and the failing command(s) are isolated (e.g. one wedged CommandDO): arm
+	// per-command backoff and let healthy commands stream without global backoff.
+	// When no command succeeded, leave retryAfter unset so runOutputPusher's
+	// global backoff owns retries without double-backing off.
+	if succeeded > 0 {
+		failNow := p.nowTime()
+		for _, f := range failedCmds {
+			f.st.failures++
+			wait := min(time.Second<<min(f.st.failures-1, 6), maxRetryWait)
+			f.st.retryAfter = failNow.Add(wait)
+			if f.st.failures == 1 || f.st.failures%10 == 1 {
+				slog.Warn("push command output failed; backing off command", "command", f.id, "err", api.FromConnect(f.err), "failures", f.st.failures)
+			}
+		}
+		return more, nil
+	}
 	return more, firstErr
 }
 
 var errOutputPushChunkLimit = errors.New("output push chunk limit")
 
-func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outputStream) (more bool, err error) {
+func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outputStream) (pushed, more bool, err error) {
 	var chunks []*pb.CommandOutputChunk
 	var fileSize int64
 	offset := st.offset
@@ -138,7 +192,7 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 	if info, serr := os.Stat(t.logPath); errors.Is(serr, fs.ErrNotExist) {
 		// Command has written no output file yet.
 	} else if serr != nil {
-		return false, serr
+		return false, false, serr
 	} else {
 		fileSize = info.Size()
 	}
@@ -149,7 +203,7 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 		case errors.Is(err, fs.ErrNotExist):
 			fileSize = 0
 		case err != nil:
-			return false, err
+			return false, false, err
 		default:
 			defer f.Close()
 			if info, serr := f.Stat(); serr == nil {
@@ -157,7 +211,7 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 			}
 			data, next, dropped, rerr := cmdlog.ReadChunk(f, t.logPath, offset, p.buf)
 			if rerr != nil {
-				return false, rerr
+				return false, false, rerr
 			}
 			if len(data) > 0 {
 				if !dropped {
@@ -217,7 +271,7 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 	reachedEOF := offset >= fileSize
 	sendEOF := t.ended && reachedEOF
 	if len(chunks) == 0 && !sendEOF {
-		return false, nil
+		return false, false, nil
 	}
 
 	rpcCtx, cancel := context.WithTimeout(ctx, outputPushRPCTimeout)
@@ -233,9 +287,9 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 				slog.Info("controller does not support PushCommandOutput yet; skipping live output push")
 				p.unsupported = true
 			}
-			return false, nil
+			return false, false, nil
 		}
-		return false, err
+		return false, false, err
 	}
 	p.unsupported = false
 	if ack := resp.GetAckedOffset(); ack > offset {
@@ -248,7 +302,7 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 	} else if st.tsIdx != nil {
 		st.tsIdx.TrimBefore(st.offset)
 	}
-	return !reachedEOF, nil
+	return true, !reachedEOF, nil
 }
 
 // runOutputPusher runs p until ctx ends: pushing output within
@@ -265,6 +319,7 @@ func runOutputPusher(ctx context.Context, p *outputPusher, kicked, wake <-chan s
 		if wake != nil {
 			select {
 			case <-wake:
+				p.clearBackoff()
 			default:
 			}
 		}
@@ -291,6 +346,7 @@ func runOutputPusher(ctx context.Context, p *outputPusher, kicked, wake <-chan s
 				return nil
 			case <-wake:
 				timer.Stop()
+				p.clearBackoff()
 			case <-timer.C:
 			}
 			continue

@@ -316,8 +316,14 @@ func TestOutputPusherIsolatesPerCommandErrorsAndCoalescesSameMsChunks(t *testing
 	cluster := &outputCaptureCluster{failID: "c-aaa"}
 	p := newOutputPusher(eng, cluster)
 	_, err := p.once(t.Context())
-	if err == nil {
-		t.Fatal("expected error from c-aaa")
+	if err != nil {
+		t.Fatalf("once returned global err %v when healthy c-bbb succeeded, want nil (per-command backoff for c-aaa)", err)
+	}
+	if got := p.streams["c-aaa"].failures; got != 1 {
+		t.Fatalf("c-aaa failures = %d, want 1", got)
+	}
+	if p.streams["c-aaa"].retryAfter.IsZero() {
+		t.Fatal("c-aaa retryAfter was not set after failure")
 	}
 	// c-bbb must have been pushed despite c-aaa failing, coalesced into 1 chunk.
 	if len(cluster.reqs) != 1 || cluster.reqs[0].CommandId != "c-bbb" {
@@ -591,4 +597,124 @@ func TestOutputPusherPaginatesAtChunkLimitAndSkipsQuietStat(t *testing.T) {
 	if string(got) != string(want) {
 		t.Fatalf("reassembled len=%d, want len=%d", len(got), len(want))
 	}
+}
+
+func TestOutputPusherPerCommandBackoffAndRecovery(t *testing.T) {
+	t.Parallel()
+	eng, _ := outputEngine(t, cmdlog.Limit{})
+	logsDir := eng.logsDir()
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeLog := func(id, body string) {
+		t.Helper()
+		p := filepath.Join(logsDir, id+".log")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLog("c-bad", "bad output\n")
+	writeLog("c-good", "good-1\n")
+	eng.mu.Lock()
+	eng.commands["c-bad"] = &command{
+		rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-bad", State: pb.CommandState_COMMAND_STATE_SUCCEEDED}},
+	}
+	eng.commands["c-good"] = &command{
+		rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-good", State: pb.CommandState_COMMAND_STATE_RUNNING}},
+	}
+	eng.mu.Unlock()
+	if err := cmdlog.RecordTimestamp(filepath.Join(logsDir, "c-good.log"), int64(len("good-1\n")), 1_700_000_000_001); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	badAttempts := 0
+	failBad := true
+	cl := &outputCaptureCluster{}
+	wrapped := &funcOutputCluster{
+		fn: func(ctx context.Context, req *pb.PushCommandOutputRequest) (*pb.PushCommandOutputResponse, error) {
+			mu.Lock()
+			if req.CommandId == "c-bad" {
+				badAttempts++
+				shouldFail := failBad
+				mu.Unlock()
+				if shouldFail {
+					return nil, connect.NewError(connect.CodeInternal, "wedged CommandDO")
+				}
+				return cl.PushCommandOutput(ctx, req)
+			}
+			mu.Unlock()
+			return cl.PushCommandOutput(ctx, req)
+		},
+	}
+
+	now := time.Unix(1_700_000_000, 0)
+	p := newOutputPusher(eng, wrapped)
+	p.now = func() time.Time { return now }
+
+	// Pass 1: c-bad fails (enters 1s per-command backoff), c-good pushes cleanly -> no global err.
+	if _, err := p.once(t.Context()); err != nil {
+		t.Fatalf("pass 1 err = %v, want nil", err)
+	}
+	if badAttempts != 1 {
+		t.Fatalf("pass 1 badAttempts = %d, want 1", badAttempts)
+	}
+
+	// Pass 2 (200ms later, still within c-bad's 1s backoff): c-good finishes and pushes
+	// more output + EOF immediately without retrying c-bad.
+	now = now.Add(200 * time.Millisecond)
+	writeLog("c-good", "good-1\ngood-2\n")
+	eng.mu.Lock()
+	eng.commands["c-good"].cmd().State = pb.CommandState_COMMAND_STATE_SUCCEEDED
+	eng.mu.Unlock()
+	if _, err := p.once(t.Context()); err != nil {
+		t.Fatalf("pass 2 err = %v, want nil", err)
+	}
+	if badAttempts != 1 {
+		t.Fatalf("pass 2 retried backed-off c-bad early: badAttempts = %d, want 1", badAttempts)
+	}
+	if !p.streams["c-good"].eofSent {
+		t.Fatal("c-good did not finish EOF while c-bad was backed off")
+	}
+
+	// Pass 3 (still within backoff, no healthy commands left): returns nil and keeps p.active=true.
+	if _, err := p.once(t.Context()); err != nil {
+		t.Fatalf("pass 3 err = %v, want nil", err)
+	}
+	if !p.active {
+		t.Fatal("p.active = false while backed-off c-bad still has pending output")
+	}
+	if badAttempts != 1 {
+		t.Fatalf("pass 3 badAttempts = %d, want 1", badAttempts)
+	}
+
+	// Pass 4 (after backoff expires, still failing, no other command succeeds):
+	// returns global err without double-arming per-command retryAfter.
+	now = now.Add(time.Second)
+	if _, err := p.once(t.Context()); err == nil {
+		t.Fatal("pass 4 err = nil when only attempted command failed, want error")
+	}
+	if badAttempts != 2 {
+		t.Fatalf("pass 4 badAttempts=%d, want 2", badAttempts)
+	}
+
+	// Pass 5: once c-bad recovers, the next pass completes EOF and clears failures.
+	mu.Lock()
+	failBad = false
+	mu.Unlock()
+	if _, err := p.once(t.Context()); err != nil {
+		t.Fatalf("pass 5 err = %v, want nil", err)
+	}
+	if !p.streams["c-bad"].eofSent || p.streams["c-bad"].failures != 0 {
+		t.Fatalf("c-bad after recovery: eofSent=%v failures=%d, want true/0", p.streams["c-bad"].eofSent, p.streams["c-bad"].failures)
+	}
+}
+
+type funcOutputCluster struct {
+	hotbedv1connect.ClusterServiceClient
+	fn func(context.Context, *pb.PushCommandOutputRequest) (*pb.PushCommandOutputResponse, error)
+}
+
+func (f *funcOutputCluster) PushCommandOutput(ctx context.Context, req *pb.PushCommandOutputRequest) (*pb.PushCommandOutputResponse, error) {
+	return f.fn(ctx, req)
 }
