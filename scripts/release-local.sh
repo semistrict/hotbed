@@ -3,7 +3,7 @@
 # without waiting on GitHub Actions or GitHub Releases.
 #
 # Usage:
-#   scripts/release-local.sh [--build N] [--skip-ui] [--no-upgrade] [--allow-unpushed] [--dry-run]
+#   scripts/release-local.sh [--build N] [--skip-ui] [--force-ui] [--no-upgrade] [--allow-unpushed] [--dry-run]
 #
 # Invariants (matching .github/workflows/build.yml):
 #   1. Clean git working tree, HEAD is a descendant of the currently live Worker commit,
@@ -25,9 +25,11 @@ WORKER="${HOTBED_WORKER_NAME:-hotbed-controller}"
 CONTROLLER_URL="${HOTBED_CONTROLLER:-https://hotbed.semistrict.com}"
 BUILD_NUM=""
 SKIP_UI=0
+FORCE_UI=0
 NO_UPGRADE=0
 ALLOW_UNPUSHED=0
 DRY_RUN=0
+UPLOAD_CONCURRENCY="${HOTBED_UPLOAD_CONCURRENCY:-2}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -37,6 +39,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-ui)
       SKIP_UI=1
+      shift
+      ;;
+    --force-ui)
+      FORCE_UI=1
       shift
       ;;
     --no-upgrade)
@@ -84,9 +90,14 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 OUT_DIR=""
+UI_BUILD_PID=""
 LOCK_DIR="${TMPDIR:-/tmp}/hotbed-release-local.lock"
 LOCK_HELD=0
 cleanup() {
+  if [[ -n "$UI_BUILD_PID" ]] && kill -0 "$UI_BUILD_PID" 2>/dev/null; then
+    kill "$UI_BUILD_PID" 2>/dev/null || true
+    wait "$UI_BUILD_PID" 2>/dev/null || true
+  fi
   if [[ -n "$OUT_DIR" && -d "$OUT_DIR" ]]; then
     rm -rf "$OUT_DIR"
   fi
@@ -220,10 +231,64 @@ OUT_DIR="$(mktemp -d)"
 # see the slot is taken and never overwrite our binaries or SHA256SUMS.
 CLAIM_VALUE="${SHA}:$(date -u +%s)-$$-${RANDOM}"
 printf '%s\n' "$CLAIM_VALUE" > "$OUT_DIR/.claim"
-cf r2 objects put "builds/${BUILD_NUM}/.claim" \
-  --bucket-name "$BUCKET" \
-  --content-type "text/plain" \
-  --file "$OUT_DIR/.claim" >/dev/null
+r2_put_with_retry() {
+  local key="$1"
+  local content_type="$2"
+  local file="$3"
+  local label="$4"
+  local attempt=1
+  while true; do
+    if cf r2 objects put "$key" \
+      --bucket-name "$BUCKET" \
+      --content-type "$content_type" \
+      --file "$file" >/dev/null; then
+      return 0
+    fi
+    if (( attempt >= 4 )); then
+      echo "release-local.sh: failed to upload ${label} after ${attempt} attempts" >&2
+      return 1
+    fi
+    echo "    retrying upload of ${label} (attempt $((attempt + 1))/4)..." >&2
+    sleep $((attempt * 2))
+    attempt=$((attempt + 1))
+  done
+}
+r2_put_with_retry "builds/${BUILD_NUM}/.claim" "text/plain" "$OUT_DIR/.claim" ".claim"
+
+# Determine whether ui/dist needs rebuilding based on the exact Git tree hashes
+# of ui/, mobile/, packages/, scripts/bundle-web-assets.mjs, and pnpm-lock.yaml.
+UI_STAMP_FILE="cf-controller/.cloudflare/.ui-dist-stamp"
+UI_TREE_STAMP="$(git rev-parse HEAD:ui HEAD:mobile HEAD:packages HEAD:scripts/bundle-web-assets.mjs HEAD:pnpm-lock.yaml 2>/dev/null | tr '\n' ':' || true)"
+NEED_UI_BUILD=0
+if [[ "$SKIP_UI" -eq 1 ]]; then
+  if [[ ! -d ui/dist ]]; then
+    echo "release-local.sh: --skip-ui set but ui/dist does not exist" >&2
+    exit 1
+  fi
+elif [[ "$FORCE_UI" -eq 0 && -n "$UI_TREE_STAMP" && -f ui/dist/index.html && -f ui/dist/mobile/index.html && -f "$UI_STAMP_FILE" && "$(cat "$UI_STAMP_FILE" 2>/dev/null || true)" == "$UI_TREE_STAMP" ]]; then
+  echo "==> Reusing up-to-date ui/dist (ui/mobile/packages unchanged; pass --force-ui to rebuild)"
+else
+  NEED_UI_BUILD=1
+fi
+
+# Start UI/mobile web build in parallel with Go cross-compilation and R2 uploads
+# when needed; ui/dist is only consumed later by `cf deploy`.
+UI_BUILD_LOG=""
+if [[ "$NEED_UI_BUILD" -eq 1 ]]; then
+  echo "==> Building ui/dist (desktop + mobile web) in parallel with Go binaries..."
+  UI_BUILD_LOG="${OUT_DIR}/ui-build.log"
+  (
+    if [[ ! -d node_modules || ! -d ui/node_modules || ! -d mobile/node_modules ]]; then
+      pnpm install --frozen-lockfile --filter @hotbed/ui... --filter @hotbed/mobile...
+    fi
+    node scripts/bundle-web-assets.mjs
+    if [[ -n "$UI_TREE_STAMP" ]]; then
+      mkdir -p "$(dirname "$UI_STAMP_FILE")"
+      printf '%s\n' "$UI_TREE_STAMP" > "$UI_STAMP_FILE"
+    fi
+  ) > "$UI_BUILD_LOG" 2>&1 &
+  UI_BUILD_PID=$!
+fi
 
 # 3. Cross-compile all 5 binaries in parallel.
 echo "==> Building hotbed + hotbed-guestd binaries for build ${BUILD_NUM}..."
@@ -260,47 +325,45 @@ done
   done > SHA256SUMS
 )
 echo "==> Built binaries:"
-ls -lh "$OUT_DIR"
+ls -lh "$OUT_DIR"/hotbed-* "$OUT_DIR"/SHA256SUMS
 
-# 4. Build cockpit UI + mobile React Native Web assets into ui/dist.
-if [[ "$SKIP_UI" -eq 0 ]]; then
-  echo "==> Building ui/dist (desktop + mobile web)..."
-  if [[ ! -d node_modules || ! -d ui/node_modules || ! -d mobile/node_modules ]]; then
-    pnpm install --frozen-lockfile --filter @hotbed/ui... --filter @hotbed/mobile...
-  fi
-  node scripts/bundle-web-assets.mjs
-elif [[ ! -d ui/dist ]]; then
-  echo "release-local.sh: --skip-ui set but ui/dist does not exist" >&2
-  exit 1
-fi
-
-# 5. Upload all binaries + SHA256SUMS to R2 BEFORE deploying the Worker.
-echo "==> Uploading build-${BUILD_NUM} assets to r2://${BUCKET}/builds/${BUILD_NUM}/..."
+# 4. Upload all binaries + SHA256SUMS to R2 BEFORE deploying the Worker.
+# Cap upload concurrency (default 2) so simultaneous 50-65 MiB PUTs do not
+# saturate the uplink and trigger transient `fetch failed` timeouts.
+echo "==> Uploading build-${BUILD_NUM} assets to r2://${BUCKET}/builds/${BUILD_NUM}/ (concurrency=${UPLOAD_CONCURRENCY})..."
+UPLOAD_FILES=(
+  "$OUT_DIR/SHA256SUMS"
+  "$OUT_DIR/hotbed-darwin-arm64"
+  "$OUT_DIR/hotbed-guestd-linux-amd64"
+  "$OUT_DIR/hotbed-guestd-linux-arm64"
+  "$OUT_DIR/hotbed-linux-amd64"
+  "$OUT_DIR/hotbed-linux-arm64"
+)
 upload_pids=()
-for f in "$OUT_DIR"/*; do
+for f in "${UPLOAD_FILES[@]}"; do
   name="$(basename "$f")"
-  (
-    attempt=1
-    while true; do
-      if cf r2 objects put "builds/${BUILD_NUM}/${name}" \
-        --bucket-name "$BUCKET" \
-        --content-type "application/octet-stream" \
-        --file "$f" >/dev/null; then
-        break
-      fi
-      if (( attempt >= 4 )); then
-        exit 1
-      fi
-      sleep $((attempt * 2))
-      attempt=$((attempt + 1))
-    done
-  ) &
+  r2_put_with_retry "builds/${BUILD_NUM}/${name}" "application/octet-stream" "$f" "$name" &
   upload_pids+=($!)
+  if (( ${#upload_pids[@]} >= UPLOAD_CONCURRENCY )); then
+    wait "${upload_pids[0]}"
+    upload_pids=("${upload_pids[@]:1}")
+  fi
 done
 for pid in "${upload_pids[@]}"; do
   wait "$pid"
 done
-echo "==> Uploaded all 6 files to r2://${BUCKET}/builds/${BUILD_NUM}/"
+echo "==> Uploaded all ${#UPLOAD_FILES[@]} files to r2://${BUCKET}/builds/${BUILD_NUM}/"
+
+if [[ -n "$UI_BUILD_PID" ]]; then
+  echo "==> Waiting for ui/dist build to finish..."
+  if ! wait "$UI_BUILD_PID"; then
+    UI_BUILD_PID=""
+    cat "$UI_BUILD_LOG" >&2
+    exit 1
+  fi
+  UI_BUILD_PID=""
+  tail -n 3 "$UI_BUILD_LOG"
+fi
 
 # Verify our claim and SHA256SUMS in R2 were not overwritten concurrently
 # before deploying cf-controller announcing this build's checksums.
