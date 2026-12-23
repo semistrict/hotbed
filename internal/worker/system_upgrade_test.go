@@ -826,6 +826,12 @@ func TestUpgradeSystemWipeLocalDataAndStopOnlyLifecycle(t *testing.T) {
 	if !eng.isSystemUpgrading() {
 		t.Fatal("engine should hold admission (systemUpgrading=true) while stopped between wipe phases")
 	}
+	if h := eng.restartHold(); h.system != 1 {
+		t.Fatalf("restart hold between stopOnly and restart = %+v, want system=1", h)
+	}
+	if _, err := os.Stat(eng.cladefsStoppedMarkerPath()); err != nil {
+		t.Fatalf("expected persisted upgrade hold marker after stopOnly: %v", err)
+	}
 	// Disk mountpoint dirs preserved, contents deleted.
 	for _, d := range []string{disk0, disk1} {
 		entries, err := os.ReadDir(d)
@@ -860,8 +866,195 @@ func TestUpgradeSystemWipeLocalDataAndStopOnlyLifecycle(t *testing.T) {
 	if eng.isSystemUpgrading() {
 		t.Fatal("engine left systemUpgrading=true after Phase 3 restart")
 	}
+	if h := eng.restartHold(); !h.none() {
+		t.Fatalf("restart hold after Phase 3 = %+v, want none", h)
+	}
+	if _, err := os.Stat(eng.cladefsStoppedMarkerPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("upgrade hold marker still present after Phase 3: err=%v", err)
+	}
 	wantEvents := []string{"stop:machined.service", "install:machined", "restart:machined.service", "reconnect"}
 	if strings.Join(events, ",") != strings.Join(wantEvents, ",") {
 		t.Fatalf("events = %v, want %v", events, wantEvents)
+	}
+}
+
+// Regression test for ci-1dc401a0: if the worker restarts (or crashes) while
+// machined/cladefsd is stopped for a multi-phase --wipe-data upgrade, the
+// restarted worker must restore the admission + restart hold from disk rather
+// than accepting workspaces against a missing machined.sock. A follow-up
+// UpgradeSystem (even without Force) or a healthy SampleObjectStore clears it.
+func TestUpgradeSystemStopOnlyHoldSurvivesRestartAndSelfHeals(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	cladefsdBin := filepath.Join(dir, "bin", "machined")
+	payload := []byte("machined-v14")
+	if err := os.MkdirAll(filepath.Dir(cladefsdBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cladefsdBin, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestUpgradeServer(t, map[string][]byte{"/machined": payload})
+	art := &pb.ManagedArtifact{Url: srv.URL + "/machined", Sha256: sha256HexBytes(payload), Version: "cladefs-v14"}
+
+	newEng := func(restarts *atomic.Int32) *Engine {
+		t.Helper()
+		eng, err := NewEngine(t.Context(), EngineConfig{
+			Dir: dir, NodeID: "n1", Host: "ubu1",
+			Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+			Artifacts: &ArtifactStore{WorkerDir: dir, DownloadClient: srv.Client()},
+			SystemUpgradeOps: &SystemUpgradeOps{
+				StopService: func(context.Context, string) error { return nil },
+				RestartService: func(context.Context, string) error {
+					if restarts != nil {
+						restarts.Add(1)
+					}
+					return nil
+				},
+				Reconnect: func(context.Context) (uint64, error) { return 77, nil },
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return eng
+	}
+
+	eng1 := newEng(nil)
+	if _, err := eng1.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:    art,
+		CladefsdBin: cladefsdBin,
+		Force:       true,
+		StopOnly:    true,
+	}); err != nil {
+		eng1.Close()
+		t.Fatalf("Phase 1 StopOnly: %v", err)
+	}
+	eng1.Close()
+
+	// Simulate worker restart while machined is still stopped.
+	var restarts atomic.Int32
+	eng2 := newEng(&restarts)
+	defer eng2.Close()
+
+	if !eng2.isSystemUpgrading() {
+		t.Fatal("restarted worker did not restore systemUpgrading hold from marker")
+	}
+	if h := eng2.restartHold(); h.system != 1 {
+		t.Fatalf("restarted worker restartHold = %+v, want system=1", h)
+	}
+	if _, err := eng2.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{
+		Id:      "ws-during-wipe",
+		Project: &pb.HostedProject{Name: "cladefs"},
+	}); err == nil {
+		t.Fatal("CreateWorkspace succeeded on worker holding for stopped cladefsd, want retryable NODES_BUSY")
+	} else {
+		var ae *api.Error
+		if !errors.As(err, &ae) || ae.Code != api.CodeNodesBusy || !ae.Retryable {
+			t.Fatalf("CreateWorkspace err = %v, want retryable NODES_BUSY", err)
+		}
+	}
+
+	// Follow-up UpgradeSystem without Force still restarts the stopped daemon and clears the hold.
+	res, err := eng2.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:    art,
+		CladefsdBin: cladefsdBin,
+	})
+	if err != nil {
+		t.Fatalf("recovery UpgradeSystem without Force: %v", err)
+	}
+	if res.Status != "upgraded" || !res.RestartedCladefsd || restarts.Load() != 1 {
+		t.Fatalf("recovery result = %+v (restarts=%d), want upgraded+restarted once", res, restarts.Load())
+	}
+	if eng2.isSystemUpgrading() || !eng2.restartHold().none() {
+		t.Fatalf("hold not cleared after recovery UpgradeSystem: upgrading=%v hold=%+v", eng2.isSystemUpgrading(), eng2.restartHold())
+	}
+
+	// Self-healing path: if machined is manually restarted outside UpgradeSystem,
+	// Sample() clears the leftover hold once GetCounters succeeds (and never while it fails).
+	if _, err := eng2.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:    art,
+		CladefsdBin: cladefsdBin,
+		Force:       true,
+		StopOnly:    true,
+	}); err != nil {
+		t.Fatalf("second StopOnly: %v", err)
+	}
+	eng2.sampleObjectStore = func(context.Context) (*pb.ObjectStoreStats, error) {
+		return nil, errors.New("dial unix /run/machined/machined.sock: no such file or directory")
+	}
+	eng2.Sample()
+	if !eng2.isSystemUpgrading() {
+		t.Fatal("Sample() cleared upgrade hold while cladefsd was still failing")
+	}
+	eng2.sampleObjectStore = func(context.Context) (*pb.ObjectStoreStats, error) {
+		return &pb.ObjectStoreStats{}, nil
+	}
+	eng2.Sample()
+	if eng2.isSystemUpgrading() {
+		t.Fatal("Sample() did not clear leftover upgrade hold after cladefsd answered counters")
+	}
+	if _, err := os.Stat(eng2.cladefsStoppedMarkerPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marker still present after Sample() self-heal: %v", err)
+	}
+}
+
+func TestUpgradeSystemKeepsHoldWhenRestartOrReconnectFails(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	payload := []byte("machined-v15")
+	srv := newTestUpgradeServer(t, map[string][]byte{"/machined": payload})
+	art := &pb.ManagedArtifact{Url: srv.URL + "/machined", Sha256: sha256HexBytes(payload), Version: "cladefs-v15"}
+	cladefsdBin := filepath.Join(dir, "bin", "machined")
+
+	var failReconnect atomic.Bool
+	failReconnect.Store(true)
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+		Artifacts: &ArtifactStore{WorkerDir: dir, DownloadClient: srv.Client()},
+		SystemUpgradeOps: &SystemUpgradeOps{
+			RestartService: func(context.Context, string) error { return nil },
+			Reconnect: func(context.Context) (uint64, error) {
+				if failReconnect.Load() {
+					return 0, errors.New("machined.sock not ready")
+				}
+				return 88, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	if _, err := eng.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:    art,
+		CladefsdBin: cladefsdBin,
+		Force:       true,
+	}); err == nil {
+		t.Fatal("UpgradeSystem succeeded when Reconnect failed, want error")
+	}
+	if !eng.isSystemUpgrading() {
+		t.Fatal("engine cleared systemUpgrading after failed Reconnect; node would accept work while machined is down")
+	}
+	if h := eng.restartHold(); h.system != 1 {
+		t.Fatalf("restartHold after failed Reconnect = %+v, want system=1", h)
+	}
+	if _, err := os.Stat(eng.cladefsStoppedMarkerPath()); err != nil {
+		t.Fatalf("expected persisted upgrade hold marker after failed Reconnect: %v", err)
+	}
+
+	failReconnect.Store(false)
+	if _, err := eng.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:    art,
+		CladefsdBin: cladefsdBin,
+	}); err != nil {
+		t.Fatalf("retry UpgradeSystem after reconnect recovers: %v", err)
+	}
+	if eng.isSystemUpgrading() || !eng.restartHold().none() {
+		t.Fatalf("hold not cleared after retry succeeded: upgrading=%v hold=%+v", eng.isSystemUpgrading(), eng.restartHold())
 	}
 }

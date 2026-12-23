@@ -71,6 +71,13 @@ func (e *Engine) restartHoldLocked() restartHold {
 	}
 	h.shells = len(e.shells)
 	h.system = e.systemUpgradeRuns
+	if e.systemUpgrading && h.system == 0 {
+		// Hold worker restarts across multi-phase system upgrades (e.g.
+		// --wipe-data between Phase 1 stopOnly and Phase 3 restart) so an
+		// auto-update cannot restart the worker and drop the admission hold
+		// while machined/cladefsd is intentionally stopped.
+		h.system = 1
+	}
 	outliving := map[string]bool{} // projects with a base build that outlives the worker
 	for _, b := range e.bases {
 		if b.State != building && !e.finalizingBases[b.Id] {

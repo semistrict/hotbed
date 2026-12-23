@@ -105,6 +105,31 @@ func (e *Engine) anyFileNewerThanService(ctx context.Context, service string, pa
 	return maxMod.After(started)
 }
 
+const cladefsStoppedMarker = "cladefs-stopped-for-upgrade"
+
+func (e *Engine) cladefsStoppedMarkerPath() string {
+	if e.cfg.Dir == "" {
+		return ""
+	}
+	return filepath.Join(e.cfg.Dir, cladefsStoppedMarker)
+}
+
+func (e *Engine) persistSystemUpgradeHold(stopped bool) {
+	p := e.cladefsStoppedMarkerPath()
+	if p == "" {
+		return
+	}
+	if stopped {
+		if err := writeFileAtomic(p, []byte("stopped\n"), 0o600); err != nil {
+			slog.Warn("write cladefs upgrade hold marker", "path", p, "err", err)
+		}
+		return
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("remove cladefs upgrade hold marker", "path", p, "err", err)
+	}
+}
+
 func (e *Engine) setSystemUpgrading(v bool) {
 	e.mu.Lock()
 	e.systemUpgrading = v
@@ -560,8 +585,9 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 	}
 	wipeLocal := req.GetWipeLocalData()
 	stopOnly := req.GetStopOnly()
+	wasHeld := e.isSystemUpgrading()
 	hasService := backend != nil || (e.cfg.SystemUpgradeOps != nil && (e.cfg.SystemUpgradeOps.RestartService != nil || e.cfg.SystemUpgradeOps.StopService != nil))
-	needRestart := !stopOnly && (cladefsdChanged || cladefsdStale || tomlChanged || wipeLocal || req.GetForce()) && hasService
+	needRestart := !stopOnly && (cladefsdChanged || cladefsdStale || tomlChanged || wipeLocal || req.GetForce() || wasHeld) && hasService
 	needDrain := needRestart || cladefsdChanged || cladefsdStale || tomlChanged || wipeLocal || stopOnly || req.GetForce()
 	needAnyChange := cladefsdChanged || fcChanged || kernelChanged || tomlChanged || wipeLocal || stopOnly || needRestart
 
@@ -693,10 +719,12 @@ type drainCladefsdOpts struct {
 // stopOnly, restarts service (cladefsd) and reconnects to it; res counts what
 // it stopped. Call with e.upgradeMu held.
 func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, service string, opts drainCladefsdOpts, install func() error) error {
+	wasHeld := e.isSystemUpgrading()
 	e.setSystemUpgrading(true)
-	keepHold := false
+	keepHold := wasHeld
 	defer func() {
 		if !keepHold {
+			e.persistSystemUpgradeHold(false)
 			e.setSystemUpgrading(false)
 		}
 	}()
@@ -751,12 +779,11 @@ func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, s
 		if err := stopFn(ctx, service); err != nil {
 			return fmt.Errorf("stop %s: %w", service, err)
 		}
-		if opts.stopOnly {
-			// Service is now intentionally stopped while the controller wipes
-			// shared bucket/controller state; keep admission and auto-upgrade
-			// paused until the follow-up restart call finishes.
-			keepHold = true
-		}
+		// Service is now stopped: keep admission and worker restarts held and
+		// persist the hold across crashes/restarts until restart+reconnect
+		// finishes (or cladefsd answers counters again).
+		keepHold = true
+		e.persistSystemUpgradeHold(true)
 	}
 
 	if opts.wipeFn != nil {
@@ -772,9 +799,18 @@ func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, s
 	if err := install(); err != nil {
 		return err
 	}
-	if opts.stopOnly || !opts.restart {
+	if opts.stopOnly {
+		keepHold = true
+		e.persistSystemUpgradeHold(true)
 		return nil
 	}
+	if !opts.restart {
+		return nil
+	}
+	// Hold admission + persist the marker across restart/reconnect so a failed
+	// restart or reconnect never reopens the node against a down daemon.
+	keepHold = true
+	e.persistSystemUpgradeHold(true)
 	restartFn := restartSystemdService
 	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.RestartService != nil {
 		restartFn = e.cfg.SystemUpgradeOps.RestartService
@@ -799,6 +835,7 @@ func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, s
 		}
 		res.CladefsIncarnation = inc
 	}
+	keepHold = false
 	return nil
 }
 

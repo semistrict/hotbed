@@ -789,6 +789,12 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		return nil, err
 	}
 	e.resources.Version = version.String()
+	if p := e.cladefsStoppedMarkerPath(); p != "" {
+		if _, err := os.Stat(p); err == nil {
+			e.systemUpgrading = true
+			slog.Info("restored cladefs system upgrade hold from marker after worker restart", "marker", p)
+		}
+	}
 	if err := e.loadKnown(); err != nil {
 		// It is only what was read before: read it again.
 		slog.Warn("forgetting what the node knew of its projects' setups", "err", err)
@@ -1352,14 +1358,23 @@ func (e *Engine) Sample() {
 	if objStore != nil || objErr != nil {
 		e.cladefsd.weigh(now, objStore, objErr)
 	}
+	var clearUpgradeHold bool
+	if objStore != nil && objErr == nil && e.systemUpgrading && e.systemUpgradeRuns == 0 {
+		e.systemUpgrading = false
+		clearUpgradeHold = true
+		slog.Info("cladefsd answered counters; clearing leftover system upgrade hold")
+	}
 	if checkBinaryStale {
 		e.cladefsd.weighBinaryStale(now, binaryStale, binaryStaleDetail)
 	}
 	wasHeld := e.held.kind != ""
 	e.weighHold(now)
-	cleared := wasHeld && e.held.kind == ""
+	cleared := (wasHeld && e.held.kind == "") || clearUpgradeHold
 	e.scheduleGuestCacheReclaimLocked(now, mem, memP)
 	e.mu.Unlock()
+	if clearUpgradeHold {
+		e.persistSystemUpgradeHold(false)
+	}
 	if cleared {
 		e.stepSoon()
 	}
