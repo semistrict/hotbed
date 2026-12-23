@@ -10,6 +10,7 @@ import { ErrorCode, hotbedError } from "../errors.ts";
 import { clone, create } from "@bufbuild/protobuf";
 import { idChunks, marshal, unmarshal, optBig, type Row, type SqlKernel } from "./kernel.ts";
 import { KEEP_HISTORY_MS } from "./commands.ts";
+import type { MetaStore } from "./meta.ts";
 import type { ProjectStore } from "./projects.ts";
 import type { WorkspaceChangeEvent, WorkspaceRow, WorkspaceStore } from "./workspaces.ts";
 
@@ -29,6 +30,10 @@ const MAX_SESSION_BY_ID_CACHE = 256;
 const CAPACITY_WAIT_SESSION_PRUNE_AFTER_MS = 3600_000;
 /** Max empty CI capacity-wait sessions deleted per prune pass. */
 const CAPACITY_WAIT_SESSION_PRUNE_BATCH = 5000;
+/** kv_meta high-water mark for already-swept session_events cutoff timestamps. */
+const SESSION_EVENTS_PRUNED_BEFORE_KEY = "session_events_pruned_before";
+/** Safety overlap when seeking newly expired sessions in session_events prune. */
+const SESSION_EVENTS_PRUNE_OVERLAP_MS = 3600_000;
 
 /** Agent sessions and the events each is told about. */
 export class SessionStore {
@@ -63,6 +68,7 @@ export class SessionStore {
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
 		private readonly workspaces: WorkspaceStore,
+		private readonly meta?: Pick<MetaStore, "get" | "set">,
 	) {
 		this.sql.onRollback(() => {
 			this.lastTouchedAt.clear();
@@ -780,15 +786,32 @@ export class SessionStore {
 	 * empty "CI job waiting for capacity" sessions in bounded batches.
 	 */
 	prune(nowMs: number): void {
-		this.sql.exec(
-			`DELETE FROM session_events
-			 WHERE session_id IN (SELECT id FROM sessions WHERE ended_at IS NOT NULL AND ended_at < ?)`,
-			nowMs - KEEP_HISTORY_MS,
-		);
+		const cutoff = nowMs - KEEP_HISTORY_MS;
+		const lastCutoff = this.meta
+			? Number(this.meta.get(SESSION_EVENTS_PRUNED_BEFORE_KEY) ?? "0")
+			: 0;
+		const windowStart =
+			Number.isFinite(lastCutoff) && lastCutoff > 0 && lastCutoff <= cutoff
+				? Math.max(0, lastCutoff - SESSION_EVENTS_PRUNE_OVERLAP_MS)
+				: 0;
+		if (cutoff > windowStart) {
+			this.sql.exec(
+				`DELETE FROM session_events
+				 WHERE session_id IN (
+				   SELECT id FROM sessions INDEXED BY sessions_ended
+				   WHERE ended_at IS NOT NULL AND ended_at >= ? AND ended_at < ?
+				 )`,
+				windowStart,
+				cutoff,
+			);
+		}
+		if (this.meta && cutoff > 0 && (!Number.isFinite(lastCutoff) || cutoff > lastCutoff)) {
+			this.meta.set(SESSION_EVENTS_PRUNED_BEFORE_KEY, String(cutoff));
+		}
 		const deadCapWait = this.sql.exec(
 			`DELETE FROM sessions
 			 WHERE id IN (
-				SELECT s.id FROM sessions s
+				SELECT s.id FROM sessions s INDEXED BY sessions_cap_wait_ended
 				WHERE s.ended_at IS NOT NULL
 				  AND s.ended_at < ?
 				  AND s.end_reason = 'CI job waiting for capacity'

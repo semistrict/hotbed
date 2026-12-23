@@ -22,6 +22,7 @@ import {
 	ReviewerState,
 	ReviewSchema,
 	ReviewState,
+	SessionEventSchema,
 	SharedBaseSchema,
 	SkillFileMetaSchema,
 	SkillScope,
@@ -1457,7 +1458,7 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 				const plan = store.kernel
 					.rows(
 						`EXPLAIN QUERY PLAN
-						 SELECT s.id FROM sessions s
+						 SELECT s.id FROM sessions s INDEXED BY sessions_cap_wait_ended
 						 WHERE s.ended_at IS NOT NULL
 						   AND s.ended_at < ?
 						   AND s.end_reason = 'CI job waiting for capacity'
@@ -1486,7 +1487,117 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.oldWithWs).toBe(true);
 		expect(res.oldDone).toBe(true);
 		expect(res.plan.join(" | ")).not.toContain("SCAN s");
-		expect(res.plan.join(" | ")).toContain("sessions_ended");
+		expect(res.plan.join(" | ")).toContain("sessions_cap_wait_ended");
+	});
+
+	it("SessionStore.prune advances session_events high-water mark and MetaStore.prune uses PK range seeks", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("query-plan-prune-hwm-and-meta"),
+			(instance) => {
+				const { store } = instance as unknown as { store: ControllerStore };
+				const dayMs = 86_400_000;
+				const t0 = 1_760_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(t0), session: "s1", host: "h1" });
+				store.projects.add("hotbed", [], stamp);
+
+				// Session 1 ends at t0; session 2 ends at t0 + 2d.
+				store.sessions.start("s-older", "a", "hotbed", { id: "", url: "" }, t0);
+				store.sessions.tell(
+					"s-older",
+					BigInt(t0),
+					create(SessionEventSchema, { at: BigInt(t0), detail: "old" }),
+				);
+				store.sessions.endAndWorkspaces("s-older", "ended", t0);
+
+				store.sessions.start("s-newer", "a", "hotbed", { id: "", url: "" }, t0 + 2 * dayMs);
+				store.sessions.tell(
+					"s-newer",
+					BigInt(t0 + 2 * dayMs),
+					create(SessionEventSchema, { at: BigInt(t0 + 2 * dayMs), detail: "new" }),
+				);
+				store.sessions.endAndWorkspaces("s-newer", "ended", t0 + 2 * dayMs);
+
+				// First prune at t0 + 31d sweeps s-older events and records cutoff = t0 + 1d.
+				store.sessions.prune(t0 + 31 * dayMs);
+				const afterFirst = {
+					olderEvents: store.kernel.rows(
+						"SELECT seq FROM session_events WHERE session_id = 's-older'",
+					).length,
+					newerEvents: store.kernel.rows(
+						"SELECT seq FROM session_events WHERE session_id = 's-newer'",
+					).length,
+					hwm1: store.meta.get("session_events_pruned_before"),
+				};
+
+				// Second prune at t0 + 33d sweeps s-newer events and advances cutoff to t0 + 3d.
+				store.sessions.prune(t0 + 33 * dayMs);
+				const afterSecond = {
+					newerEvents: store.kernel.rows(
+						"SELECT seq FROM session_events WHERE session_id = 's-newer'",
+					).length,
+					hwm2: store.meta.get("session_events_pruned_before"),
+				};
+
+				const metaHandoffPlan = store.kernel
+					.rows(
+						`EXPLAIN QUERY PLAN
+						 SELECT key FROM kv_meta
+						 WHERE key >= 'cli_handoff:' AND key < 'cli_handoff;' AND CAST(value AS INTEGER) < ?`,
+						t0,
+					)
+					.map((r) => str(r.detail));
+				const metaDevicePlan = store.kernel
+					.rows(
+						`EXPLAIN QUERY PLAN
+						 SELECT key, value FROM kv_meta
+						 WHERE key >= 'cli_device:' AND key < 'cli_device;'`,
+					)
+					.map((r) => str(r.detail));
+
+				store.meta.set("cli_handoff:expired", String(t0 - 1000));
+				store.meta.set("cli_handoff:live", String(t0 + 60_000));
+				store.meta.set("cli_device:expired", JSON.stringify({ exp: t0 - 1000, userCode: "OLD1" }));
+				store.meta.set("cli_device_code:OLD1", "expired");
+				store.meta.set("cli_device:live", JSON.stringify({ exp: t0 + 60_000, userCode: "NEW1" }));
+				store.meta.set("cli_device_code:NEW1", "live");
+				store.meta.set("unrelated_key", "keep");
+
+				store.meta.prune(t0);
+
+				return {
+					afterFirst,
+					afterSecond,
+					metaHandoffPlan,
+					metaDevicePlan,
+					metaAfter: {
+						handoffExpired: store.meta.get("cli_handoff:expired"),
+						handoffLive: store.meta.get("cli_handoff:live"),
+						deviceExpired: store.meta.get("cli_device:expired"),
+						deviceCodeExpired: store.meta.get("cli_device_code:OLD1"),
+						deviceLive: store.meta.get("cli_device:live"),
+						deviceCodeLive: store.meta.get("cli_device_code:NEW1"),
+						unrelated: store.meta.get("unrelated_key"),
+					},
+				};
+			},
+		);
+
+		expect(res.afterFirst.olderEvents).toBe(0);
+		expect(res.afterFirst.newerEvents).toBe(1);
+		expect(res.afterFirst.hwm1).toBe(String(1_760_000_000_000 + 86_400_000));
+		expect(res.afterSecond.newerEvents).toBe(0);
+		expect(res.afterSecond.hwm2).toBe(String(1_760_000_000_000 + 3 * 86_400_000));
+		expect(res.metaHandoffPlan.join(" | ")).not.toContain("SCAN kv_meta");
+		expect(res.metaDevicePlan.join(" | ")).not.toContain("SCAN kv_meta");
+		expect(res.metaAfter).toEqual({
+			handoffExpired: null,
+			handoffLive: String(1_760_000_000_000 + 60_000),
+			deviceExpired: null,
+			deviceCodeExpired: null,
+			deviceLive: JSON.stringify({ exp: 1_760_000_000_000 + 60_000, userCode: "NEW1" }),
+			deviceCodeLive: "live",
+			unrelated: "keep",
+		});
 	});
 
 	it("SessionStore.recent(sinceMs, project) seeks both ended_at ranges on sessions_project and FreshenStore.list avoids full table scan", async () => {

@@ -1,0 +1,1 @@
+CREATE INDEX `sessions_cap_wait_ended` ON `sessions` (`ended_at`) WHERE "sessions"."ended_at" IS NOT NULL AND "sessions"."end_reason" = 'CI job waiting for capacity';

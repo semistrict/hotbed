@@ -70,12 +70,14 @@ export class MetaStore {
 	}
 
 	prune(nowMs: number): void {
+		// Use exact ASCII range bounds (`:` = 0x3a, `;` = 0x3b) instead of LIKE so
+		// SQLite seeks kv_meta's primary key B-tree rather than scanning the table.
 		this.sql.exec(
-			"DELETE FROM kv_meta WHERE key LIKE 'cli_handoff:%' AND CAST(value AS INTEGER) < ?",
+			"DELETE FROM kv_meta WHERE key >= 'cli_handoff:' AND key < 'cli_handoff;' AND CAST(value AS INTEGER) < ?",
 			nowMs,
 		);
 		const rows = this.sql.exec<{ key: string; value: string }>(
-			"SELECT key, value FROM kv_meta WHERE key LIKE 'cli_device:%'",
+			"SELECT key, value FROM kv_meta WHERE key >= 'cli_device:' AND key < 'cli_device;'",
 		);
 		for (const row of rows) {
 			try {

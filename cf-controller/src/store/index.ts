@@ -84,7 +84,7 @@ export class ControllerStore {
 		this.cladefs = new CladefsStore(sql, this.meta);
 		this.projects = new ProjectStore(sql);
 		this.workspaces = new WorkspaceStore(sql);
-		this.sessions = new SessionStore(sql, this.projects, this.workspaces);
+		this.sessions = new SessionStore(sql, this.projects, this.workspaces, this.meta);
 		this.workspaces.setOnWorkspaceChanged((ev) => {
 			this.sessions.applyWorkspaceChange(ev);
 			this.nodeState.invalidateToRelease();

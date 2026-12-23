@@ -198,6 +198,11 @@ export const sessions = sqliteTable(
 		index("sessions_t3code_thread_id")
 			.on(t.t3codeThreadId, t.lastActiveAt)
 			.where(sql`${t.t3codeThreadId} != ''`),
+		// Partial index for SessionStore.prune() reaping legacy empty CI capacity-wait
+		// sessions without scanning all historical ended sessions every 10 minutes.
+		index("sessions_cap_wait_ended")
+			.on(t.endedAt)
+			.where(sql`${t.endedAt} IS NOT NULL AND ${t.endReason} = 'CI job waiting for capacity'`),
 	],
 );
 

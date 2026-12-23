@@ -64,6 +64,7 @@ import m0061 from "./0061_ambitious_la_nuit.sql";
 import m0062 from "./0062_supreme_maverick.sql";
 import m0063 from "./0063_public_brood.sql";
 import m0064 from "./0064_peaceful_mauler.sql";
+import m0065 from "./0065_bright_the_captain.sql";
 
 export default {
 	journal,
@@ -133,5 +134,6 @@ export default {
 		m0062,
 		m0063,
 		m0064,
+		m0065,
 	},
 };
