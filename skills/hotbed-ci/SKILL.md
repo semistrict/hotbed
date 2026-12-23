@@ -22,6 +22,8 @@ hotbed ci ls -p PROJECT [--sha SHA]
 hotbed ci show RUN_ID
 hotbed ci log RUN_ID --job-id RUN_ID/test
 hotbed ci output RUN_ID --job-id RUN_ID/build
+hotbed ci artifacts RUN_ID
+hotbed ci download RUN_ID NAME [-o DIR] [--list] [--file PATH] [--raw]
 hotbed ci rerun-node RUN_ID --mode single --job-id RUN_ID/test-1 --env GOFLAGS=-v --vm-mem 32G
 hotbed ci rerun-node RUN_ID --mode downstream --job build --step-override "1=go test -v ./..."
 hotbed ci rerun-node RUN_ID --mode failed

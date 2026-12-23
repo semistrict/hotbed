@@ -1,11 +1,14 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -578,5 +582,180 @@ jobs:
 
 	if _, errObj := c.fails("ci", "trigger", "hunt", "-p", "huntdemo", "--event", "schedule", "--input", "cladefsd=false"); !strings.Contains(errObj.Message, "--input is only supported for workflow_dispatch") {
 		t.Fatalf("ci trigger --event schedule --input = %+v, want workflow_dispatch-only error", errObj)
+	}
+}
+
+func makeTestTarBytes(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		body := []byte(files[k])
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     k,
+			Mode:     0o644,
+			Size:     int64(len(body)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatalf("write tar header %s: %v", k, err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("write tar body %s: %v", k, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func signTestCIArtifactToken(secret, clusterID, runID string, expMs int64) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	fmt.Fprintf(mac, "ci-art-v1:%s:%s:%d", clusterID, runID, expMs)
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return fmt.Sprintf("%d.%s", expMs, sig)
+}
+
+func TestCIArtifactsListAndDownloadCLI(t *testing.T) {
+	t.Parallel()
+	c := newControllerOnly(t)
+	c.ok(nil, "project", "add", "artdemo")
+
+	wfPath := filepath.Join(t.TempDir(), "hunt.yml")
+	wfYAML := `name: Hunt
+on: [push]
+jobs:
+  unkernel-torture:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo torture
+`
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var run pb.CIRun
+	c.ok(&run, "ci", "run", "-p", "artdemo", "--workflow", wfPath)
+
+	// Discover the controller's cluster ID from snapshot so we can upload via
+	// the real Worker-edge /ci-artifacts/ route just like actions/upload-artifact.
+	var snap pb.Snapshot
+	c.ok(&snap, "snapshot")
+	clusterID := snap.GetClusterId()
+	if clusterID == "" {
+		t.Fatal("snapshot returned empty clusterId")
+	}
+
+	tarPayload := makeTestTarBytes(t, map[string]string{
+		"logs/torture.log": "line1: seed=42\nline2: PANIC at foo.rs:99\n",
+		"summary.txt":      "failed=1\n",
+	})
+	tok := signTestCIArtifactToken("hotbed-ci-test-secret", clusterID, run.GetId(), time.Now().Add(time.Hour).UnixMilli())
+
+	putArtifact := func(name string, body []byte) {
+		t.Helper()
+		u := fmt.Sprintf("%s/ci-artifacts/%s/%s/%s", c.ctrlSrv.URL, clusterID, run.GetId(), name)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, u, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := peerClient(laptop).Do(req)
+		if err != nil {
+			t.Fatalf("PUT %s: %v", u, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("PUT %s status = %d, want 201", u, resp.StatusCode)
+		}
+	}
+	putArtifact("unkernel-torture-hunt", tarPayload)
+	// Internal __git_bundle__ must never appear in user artifact listings.
+	putArtifact("__git_bundle__", []byte("internal-bundle"))
+
+	// 1. `hotbed ci artifacts RUN` lists uploaded artifacts and hides __git_bundle__.
+	var listed pb.ListCIArtifactsResponse
+	c.ok(&listed, "ci", "artifacts", run.GetId())
+	if len(listed.GetArtifacts()) != 1 || listed.GetArtifacts()[0].GetName() != "unkernel-torture-hunt" {
+		t.Fatalf("ci artifacts = %+v, want [unkernel-torture-hunt]", listed.GetArtifacts())
+	}
+	if code, text, stderr := c.hotbed("ci", "artifacts", run.GetId()); code != 0 || !strings.Contains(text, "unkernel-torture-hunt") {
+		t.Fatalf("ci artifacts text: code=%d out=%q stderr=%q", code, text, stderr)
+	}
+
+	// 2. `hotbed ci show RUN` exposes artifacts in both JSON and text output.
+	var detail pb.CIRunDetail
+	c.ok(&detail, "ci", "show", run.GetId())
+	if len(detail.GetArtifacts()) != 1 || detail.GetArtifacts()[0].GetName() != "unkernel-torture-hunt" {
+		t.Fatalf("ci show artifacts = %+v, want [unkernel-torture-hunt]", detail.GetArtifacts())
+	}
+	if code, text, stderr := c.hotbed("ci", "show", run.GetId()); code != 0 || !strings.Contains(text, "Artifacts (1):") || !strings.Contains(text, "unkernel-torture-hunt") {
+		t.Fatalf("ci show text: code=%d out=%q stderr=%q", code, text, stderr)
+	}
+
+	// 3. `hotbed ci download RUN NAME --list` lists archive entries without extracting.
+	var listRes pb.GetCIArtifactResponse
+	c.ok(&listRes, "ci", "download", run.GetId(), "unkernel-torture-hunt", "--list")
+	if len(listRes.GetEntries()) != 2 || listRes.GetOutputDir() != "" {
+		t.Fatalf("ci download --list = %+v", &listRes)
+	}
+	if listRes.GetArtifact().GetDownloadToken() != "" {
+		t.Fatal("ci download leaked downloadToken in JSON response")
+	}
+
+	// 4. `hotbed ci download RUN NAME --file PATH` prints exact file contents to stdout.
+	if code, text, stderr := c.hotbed("ci", "download", run.GetId(), "unkernel-torture-hunt", "--file", "logs/torture.log"); code != 0 || text != "line1: seed=42\nline2: PANIC at foo.rs:99\n" {
+		t.Fatalf("ci download --file: code=%d out=%q stderr=%q", code, text, stderr)
+	}
+	if _, errObj := c.fails("ci", "download", run.GetId(), "unkernel-torture-hunt", "--file", "missing.log"); errObj.Code != api.CodeNotFound {
+		t.Fatalf("ci download --file missing = %+v, want NOT_FOUND", errObj)
+	}
+
+	// 5. `hotbed ci download RUN NAME -o DIR` extracts all files cleanly.
+	outDir := filepath.Join(t.TempDir(), "extracted")
+	var dlRes pb.GetCIArtifactResponse
+	c.ok(&dlRes, "ci", "download", run.GetId(), "unkernel-torture-hunt", "-o", outDir)
+	if dlRes.GetOutputDir() != outDir || len(dlRes.GetEntries()) != 2 {
+		t.Fatalf("ci download extract = %+v", &dlRes)
+	}
+	gotLog, err := os.ReadFile(filepath.Join(outDir, "logs", "torture.log"))
+	if err != nil || string(gotLog) != "line1: seed=42\nline2: PANIC at foo.rs:99\n" {
+		t.Fatalf("extracted torture.log = (%q, %v)", gotLog, err)
+	}
+
+	// 6. `hotbed ci download RUN NAME --raw -o FILE` saves the raw tar archive.
+	rawPath := filepath.Join(t.TempDir(), "out.tar")
+	c.ok(nil, "ci", "download", run.GetId(), "unkernel-torture-hunt", "--raw", "-o", rawPath)
+	gotRaw, err := os.ReadFile(rawPath)
+	if err != nil || !bytes.Equal(gotRaw, tarPayload) {
+		t.Fatalf("raw tar mismatch: len=%d want=%d err=%v", len(gotRaw), len(tarPayload), err)
+	}
+
+	// 7. Missing artifact returns NOT_FOUND with actionable hint.
+	if _, errObj := c.fails("ci", "download", run.GetId(), "does-not-exist"); errObj.Code != api.CodeNotFound {
+		t.Fatalf("ci download missing artifact = %+v, want NOT_FOUND", errObj)
+	}
+
+	// 8. extractCIArtifactTar rejects path traversal and escaping symlinks.
+	var badBuf bytes.Buffer
+	tw := tar.NewWriter(&badBuf)
+	_ = tw.WriteHeader(&tar.Header{Name: "../escape.txt", Mode: 0o644, Size: 4, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("evil"))
+	_ = tw.Close()
+	if _, err := extractCIArtifactTar(bytes.NewReader(badBuf.Bytes()), t.TempDir()); err == nil {
+		t.Fatal("extractCIArtifactTar accepted ../escape.txt")
+	}
+
+	var badSym bytes.Buffer
+	tw2 := tar.NewWriter(&badSym)
+	_ = tw2.WriteHeader(&tar.Header{Name: "link", Linkname: "../../etc/passwd", Typeflag: tar.TypeSymlink})
+	_ = tw2.Close()
+	if _, err := extractCIArtifactTar(bytes.NewReader(badSym.Bytes()), t.TempDir()); err == nil {
+		t.Fatal("extractCIArtifactTar accepted escaping symlink")
 	}
 }

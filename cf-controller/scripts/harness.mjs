@@ -101,6 +101,10 @@ const workerEnv = {
 		worker: "hotbed-controller",
 		exportName: "WorkerTunnelDO",
 	},
+	GC_BUCKET: {
+		type: "r2",
+		name: "hotbed-cladefs",
+	},
 	OWNER_TOKEN: { type: "text", value: opts.token },
 	JOIN_TOKEN: { type: "text", value: opts.joinToken },
 	CLUSTER_OWNER: { type: "text", value: opts.owner },

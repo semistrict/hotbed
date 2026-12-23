@@ -147,6 +147,9 @@ export const VIEWER_ALLOWED_PROCEDURES = new Set([
 	"/hotbed.v1.BoardService/GetBoardSchema",
 	"/hotbed.v1.BoardService/ListBoardSchedules",
 	"/hotbed.v1.BoardService/ListBoardTasks",
+	// CIService (read-only)
+	"/hotbed.v1.CIService/ListCIArtifacts",
+	"/hotbed.v1.CIService/GetCIArtifact",
 ]);
 
 const roleScopeInterceptor: Interceptor = (next) => async (req) => {

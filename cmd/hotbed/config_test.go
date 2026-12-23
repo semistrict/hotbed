@@ -218,7 +218,9 @@ func TestSystemUpgradeCLI(t *testing.T) {
 	}
 
 	// 3b. --wipe-data stops, wipes local data, and restarts cleanly.
-	c.ok(&out, "system", "upgrade", "--wipe-data")
+	// Target the single node so parallel cmd/hotbed tests sharing the pooled
+	// Miniflare R2 bucket do not wipe each other's R2 objects.
+	c.ok(&out, "system", "upgrade", "asahimbp", "--wipe-data")
 	if len(out.Nodes) != 1 || out.Nodes[0].Status != "upgraded" || !out.Nodes[0].RestartedCladefsd {
 		t.Fatalf("wipe-data out = %+v", out)
 	}

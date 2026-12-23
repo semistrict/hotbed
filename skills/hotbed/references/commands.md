@@ -1595,6 +1595,31 @@ Read hydrated job outputs for a CI job (transparently fetching large outputs off
 | `--job-id` |  | Job ID whose outputs to hydrate. |
 | `--name` |  | Specific output key (omit to hydrate all outputs of the job). |
 
+### `hotbed ci artifacts RUN-ID`
+
+List artifacts uploaded by actions/upload-artifact for a CI run.
+
+*MCP tool: `ci_artifacts`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `RUN-ID` |  | Workflow run ID. |
+
+### `hotbed ci download RUN-ID NAME`
+
+Download or inspect an artifact uploaded by actions/upload-artifact for a CI run. Extracts the archive to --output (default: ./<name>), lists archive entries with --list, prints a single file to stdout with --file, or saves the raw tar with --raw.
+
+*MCP tool: `ci_download` · waits (no short deadline)*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `RUN-ID` |  | Workflow run ID. |
+| `NAME` |  | Artifact name uploaded by actions/upload-artifact. |
+| `-o`, `--output` |  | Local directory to extract into (default: ./<name>), or file path with --raw. |
+| `--list` |  | List files inside the artifact archive without extracting. |
+| `--file` |  | Print a single file from inside the artifact archive to stdout (e.g. --file torture.log). |
+| `--raw` |  | Save the raw .tar archive instead of extracting it (default: ./<name>.tar). |
+
 ### `hotbed ci gc`
 
 Sweep expired CI logs, large outputs, and artifacts from R2 object storage.

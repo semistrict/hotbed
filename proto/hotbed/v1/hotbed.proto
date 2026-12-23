@@ -9720,6 +9720,29 @@ service CIService {
     };
   }
 
+  // List artifacts uploaded by actions/upload-artifact for a CI run.
+  rpc ListCIArtifacts(ListCIArtifactsRequest) returns (ListCIArtifactsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci artifacts"
+      read_only: true
+      format: "{{range .artifacts}}{{pad 32 .name}}  {{pad 10 (bytes .sizeBytes)}}{{if .uploadedAt}}  uploaded={{time .uploadedAt}}{{end}}\n{{else}}(no CI artifacts)\n{{end}}"
+    };
+  }
+
+  // Download or inspect an artifact uploaded by actions/upload-artifact for a CI run.
+  // Extracts the archive to --output (default: ./<name>), lists archive entries with
+  // --list, prints a single file to stdout with --file, or saves the raw tar with --raw.
+  rpc GetCIArtifact(GetCIArtifactRequest) returns (GetCIArtifactResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci download"
+      read_only: true
+      waits: true
+      after: ["DownloadCIArtifact"]
+    };
+  }
+
   // Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
   rpc SweepCIObjects(SweepCIObjectsRequest) returns (SweepCIObjectsResponse) {
     option (command) = {
@@ -10043,6 +10066,8 @@ message CIRunDetail {
   repeated CIAnnotation annotations = 3;
   repeated CIBlob blobs = 4;
   CIPerfSummary perf = 5;
+  // Cross-job artifacts uploaded by actions/upload-artifact for this run.
+  repeated CIArtifact artifacts = 6;
 }
 
 message StartCIRunRequest {
@@ -10232,6 +10257,83 @@ message GetCIOutputResponse {
   string run_id = 1;
   string job_id = 2;
   map<string, string> outputs = 3;
+}
+
+// A cross-job artifact uploaded by actions/upload-artifact for a CI run.
+message CIArtifact {
+  string run_id = 1;
+  string name = 2;
+  int64 size_bytes = 3;
+  int64 uploaded_at = 4;
+  int64 expires_at = 5;
+  // Streaming HTTP download URL/path (/ci-artifacts/...) for GET with
+  // Authorization: Bearer <download_token>.
+  string download_url = 6;
+  // Short-lived read-only run-scoped HMAC bearer token for download_url.
+  string download_token = 7;
+}
+
+message ListCIArtifactsRequest {
+  // Workflow run ID.
+  string run_id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+}
+
+message ListCIArtifactsResponse {
+  string run_id = 1;
+  repeated CIArtifact artifacts = 2;
+}
+
+message GetCIArtifactRequest {
+  // Workflow run ID.
+  string run_id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Artifact name uploaded by actions/upload-artifact.
+  string name = 2 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Local directory to extract into (default: ./<name>), or file path with --raw.
+  string output = 3 [(param) = {
+    name: "output"
+    short: "o"
+    local: true
+  }];
+  // List files inside the artifact archive without extracting.
+  bool list = 4 [(param) = {
+    name: "list"
+    local: true
+  }];
+  // Print a single file from inside the artifact archive to stdout (e.g. --file torture.log).
+  string file = 5 [(param) = {
+    name: "file"
+    local: true
+  }];
+  // Save the raw .tar archive instead of extracting it (default: ./<name>.tar).
+  bool raw = 6 [(param) = {
+    name: "raw"
+    local: true
+  }];
+}
+
+message CIArtifactEntry {
+  string path = 1;
+  int64 size_bytes = 2;
+  string type = 3; // "file", "dir", "symlink"
+}
+
+message GetCIArtifactResponse {
+  CIArtifact artifact = 1;
+  // Local directory (or file path with --raw) written by the CLI.
+  string output_dir = 2;
+  // Archive entries listed or extracted by the CLI.
+  repeated CIArtifactEntry entries = 3;
+  // File contents printed when --file is given.
+  string file_content = 4;
 }
 
 message SweepCIObjectsRequest {

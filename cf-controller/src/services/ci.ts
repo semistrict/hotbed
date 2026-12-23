@@ -37,7 +37,11 @@ import {
 	readGzippedR2Slice,
 	sweepCIObjects,
 } from "../ci-gc.ts";
-import { signCIArtifactToken, signCICacheToken } from "../ci-artifacts-route.ts";
+import {
+	signCIArtifactReadToken,
+	signCIArtifactToken,
+	signCICacheToken,
+} from "../ci-artifacts-route.ts";
 import { utf8SafePageLength } from "../settle.ts";
 import { coverEvents, coveringJobs } from "../ci-covers.ts";
 import {
@@ -78,6 +82,7 @@ import { ErrorCode, codeOf, fromUnknownError, hotbedError } from "../errors.ts";
 import { GC_BUCKET_NAME } from "../gc-schedule.ts";
 import {
 	CIAnnotationSchema,
+	CIArtifactSchema,
 	CIBlobSchema,
 	CIJobSchema,
 	CIJobSkipSchema,
@@ -101,9 +106,11 @@ import {
 	DeleteCISkipResponseSchema,
 	DeleteCIWebhookResponseSchema,
 	FindCoveringCIJobsResponseSchema,
+	GetCIArtifactResponseSchema,
 	GetCIBlobResponseSchema,
 	GetCILogResponseSchema,
 	GetCIOutputResponseSchema,
+	ListCIArtifactsResponseSchema,
 	ListCIRunsResponseSchema,
 	ListCISkipsResponseSchema,
 	ListCIWebhooksResponseSchema,
@@ -119,6 +126,7 @@ import {
 	UnregisterCIWorkflowResponseSchema,
 	UpdateCIWebhookResponseSchema,
 	type CIAnnotation,
+	type CIArtifact,
 	type CIBlob,
 	type CIJob,
 	type CIJobSkip,
@@ -3855,7 +3863,64 @@ export function createCIService(
 		});
 	}
 
-	function buildRunDetail(runId: string): CIRunDetail {
+	const CI_ARTIFACT_DOWNLOAD_TOKEN_TTL_MS = 15 * 60_000;
+
+	function artifactDownloadURL(safeRun: string, safeName: string): string {
+		const path = `/ci-artifacts/${ctrl.clusterId}/${safeRun}/${safeName}`;
+		const origin = (ctrl.store.meta.get("public_origin") ?? "").replace(/\/+$/, "");
+		return origin ? `${origin}${path}` : path;
+	}
+
+	async function listRunArtifacts(runId: string, includeTokens: boolean): Promise<CIArtifact[]> {
+		if (!gcBucket) return [];
+		const safeRun = sanitizeKey(runId);
+		const prefix = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/artifacts/${safeRun}/`;
+		const nowMs = ctrl.now();
+		let downloadToken = "";
+		if (includeTokens && artifactSecret) {
+			downloadToken = await signCIArtifactReadToken(
+				artifactSecret,
+				ctrl.clusterId,
+				safeRun,
+				nowMs + CI_ARTIFACT_DOWNLOAD_TOKEN_TTL_MS,
+			);
+		}
+		const artifacts: CIArtifact[] = [];
+		let cursor: string | undefined;
+		for (let pageIdx = 0; pageIdx < 10; pageIdx++) {
+			const page = await gcBucket.list({
+				prefix,
+				cursor,
+				limit: 1000,
+				include: ["customMetadata"],
+			});
+			for (const obj of page.objects) {
+				if (!obj.key.startsWith(prefix) || !obj.key.endsWith(".tar")) continue;
+				const safeName = obj.key.slice(prefix.length, -4);
+				if (!safeName || safeName === GIT_BUNDLE_ARTIFACT_NAME) continue;
+				const metaExp = Number(obj.customMetadata?.expiresAt ?? "0");
+				if (metaExp > 0 && metaExp <= nowMs) continue;
+				const displayName = obj.customMetadata?.name?.trim() || safeName;
+				artifacts.push(
+					create(CIArtifactSchema, {
+						runId,
+						name: displayName,
+						sizeBytes: BigInt(obj.size),
+						uploadedAt: BigInt(obj.uploaded.getTime()),
+						expiresAt: metaExp > 0 ? BigInt(Math.floor(metaExp)) : 0n,
+						downloadUrl: downloadToken ? artifactDownloadURL(safeRun, safeName) : "",
+						downloadToken,
+					}),
+				);
+			}
+			if (!page.truncated || !page.cursor) break;
+			cursor = page.cursor;
+		}
+		artifacts.sort((a, b) => a.name.localeCompare(b.name));
+		return artifacts;
+	}
+
+	async function buildRunDetail(runId: string): Promise<CIRunDetail> {
 		const run = ctrl.store.ci.getRun(runId);
 		const jobs = ctrl.store.ci.listJobs(runId);
 		const blobs = ctrl.store.ci.listRunBlobs(runId);
@@ -3921,6 +3986,12 @@ export function createCIService(
 			estimatedRemainingMs: BigInt(timing.estimatedRemainingMs),
 			estimatedEndAt: BigInt(timing.estimatedEndAt),
 		});
+		let artifacts: CIArtifact[] = [];
+		try {
+			artifacts = await listRunArtifacts(run.id, false);
+		} catch {
+			// Best effort: never fail GetCIRun if R2 listing transiently errors.
+		}
 		return create(CIRunDetailSchema, {
 			run: toProtoRun(run, {
 				estimatedDurationMs: timing.estimatedTotalMs || workflowMedianMs,
@@ -3932,6 +4003,7 @@ export function createCIService(
 			annotations,
 			blobs: blobs.map(toProtoBlob),
 			perf,
+			artifacts,
 		});
 	}
 
@@ -5692,7 +5764,7 @@ export function createCIService(
 			});
 		},
 
-		getCIRun(req) {
+		async getCIRun(req) {
 			return buildRunDetail(req.runId);
 		},
 
@@ -6035,6 +6107,68 @@ export function createCIService(
 				runId: job.runId,
 				jobId: job.id,
 				outputs: hydrated,
+			});
+		},
+
+		async listCIArtifacts(req) {
+			const run = ctrl.store.ci.getRun(req.runId);
+			const artifacts = await listRunArtifacts(run.id, true);
+			return create(ListCIArtifactsResponseSchema, {
+				runId: run.id,
+				artifacts,
+			});
+		},
+
+		async getCIArtifact(req) {
+			const run = ctrl.store.ci.getRun(req.runId);
+			const rawName = req.name.trim();
+			if (!rawName) {
+				throw hotbedError(ErrorCode.InvalidArgs, "artifact name is required");
+			}
+			if (!gcBucket) {
+				throw hotbedError(ErrorCode.Conflict, "R2 bucket (GC_BUCKET) is not configured");
+			}
+			if (!artifactSecret) {
+				throw hotbedError(
+					ErrorCode.Conflict,
+					"CI_ARTIFACT_SECRET is not configured on this controller",
+				);
+			}
+			const safeRun = sanitizeKey(run.id);
+			const safeName = sanitizeKey(rawName);
+			if (!safeName || safeName === GIT_BUNDLE_ARTIFACT_NAME) {
+				throw hotbedError(
+					ErrorCode.NotFound,
+					`CI artifact "${rawName}" not found for run "${run.id}"`,
+				).withSuggestion(`run \`hotbed ci artifacts ${run.id}\` to list available artifacts`);
+			}
+			const r2Key = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/artifacts/${safeRun}/${safeName}.tar`;
+			const head = await gcBucket.head(r2Key);
+			const nowMs = ctrl.now();
+			const metaExp = Number(head?.customMetadata?.expiresAt ?? "0");
+			if (!head || (metaExp > 0 && metaExp <= nowMs)) {
+				throw hotbedError(
+					ErrorCode.NotFound,
+					`CI artifact "${rawName}" not found for run "${run.id}"`,
+				).withSuggestion(`run \`hotbed ci artifacts ${run.id}\` to list available artifacts`);
+			}
+			const downloadToken = await signCIArtifactReadToken(
+				artifactSecret,
+				ctrl.clusterId,
+				safeRun,
+				nowMs + CI_ARTIFACT_DOWNLOAD_TOKEN_TTL_MS,
+			);
+			const displayName = head.customMetadata?.name?.trim() || rawName;
+			return create(GetCIArtifactResponseSchema, {
+				artifact: create(CIArtifactSchema, {
+					runId: run.id,
+					name: displayName,
+					sizeBytes: BigInt(head.size),
+					uploadedAt: BigInt(head.uploaded.getTime()),
+					expiresAt: metaExp > 0 ? BigInt(Math.floor(metaExp)) : 0n,
+					downloadUrl: artifactDownloadURL(safeRun, safeName),
+					downloadToken,
+				}),
 			});
 		},
 

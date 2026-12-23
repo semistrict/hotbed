@@ -4,6 +4,7 @@ import type { ControllerEnv } from "./controller-do.ts";
 const SEGMENT_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const CACHE_KEY_RE = /^[a-zA-Z0-9._-]{1,256}$/;
 const TOKEN_PREFIX = "ci-art-v1";
+const TOKEN_RO_PREFIX = "ci-art-ro-v1";
 const CACHE_TOKEN_PREFIX = "ci-cache-v1";
 
 /** The HMAC key of run-scoped CI artifact tokens: the CI_ARTIFACT_SECRET secret. */
@@ -65,6 +66,60 @@ export async function signCIArtifactToken(
 	return `${exp}.${toBase64Url(sig)}`;
 }
 
+/**
+ * Mints a read-only run-scoped HMAC-SHA256 bearer token authorizing CI artifact
+ * downloads (GET only) for `(clusterId, runId)` until `expiresAtMs`.
+ */
+export async function signCIArtifactReadToken(
+	secret: string,
+	clusterId: string,
+	runId: string,
+	expiresAtMs: number,
+): Promise<string> {
+	const exp = Math.floor(expiresAtMs);
+	const payload = `${TOKEN_RO_PREFIX}:${clusterId}:${runId}:${exp}`;
+	const key = await importHmacKey(secret, ["sign"]);
+	const sig = new Uint8Array(
+		await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload)),
+	);
+	return `ro.${exp}.${toBase64Url(sig)}`;
+}
+
+export async function verifyCIArtifactTokenAccess(
+	secret: string,
+	token: string,
+	clusterId: string,
+	runId: string,
+	nowMs = Date.now(),
+): Promise<{ valid: boolean; writable: boolean }> {
+	if (!secret || !token) return { valid: false, writable: false };
+	let readOnly = false;
+	let body = token;
+	if (token.startsWith("ro.")) {
+		readOnly = true;
+		body = token.slice(3);
+	}
+	const dot = body.indexOf(".");
+	if (dot <= 0) return { valid: false, writable: false };
+	const rawExp = body.slice(0, dot);
+	const rawSig = body.slice(dot + 1);
+	if (!/^\d+$/.test(rawExp)) return { valid: false, writable: false };
+	const exp = Number(rawExp);
+	if (!Number.isSafeInteger(exp) || exp <= nowMs) return { valid: false, writable: false };
+	const sigBytes = fromBase64Url(rawSig);
+	if (!sigBytes || sigBytes.byteLength !== 32) return { valid: false, writable: false };
+	const prefix = readOnly ? TOKEN_RO_PREFIX : TOKEN_PREFIX;
+	const payload = `${prefix}:${clusterId}:${runId}:${exp}`;
+	const key = await importHmacKey(secret, ["verify"]);
+	const ok = await crypto.subtle.verify(
+		"HMAC",
+		key,
+		sigBytes as unknown as BufferSource,
+		new TextEncoder().encode(payload),
+	);
+	return { valid: ok, writable: ok && !readOnly };
+}
+
 export async function verifyCIArtifactToken(
 	secret: string,
 	token: string,
@@ -72,24 +127,7 @@ export async function verifyCIArtifactToken(
 	runId: string,
 	nowMs = Date.now(),
 ): Promise<boolean> {
-	if (!secret || !token) return false;
-	const dot = token.indexOf(".");
-	if (dot <= 0) return false;
-	const rawExp = token.slice(0, dot);
-	const rawSig = token.slice(dot + 1);
-	if (!/^\d+$/.test(rawExp)) return false;
-	const exp = Number(rawExp);
-	if (!Number.isSafeInteger(exp) || exp <= nowMs) return false;
-	const sigBytes = fromBase64Url(rawSig);
-	if (!sigBytes || sigBytes.byteLength !== 32) return false;
-	const payload = `${TOKEN_PREFIX}:${clusterId}:${runId}:${exp}`;
-	const key = await importHmacKey(secret, ["verify"]);
-	return crypto.subtle.verify(
-		"HMAC",
-		key,
-		sigBytes as unknown as BufferSource,
-		new TextEncoder().encode(payload),
-	);
+	return (await verifyCIArtifactTokenAccess(secret, token, clusterId, runId, nowMs)).valid;
 }
 
 /**
@@ -289,8 +327,12 @@ export async function handleCIArtifactRoute(
 	const authHeader = request.headers.get("Authorization") ?? "";
 	const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
 	const secret = ciArtifactSigningSecret(env);
-	if (!(await verifyCIArtifactToken(secret, token, clusterId, runId))) {
+	const auth = await verifyCIArtifactTokenAccess(secret, token, clusterId, runId);
+	if (!auth.valid) {
 		return Response.json({ message: "unauthorized CI artifact token" }, { status: 401 });
+	}
+	if (request.method !== "GET" && !auth.writable) {
+		return Response.json({ message: "read-only CI artifact token cannot upload" }, { status: 403 });
 	}
 
 	const bucket = env.GC_BUCKET;

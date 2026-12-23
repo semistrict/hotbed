@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
 	handleCIArtifactRoute,
 	handleCICacheRoute,
+	signCIArtifactReadToken,
 	signCIArtifactToken,
 	signCICacheToken,
 	verifyCIArtifactToken,
+	verifyCIArtifactTokenAccess,
 	verifyCICacheToken,
 } from "./ci-artifacts-route.ts";
 import type { ControllerEnv } from "./controller-do.ts";
@@ -203,6 +205,30 @@ describe("ci-artifacts-route", () => {
 			env,
 		);
 		expect(cross?.status).toBe(401);
+
+		// Read-only artifact token allows GET but refuses PUT/POST/DELETE with 403.
+		const roToken = await signCIArtifactReadToken(secret, "c1", "ci-123", Date.now() + 60_000);
+		expect(await verifyCIArtifactTokenAccess(secret, roToken, "c1", "ci-123")).toEqual({
+			valid: true,
+			writable: false,
+		});
+		const roGet = await handleCIArtifactRoute(
+			new Request(url, { method: "GET", headers: { Authorization: `Bearer ${roToken}` } }),
+			url,
+			env,
+		);
+		expect(roGet?.status).toBe(200);
+		expect(new TextDecoder().decode(await roGet!.arrayBuffer())).toBe("tar-bytes-hello");
+		const roPut = await handleCIArtifactRoute(
+			new Request(url, {
+				method: "PUT",
+				headers: { Authorization: `Bearer ${roToken}` },
+				body: "overwrite",
+			}),
+			url,
+			env,
+		);
+		expect(roPut?.status).toBe(403);
 	});
 
 	it("supports multipart upload and GET round-trip", async () => {

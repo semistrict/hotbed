@@ -236,6 +236,8 @@ func report(data any, timestamps bool) (text string, ok bool, err error) {
 		return render(msg, formatCIRunListReport)
 	case fullName(&pb.CIRunDetail{}):
 		return render(msg, formatCIRunDetailReport)
+	case fullName(&pb.GetCIArtifactResponse{}):
+		return render(msg, formatCIArtifactDownload)
 	case fullName(&pb.OutputQuery{}):
 		if timestamps {
 			return render(msg, func(res *pb.OutputQuery) string { return formatOutputQueryWithTimestamps(res, time.Now()) })

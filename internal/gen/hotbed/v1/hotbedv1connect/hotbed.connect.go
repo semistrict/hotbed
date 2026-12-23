@@ -612,6 +612,10 @@ const (
 	CIServiceGetCILogProcedure = "/hotbed.v1.CIService/GetCILog"
 	// CIServiceGetCIOutputProcedure is the procedure name of the CIService's GetCIOutput RPC.
 	CIServiceGetCIOutputProcedure = "/hotbed.v1.CIService/GetCIOutput"
+	// CIServiceListCIArtifactsProcedure is the procedure name of the CIService's ListCIArtifacts RPC.
+	CIServiceListCIArtifactsProcedure = "/hotbed.v1.CIService/ListCIArtifacts"
+	// CIServiceGetCIArtifactProcedure is the procedure name of the CIService's GetCIArtifact RPC.
+	CIServiceGetCIArtifactProcedure = "/hotbed.v1.CIService/GetCIArtifact"
 	// CIServiceSweepCIObjectsProcedure is the procedure name of the CIService's SweepCIObjects RPC.
 	CIServiceSweepCIObjectsProcedure = "/hotbed.v1.CIService/SweepCIObjects"
 	// CIServiceRegisterCIWorkflowProcedure is the procedure name of the CIService's RegisterCIWorkflow
@@ -9179,6 +9183,22 @@ var (
 			IdempotencyLevel: connect.IdempotencyIdempotent,
 		}
 	})
+	cIServiceListCIArtifactsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("ListCIArtifacts"),
+			Procedure:        CIServiceListCIArtifactsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cIServiceGetCIArtifactSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("GetCIArtifact"),
+			Procedure:        CIServiceGetCIArtifactProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
 	cIServiceSweepCIObjectsSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -9326,6 +9346,12 @@ type CIServiceClient interface {
 	// Read hydrated job outputs for a CI job (transparently fetching large outputs
 	// offloaded to R2 object storage).
 	GetCIOutput(context.Context, *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error)
+	// List artifacts uploaded by actions/upload-artifact for a CI run.
+	ListCIArtifacts(context.Context, *v1.ListCIArtifactsRequest) (*v1.ListCIArtifactsResponse, error)
+	// Download or inspect an artifact uploaded by actions/upload-artifact for a CI run.
+	// Extracts the archive to --output (default: ./<name>), lists archive entries with
+	// --list, prints a single file to stdout with --file, or saves the raw tar with --raw.
+	GetCIArtifact(context.Context, *v1.GetCIArtifactRequest) (*v1.GetCIArtifactResponse, error)
 	// Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
 	SweepCIObjects(context.Context, *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error)
 	// Register (or update) a named GitHub-compatible CI workflow for a project/repo,
@@ -9406,6 +9432,12 @@ type CIServiceHandler interface {
 	// Read hydrated job outputs for a CI job (transparently fetching large outputs
 	// offloaded to R2 object storage).
 	GetCIOutput(context.Context, *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error)
+	// List artifacts uploaded by actions/upload-artifact for a CI run.
+	ListCIArtifacts(context.Context, *v1.ListCIArtifactsRequest) (*v1.ListCIArtifactsResponse, error)
+	// Download or inspect an artifact uploaded by actions/upload-artifact for a CI run.
+	// Extracts the archive to --output (default: ./<name>), lists archive entries with
+	// --list, prints a single file to stdout with --file, or saves the raw tar with --raw.
+	GetCIArtifact(context.Context, *v1.GetCIArtifactRequest) (*v1.GetCIArtifactResponse, error)
 	// Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
 	SweepCIObjects(context.Context, *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error)
 	// Register (or update) a named GitHub-compatible CI workflow for a project/repo,
@@ -9471,6 +9503,8 @@ func RegisterCIServiceHandler(server *connect.Server, svc CIServiceHandler) {
 		connect.Method{Spec: cIServiceCancelCIRunSpec(), Handler: adapter.cancelCIRun},
 		connect.Method{Spec: cIServiceGetCILogSpec(), Handler: adapter.getCILog},
 		connect.Method{Spec: cIServiceGetCIOutputSpec(), Handler: adapter.getCIOutput},
+		connect.Method{Spec: cIServiceListCIArtifactsSpec(), Handler: adapter.listCIArtifacts},
+		connect.Method{Spec: cIServiceGetCIArtifactSpec(), Handler: adapter.getCIArtifact},
 		connect.Method{Spec: cIServiceSweepCIObjectsSpec(), Handler: adapter.sweepCIObjects},
 		connect.Method{Spec: cIServiceRegisterCIWorkflowSpec(), Handler: adapter.registerCIWorkflow},
 		connect.Method{Spec: cIServiceListCIWorkflowsSpec(), Handler: adapter.listCIWorkflows},
@@ -9520,6 +9554,14 @@ func (UnimplementedCIServiceHandler) GetCILog(context.Context, *v1.GetCILogReque
 
 func (UnimplementedCIServiceHandler) GetCIOutput(context.Context, *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.GetCIOutput is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) ListCIArtifacts(context.Context, *v1.ListCIArtifactsRequest) (*v1.ListCIArtifactsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.ListCIArtifacts is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) GetCIArtifact(context.Context, *v1.GetCIArtifactRequest) (*v1.GetCIArtifactResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.GetCIArtifact is not implemented")
 }
 
 func (UnimplementedCIServiceHandler) SweepCIObjects(context.Context, *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error) {
@@ -9645,6 +9687,22 @@ func (c *cIServiceClient) GetCILog(ctx context.Context, req *v1.GetCILogRequest)
 func (c *cIServiceClient) GetCIOutput(ctx context.Context, req *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error) {
 	var res v1.GetCIOutputResponse
 	if err := c.client.CallUnary(ctx, cIServiceGetCIOutputSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) ListCIArtifacts(ctx context.Context, req *v1.ListCIArtifactsRequest) (*v1.ListCIArtifactsResponse, error) {
+	var res v1.ListCIArtifactsResponse
+	if err := c.client.CallUnary(ctx, cIServiceListCIArtifactsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) GetCIArtifact(ctx context.Context, req *v1.GetCIArtifactRequest) (*v1.GetCIArtifactResponse, error) {
+	var res v1.GetCIArtifactResponse
+	if err := c.client.CallUnary(ctx, cIServiceGetCIArtifactSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -9866,6 +9924,30 @@ func (h cIServiceHandler) getCIOutput(ctx context.Context, _ connect.Spec, strea
 		return err
 	}
 	res, err := h.svc.GetCIOutput(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) listCIArtifacts(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCIArtifactsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCIArtifacts(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) getCIArtifact(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetCIArtifactRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetCIArtifact(ctx, &req)
 	if err != nil {
 		return err
 	}

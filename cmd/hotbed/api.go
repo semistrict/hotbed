@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -100,15 +101,18 @@ func (f controllerClient) runner(d deps, sessions apicmd.Sessions) (*apicmd.Runn
 	if err != nil {
 		return nil, err
 	}
+	baseURL, _ := api.ControllerBaseURL(f.Controller)
 	hooks := cliHooks{
-		here:    d.here,
-		cache:   d.cache,
-		stderr:  d.stderr,
-		gitAuth: hotbedv1connect.NewGitAuthServiceClient(calls),
-		cfAuth:  hotbedv1connect.NewCloudflareAuthServiceClient(calls),
-		reviews: hotbedv1connect.NewReviewServiceClient(calls),
-		openURL: d.openURL,
-		t3URL:   d.t3codeThreadURL,
+		here:              d.here,
+		cache:             d.cache,
+		stderr:            d.stderr,
+		streamHTTP:        d.stream,
+		controllerBaseURL: baseURL,
+		gitAuth:           hotbedv1connect.NewGitAuthServiceClient(calls),
+		cfAuth:            hotbedv1connect.NewCloudflareAuthServiceClient(calls),
+		reviews:           hotbedv1connect.NewReviewServiceClient(calls),
+		openURL:           d.openURL,
+		t3URL:             d.t3codeThreadURL,
 		repo: func(ctx context.Context) (string, error) {
 			return f.resolveRepo(ctx, d, "", "", "")
 		},
@@ -144,9 +148,11 @@ func (s cliSessions) Named(_ context.Context, given string) (string, error) {
 // cliHooks is the Go hooks hotbed.proto's commands name.
 type cliHooks struct {
 	here
-	cache   string // where this machine keeps cursors: each session's polls', each review's responses'
-	stderr  io.Writer
-	gitAuth hotbedv1connect.GitAuthServiceClient
+	cache             string // where this machine keeps cursors: each session's polls', each review's responses'
+	stderr            io.Writer
+	streamHTTP        *http.Client
+	controllerBaseURL string
+	gitAuth           hotbedv1connect.GitAuthServiceClient
 	cfAuth  hotbedv1connect.CloudflareAuthServiceClient
 	reviews hotbedv1connect.ReviewServiceClient
 	openURL func(ctx context.Context, url string) error
