@@ -133,14 +133,14 @@ func TestCladefsMemoryStarvationHoldsNewWork(t *testing.T) {
 	}
 	a := e.Heartbeat("c").Admission
 	sig := signal(a, "cladefs-memory")
-	if !a.Holding || sig == nil || !sig.Holding || !sig.Floor || sig.Waiting != 1 || sig.Limit != float64(4*GiB) || sig.Resume != float64(4*GiB+512<<20) {
+	if !a.Holding || sig == nil || !sig.Holding || !sig.Floor || sig.Waiting != 1 || sig.Limit != float64(4*GiB) || sig.Resume != float64(4*GiB+1*GiB) {
 		t.Fatalf("admission while cladefsd full = %+v (signal=%+v)", a, sig)
 	}
 	if holds := feedOf(t, e, "hold"); len(holds) != 1 || !strings.Contains(holds[0], "cladefsd host memory full") {
 		t.Errorf("hold events = %q, want cladefsd full hold", holds)
 	}
 
-	// 2. No longer full, but still evicting within the 12.5% hysteresis band near floor -> still holds.
+	// 2. No longer full, but still evicting within the 12.5% hold band -> still holds.
 	now = now.Add(10 * time.Second)
 	e.mu.Lock()
 	e.objectStore = &pb.ObjectStoreStats{
@@ -157,7 +157,32 @@ func TestCladefsMemoryStarvationHoldsNewWork(t *testing.T) {
 		t.Fatalf("c-cladefs while pressured near floor = %v, want queued", s)
 	}
 
-	// 3. Routine cold-cache trimming above the 12.5% band (e.g. 25% above floor) -> NOT starved; resumes and admits!
+	// 2b. Limit briefly bounces above 1.125x floor (4.5 GiB) to 4.75 GiB while
+	// still pressured (< 1.25x floor resume band) -> hysteresis keeps the hold
+	// latched with zero unhold/hold flapping.
+	now = now.Add(5 * time.Second)
+	e.mu.Lock()
+	e.objectStore = &pb.ObjectStoreStats{
+		ExtentCacheBytes:      4*GiB + 512<<20,
+		ExtentCacheLimitBytes: 4*GiB + 768<<20,
+		ExtentCacheFloorBytes: 4 * GiB,
+		MemoryPressure:        true,
+		MemoryFull:            false,
+	}
+	e.mu.Unlock()
+	e.Sample()
+	e.admit(t.Context())
+	if s := e.state("c-cladefs"); s != queued {
+		t.Fatalf("c-cladefs in hysteresis band = %v, want queued", s)
+	}
+	if unholds := feedOf(t, e, "unhold"); len(unholds) != 0 {
+		t.Fatalf("unexpected unhold while oscillating in hysteresis band: %q", unholds)
+	}
+	if holds := feedOf(t, e, "hold"); len(holds) != 1 {
+		t.Fatalf("hold events = %d, want 1 (no flapping)", len(holds))
+	}
+
+	// 3. Routine cold-cache trimming at/above the 25% resume band (5 GiB) -> resumes and admits!
 	now = now.Add(10 * time.Second)
 	e.mu.Lock()
 	e.objectStore = &pb.ObjectStoreStats{

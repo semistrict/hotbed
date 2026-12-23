@@ -78,28 +78,40 @@ func (e *Engine) weighMemPressure(p float64) bool {
 	return e.memPressureHolding
 }
 
-// cladefsMemoryStarved reports whether cladefsd's memory governor says the
-// host is full (cache squeezed to its floor, refusing new cells) or actively
-// evicting at/near its floor (within a 12.5% hysteresis band above floor).
+// cladefsMemoryStarved updates e.cladefsMemHolding with hysteresis and reports
+// whether cladefsd's memory governor should hold new work: engages when the
+// host is full (cache at floor) or actively evicting within 12.5% above floor
+// (limit <= 1.125*floor), and stays held while still pressured until the cache
+// allowance recovers to >= 25% above floor (limit >= 1.25*floor). This prevents
+// 5s hold/unhold flapping when the DAX cache allowance oscillates near floor.
 // Call with e.mu held.
 func (e *Engine) cladefsMemoryStarved() (bool, string) {
 	os := e.objectStore
 	if os == nil {
+		e.cladefsMemHolding = false
 		return false, ""
 	}
 	floor := os.GetExtentCacheFloorBytes()
 	limit := os.GetExtentCacheLimitBytes()
 	used := os.GetExtentCacheBytes()
-	if os.GetMemoryFull() {
+	holdBand := floor + floor/8
+	resumeBand := floor + floor/4
+	switch {
+	case os.GetMemoryFull():
+		e.cladefsMemHolding = true
 		if floor > 0 {
 			return true, fmt.Sprintf("cladefsd host memory full (DAX cache %s at %s floor); new work waits for cache headroom", gib(int64(used)), gib(int64(floor)))
 		}
 		return true, "cladefsd host memory full (DAX cache at floor); new work waits for cache headroom"
-	}
-	if os.GetMemoryPressure() && floor > 0 && limit > 0 && limit <= floor+floor/8 {
+	case os.GetMemoryPressure() && floor > 0 && limit > 0 && limit <= holdBand:
+		e.cladefsMemHolding = true
 		return true, fmt.Sprintf("cladefsd memory pressure near floor (DAX cache limit %s, floor %s); new work waits for cache headroom", gib(int64(limit)), gib(int64(floor)))
+	case e.cladefsMemHolding && os.GetMemoryPressure() && floor > 0 && limit > 0 && limit < resumeBand:
+		return true, fmt.Sprintf("cladefsd memory pressure recovering (DAX cache limit %s, resumes at %s); new work waits for cache headroom", gib(int64(limit)), gib(int64(resumeBand)))
+	default:
+		e.cladefsMemHolding = false
+		return false, ""
 	}
-	return false, ""
 }
 
 // cladefsMemoryTight reports whether cladefsd's memory governor is full or
@@ -390,7 +402,7 @@ func (e *Engine) admission() *pb.Admission {
 			val = float64(os.GetExtentCacheBytes())
 		}
 		floor := os.GetExtentCacheFloorBytes()
-		resume := floor + floor/8
+		resume := floor + floor/4
 		detail := fmt.Sprintf("DAX cache holding %s", gib(int64(os.GetExtentCacheBytes())))
 		if os.GetMemoryFull() {
 			detail += " (host memory full)"

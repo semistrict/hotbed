@@ -360,6 +360,7 @@ type Engine struct {
 	// new work on the node now, if anything, and since when.
 	cpu                cpuGate
 	memPressureHolding bool
+	cladefsMemHolding  bool
 	// cladefsd holds new work while the node's cladefsd cannot do its job.
 	cladefsd cladefsdGate
 	held     hold
