@@ -49,6 +49,7 @@ type lifecycleTestResolver struct {
 	// bootTimeout names workspaces whose VM times out waiting for hotbed-guestd.
 	bootTimeout map[string]bool
 	bootError   func(string) error
+	onEnsureVM  func(ctx context.Context, wsID string, size unit.VMBoot)
 }
 
 func newLifecycleTestResolver() *lifecycleTestResolver {
@@ -64,7 +65,13 @@ func newLifecycleTestResolver() *lifecycleTestResolver {
 	}
 }
 
-func (r *lifecycleTestResolver) EnsureVM(_ context.Context, wsID string, size unit.VMBoot) (*guestd.Client, error) {
+func (r *lifecycleTestResolver) EnsureVM(ctx context.Context, wsID string, size unit.VMBoot) (*guestd.Client, error) {
+	r.mu.Lock()
+	cb := r.onEnsureVM
+	r.mu.Unlock()
+	if cb != nil {
+		cb(ctx, wsID, size)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sizes[wsID] = size
@@ -2089,4 +2096,83 @@ func TestRetireOneVMAllowsFullSyncShutdownBudget(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("ws-sync-budget never entered Teardown")
 	}
+}
+
+// Sync must overlap booting a stopped VM with incoming bundle streaming
+// (using NoWait so it never stalls on RAM pressure), and cancel + release
+// w.vm.RLock cleanly if the bundle stream aborts.
+func TestSyncPrewarmsVMWhileReceivingBundle(t *testing.T) {
+	t.Parallel()
+	eng, resolver, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, eng, resolver, "ws-prewarm", *now)
+
+	// Mark the workspace's VM stopped so ClientFor fails and Sync must boot it.
+	resolver.mu.Lock()
+	resolver.stopped["ws-prewarm"] = true
+	prewarmStarted := make(chan unit.VMBoot, 1)
+	prewarmCanceled := make(chan struct{}, 1)
+	resolver.onEnsureVM = func(ctx context.Context, wsID string, size unit.VMBoot) {
+		if wsID != "ws-prewarm" {
+			return
+		}
+		select {
+		case prewarmStarted <- size:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case prewarmCanceled <- struct{}{}:
+		default:
+		}
+	}
+	resolver.mu.Unlock()
+
+	eng.mu.Lock()
+	w := eng.workspaces["ws-prewarm"]
+	w.ws().Repos = []*pb.WorkspaceRepo{{Repo: "app", BaseCommit: "base1", Tree: "tree-old"}}
+	eng.mu.Unlock()
+
+	pr, pw := io.Pipe()
+	syncDone := make(chan error, 1)
+	go func() {
+		_, err := eng.Sync(t.Context(), &pb.SyncHeader{
+			WorkspaceId: "ws-prewarm",
+			Repo:        "app",
+			Tree:        "tree-new",
+			Commit:      "commit-new",
+		}, pr)
+		syncDone <- err
+	}()
+
+	// Prewarm must begin BEFORE the bundle stream finishes!
+	select {
+	case size := <-prewarmStarted:
+		if !size.NoWait {
+			t.Fatalf("prewarm EnsureVM called with NoWait=false, want NoWait=true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sync did not start PrewarmVM while receiving bundle")
+	}
+
+	// Aborting the stream cancels PrewarmVM and releases w.vm.RLock cleanly.
+	_ = pw.CloseWithError(errors.New("client disconnected"))
+	select {
+	case <-prewarmCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PrewarmVM context was not canceled when Sync stream aborted")
+	}
+	select {
+	case err := <-syncDone:
+		if err == nil {
+			t.Fatal("expected Sync to return stream error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Sync to return after stream abort")
+	}
+
+	// Verify w.vm.RLock was released (TryLock succeeds immediately).
+	if !w.vm.TryLock() {
+		t.Fatal("w.vm.RLock leaked after Sync aborted during PrewarmVM")
+	}
+	w.vm.Unlock()
 }

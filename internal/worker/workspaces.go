@@ -999,6 +999,33 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		return nil, syncConflictError(ws.Id, ws.SessionId, blockers)
 	}
 	e.mu.Unlock()
+	// Start booting a stopped VM in parallel with receiving the git bundle so
+	// Firecracker startup overlaps with network transfer instead of adding 3-5s
+	// serially after receiveBundle finishes. Skip if capture/snapshot is active
+	// or if w.vm.TryRLock fails so bundle draining is never blocked.
+	var prewarmDone chan struct{}
+	if !e.isNativeHostWorkspace(ws.Id) && e.usesRuntime(ws.Id) {
+		if prewarmer, ok := e.cfg.Runtime.(interface {
+			PrewarmVM(context.Context, string) error
+		}); ok {
+			e.mu.Lock()
+			canPrewarm := w.captureDone == nil && !w.capturing && w.snapshotDone == nil && !w.releasing && w.ws().State != released
+			e.mu.Unlock()
+			if canPrewarm && w.vm.TryRLock() {
+				prewarmCtx, prewarmCancel := context.WithCancel(ctx)
+				prewarmDone = make(chan struct{})
+				go func() {
+					defer close(prewarmDone)
+					defer w.vm.RUnlock()
+					_ = prewarmer.PrewarmVM(prewarmCtx, ws.Id)
+				}()
+				defer func() {
+					prewarmCancel()
+					<-prewarmDone
+				}()
+			}
+		}
+	}
 	// Drain the incoming bundle into temp files BEFORE waiting on any in-flight
 	// background auto-capture (w.captureDone) so large bundles cannot overflow
 	// the worker's tunnel receive queue while capture uploads to R2.
@@ -1120,6 +1147,11 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		if isHost {
 			c, err = e.applyNativeHost(ctx, dir, f, commit, r.BaseCommit, subs)
 		} else if e.usesRuntime(ws.Id) {
+			if prewarmDone != nil {
+				pwWait := time.Now()
+				<-prewarmDone
+				syncTimings.VMBoot += time.Since(pwWait)
+			}
 			c, err = e.applyViaRuntime(ctx, ws.Id, r.Repo, f, commit, r.BaseCommit, subs, &syncTimings)
 		} else {
 			c, err = e.apply(ctx, volPath, dir, f, commit, r.BaseCommit, subs)

@@ -1488,11 +1488,15 @@ func (e *Engine) measureCells(ctx context.Context, cells map[string]*pb.CladefsC
 	if b == nil || len(cells) == 0 {
 		return nil
 	}
-	isGone := func(id string) bool {
+	isGone := func(id string, cell *pb.CladefsCell) bool {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		w, exists := e.workspaces[id]
-		return !exists || w.ws().State == released || w.releasing
+		if !exists || w.ws().State == released || w.ws().State == failedWS || w.releasing {
+			return true
+		}
+		cur := w.ws().GetCladefsCell()
+		return cur == nil || cur.GetTenant() != cell.GetTenant() || cur.GetCell() != cell.GetCell()
 	}
 	return measureCellsWith(ctx, cells, b.CellDiskBytes, isGone)
 }
@@ -1501,7 +1505,7 @@ func measureCellsWith(
 	ctx context.Context,
 	cells map[string]*pb.CladefsCell,
 	stat func(context.Context, *pb.CladefsCell) (int64, error),
-	isGone func(id string) bool,
+	isGone func(id string, cell *pb.CladefsCell) bool,
 ) map[string]int64 {
 	cctx, cancel := context.WithTimeout(ctx, cellMeasureWait)
 	defer cancel()
@@ -1523,7 +1527,7 @@ func measureCellsWith(
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				if errors.Is(err, storage.ErrNotFound) && isGone != nil && isGone(id) {
+				if errors.Is(err, storage.ErrNotFound) && isGone != nil && isGone(id, cell) {
 					return
 				}
 				failed++

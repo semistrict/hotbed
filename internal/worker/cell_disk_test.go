@@ -86,7 +86,7 @@ func TestMeasureCellsSkipsGoneWorkspacesOnNotFound(t *testing.T) {
 			}
 			return 4096, nil
 		},
-		func(id string) bool {
+		func(id string, _ *pb.CladefsCell) bool {
 			checked = append(checked, id)
 			return id == "gone"
 		},
@@ -96,5 +96,55 @@ func TestMeasureCellsSkipsGoneWorkspacesOnNotFound(t *testing.T) {
 	}
 	if len(checked) != 1 || checked[0] != "gone" {
 		t.Fatalf("isGone checked %v, want [gone]", checked)
+	}
+}
+
+func TestMeasureCellsSkipsSwappedOrFailedWorkspaceCell(t *testing.T) {
+	t.Parallel()
+	// Workspace "swapped" moved from cell 10 -> cell 11 (e.g. after capture or
+	// snapshot replaced its ephemeral cell); workspace "failed" transitioned to
+	// failedWS. Measuring their stale cell IDs returns ErrNotFound and must be
+	// treated as gone rather than logged as a measurement failure.
+	cells := map[string]*pb.CladefsCell{
+		"swapped": {Tenant: 0, Cell: 10},
+		"failed":  {Tenant: 0, Cell: 20},
+		"live":    {Tenant: 0, Cell: 30},
+	}
+	cur := map[string]*workspace{
+		"swapped": {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "swapped", State: idle, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 11}}}},
+		"failed":  {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "failed", State: failedWS, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 20}}}},
+		"live":    {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "live", State: idle, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 30}}}},
+	}
+	isGone := func(id string, cell *pb.CladefsCell) bool {
+		w, ok := cur[id]
+		if !ok || w.ws().State == released || w.ws().State == failedWS || w.releasing {
+			return true
+		}
+		c := w.ws().GetCladefsCell()
+		return c == nil || c.GetTenant() != cell.GetTenant() || c.GetCell() != cell.GetCell()
+	}
+	var suppressed int
+	got := measureCellsWith(
+		t.Context(),
+		cells,
+		func(_ context.Context, cell *pb.CladefsCell) (int64, error) {
+			if cell.GetCell() == 30 {
+				return 8192, nil
+			}
+			return 0, fmt.Errorf("cladefs get disk usage: %w", storage.ErrNotFound)
+		},
+		func(id string, cell *pb.CladefsCell) bool {
+			if isGone(id, cell) {
+				suppressed++
+				return true
+			}
+			return false
+		},
+	)
+	if suppressed != 2 {
+		t.Fatalf("suppressed = %d, want 2 (swapped + failed)", suppressed)
+	}
+	if len(got) != 1 || got["live"] != 8192 {
+		t.Fatalf("got = %v, want only live=8192", got)
 	}
 }

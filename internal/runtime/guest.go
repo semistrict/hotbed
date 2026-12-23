@@ -286,6 +286,17 @@ func (g *GuestRuntime) ForgetCommandProfile(ctx context.Context, wsID, cmdID str
 	return c.ForgetCommandProfile(ctx, cmdID)
 }
 
+// PrewarmVM starts booting wsID's VM if it is not already running, without
+// blocking on host memory pressure (NoWait). Callers invoke this best-effort
+// to overlap VM startup with incoming git bundle transfer during Sync.
+func (g *GuestRuntime) PrewarmVM(ctx context.Context, wsID string) error {
+	if _, err := g.vms.ClientFor(wsID); err == nil {
+		return nil
+	}
+	_, err := g.vms.EnsureVM(ctx, wsID, unit.VMBoot{NoWait: true})
+	return err
+}
+
 func (g *GuestRuntime) ApplySync(ctx context.Context, wsID string, spec SyncSpec) (int, error) {
 	bootStart := time.Now()
 	c, err := g.client(ctx, wsID)
