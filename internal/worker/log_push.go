@@ -16,10 +16,11 @@ import (
 var logPushDebounceWait = time.Second
 
 const (
-	logPushBatchLimit  = 200
-	logPushBatchBytes  = 256 << 10 // 256 KiB per RPC
-	logPushUrgentCount = 50        // flush immediately once 50 INFO entries buffer
-	logPushRPCTimeout  = 15 * time.Second
+	logPushBatchLimit   = 200
+	logPushBatchBytes   = 256 << 10 // 256 KiB per RPC
+	logPushUrgentCount  = 50        // flush immediately once 50 INFO entries buffer
+	logPushRPCTimeout   = 15 * time.Second
+	logPushFlushTimeout = 2 * time.Second
 )
 
 // logPusher drains a worker's daemonlog.Store stream buffer into that worker's
@@ -74,6 +75,27 @@ func (p *logPusher) once(ctx context.Context) (more bool, err error) {
 	return remaining > 0, nil
 }
 
+// flush makes a bounded best-effort attempt to push any remaining buffered
+// daemon logs on worker shutdown/upgrade so final warnings and errors reach
+// WorkerDO instead of staying only in local daemon.jsonl.
+func (p *logPusher) flush(ctx context.Context) {
+	if p == nil || p.logs == nil || p.cluster == nil || p.unsupported {
+		return
+	}
+	count, _ := p.logs.StreamStats()
+	if count == 0 {
+		return
+	}
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logPushFlushTimeout)
+	defer cancel()
+	for {
+		more, err := p.once(fctx)
+		if err != nil || !more {
+			return
+		}
+	}
+}
+
 // runLogPusher streams INFO/WARN/ERROR slog records to WorkerDO until ctx ends:
 // WARN/ERROR and bursts >= logPushUrgentCount flush immediately (even during an
 // active INFO debounce); low-volume INFO trickles coalesce for
@@ -113,6 +135,7 @@ func runLogPusher(ctx context.Context, p *logPusher, wake <-chan struct{}, onFai
 				timer.Reset(rem)
 				select {
 				case <-ctx.Done():
+					p.flush(ctx)
 					return nil
 				case <-kicked:
 					timer.Stop()
@@ -126,6 +149,7 @@ func runLogPusher(ctx context.Context, p *logPusher, wake <-chan struct{}, onFai
 			debounceUntil = time.Time{}
 			select {
 			case <-ctx.Done():
+				p.flush(ctx)
 				return nil
 			case <-kicked:
 			}
@@ -135,6 +159,7 @@ func runLogPusher(ctx context.Context, p *logPusher, wake <-chan struct{}, onFai
 		more, err := p.once(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
+				p.flush(ctx)
 				return nil
 			}
 			e := api.FromConnect(err)
@@ -152,6 +177,7 @@ func runLogPusher(ctx context.Context, p *logPusher, wake <-chan struct{}, onFai
 			timer.Reset(wait)
 			select {
 			case <-ctx.Done():
+				p.flush(ctx)
 				return nil
 			case <-wake:
 				timer.Stop()

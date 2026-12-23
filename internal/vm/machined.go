@@ -548,6 +548,23 @@ func (d *Machined) stopConsole(unit string) {
 	tail.stop()
 }
 
+// Close cancels and waits for all active console-stream goroutines so closing
+// the underlying machined gRPC connection during worker shutdown/upgrade never
+// triggers spurious "console stream ended" warnings for surviving VMs.
+func (d *Machined) Close() error {
+	d.mu.Lock()
+	tails := make([]*consoleTail, 0, len(d.consoles))
+	for unit, tail := range d.consoles {
+		tails = append(tails, tail)
+		delete(d.consoles, unit)
+	}
+	d.mu.Unlock()
+	for _, tail := range tails {
+		tail.stop()
+	}
+	return nil
+}
+
 // Stop deletes unit's machine, stopping it first if it runs: its cell is
 // closed once it returns.
 func (d *Machined) Stop(ctx context.Context, unit string) error {

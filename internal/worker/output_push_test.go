@@ -411,6 +411,49 @@ func TestRunLogPusherDebouncesInfoIgnoresHealthyWakeAndFlushesErrorImmediately(t
 	}
 }
 
+func TestRunLogPusherFlushesBufferedLogsOnShutdown(t *testing.T) {
+	prev := logPushDebounceWait
+	logPushDebounceWait = 10 * time.Second
+	t.Cleanup(func() { logPushDebounceWait = prev })
+
+	logs, err := daemonlog.Open(t.TempDir(), daemonlog.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logs.Close() })
+	logger := slog.New(logs.Handler(slog.DiscardHandler))
+
+	cl := &logCaptureCluster{pushed: make(chan struct{}, 4)}
+	p := &logPusher{logs: logs, cluster: cl, clusterID: "cl"}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- runLogPusher(ctx, p, nil, nil)
+	}()
+
+	// Log a debounced INFO entry and immediately cancel ctx before debounce elapses.
+	logger.Info("final shutdown info")
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runLogPusher returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runLogPusher did not exit after cancel")
+	}
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	if len(cl.batches) != 1 || len(cl.batches[0]) != 1 || cl.batches[0][0].GetMsg() != "final shutdown info" {
+		t.Fatalf("pushed batches on shutdown = %+v, want 1 batch containing final shutdown info", cl.batches)
+	}
+	if rem, _ := logs.StreamStats(); rem != 0 {
+		t.Fatalf("remaining buffered logs = %d, want 0", rem)
+	}
+}
+
 func TestRunOutputPusherSleepsUntilKickedWhenIdle(t *testing.T) {
 	t.Parallel()
 	eng, _ := outputEngine(t, cmdlog.Limit{})

@@ -801,3 +801,74 @@ func TestMachinedSweepRetriesFailedMemoryCellDelete(t *testing.T) {
 		}
 	}
 }
+
+type blockingConsoleStream struct {
+	grpc.ClientStream
+	ctx      context.Context
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (s *blockingConsoleStream) Recv() (*machinedv1.StreamConsoleResponse, error) {
+	select {
+	case <-s.started:
+	default:
+		close(s.started)
+	}
+	<-s.ctx.Done()
+	select {
+	case <-s.canceled:
+	default:
+		close(s.canceled)
+	}
+	return nil, status.Error(codes.Canceled, "context canceled")
+}
+
+type consoleHookMachinedClient struct {
+	*fakeMachinedClient
+	streamFn func(context.Context, *machinedv1.StreamConsoleRequest) (grpc.ServerStreamingClient[machinedv1.StreamConsoleResponse], error)
+}
+
+func (c *consoleHookMachinedClient) StreamConsole(ctx context.Context, req *machinedv1.StreamConsoleRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[machinedv1.StreamConsoleResponse], error) {
+	return c.streamFn(ctx, req)
+}
+
+func TestMachinedCloseStopsConsolesCleanly(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	fc := &consoleHookMachinedClient{
+		fakeMachinedClient: newFakeMachinedClient(),
+		streamFn: func(ctx context.Context, _ *machinedv1.StreamConsoleRequest) (grpc.ServerStreamingClient[machinedv1.StreamConsoleResponse], error) {
+			return &blockingConsoleStream{ctx: ctx, started: started, canceled: canceled}, nil
+		},
+	}
+	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"))
+	vmDir := t.TempDir()
+	vmm.Adopt(Machine{
+		ID:         "surviving-vm",
+		Unit:       "hotbed-vm-surviving-vm",
+		Dir:        vmDir,
+		ConsoleLog: filepath.Join(vmDir, "console.log"),
+	}, Booted{})
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("console stream did not start")
+	}
+
+	if err := vmm.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("Close returned before console stream context was canceled")
+	}
+	vmm.mu.Lock()
+	remaining := len(vmm.consoles)
+	vmm.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("remaining consoles after Close = %d, want 0", remaining)
+	}
+}

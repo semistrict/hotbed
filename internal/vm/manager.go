@@ -1570,3 +1570,12 @@ func (m *Manager) DrainProgress(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
+
+// Close releases background VMM resources (such as active machined console
+// stream goroutines) without stopping surviving VMs.
+func (m *Manager) Close() error {
+	if c, ok := m.vmm.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}

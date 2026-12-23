@@ -461,8 +461,11 @@ func (b *VMBackend) applyConfig(cfg statedir.WorkerConfig) {
 // clean gRPC error rather than panicking on a nil pointer.
 func (b *VMBackend) Close() error {
 	var err error
+	if b.mgr != nil {
+		err = errors.Join(err, b.mgr.Close())
+	}
 	if st := b.currentStore(); st != nil {
-		err = st.Close()
+		err = errors.Join(err, st.Close())
 	}
 	if b.machined != nil {
 		err = errors.Join(err, b.machined.Close())

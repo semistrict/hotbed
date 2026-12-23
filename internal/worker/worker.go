@@ -273,6 +273,10 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 	if err != nil {
 		return err
 	}
+	// Flush any final logs emitted during shutdown/upgrade teardown (after
+	// eng.Close(), vmb.Close(), and prof.Stop() run via later defers, and
+	// before dlogs.Close() runs via the earlier defer). Zero-RPC no-op when empty.
+	defer (&logPusher{logs: dlogs, cluster: cluster, clusterID: cfg.ClusterID}).flush(context.Background())
 	exe, err := os.Executable()
 	if err != nil {
 		return err
