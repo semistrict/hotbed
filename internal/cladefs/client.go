@@ -546,11 +546,12 @@ func (s *Store) ForkVersion(ctx context.Context, from CellRef, ephemeral bool) (
 	if from.Cell == 0 || from.Version == 0 {
 		return CellRef{}, fmt.Errorf("cladefs: ForkVersion requires cell (%d) and version (%d)", from.Cell, from.Version)
 	}
+	persistent := !ephemeral
 	req := &cladefsdv1.ForkCellRequest{
-		Tenant:    from.Tenant,
-		Cell:      from.Cell,
-		Version:   from.Version,
-		Ephemeral: ephemeral,
+		Tenant:     from.Tenant,
+		Cell:       from.Cell,
+		Version:    from.Version,
+		Persistent: &persistent,
 	}
 	if s.cfg.TenantID != from.Tenant && s.cfg.TenantID != 0 {
 		t := s.cfg.TenantID
@@ -780,27 +781,14 @@ func (s *Store) DeleteBucketCell(ctx context.Context, tenant, cellID, token uint
 		return err
 	}
 	if err := take(cladefsdv1.CellKind_CELL_KIND_DISK); err != nil {
-		if errors.Is(err, storage.ErrExists) {
-			// Legacy pre-XFS base cells were created as CELL_KIND_FXFS; cladefsd
-			// maps bucket Error::OtherKind to EEXIST (storage.ErrExists). Drop
-			// any local remnant and retry as FXFS so older daemons can delete
-			// them. Current cladefsd builds removed Fxfs (mapping proto3 default
-			// CELL_KIND_FXFS to Disk on take), returning "the cell is of kind fxfs"
-			// permanently; surface ErrRemovedCellKind so callers stop retrying.
-			_ = s.DropCell(ctx, tenant, cellID)
-			err = take(cladefsdv1.CellKind_CELL_KIND_FXFS)
-			if err != nil && errors.Is(err, storage.ErrExists) && strings.Contains(err.Error(), "the cell is of kind fxfs") {
-				_ = s.DropCell(ctx, tenant, cellID)
-				return fmt.Errorf("take cell %d/%d for deletion: %w: %w", tenant, cellID, ErrRemovedCellKind, err)
-			}
+		_ = s.DropCell(ctx, tenant, cellID)
+		if errors.Is(err, storage.ErrExists) && strings.Contains(err.Error(), "the cell is of kind fxfs") {
+			return fmt.Errorf("take cell %d/%d for deletion: %w: %w", tenant, cellID, ErrRemovedCellKind, err)
 		}
-		if err != nil {
-			_ = s.DropCell(ctx, tenant, cellID)
-			if errors.Is(err, storage.ErrNotFound) || isNotFound(err) || isDeleted(err) {
-				return nil
-			}
-			return fmt.Errorf("take cell %d/%d for deletion: %w", tenant, cellID, err)
+		if errors.Is(err, storage.ErrNotFound) || isNotFound(err) || isDeleted(err) {
+			return nil
 		}
+		return fmt.Errorf("take cell %d/%d for deletion: %w", tenant, cellID, err)
 	}
 	return s.DeleteCell(ctx, tenant, cellID)
 }
@@ -845,21 +833,16 @@ type PeerEndpoint struct {
 	Site    string
 }
 
-// SetPeers updates cladefsd's peer list (HOST:PORT addresses) for LAN GetPart.
-func (s *Store) SetPeers(ctx context.Context, addrs []string) error {
-	_, err := s.api.SetPeers(ctx, &cladefsdv1.SetPeersRequest{Addresses: addrs})
-	return mapErr("set peers", err)
-}
-
 // SetScopedPeers updates cladefsd's topology-aware peer list without writing
 // to the bucket-global unscoped events object. Daemons keep only entries whose
 // site matches their own [peers].site.
 func (s *Store) SetScopedPeers(ctx context.Context, peers []PeerEndpoint) error {
 	eps := make([]*cladefsdv1.PeerEndpoint, 0, len(peers))
 	for _, p := range peers {
+		site := p.Site
 		eps = append(eps, &cladefsdv1.PeerEndpoint{
 			Address: p.Address,
-			Site:    p.Site,
+			Site:    &site,
 		})
 	}
 	_, err := s.api.SetScopedPeers(ctx, &cladefsdv1.SetScopedPeersRequest{Peers: eps})
@@ -877,12 +860,15 @@ func (s *Store) ListCells(ctx context.Context) ([]*cladefsdv1.ListedCell, error)
 
 // DecommissionHost retires ephemeral cell references left by a permanently lost
 // host incarnation.
-func (s *Store) DecommissionHost(ctx context.Context, incarnation uint64) (retired, left uint64, err error) {
-	resp, err := s.api.DecommissionHost(ctx, &cladefsdv1.DecommissionHostRequest{Incarnation: incarnation})
+func (s *Store) DecommissionHost(ctx context.Context, incarnation uint64) error {
+	_, err := s.api.DecommissionHost(ctx, &cladefsdv1.DecommissionHostRequest{
+		Incarnation: incarnation,
+		NoneOk:      true,
+	})
 	if err != nil {
-		return 0, 0, mapErr("decommission host", err)
+		return mapErr("decommission host", err)
 	}
-	return resp.GetRetired(), resp.GetLeft(), nil
+	return nil
 }
 
 // Incarnation returns this cladefsd daemon's ephemeral host incarnation ID

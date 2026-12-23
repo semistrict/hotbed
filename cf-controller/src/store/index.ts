@@ -126,6 +126,21 @@ export class ControllerStore {
 	}
 
 	/**
+	 * Drops every controller-side CladeFS reference (shared bases, holders,
+	 * retired incarnations, workspace snapshots & captures, OS base image
+	 * pointers, and cached GC cell usage) in a single transaction.
+	 */
+	wipeCladefsData(): void {
+		this.kernel.tx(() => {
+			this.cladefs.wipeAll();
+			this.snapshots.wipeAll();
+			this.captures.wipeAll();
+			this.meta.deletePrefix("os-base-image:");
+			this.kernel.exec("DELETE FROM gc_cell_usage");
+		});
+	}
+
+	/**
 	 * Drops what each domain keeps only for a while. Freshens go before
 	 * commands: a command row is kept while a freshen still names it.
 	 */

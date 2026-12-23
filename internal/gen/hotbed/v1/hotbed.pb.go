@@ -5951,7 +5951,14 @@ type UpgradeSystemRequest struct {
 	// Restart cladefsd even when installed binaries already match the configured SHA-256.
 	Force bool `protobuf:"varint,2,opt,name=force,proto3" json:"force,omitempty"`
 	// Stage and verify artifacts and report active work without terminating commands or restarting cladefsd.
-	DryRun        bool `protobuf:"varint,3,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
+	DryRun bool `protobuf:"varint,3,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
+	// Wipe all cladefs data for a breaking storage/protocol format upgrade:
+	// pre-stage artifacts on every online node, stop machined and wipe local
+	// cladefs disks on every online node simultaneously, wipe the shared R2
+	// cladefs bucket and controller cladefs metadata, then install and start
+	// machined cleanly across the fleet. When a single node is named, only that
+	// node's local cladefs disks and caches are wiped.
+	WipeData      bool `protobuf:"varint,4,opt,name=wipe_data,json=wipeData,proto3" json:"wipe_data,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6007,6 +6014,13 @@ func (x *UpgradeSystemRequest) GetDryRun() bool {
 	return false
 }
 
+func (x *UpgradeSystemRequest) GetWipeData() bool {
+	if x != nil {
+		return x.WipeData
+	}
+	return false
+}
+
 type WorkerUpgradeSystemRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Cladefsd        *ManagedArtifact       `protobuf:"bytes,1,opt,name=cladefsd,proto3" json:"cladefsd,omitempty"`
@@ -6017,8 +6031,16 @@ type WorkerUpgradeSystemRequest struct {
 	FirecrackerBin  string                 `protobuf:"bytes,6,opt,name=firecracker_bin,json=firecrackerBin,proto3" json:"firecracker_bin,omitempty"`
 	Force           bool                   `protobuf:"varint,7,opt,name=force,proto3" json:"force,omitempty"`
 	DryRun          bool                   `protobuf:"varint,8,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Stop cladefsd/machined, wipe all configured local cladefs disk roots,
+	// ephemeral journal, machined state dir, and worker cladefs base/image caches
+	// before installing updated binaries.
+	WipeLocalData bool `protobuf:"varint,9,opt,name=wipe_local_data,json=wipeLocalData,proto3" json:"wipe_local_data,omitempty"`
+	// Leave cladefsd/machined stopped (and keep admission + auto-upgrade held)
+	// after draining, wiping, and installing binaries, so the controller can wipe
+	// shared bucket/controller state before restarting the fleet.
+	StopOnly      bool `protobuf:"varint,10,opt,name=stop_only,json=stopOnly,proto3" json:"stop_only,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkerUpgradeSystemRequest) Reset() {
@@ -6107,11 +6129,25 @@ func (x *WorkerUpgradeSystemRequest) GetDryRun() bool {
 	return false
 }
 
+func (x *WorkerUpgradeSystemRequest) GetWipeLocalData() bool {
+	if x != nil {
+		return x.WipeLocalData
+	}
+	return false
+}
+
+func (x *WorkerUpgradeSystemRequest) GetStopOnly() bool {
+	if x != nil {
+		return x.StopOnly
+	}
+	return false
+}
+
 type NodeSystemUpgrade struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Node  string                 `protobuf:"bytes,1,opt,name=node,proto3" json:"node,omitempty"`
 	Arch  string                 `protobuf:"bytes,2,opt,name=arch,proto3" json:"arch,omitempty"`
-	// One of "upgraded", "up-to-date", "dry-run", "skipped", or "failed".
+	// One of "upgraded", "stopped", "up-to-date", "dry-run", "skipped", or "failed".
 	Status             string `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"`
 	CladefsdVersion    string `protobuf:"bytes,4,opt,name=cladefsd_version,json=cladefsdVersion,proto3" json:"cladefsd_version,omitempty"`
 	CladefsdSha256     string `protobuf:"bytes,5,opt,name=cladefsd_sha256,json=cladefsdSha256,proto3" json:"cladefsd_sha256,omitempty"`
@@ -56366,12 +56402,14 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\adeleted\x18\x02 \x01(\bR\adeleted\"5\n" +
 	"\x0fGetBuildRequest\x12\x0e\n" +
 	"\x02os\x18\x01 \x01(\tR\x02os\x12\x12\n" +
-	"\x04arch\x18\x02 \x01(\tR\x04arch\"r\n" +
+	"\x04arch\x18\x02 \x01(\tR\x04arch\"\xa0\x01\n" +
 	"\x14UpgradeSystemRequest\x12\x1c\n" +
 	"\x04node\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01`\x01R\x04node\x12\x14\n" +
 	"\x05force\x18\x02 \x01(\bR\x05force\x12&\n" +
 	"\adry_run\x18\x03 \x01(\bB\r\x82\xb5\x18\t\n" +
-	"\adry-runR\x06dryRun\"\xec\x02\n" +
+	"\adry-runR\x06dryRun\x12,\n" +
+	"\twipe_data\x18\x04 \x01(\bB\x0f\x82\xb5\x18\v\n" +
+	"\twipe-dataR\bwipeData\"\xb1\x03\n" +
 	"\x1aWorkerUpgradeSystemRequest\x126\n" +
 	"\bcladefsd\x18\x01 \x01(\v2\x1a.hotbed.v1.ManagedArtifactR\bcladefsd\x12<\n" +
 	"\vfirecracker\x18\x02 \x01(\v2\x1a.hotbed.v1.ManagedArtifactR\vfirecracker\x122\n" +
@@ -56380,7 +56418,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x10cladefsd_service\x18\x05 \x01(\tR\x0fcladefsdService\x12'\n" +
 	"\x0ffirecracker_bin\x18\x06 \x01(\tR\x0efirecrackerBin\x12\x14\n" +
 	"\x05force\x18\a \x01(\bR\x05force\x12\x17\n" +
-	"\adry_run\x18\b \x01(\bR\x06dryRun\"\xcd\x05\n" +
+	"\adry_run\x18\b \x01(\bR\x06dryRun\x12&\n" +
+	"\x0fwipe_local_data\x18\t \x01(\bR\rwipeLocalData\x12\x1b\n" +
+	"\tstop_only\x18\n" +
+	" \x01(\bR\bstopOnly\"\xcd\x05\n" +
 	"\x11NodeSystemUpgrade\x12\x12\n" +
 	"\x04node\x18\x01 \x01(\tR\x04node\x12\x12\n" +
 	"\x04arch\x18\x02 \x01(\tR\x04arch\x12\x16\n" +

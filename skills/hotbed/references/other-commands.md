@@ -86,7 +86,7 @@
 | `hotbed daemon-logs [--source controller\|HOST] [--level warn\|error] [--since 1h] [-q Q] [-n N]` | Rotating WARN/ERROR slog logs from the controller and every worker, newest first (with rotation disk stats) |
 | `hotbed snapshot` | Everything the cockpit shows, as JSON |
 | `hotbed upgrade` | Install the controller's build over this hotbed (a CI build does it by itself) |
-| `hotbed system upgrade [HOST] [--force] [--dry-run]` | Explicitly upgrade host `cladefsd`, `firecracker`, and managed guest kernel binaries from controller config (`system.cladefsd`, `system.firecracker`, `vm.kernels`); drains and terminates live commands, shells, and workspaces on each node before restarting `cladefsd` |
+| `hotbed system upgrade [HOST] [--force] [--dry-run] [--wipe-data]` | Explicitly upgrade host `cladefsd`, `firecracker`, and managed guest kernel binaries from controller config (`system.cladefsd`, `system.firecracker`, `vm.kernels`); drains and terminates live commands, shells, and workspaces on each node before restarting `cladefsd`. With `--wipe-data`, stops all online nodes simultaneously, wipes local cladefs disks, the shared R2 cladefs bucket, and controller cladefs metadata (for breaking format resets), then starts cleanly |
 | `hotbed login [CONTROLLER] [--org ORG] [--no-open]` | Sign in to a controller with Bouncer via one-time device code (works identically locally and over SSH, no localhost callback); `--org` switches into an organization by ID or name |
 | `hotbed logout [CONTROLLER]` | End the controller session and remove it from `~/.hotbed/auth.json` |
 | `hotbed token [--jq .token]` | Print the bearer token hotbed sends the controller (renewing the session when due), for scripts calling its HTTP API |

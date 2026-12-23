@@ -3402,6 +3402,177 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		}
 	});
 
+	it("orchestrates cluster-wide --wipe-data upgrade across online nodes, R2 bucket, and controller metadata", async () => {
+		const owner = ownerClients();
+		const stub = env.CONTROLLER.get(env.CONTROLLER.idFromName("default"));
+		// Temporarily jump the controller clock forward to retire any online nodes left
+		// by earlier tests in this shared DO instance, then restore Date.now().
+		const retireOnline = async () => {
+			await runInDurableObject(stub, (doInst) => {
+				(doInst as unknown as { ctrl: { nowFn: () => number } }).ctrl.nowFn = () =>
+					Date.now() + 86_400_000;
+			});
+			try {
+				const existing = await owner.cluster.listNodes({});
+				for (const n of existing.nodes) {
+					await owner.cluster.retireNode({ node: n.id });
+				}
+			} finally {
+				await runInDurableObject(stub, (doInst) => {
+					(doInst as unknown as { ctrl: { nowFn: () => number } }).ctrl.nowFn = () => Date.now();
+				});
+			}
+		};
+		await retireOnline();
+		const w1 = workerClients(OWNER_TOKEN, "node-wipe-1", "ubu-wipe-1");
+		const w2 = workerClients(OWNER_TOKEN, "node-wipe-2", "ubu-wipe-2");
+		const j1 = await w1.cluster.join({});
+		const j2 = await w2.cluster.join({});
+		const t1 = workerClients(j1.workerToken || OWNER_TOKEN, "node-wipe-1", "ubu-wipe-1");
+		const t2 = workerClients(j2.workerToken || OWNER_TOKEN, "node-wipe-2", "ubu-wipe-2");
+
+		const sha = "c".repeat(64);
+		await owner.cluster.setWorkerConfig({
+			config: create(WorkerConfigSchema, {
+				system: create(WorkerSystemConfigSchema, {
+					cladefsd: {
+						amd64: create(ManagedArtifactSchema, {
+							url: "https://example.com/machined-v13",
+							sha256: sha,
+							version: "cladefs-v13",
+						}),
+					},
+				}),
+			}),
+		});
+
+		for (const [wc, j, cell] of [
+			[t1, j1, 101n],
+			[t2, j2, 102n],
+		] as const) {
+			await wc.cluster.heartbeat(
+				create(HeartbeatRequestSchema, {
+					clusterId: j.clusterId,
+					resources: create(ResourcesSchema, {
+						os: "linux",
+						arch: "amd64",
+						cpus: 16,
+						memoryBytes: BigInt(27 * 1024 ** 3),
+					}),
+					heldBases: [
+						create(SharedBaseSchema, {
+							cell: create(CladefsCellSchema, {
+								project: "hotbed",
+								arch: "amd64",
+								baseId: `hotbed-vm-${cell.toString()}`,
+								recipe: "vm-recipe-1",
+								runtime: "vm",
+								tenant: 1n,
+								cell,
+								version: 1n,
+							}),
+						}),
+					],
+				}),
+			);
+		}
+
+		// Seed R2 bucket objects that must be wiped only AFTER both nodes stop.
+		await env.GC_BUCKET.put(
+			"metadata.json",
+			JSON.stringify({ format: 1, storage: 13, storage_versions: [13] }),
+		);
+		await env.GC_BUCKET.put("cells/0000000000001/old-object", new Uint8Array([1, 2, 3]));
+
+		const timeline: string[] = [];
+		const makeHandler = (host: string, inc: bigint) => ({
+			unary: {
+				"/hotbed.v1.WorkspaceService/UpgradeSystem": (reqBytes: Uint8Array) => {
+					const wreq = fromBinary(WorkerUpgradeSystemRequestSchema, reqBytes);
+					if (wreq.dryRun) {
+						timeline.push(`dry:${host}`);
+						return toBinary(
+							NodeSystemUpgradeSchema,
+							create(NodeSystemUpgradeSchema, { node: host, arch: "amd64", status: "dry-run" }),
+						);
+					}
+					if (wreq.stopOnly) {
+						expect(wreq.wipeLocalData).toBe(true);
+						timeline.push(`stop:${host}`);
+						return toBinary(
+							NodeSystemUpgradeSchema,
+							create(NodeSystemUpgradeSchema, {
+								node: host,
+								arch: "amd64",
+								status: "stopped",
+								cladefsdVersion: wreq.cladefsd?.version ?? "",
+								cladefsdSha256: wreq.cladefsd?.sha256 ?? "",
+								cladefsdUpdated: true,
+								stoppedCommands: 1,
+							}),
+						);
+					}
+					expect(wreq.wipeLocalData).toBe(false);
+					expect(wreq.force).toBe(true);
+					timeline.push(`start:${host}`);
+					return toBinary(
+						NodeSystemUpgradeSchema,
+						create(NodeSystemUpgradeSchema, {
+							node: host,
+							arch: "amd64",
+							status: "upgraded",
+							cladefsdVersion: wreq.cladefsd?.version ?? "",
+							cladefsdSha256: wreq.cladefsd?.sha256 ?? "",
+							restartedCladefsd: true,
+							cladefsIncarnation: inc,
+						}),
+					);
+				},
+			},
+		});
+
+		const tun1 = await openMockWorkerTunnel(
+			j1.workerToken || OWNER_TOKEN,
+			"node-wipe-1",
+			"ubu-wipe-1",
+			makeHandler("ubu-wipe-1", 51n),
+		);
+		const tun2 = await openMockWorkerTunnel(
+			j2.workerToken || OWNER_TOKEN,
+			"node-wipe-2",
+			"ubu-wipe-2",
+			makeHandler("ubu-wipe-2", 52n),
+		);
+		try {
+			const res = await owner.cluster.upgradeSystem({ wipeData: true });
+			expect(res.nodes).toHaveLength(2);
+			for (const n of res.nodes) {
+				expect(n.status).toBe("upgraded");
+				expect(n.cladefsdUpdated).toBe(true);
+				expect(n.restartedCladefsd).toBe(true);
+				expect(n.stoppedCommands).toBe(1);
+			}
+			// All dry-runs before stops, all stops before ordered starts (ubu-wipe-1 first).
+			const firstStop = timeline.findIndex((e) => e.startsWith("stop:"));
+			const firstStart = timeline.findIndex((e) => e.startsWith("start:"));
+			expect(firstStop).toBe(2);
+			expect(firstStart).toBe(4);
+			expect(timeline.slice(4)).toEqual(["start:ubu-wipe-1", "start:ubu-wipe-2"]);
+
+			// Verify R2 bucket is empty and ControllerDO shared_bases were wiped.
+			const remaining = await env.GC_BUCKET.list({ limit: 10 });
+			expect(remaining.objects).toHaveLength(0);
+			const liveCells = await runInDurableObject(stub, (doInst) =>
+				(doInst as unknown as { listLiveCladefsCells(): string[] }).listLiveCladefsCells(),
+			);
+			expect(liveCells).toHaveLength(0);
+		} finally {
+			tun1.close();
+			tun2.close();
+			await retireOnline();
+		}
+	});
+
 	// D7 sends each request independently, with no initialize or session exchange.
 	function mcpRequest(
 		method: string,

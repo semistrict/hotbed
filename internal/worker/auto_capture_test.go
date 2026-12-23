@@ -33,6 +33,10 @@ import (
 	"github.com/semistrict/hotbed/internal/unit"
 )
 
+func forkReqEphemeral(req *cladefsdv1.ForkCellRequest) bool {
+	return req != nil && req.Persistent != nil && !*req.Persistent
+}
+
 func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -51,8 +55,8 @@ func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
 		t.Fatal("expected non-zero ephemeral cell")
 	}
 	api.mu.Lock()
-	if len(api.forkReqs) != 1 || !api.forkReqs[0].GetEphemeral() {
-		t.Fatalf("routine workspace fork must be ephemeral=true, got %+v", api.forkReqs)
+	if len(api.forkReqs) != 1 || !forkReqEphemeral(api.forkReqs[0]) {
+		t.Fatalf("routine workspace fork must be ephemeral (persistent=false), got %+v", api.forkReqs)
 	}
 	if len(api.createReqs) != 0 {
 		t.Fatalf("routine workspace must not call TakeCell, got %+v", api.createReqs)
@@ -67,8 +71,8 @@ func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
 		t.Fatalf("PrepareWorkspace capture: %v", err)
 	}
 	api.mu.Lock()
-	if len(api.forkReqs) != 2 || api.forkReqs[1].GetEphemeral() {
-		t.Fatalf("capture workspace fork must be ephemeral=false, got %+v", api.forkReqs[1])
+	if len(api.forkReqs) != 2 || forkReqEphemeral(api.forkReqs[1]) {
+		t.Fatalf("capture workspace fork must be persistent, got %+v", api.forkReqs[1])
 	}
 	if len(api.createReqs) != 1 || api.createReqs[0].UploadIntervalMs == nil {
 		t.Fatalf("capture workspace must re-open with upload interval, got %+v", api.createReqs)
@@ -114,7 +118,7 @@ func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
 		t.Fatalf("expected ws-cap swapped to a fresh ephemeral cell, got %+v (old %d)", newWsCell, capCell.GetCell())
 	}
 	api.mu.Lock()
-	if len(api.forkReqs) != 3 || !api.forkReqs[2].GetEphemeral() || api.forkReqs[2].GetCell() != captured.Ref.Cell || api.forkReqs[2].GetVersion() != captured.Ref.Version {
+	if len(api.forkReqs) != 3 || !forkReqEphemeral(api.forkReqs[2]) || api.forkReqs[2].GetCell() != captured.Ref.Cell || api.forkReqs[2].GetVersion() != captured.Ref.Version {
 		t.Fatalf("post-capture swap must fork ephemeral from captured version, got %+v", api.forkReqs[2])
 	}
 	api.mu.Unlock()
@@ -341,7 +345,7 @@ func TestVMBackendOnMachinedCapturesIntoTheBucket(t *testing.T) {
 		t.Fatalf("PrepareWorkspace machined capture: %v", err)
 	}
 	api.mu.Lock()
-	if first := api.forkReqs[0]; first.GetEphemeral() {
+	if first := api.forkReqs[0]; forkReqEphemeral(first) {
 		api.mu.Unlock()
 		t.Fatalf("a workspace that may be captured forked an ephemeral cell: %+v", first)
 	}
@@ -370,7 +374,7 @@ func TestVMBackendOnMachinedCapturesIntoTheBucket(t *testing.T) {
 		t.Fatalf("dropped %v, want the captured cell %d's local copy twice", api.dropped, captured.Ref.Cell)
 	}
 	lastFork := api.forkReqs[len(api.forkReqs)-1]
-	if !lastFork.GetEphemeral() || lastFork.GetCell() != captured.Ref.Cell || lastFork.GetVersion() != captured.Ref.Version {
+	if !forkReqEphemeral(lastFork) || lastFork.GetCell() != captured.Ref.Cell || lastFork.GetVersion() != captured.Ref.Version {
 		t.Fatalf("machined post-capture fork must be ephemeral from captured version, got %+v", lastFork)
 	}
 	api.mu.Unlock()
@@ -619,7 +623,7 @@ func TestVMBackendOnMachinedReportsAndAdoptsSharedBases(t *testing.T) {
 		t.Fatalf("fork of the shared base returned state %v, want IDLE", ws.State)
 	}
 	api.mu.Lock()
-	forked := len(api.forkReqs) == 1 && api.forkReqs[0].GetCell() == 777 && api.forkReqs[0].GetVersion() == 12 && api.forkReqs[0].GetEphemeral()
+	forked := len(api.forkReqs) == 1 && api.forkReqs[0].GetCell() == 777 && api.forkReqs[0].GetVersion() == 12 && forkReqEphemeral(api.forkReqs[0])
 	reqs := api.forkReqs
 	api.mu.Unlock()
 	if !forked {

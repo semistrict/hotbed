@@ -1273,6 +1273,13 @@ message UpgradeSystemRequest {
   bool force = 2;
   // Stage and verify artifacts and report active work without terminating commands or restarting cladefsd.
   bool dry_run = 3 [(param) = {name: "dry-run"}];
+  // Wipe all cladefs data for a breaking storage/protocol format upgrade:
+  // pre-stage artifacts on every online node, stop machined and wipe local
+  // cladefs disks on every online node simultaneously, wipe the shared R2
+  // cladefs bucket and controller cladefs metadata, then install and start
+  // machined cleanly across the fleet. When a single node is named, only that
+  // node's local cladefs disks and caches are wiped.
+  bool wipe_data = 4 [(param) = {name: "wipe-data"}];
 }
 
 message WorkerUpgradeSystemRequest {
@@ -1284,12 +1291,20 @@ message WorkerUpgradeSystemRequest {
   string firecracker_bin = 6;
   bool force = 7;
   bool dry_run = 8;
+  // Stop cladefsd/machined, wipe all configured local cladefs disk roots,
+  // ephemeral journal, machined state dir, and worker cladefs base/image caches
+  // before installing updated binaries.
+  bool wipe_local_data = 9;
+  // Leave cladefsd/machined stopped (and keep admission + auto-upgrade held)
+  // after draining, wiping, and installing binaries, so the controller can wipe
+  // shared bucket/controller state before restarting the fleet.
+  bool stop_only = 10;
 }
 
 message NodeSystemUpgrade {
   string node = 1;
   string arch = 2;
-  // One of "upgraded", "up-to-date", "dry-run", "skipped", or "failed".
+  // One of "upgraded", "stopped", "up-to-date", "dry-run", "skipped", or "failed".
   string status = 3;
   string cladefsd_version = 4;
   string cladefsd_sha256 = 5;

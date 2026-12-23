@@ -147,10 +147,18 @@ func TestSystemUpgradeCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var restarts atomic.Int32
+	var stops, restarts, wipes atomic.Int32
 	c := newCluster(t, func(cfg *worker.EngineConfig) {
 		cfg.Artifacts = &worker.ArtifactStore{WorkerDir: cfg.Dir, DownloadClient: srv.Client()}
 		cfg.SystemUpgradeOps = &worker.SystemUpgradeOps{
+			StopService: func(ctx context.Context, service string) error {
+				stops.Add(1)
+				return nil
+			},
+			WipeLocalData: func(ctx context.Context) error {
+				wipes.Add(1)
+				return nil
+			},
 			RestartService: func(ctx context.Context, service string) error {
 				restarts.Add(1)
 				return nil
@@ -207,6 +215,15 @@ func TestSystemUpgradeCLI(t *testing.T) {
 	}
 	if restarts.Load() != 1 {
 		t.Fatalf("restarts after up-to-date = %d, want 1", restarts.Load())
+	}
+
+	// 3b. --wipe-data stops, wipes local data, and restarts cleanly.
+	c.ok(&out, "system", "upgrade", "--wipe-data")
+	if len(out.Nodes) != 1 || out.Nodes[0].Status != "upgraded" || !out.Nodes[0].RestartedCladefsd {
+		t.Fatalf("wipe-data out = %+v", out)
+	}
+	if stops.Load() != 1 || wipes.Load() != 1 || restarts.Load() != 2 {
+		t.Fatalf("wipe-data counts: stops=%d wipes=%d restarts=%d, want 1/1/2", stops.Load(), wipes.Load(), restarts.Load())
 	}
 
 	// 4. Verify `system upgrade` is marked `waits: true` so the CLI uses the

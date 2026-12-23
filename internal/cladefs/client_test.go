@@ -165,11 +165,6 @@ func (f *fakeCladefs) DropCell(_ context.Context, req *cladefsdv1.DropCellReques
 	return &cladefsdv1.DropCellResponse{}, nil
 }
 
-func (f *fakeCladefs) SetPeers(_ context.Context, req *cladefsdv1.SetPeersRequest, _ ...grpc.CallOption) (*cladefsdv1.SetPeersResponse, error) {
-	f.peers = append([]string(nil), req.Addresses...)
-	return &cladefsdv1.SetPeersResponse{}, nil
-}
-
 func (f *fakeCladefs) SetScopedPeers(_ context.Context, req *cladefsdv1.SetScopedPeersRequest, _ ...grpc.CallOption) (*cladefsdv1.SetPeersResponse, error) {
 	f.peers = f.peers[:0]
 	for _, p := range req.GetPeers() {
@@ -270,12 +265,6 @@ func TestStoreLifecycleAndCellIDFormat(t *testing.T) {
 		t.Fatalf("idempotent DeleteCell: %v", err)
 	}
 
-	if err := st.SetPeers(ctx, []string{"100.73.156.10:9185"}); err != nil {
-		t.Fatalf("SetPeers: %v", err)
-	}
-	if len(api.peers) != 1 || api.peers[0] != "100.73.156.10:9185" {
-		t.Fatalf("peers = %v", api.peers)
-	}
 	if err := st.SetScopedPeers(ctx, []PeerEndpoint{{Address: "100.73.156.10:9185", Site: "home-lan"}}); err != nil {
 		t.Fatalf("SetScopedPeers: %v", err)
 	}
@@ -458,27 +447,14 @@ func TestDeleteBucketCellLegacyFXFSKind(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	// Legacy pre-XFS base cell created as CELL_KIND_FXFS: taking as CELL_KIND_DISK
-	// returns AlreadyExists (Error::OtherKind -> Errno(EEXIST)); DeleteBucketCell
-	// retries as CELL_KIND_FXFS (including daemon-token ESTALE fallback) and deletes it.
-	api.cellKinds[cellKey{0, 601}] = cladefsdv1.CellKind_CELL_KIND_FXFS
-	api.headTokens[cellKey{0, 601}] = 10
-	if err := st.DeleteBucketCell(ctx, 0, 601, 3); err != nil {
-		t.Fatalf("DeleteBucketCell(legacy FXFS) err = %v", err)
-	}
-	if api.cells[cellKey{0, 601}] {
-		t.Fatal("legacy FXFS cell 0/601 should have been deleted")
-	}
-
-	// A cell whose kind matches neither DISK nor FXFS (e.g. MEMORY) still fails ErrExists.
+	// A cell whose kind does not match DISK (e.g. MEMORY) still fails ErrExists.
 	api.cellKinds[cellKey{0, 602}] = cladefsdv1.CellKind_CELL_KIND_MEMORY
 	if err := st.DeleteBucketCell(ctx, 0, 602, 0); !errors.Is(err, storage.ErrExists) {
 		t.Fatalf("DeleteBucketCell(MEMORY) err = %v, want ErrExists", err)
 	}
 
-	// Current cladefsd builds removed Fxfs (mapping proto3 default CELL_KIND_FXFS
-	// to Disk on take), permanently rejecting legacy fxfs cells with
-	// "the cell is of kind fxfs". DeleteBucketCell surfaces ErrRemovedCellKind.
+	// Current cladefsd builds removed Fxfs, permanently rejecting legacy fxfs
+	// cells with "the cell is of kind fxfs". DeleteBucketCell surfaces ErrRemovedCellKind.
 	api.removedFxfs[cellKey{0, 603}] = true
 	if err := st.DeleteBucketCell(ctx, 0, 603, 0); !errors.Is(err, ErrRemovedCellKind) {
 		t.Fatalf("DeleteBucketCell(removed FXFS) err = %v, want ErrRemovedCellKind", err)

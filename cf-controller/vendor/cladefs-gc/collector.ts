@@ -50,6 +50,8 @@ export interface CollectResult {
 	removed: number;
 	// cladefs: 1 when the pass left the cell whole, a take of it mid-way (doc-33).
 	taking: number;
+	// 1 when the pass left the cell whole because its format is not one this build reads.
+	unread: number;
 	// cladefs: "reread": doc-33's collector left the cell, its record changing as the pass read it.
 	left?: "held" | "swept" | "reread";
 }
@@ -66,6 +68,7 @@ export interface DryRunResult {
 	doomedBytes: number;
 	retired: string[];
 	fenced: boolean;
+	unread?: boolean;
 }
 
 export interface CellUsageResult {
@@ -80,6 +83,7 @@ export interface CellUsageResult {
 export interface LiveCellResult {
 	cell: string;
 	live: boolean;
+	unread?: boolean;
 	originParent?: string;
 	originAt?: string;
 }
@@ -276,10 +280,15 @@ export async function handle(request: Request, env: CollectorEnv): Promise<Respo
 			let totalDoomedObjects = 0;
 			let totalDoomedBytes = 0;
 			let totalRetired = 0;
+			let unreadCells = 0;
 			// Run sequentially to keep isolate RAM bounded under 128 MiB across all cells.
 			for (const entry of cells) {
 				const raw = await dryRunCell(bridge, entry.id, shreddedJson);
 				const res = JSON.parse(raw) as DryRunResult;
+				if (res.unread) {
+					unreadCells++;
+					continue;
+				}
 				totalDoomedObjects += res.doomed.length;
 				totalDoomedBytes += res.doomedBytes;
 				totalRetired += res.retired.length;
@@ -289,6 +298,7 @@ export async function handle(request: Request, env: CollectorEnv): Promise<Respo
 			}
 			return jsonResponse({
 				cellsScanned: cells.length,
+				unreadCells,
 				totalDoomedObjects,
 				totalDoomedBytes,
 				totalRetired,

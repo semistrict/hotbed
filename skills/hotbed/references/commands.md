@@ -343,6 +343,7 @@ Explicitly upgrade host cladefs components (cladefsd, firecracker, guest kernel)
 | `NODE` |  | Target worker hostname or ID; omit to roll across all online workers one at a time. |
 | `--force` |  | Restart cladefsd even when installed binaries already match the configured SHA-256. |
 | `--dry-run` |  | Stage and verify artifacts and report active work without terminating commands or restarting cladefsd. |
+| `--wipe-data` |  | Wipe all cladefs data for a breaking storage/protocol format upgrade: pre-stage artifacts on every online node, stop machined and wipe local cladefs disks on every online node simultaneously, wipe the shared R2 cladefs bucket and controller cladefs metadata, then install and start machined cleanly across the fleet. When a single node is named, only that node's local cladefs disks and caches are wiped. |
 
 ## `poll`
 

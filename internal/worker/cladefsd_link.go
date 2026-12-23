@@ -174,8 +174,7 @@ func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr, pe
 		if skip {
 			continue
 		}
-		retired, left, err := st.DecommissionHost(ctx, inc)
-		if err != nil {
+		if err := st.DecommissionHost(ctx, inc); err != nil {
 			l.mu.Lock()
 			if l.decommissionBackoff == nil {
 				l.decommissionBackoff = map[uint64]decommissionRetry{}
@@ -194,15 +193,13 @@ func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr, pe
 			slog.Warn("cladefsd DecommissionHost failed", "incarnation", inc, "retryIn", nextBackoff, "err", err)
 			continue
 		}
-		slog.Info("decommissioned retired cladefs host", "incarnation", inc, "retired", retired, "left", left)
+		slog.Info("decommissioned retired cladefs host", "incarnation", inc)
 		l.mu.Lock()
 		delete(l.decommissionBackoff, inc)
-		if left == 0 {
-			if l.decommissioned == nil {
-				l.decommissioned = map[uint64]bool{}
-			}
-			l.decommissioned[inc] = true
+		if l.decommissioned == nil {
+			l.decommissioned = map[uint64]bool{}
 		}
+		l.decommissioned[inc] = true
 		l.mu.Unlock()
 	}
 }

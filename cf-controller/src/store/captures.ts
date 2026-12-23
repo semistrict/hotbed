@@ -335,4 +335,12 @@ export class CaptureStore {
 		}
 		return expired;
 	}
+
+	/** Deletes every workspace capture row and clears all capture caches. */
+	wipeAll(): void {
+		this.sql.exec("DELETE FROM workspace_captures");
+		this.hasActive = false;
+		this.activeCellsCache = new Set();
+		this.deletedCellsCache = [];
+	}
 }

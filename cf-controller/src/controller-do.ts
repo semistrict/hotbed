@@ -452,7 +452,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		});
 		this.cfAuthSvc = createCloudflareAuthService(this.ctrl);
 		const services = {
-			cluster: createClusterService(this.ctrl, schedSvc.runner, wsSvc.helpers),
+			cluster: createClusterService(this.ctrl, schedSvc.runner, wsSvc.helpers, this.env.GC_BUCKET),
 			session: createSessionService(this.ctrl),
 			question: createQuestionService(this.ctrl),
 			memory: createMemoryService(this.ctrl),

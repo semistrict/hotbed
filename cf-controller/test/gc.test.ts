@@ -10,7 +10,7 @@ const controllerEnv = env as unknown as ControllerEnv;
 
 // A segment of cell 0/1 of tenant 0, which has no head: a dead cell's, garbage to the collector.
 // cladefs's keys name tenants and cells by 13-character base32 IDs.
-const STRAY = "tenants/0000000000000/cells/0000000000001/segments/0000000000001.0000000000000";
+const STRAY = "tenants/0000000000000/cells/0000000000001/e/0000000000001/seg/0000000000000";
 
 async function gc(path: string, method: "GET" | "POST" = "GET", headers = OWNER_AUTH) {
 	const req = new Request(`https://hotbed.test${path}`, { method, headers });
@@ -18,9 +18,9 @@ async function gc(path: string, method: "GET" | "POST" = "GET", headers = OWNER_
 	return { status: res!.status, body: (await res!.json()) as Record<string, unknown> };
 }
 
-// CladeFS bucket gate metadata matching the live hotbed-cladefs bucket (storage >= 6,
-// required by cladefs-gc after cladefs#249 dropped pre-39 layouts).
-const BUCKET_METADATA = JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [9] });
+// CladeFS bucket gate metadata matching the live hotbed-cladefs bucket (storage 13,
+// required by cladefs-gc after cladefs#364 reset formats to storage 13 / layout 45).
+const BUCKET_METADATA = JSON.stringify({ format: 1, storage: 13, storage_versions: [13] });
 
 // The controller runs cladefs's bucket collector itself (src/collector.ts): /api/gc calls it
 // in-process on the cells' bucket, its cron trigger sweeps, and its queue collects.
@@ -160,7 +160,7 @@ describe("the controller's bucket collector", () => {
 	it("bounds cold-start bucket seeding to maxMeasure cells and caches the full roster", async () => {
 		for (const c of ["0000000000001", "0000000000002", "0000000000003", "0000000000004"]) {
 			await controllerEnv.GC_BUCKET.put(
-				`tenants/0000000000000/cells/${c}/segments/0000000000001.0000000000000`,
+				`tenants/0000000000000/cells/${c}/e/0000000000001/seg/0000000000000`,
 				new Uint8Array([1, 2]),
 			);
 		}

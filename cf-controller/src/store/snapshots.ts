@@ -148,4 +148,10 @@ export class SnapshotStore {
 			this.deletedCellsCache = null;
 		}
 	}
+
+	/** Deletes every workspace snapshot row and clears the deleted-cell cache. */
+	wipeAll(): void {
+		this.sql.exec("DELETE FROM workspace_snapshots");
+		this.deletedCellsCache = [];
+	}
 }

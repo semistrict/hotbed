@@ -462,7 +462,7 @@ func TestVMBackendSetsUploadIntervalOnProjectBaseBuild(t *testing.T) {
 	}
 
 	// Verify ForkVersion -> SyncCell -> DropCell -> TakeCell(UploadIntervalMs=15000) -> cleanup DeleteCell.
-	if len(api.forkReqs) != 1 || api.forkReqs[0].GetEphemeral() {
+	if len(api.forkReqs) != 1 || forkReqEphemeral(api.forkReqs[0]) {
 		t.Fatalf("forkReqs = %+v, want 1 non-ephemeral fork", api.forkReqs)
 	}
 	if len(api.createReqs) != 1 {

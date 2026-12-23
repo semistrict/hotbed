@@ -509,7 +509,7 @@ describe("Per-organization tenant isolation (strict for ALL orgs, including defa
 		// across multiple tenants (0, this org's tenant, and another tenant "z").
 		await e.GC_BUCKET.put(
 			"metadata.json",
-			JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [9] }),
+			JSON.stringify({ format: 1, storage: 13, storage_versions: [13] }),
 		);
 		const defaultStub = e.CONTROLLER.getByName("default");
 		await defaultStub.syncGcCellRoster(

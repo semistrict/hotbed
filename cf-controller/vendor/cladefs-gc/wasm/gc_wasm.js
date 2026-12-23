@@ -52,8 +52,7 @@ export function dryRunCell(bridge, cell_id, shredded_json) {
 }
 
 /**
- * Lists all cells in the bucket (excluding mirrored copies of foreign buckets), returning a
- * JSON array of [`CellEntry`].
+ * Lists all cells in the bucket, returning a JSON array of [`CellEntry`].
  * @param {R2Bridge} bridge
  * @returns {Promise<string>}
  */
@@ -256,7 +255,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 258, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 275, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_dd6a229a40b1d821___convert__closures_____invoke___wasm_bindgen_dd6a229a40b1d821___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_dd6a229a40b1d821___JsError___true_);
             return ret;
         },

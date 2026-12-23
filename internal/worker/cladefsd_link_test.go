@@ -24,7 +24,6 @@ type fakeLinkCladefsd struct {
 	down            bool
 	probe           func(*cladefsdv1.GetCellDiskUsageRequest) error
 	decommissionErr error
-	setPeers        [][]string
 	setScopedPeers  [][]cladefs.PeerEndpoint
 	decommission    []uint64
 }
@@ -34,14 +33,6 @@ func (f *fakeLinkCladefsd) GetStats(context.Context, *cladefsdv1.GetStatsRequest
 		return nil, status.Error(codes.Unavailable, "connection refused")
 	}
 	return &cladefsdv1.GetStatsResponse{Incarnation: f.incarnation}, nil
-}
-
-func (f *fakeLinkCladefsd) SetPeers(_ context.Context, req *cladefsdv1.SetPeersRequest, _ ...grpc.CallOption) (*cladefsdv1.SetPeersResponse, error) {
-	if f.down {
-		return nil, status.Error(codes.Unavailable, "connection refused")
-	}
-	f.setPeers = append(f.setPeers, slices.Clone(req.GetAddresses()))
-	return &cladefsdv1.SetPeersResponse{}, nil
 }
 
 func (f *fakeLinkCladefsd) SetScopedPeers(_ context.Context, req *cladefsdv1.SetScopedPeersRequest, _ ...grpc.CallOption) (*cladefsdv1.SetPeersResponse, error) {
@@ -93,9 +84,6 @@ func TestCladefsdLinkFollowsARestartedDaemon(t *testing.T) {
 		{Address: me, Site: site},
 		{Address: "10.0.0.2:9185", Site: site},
 	}}
-	if len(api.setPeers) != 0 {
-		t.Fatalf("legacy SetPeers was called: %v; want SetScopedPeers only", api.setPeers)
-	}
 	if !slices.EqualFunc(api.setScopedPeers, want, slices.Equal) || !slices.Equal(api.decommission, []uint64{3}) {
 		t.Fatalf("before the restart: SetScopedPeers %v, DecommissionHost %v; want %v once and [3] once", api.setScopedPeers, api.decommission, want)
 	}
@@ -137,8 +125,8 @@ func TestCladefsdLinkSkipsSetScopedPeersOnStandaloneNode(t *testing.T) {
 
 	scoped := []*pb.CladefsPeerEndpoint{{Address: "10.0.0.1:9185", Site: "vultr-cdg"}}
 	b.ApplyHeartbeat(ctx, scoped, []string{"10.0.0.1:9185"}, nil, nil)
-	if len(api.setScopedPeers) != 0 || len(api.setPeers) != 0 {
-		t.Fatalf("standalone node called peer RPCs: scoped=%v legacy=%v; want none", api.setScopedPeers, api.setPeers)
+	if len(api.setScopedPeers) != 0 {
+		t.Fatalf("standalone node called peer RPCs: scoped=%v; want none", api.setScopedPeers)
 	}
 	if got := b.PeerSite(); got != "vultr-cdg" {
 		t.Fatalf("PeerSite = %q, want vultr-cdg", got)

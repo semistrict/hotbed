@@ -69,6 +69,32 @@ export class MetaStore {
 		}
 	}
 
+	/** Deletes every key starting with `prefix` (must end with `:` so ASCII range seeks the PK B-tree). */
+	deletePrefix(prefix: string): number {
+		if (!prefix.endsWith(":")) {
+			throw new Error(
+				`deletePrefix requires a ':'-terminated prefix, got ${JSON.stringify(prefix)}`,
+			);
+		}
+		const upper = `${prefix.slice(0, -1)};`;
+		try {
+			const res = this.sql.exec("DELETE FROM kv_meta WHERE key >= ? AND key < ?", prefix, upper);
+			for (const key of this.cache.keys()) {
+				if (key.startsWith(prefix)) {
+					this.cache.set(key, null);
+				}
+			}
+			return res.rowsWritten;
+		} catch (err) {
+			for (const key of this.cache.keys()) {
+				if (key.startsWith(prefix)) {
+					this.cache.delete(key);
+				}
+			}
+			throw err;
+		}
+	}
+
 	prune(nowMs: number): void {
 		// Use exact ASCII range bounds (`:` = 0x3a, `;` = 0x3b) instead of LIKE so
 		// SQLite seeks kv_meta's primary key B-tree rather than scanning the table.

@@ -303,6 +303,7 @@ type Engine struct {
 	// systemSyncing is set while the worker performs an automatic background
 	// machined/firecracker/kernel/unit upgrade (syncSystemUpgrade).
 	systemSyncing     bool
+	systemSyncCancel  context.CancelFunc
 	systemSyncRetryAt time.Time
 	// serviceStartedAt caches the last observed ActiveEnterTimestamp per systemd
 	// service. Because a running service's start time only moves forward on

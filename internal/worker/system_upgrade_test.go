@@ -640,3 +640,228 @@ func TestUpgradeSystemFirecrackerAndKernelOnlySkipsDrain(t *testing.T) {
 		t.Fatalf("active kernel = (%q, %v), want %q", got, err, newKernel)
 	}
 }
+
+func TestStripRemovedCladefsTOMLAndParseDataDirs(t *testing.T) {
+	t.Parallel()
+	in := `[daemon]
+vm_socket = "/run/machined/cladefs-vm.sock"
+drain_secs = 60
+
+[bucket]
+url = "s3://hotbed-cladefs"
+
+[disk]
+part_cache = true
+shared_volume_dir = "/mnt/legacy-shared"
+ephemeral_journal = "/mnt/fxdax-scratch/cladefsd/ephemeral"
+
+[[disks]]
+id = "disk-0"
+path = "/mnt/fxdax-scratch/cladefsd"
+durable = true
+
+[[disks]]
+id = "disk-1"
+path = "/mnt/fxdax-scratch-nvme1/cladefsd"
+wal_dir = "/mnt/nvme1/wal"
+
+[cas]
+enabled = true
+disk = "disk-0"
+disk_bytes = "24GiB"
+memory_bytes = "512MiB"
+
+[wal]
+dir = "/mnt/old-wal"
+
+[buckets.2]
+url = "s3://other"
+
+[serve_9p]
+initrd = "/boot/initrd"
+
+[peers]
+address = "192.168.1.169:9185"
+`
+	dirs := parseCladefsTOMLDataDirs(in)
+	wantDirs := []string{
+		"/mnt/legacy-shared",
+		"/mnt/fxdax-scratch/cladefsd/ephemeral",
+		"/mnt/fxdax-scratch/cladefsd",
+		"/mnt/fxdax-scratch-nvme1/cladefsd",
+		"/mnt/nvme1/wal",
+		"/mnt/old-wal",
+	}
+	if len(dirs) != len(wantDirs) {
+		t.Fatalf("parseCladefsTOMLDataDirs = %v, want %v", dirs, wantDirs)
+	}
+	for i := range wantDirs {
+		if dirs[i] != wantDirs[i] {
+			t.Fatalf("parseCladefsTOMLDataDirs[%d] = %q, want %q", i, dirs[i], wantDirs[i])
+		}
+	}
+
+	cleaned, changed := stripRemovedCladefsTOML(in)
+	if !changed {
+		t.Fatal("stripRemovedCladefsTOML reported changed=false")
+	}
+	for _, forbidden := range []string{"[cas]", "disk_bytes", "[wal]", "old-wal", "[buckets.2]", "shared_volume_dir", "durable", "wal_dir", "initrd"} {
+		if strings.Contains(cleaned, forbidden) {
+			t.Fatalf("cleaned TOML still contains %q:\n%s", forbidden, cleaned)
+		}
+	}
+	for _, kept := range []string{"[daemon]", "[bucket]", "[disk]", "ephemeral_journal", "[[disks]]", "/mnt/fxdax-scratch/cladefsd", "[peers]", "192.168.1.169:9185"} {
+		if !strings.Contains(cleaned, kept) {
+			t.Fatalf("cleaned TOML dropped %q:\n%s", kept, cleaned)
+		}
+	}
+	if _, changed2 := stripRemovedCladefsTOML(cleaned); changed2 {
+		t.Fatalf("stripRemovedCladefsTOML not idempotent:\n%s", cleaned)
+	}
+
+	for _, bad := range []string{"", "/", "/etc", "/var/lib", "/mnt", "/run", "relative/path"} {
+		if isSafeWipeDir(bad) {
+			t.Fatalf("isSafeWipeDir(%q) = true, want false", bad)
+		}
+	}
+	if !isSafeWipeDir("/mnt/fxdax-scratch/cladefsd") || !isSafeWipeDir("/var/lib/cladefsd") {
+		t.Fatal("isSafeWipeDir rejected valid cladefs data dirs")
+	}
+}
+
+func TestUpgradeSystemWipeLocalDataAndStopOnlyLifecycle(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+
+	disk0 := filepath.Join(dir, "disk0", "cladefsd")
+	ephDir := filepath.Join(disk0, "ephemeral")
+	disk1 := filepath.Join(dir, "disk1", "cladefsd")
+	if err := os.MkdirAll(ephDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(disk1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disk0, "old-cell.dat"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ephDir, "wal.log"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disk1, "old-cell2.dat"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tomlPath := filepath.Join(dir, "cladefs.toml")
+	origTOML := "[disk]\nephemeral_journal = " + `"` + ephDir + `"` + "\n\n[[disks]]\nid = \"disk-0\"\npath = " + `"` + disk0 + `"` + "\n\n[[disks]]\nid = \"disk-1\"\npath = " + `"` + disk1 + `"` + "\n\n[cas]\nenabled = true\n"
+	if err := os.WriteFile(tomlPath, []byte(origTOML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cladefsdBin := filepath.Join(binDir, "machined")
+	if err := os.WriteFile(cladefsdBin, []byte("old-machined"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newBin := []byte("new-machined-v13")
+	srv := newTestUpgradeServer(t, map[string][]byte{"/machined": newBin})
+
+	var events []string
+	var evMu sync.Mutex
+	record := func(ev string) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+	}
+
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+		Artifacts: &ArtifactStore{WorkerDir: dir, DownloadClient: srv.Client()},
+		SystemUpgradeOps: &SystemUpgradeOps{
+			CladefsTOML: tomlPath,
+			StopService: func(ctx context.Context, service string) error {
+				record("stop:" + service)
+				return nil
+			},
+			InstallFile: func(src, dst, wantSHA string, mode os.FileMode) error {
+				record("install:" + filepath.Base(dst))
+				return syncFileAtomically(src, dst, wantSHA, mode)
+			},
+			RestartService: func(ctx context.Context, service string) error {
+				record("restart:" + service)
+				return nil
+			},
+			Reconnect: func(ctx context.Context) (uint64, error) {
+				record("reconnect")
+				return 99, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	art := &pb.ManagedArtifact{Url: srv.URL + "/machined", Sha256: sha256HexBytes(newBin), Version: "cladefs-v13"}
+
+	// Phase 1: stop service, wipe local cladefs dirs, strip [cas], install binary, stay held.
+	res1, err := eng.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:      art,
+		CladefsdBin:   cladefsdBin,
+		Force:         true,
+		WipeLocalData: true,
+		StopOnly:      true,
+	})
+	if err != nil {
+		t.Fatalf("Phase 1 UpgradeSystem: %v", err)
+	}
+	if res1.Status != "stopped" || !res1.CladefsdUpdated || res1.RestartedCladefsd {
+		t.Fatalf("Phase 1 result = %+v, want status=stopped cladefsdUpdated=true restarted=false", res1)
+	}
+	if !eng.isSystemUpgrading() {
+		t.Fatal("engine should hold admission (systemUpgrading=true) while stopped between wipe phases")
+	}
+	// Disk mountpoint dirs preserved, contents deleted.
+	for _, d := range []string{disk0, disk1} {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", d, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("dir %s not empty after wipe: %v", d, entries)
+		}
+	}
+	// [cas] removed from cladefs.toml.
+	gotTOML, err := os.ReadFile(tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(gotTOML), "[cas]") {
+		t.Fatalf("cladefs.toml still contains [cas]:\n%s", gotTOML)
+	}
+
+	// Phase 3: restart service, reconnect, and release admission hold.
+	res3, err := eng.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:    art,
+		CladefsdBin: cladefsdBin,
+		Force:       true,
+	})
+	if err != nil {
+		t.Fatalf("Phase 3 UpgradeSystem: %v", err)
+	}
+	if res3.Status != "upgraded" || res3.CladefsdUpdated || !res3.RestartedCladefsd || res3.CladefsIncarnation != 99 {
+		t.Fatalf("Phase 3 result = %+v, want status=upgraded restarted=true inc=99", res3)
+	}
+	if eng.isSystemUpgrading() {
+		t.Fatal("engine left systemUpgrading=true after Phase 3 restart")
+	}
+	wantEvents := []string{"stop:machined.service", "install:machined", "restart:machined.service", "reconnect"}
+	if strings.Join(events, ",") != strings.Join(wantEvents, ",") {
+		t.Fatalf("events = %v, want %v", events, wantEvents)
+	}
+}

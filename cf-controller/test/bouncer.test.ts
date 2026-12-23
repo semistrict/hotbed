@@ -593,10 +593,10 @@ describe("sign-in with Bouncer", () => {
 
 	it("restricts cluster GC to organization admins", async () => {
 		const testEnv = makeEnv({ DEFAULT_ORG_ID: "org_acme" });
-		const stray = "tenants/0000000000000/cells/000000000000b/segments/0000000000001.0000000000000";
+		const stray = "tenants/0000000000000/cells/000000000000b/e/0000000000001/seg/0000000000000";
 		await testEnv.GC_BUCKET.put(
 			"metadata.json",
-			JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [9] }),
+			JSON.stringify({ format: 1, storage: 13, storage_versions: [13] }),
 		);
 		await testEnv.GC_BUCKET.put(stray, new Uint8Array([1]));
 		const gc = async (token: string, path: string) => {

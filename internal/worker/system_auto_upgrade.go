@@ -43,20 +43,30 @@ func (e *Engine) syncSystemUpgrade(remote *pb.WorkerConfig) {
 	}
 
 	e.mu.Lock()
-	if e.systemSyncing || e.now().Before(e.systemSyncRetryAt) {
+	if e.systemSyncing || e.systemUpgrading || e.systemUpgradeRuns > 0 || e.now().Before(e.systemSyncRetryAt) {
 		e.mu.Unlock()
 		return
 	}
 	e.systemSyncing = true
 	e.startBgLocked(func(ctx context.Context) {
-		err := e.runAutoSystemUpgrade(ctx, req, reason)
+		bgCtx, cancel := context.WithCancel(ctx)
+		e.mu.Lock()
+		e.systemSyncCancel = cancel
+		e.mu.Unlock()
+		defer func() {
+			cancel()
+			e.mu.Lock()
+			e.systemSyncCancel = nil
+			e.mu.Unlock()
+		}()
+		err := e.runAutoSystemUpgrade(bgCtx, req, reason)
 		e.mu.Lock()
 		e.systemSyncing = false
 		if err != nil {
 			e.systemSyncRetryAt = e.now().Add(systemSyncRetry)
 		}
 		e.mu.Unlock()
-		if err != nil && ctx.Err() == nil {
+		if err != nil && bgCtx.Err() == nil {
 			slog.Error("automatic Linux system upgrade failed; will retry", "reason", reason, "err", err)
 		}
 	})
@@ -179,7 +189,7 @@ func (e *Engine) runAutoSystemUpgrade(ctx context.Context, req *pb.WorkerUpgrade
 		return ctx.Err()
 	}
 
-	res, err := e.UpgradeSystem(ctx, req)
+	res, err := e.upgradeSystem(ctx, req, true)
 	if err != nil {
 		return err
 	}

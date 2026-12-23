@@ -625,4 +625,20 @@ export class CladefsStore {
 			this.saveOrphanRetires(map);
 		}
 	}
+
+	/** Drops every tracked shared base, holder, retired incarnation, and queued orphan retire. */
+	wipeAll(): void {
+		this.sql.exec("DELETE FROM shared_base_holders");
+		this.sql.exec("DELETE FROM shared_bases");
+		this.sql.exec("DELETE FROM cladefs_retired_incarnations");
+		this.meta.delete(ORPHAN_RETIRES_META_KEY);
+		this.heldByNode.clear();
+		this.knownCells.clear();
+		this.retiredNodesReassigned = false;
+		this.orphanRetiresCache = new Map();
+		this.retireCandidatesCache = [];
+		this.retiredIncarnationsCache = [];
+		this.legacyTenantZeroCache = false;
+		this.latestBasesCache = new Map();
+	}
 }

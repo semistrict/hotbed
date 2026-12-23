@@ -18,8 +18,7 @@ export function collectCell(bridge: R2Bridge, cell_id: string, lease_ms: number,
 export function dryRunCell(bridge: R2Bridge, cell_id: string, shredded_json: string): Promise<string>;
 
 /**
- * Lists all cells in the bucket (excluding mirrored copies of foreign buckets), returning a
- * JSON array of [`CellEntry`].
+ * Lists all cells in the bucket, returning a JSON array of [`CellEntry`].
  */
 export function listCells(bridge: R2Bridge): Promise<string>;
 

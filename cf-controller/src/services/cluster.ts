@@ -62,6 +62,7 @@ import {
 	type FinishedCommand,
 	type HeartbeatRequest,
 	type HourBucket,
+	type Node,
 	type NodeSystemUpgrade,
 	type PlacementDecision,
 	type ProjectSteps,
@@ -371,10 +372,37 @@ function buildTotals(
 	return t;
 }
 
+const MAX_R2_WIPE_ROUNDS = 400;
+
+async function wipeR2Bucket(bucket: R2Bucket): Promise<{ deleted: number; complete: boolean }> {
+	let deleted = 0;
+	for (let round = 0; round < MAX_R2_WIPE_ROUNDS; round++) {
+		const listed = await bucket.list({ limit: 1000 });
+		if (listed.objects.length === 0) {
+			return { deleted, complete: true };
+		}
+		const keys = listed.objects.map((o) => o.key);
+		await bucket.delete(keys);
+		deleted += keys.length;
+		if (!listed.truncated) {
+			return { deleted, complete: true };
+		}
+	}
+	const check = await bucket.list({ limit: 1 });
+	return { deleted, complete: check.objects.length === 0 };
+}
+
+function isDarwinNode(node: { resources?: { os?: string; kernel?: string } }): boolean {
+	const os = node.resources?.os;
+	if (os) return os === "darwin";
+	return Boolean(node.resources?.kernel?.startsWith("Darwin"));
+}
+
 export function createClusterService(
 	ctrl: ControllerContext,
 	schedules: ScheduleRunner,
 	workspaces: WorkspaceHelpers,
+	gcBucket?: R2Bucket,
 ): ServiceImpl<typeof ClusterService> {
 	function checkClusterId(callerHost: string, clusterId: string): void {
 		if (clusterId !== ctrl.clusterId) {
@@ -1871,7 +1899,7 @@ export function createClusterService(
 				);
 			}
 			const target = req.node.trim();
-			const targets = [];
+			const targets: Node[] = [];
 			if (target) {
 				const r = ctrl.findNodeByNameOrId(target);
 				const n = ctrl.withOnline(r.node);
@@ -1896,9 +1924,22 @@ export function createClusterService(
 				}
 			}
 
-			const results: NodeSystemUpgrade[] = [];
-			for (const node of targets) {
+			const buildWorkerReq = (
+				node: (typeof targets)[number],
+				opts: { force: boolean; dryRun: boolean; wipeLocalData: boolean; stopOnly: boolean },
+			) => {
 				const arch = node.resources?.arch || "";
+				if (isDarwinNode(node)) {
+					return {
+						arch,
+						skipped: create(NodeSystemUpgradeSchema, {
+							node: node.hostname,
+							arch,
+							status: "skipped",
+							error: "darwin worker machined is managed by hotbed daemon",
+						}),
+					};
+				}
 				const effective = ctrl.store.workerConfigs.effective(node.hostname, node.id);
 				const sys = effective?.system;
 				const vm = effective?.vm;
@@ -1906,75 +1947,233 @@ export function createClusterService(
 				const firecracker = arch ? sys?.firecracker[arch] : undefined;
 				const kernel = arch ? vm?.kernels[arch] : undefined;
 
-				if (!cladefsd && !firecracker && !kernel && !req.force) {
-					results.push(
-						create(NodeSystemUpgradeSchema, {
+				if (!cladefsd && !firecracker && !kernel && !opts.force && !opts.wipeLocalData) {
+					return {
+						arch,
+						skipped: create(NodeSystemUpgradeSchema, {
 							node: node.hostname,
 							arch,
 							status: "skipped",
 							error: `no system/cladefs artifacts configured for ${arch || "unknown arch"}`,
 						}),
+					};
+				}
+				return {
+					arch,
+					workerReq: create(WorkerUpgradeSystemRequestSchema, {
+						cladefsd,
+						firecracker,
+						kernel,
+						cladefsdBin: sys?.cladefsdBin ?? "",
+						cladefsdService: sys?.cladefsdService ?? "",
+						firecrackerBin: sys?.firecrackerBin ?? vm?.firecrackerBin ?? "",
+						force: opts.force,
+						dryRun: opts.dryRun,
+						wipeLocalData: opts.wipeLocalData,
+						stopOnly: opts.stopOnly,
+					}),
+				};
+			};
+
+			const callWorkerUpgrade = async (
+				node: (typeof targets)[number],
+				arch: string,
+				workerReq: ReturnType<typeof create<typeof WorkerUpgradeSystemRequestSchema>>,
+			): Promise<NodeSystemUpgrade> => {
+				const res = await ctrl.tunnel.callUnary(
+					node.id,
+					node.hostname,
+					"/hotbed.v1.WorkspaceService/UpgradeSystem",
+					WorkerUpgradeSystemRequestSchema,
+					workerReq,
+					NodeSystemUpgradeSchema,
+					5 * 60_000,
+					ctx.signal,
+				);
+				if (!res.node) res.node = node.hostname;
+				if (!res.arch) res.arch = arch;
+				if (res.status === "failed") {
+					throw hotbedError(
+						ErrorCode.Internal,
+						`system upgrade failed on ${node.hostname}: ${res.error || "unknown error"}`,
 					);
+				}
+				return res;
+			};
+
+			const recordUpgradeEvent = async (
+				node: (typeof targets)[number],
+				res: NodeSystemUpgrade,
+				wiped: boolean,
+			) => {
+				const parts: string[] = [];
+				if (res.cladefsdUpdated) {
+					parts.push(`cladefsd=${res.cladefsdVersion || res.cladefsdSha256.slice(0, 12)}`);
+				}
+				if (res.firecrackerUpdated) {
+					parts.push(`firecracker=${res.firecrackerVersion || res.firecrackerSha256.slice(0, 12)}`);
+				}
+				if (res.kernelUpdated) {
+					parts.push(`kernel=${res.kernelVersion || res.kernelSha256.slice(0, 12)}`);
+				}
+				if (wiped) {
+					parts.push("wiped cladefs data");
+				}
+				if (res.restartedCladefsd) {
+					parts.push("restarted cladefsd");
+				}
+				await ctrl.workers.appendEvents(node.id, node.hostname, [
+					{
+						at: ctrl.now(),
+						kind: "upgrade",
+						text: `${node.hostname} system upgrade: ${parts.join(", ") || "complete"}`,
+						refType: "",
+						refId: "",
+					},
+				]);
+			};
+
+			// Cluster-wide breaking format upgrade with --wipe-data:
+			//   Phase 0: pre-stage and SHA-verify artifacts on all online nodes (no disruption).
+			//   Phase 1: stop machined, wipe local cladefs disks, and install binaries on all nodes in parallel.
+			//   Phase 2: wipe shared R2 cladefs bucket + ControllerDO cladefs metadata.
+			//   Phase 3: start first node to format the empty bucket cleanly, then start remaining nodes.
+			if (req.wipeData && !target && !req.dryRun) {
+				const skippedResults: NodeSystemUpgrade[] = [];
+				const active: Array<{ node: (typeof targets)[number]; arch: string }> = [];
+				for (const node of targets) {
+					const built = buildWorkerReq(node, {
+						force: true,
+						dryRun: true,
+						wipeLocalData: true,
+						stopOnly: false,
+					});
+					if (built.skipped) {
+						skippedResults.push(built.skipped);
+					} else {
+						active.push({ node, arch: built.arch });
+					}
+				}
+				if (active.length === 0) {
+					return create(UpgradeSystemResponseSchema, { nodes: skippedResults });
+				}
+
+				// Phase 0: pre-stage artifacts on every node before stopping anything.
+				await Promise.all(
+					active.map(async ({ node, arch }) => {
+						const built = buildWorkerReq(node, {
+							force: true,
+							dryRun: true,
+							wipeLocalData: true,
+							stopOnly: false,
+						});
+						if (!built.workerReq) return;
+						try {
+							await callWorkerUpgrade(node, arch, built.workerReq);
+						} catch (err) {
+							const msg = err instanceof Error ? err.message : String(err);
+							throw hotbedError(
+								ErrorCode.Internal,
+								`wipe-data preflight failed on ${node.hostname} (no data wiped): ${msg}`,
+							);
+						}
+					}),
+				);
+
+				// Phase 1: stop machined, wipe local disks, and install binaries on all nodes simultaneously.
+				const phase1ByNode = new Map<string, NodeSystemUpgrade>();
+				await Promise.all(
+					active.map(async ({ node, arch }) => {
+						const built = buildWorkerReq(node, {
+							force: true,
+							dryRun: false,
+							wipeLocalData: true,
+							stopOnly: true,
+						});
+						if (!built.workerReq) return;
+						try {
+							const res = await callWorkerUpgrade(node, arch, built.workerReq);
+							phase1ByNode.set(node.id, res);
+						} catch (err) {
+							const msg = err instanceof Error ? err.message : String(err);
+							throw hotbedError(
+								ErrorCode.Internal,
+								`wipe-data stop/wipe phase failed on ${node.hostname}: ${msg}`,
+							);
+						}
+					}),
+				);
+
+				// Phase 2: wipe shared R2 bucket and ControllerDO cladefs metadata while all nodes are stopped.
+				if (gcBucket) {
+					const wiped = await wipeR2Bucket(gcBucket);
+					if (!wiped.complete) {
+						throw hotbedError(
+							ErrorCode.Internal,
+							`wiped ${wiped.deleted} objects from R2 cladefs bucket, but objects remain (nodes kept stopped); re-run hotbed system upgrade --wipe-data to finish wiping and restart nodes`,
+							{ retryable: true },
+						);
+					}
+				}
+				ctrl.store.wipeCladefsData();
+				osBaseInFlight.clear();
+
+				// Phase 3: start the first node alone so it formats the empty bucket cleanly,
+				// then start the remaining nodes.
+				const results: NodeSystemUpgrade[] = [...skippedResults];
+				for (const { node, arch } of active) {
+					const built = buildWorkerReq(node, {
+						force: true,
+						dryRun: false,
+						wipeLocalData: false,
+						stopOnly: false,
+					});
+					if (!built.workerReq) continue;
+					try {
+						const res = await callWorkerUpgrade(node, arch, built.workerReq);
+						const p1 = phase1ByNode.get(node.id);
+						if (p1) {
+							res.cladefsdUpdated = res.cladefsdUpdated || p1.cladefsdUpdated;
+							res.firecrackerUpdated = res.firecrackerUpdated || p1.firecrackerUpdated;
+							res.kernelUpdated = res.kernelUpdated || p1.kernelUpdated;
+							res.stoppedCommands += p1.stoppedCommands;
+							res.closedShells += p1.closedShells;
+							res.releasedWorkspaces += p1.releasedWorkspaces;
+						}
+						results.push(res);
+						if (res.status === "upgraded") {
+							await recordUpgradeEvent(node, res, true);
+						}
+					} catch (err) {
+						const msg = err instanceof Error ? err.message : String(err);
+						throw hotbedError(
+							ErrorCode.Internal,
+							`wipe-data restart phase failed on ${node.hostname} after ${results.length - skippedResults.length} node(s): ${msg}`,
+						);
+					}
+				}
+				return create(UpgradeSystemResponseSchema, { nodes: results });
+			}
+
+			const results: NodeSystemUpgrade[] = [];
+			for (const node of targets) {
+				const built = buildWorkerReq(node, {
+					force: req.force || req.wipeData,
+					dryRun: req.dryRun,
+					wipeLocalData: req.wipeData,
+					stopOnly: false,
+				});
+				if (built.skipped) {
+					results.push(built.skipped);
 					continue;
 				}
 
-				const workerReq = create(WorkerUpgradeSystemRequestSchema, {
-					cladefsd,
-					firecracker,
-					kernel,
-					cladefsdBin: sys?.cladefsdBin ?? "",
-					cladefsdService: sys?.cladefsdService ?? "",
-					firecrackerBin: sys?.firecrackerBin ?? vm?.firecrackerBin ?? "",
-					force: req.force,
-					dryRun: req.dryRun,
-				});
-
 				try {
-					const res = await ctrl.tunnel.callUnary(
-						node.id,
-						node.hostname,
-						"/hotbed.v1.WorkspaceService/UpgradeSystem",
-						WorkerUpgradeSystemRequestSchema,
-						workerReq,
-						NodeSystemUpgradeSchema,
-						5 * 60_000,
-						ctx.signal,
-					);
-					if (!res.node) res.node = node.hostname;
-					if (!res.arch) res.arch = arch;
+					const res = await callWorkerUpgrade(node, built.arch, built.workerReq!);
 					results.push(res);
 
 					if (!req.dryRun && res.status === "upgraded") {
-						const parts: string[] = [];
-						if (res.cladefsdUpdated) {
-							parts.push(`cladefsd=${res.cladefsdVersion || res.cladefsdSha256.slice(0, 12)}`);
-						}
-						if (res.firecrackerUpdated) {
-							parts.push(
-								`firecracker=${res.firecrackerVersion || res.firecrackerSha256.slice(0, 12)}`,
-							);
-						}
-						if (res.kernelUpdated) {
-							parts.push(`kernel=${res.kernelVersion || res.kernelSha256.slice(0, 12)}`);
-						}
-						if (res.restartedCladefsd) {
-							parts.push("restarted cladefsd");
-						}
-						await ctrl.workers.appendEvents(node.id, node.hostname, [
-							{
-								at: ctrl.now(),
-								kind: "upgrade",
-								text: `${node.hostname} system upgrade: ${parts.join(", ") || "complete"}`,
-								refType: "",
-								refId: "",
-							},
-						]);
-					}
-					if (res.status === "failed") {
-						throw hotbedError(
-							ErrorCode.Internal,
-							`system upgrade failed on ${node.hostname}: ${res.error || "unknown error"}`,
-						);
+						await recordUpgradeEvent(node, res, req.wipeData);
 					}
 				} catch (err) {
 					const msg = err instanceof Error ? err.message : String(err);

@@ -162,10 +162,21 @@ func (e *Engine) cladefsStoreMoved() (bool, error) {
 // another node's cell in the bucket the daemon is on now. The bucket is
 // recorded last, so a worker that stops midway forgets them again.
 func (e *Engine) leaveCladefsStore() error {
-	b := e.cladefs()
 	bucket := e.cladefsStoreBucket()
 	slog.Warn("cladefs daemon keeps its cells in another bucket: forgetting the cells recorded in the one before", "bucket", bucket)
-	b.forgetStore()
+	e.forgetCladefsCells(
+		"its cell was in the cladefs bucket this node's daemon left; a new workspace forks the cluster's base",
+		"was in the cladefs bucket this node's daemon left",
+	)
+	return e.db.setMeta(cladefsBucketMeta, bucket)
+}
+
+// forgetCladefsCells clears the backend's local cell/base/image caches and
+// marks any locally recorded cladefs workspaces failed and bases stale.
+func (e *Engine) forgetCladefsCells(wsReason, baseDetailSuffix string) {
+	if b := e.cladefs(); b != nil {
+		b.forgetStore()
+	}
 	e.mu.Lock()
 	for _, w := range e.workspaces {
 		ws := w.ws()
@@ -175,7 +186,7 @@ func (e *Engine) leaveCladefsStore() error {
 		ws.CladefsCell = nil
 		if wsHasVolume(w.rec) || ws.State == preparing {
 			ws.State = failedWS
-			ws.Reason = "its cell was in the cladefs bucket this node's daemon left; a new workspace forks the cluster's base"
+			ws.Reason = wsReason
 			ws.LastActiveAt = e.nowMs()
 		}
 		e.saveWorkspace(w, change{what: "failed", detail: ws.Reason})
@@ -188,10 +199,9 @@ func (e *Engine) leaveCladefsStore() error {
 		if base.State == warm {
 			base.State = stale
 		}
-		e.saveBase(base, change{what: "stale", detail: fmt.Sprintf("base %s was in the cladefs bucket this node's daemon left", base.Id)})
+		e.saveBase(base, change{what: "stale", detail: fmt.Sprintf("base %s %s", base.Id, baseDetailSuffix)})
 	}
 	e.mu.Unlock()
-	return e.db.setMeta(cladefsBucketMeta, bucket)
 }
 
 // cladefsSyncRetry is how long a Linux host's worker waits to try moving its
@@ -284,7 +294,7 @@ func (e *Engine) moveCladefsd(ctx context.Context, files cladefsconf.Files, fetc
 		"bucket", was.GetBucket(), "clusterBucket", nextStore.GetBucket(), "env", files.Env, "masterKey", files.MasterKey)
 	e.upgradeMu.Lock()
 	res := &pb.NodeSystemUpgrade{}
-	err = e.drainCladefsd(ctx, res, defaultCladefsdService, true, func() error { return nil })
+	err = e.drainCladefsd(ctx, res, defaultCladefsdService, drainCladefsdOpts{restart: true}, func() error { return nil })
 	e.upgradeMu.Unlock()
 	st := e.readCladefsStore()
 	e.mu.Lock()
