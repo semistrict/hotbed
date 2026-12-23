@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { Cpu, FastForward, RotateCcw, SlidersHorizontal, Square, Terminal } from "lucide-react";
+import { Cpu, Download, FastForward, RotateCcw, SlidersHorizontal, Square, Terminal } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,7 @@ import { CIRerunMode, clients, type CIJob } from "../api";
 import { PageTitle } from "../components/PageTitle";
 import { Card, Empty, StatTile } from "../components/Panel";
 import { SessionLink } from "../components/SessionLink";
+import { downloadCIArtifact } from "../lib/ciArtifacts";
 import { durationMs, formatCIETA, liveElapsedMs, useNow } from "../lib/ciTiming";
 import { bytes, hhmm } from "../lib/format";
 import { ciStatusVariant } from "./CI";
@@ -68,9 +69,13 @@ export function CIRunPage() {
 
   const jobs = data?.jobs;
   const blobs = data?.blobs;
+  const artifacts = data?.artifacts;
   const criticalPath = data?.perf?.criticalPath;
   const isRunActive = isCIRunActive(data);
   const nowMs = useNow(isRunActive);
+
+  const [downloadingArtifact, setDownloadingArtifact] = useState<string | null>(null);
+  const [artifactError, setArtifactError] = useState<string | null>(null);
 
   const critSet = useMemo(() => new Set(criticalPath ?? []), [criticalPath]);
   const { doneCount, runningCount, queuedCount, maxLayer, byLayer } = useMemo(() => {
@@ -98,6 +103,10 @@ export function CIRunPage() {
   const blobsStoredBytes = useMemo(
     () => (blobs ?? []).reduce((acc, b) => acc + Number(b.bytesStored), 0),
     [blobs],
+  );
+  const artifactsStoredBytes = useMemo(
+    () => (artifacts ?? []).reduce((acc, a) => acc + Number(a.sizeBytes), 0),
+    [artifacts],
   );
 
   const jobList = jobs ?? [];
@@ -171,7 +180,22 @@ export function CIRunPage() {
   const run = data.run;
   const perf = data.perf;
   const blobList = blobs ?? [];
+  const artifactList = artifacts ?? [];
   const annotations = data.annotations ?? [];
+
+  const handleDownloadArtifact = async (name: string) => {
+    setArtifactError(null);
+    setDownloadingArtifact(name);
+    try {
+      await downloadCIArtifact(id, name, {
+        getArtifact: (req) => clients.ci.getCIArtifact(req),
+      });
+    } catch (err) {
+      setArtifactError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingArtifact(null);
+    }
+  };
   const liveWallMs = liveElapsedMs(run.status, run.startedAt, run.durationMs || perf?.wallClockMs || 0n, nowMs);
   const runETA = formatCIETA({
     status: run.status,
@@ -271,9 +295,9 @@ export function CIRunPage() {
           foot={perf?.criticalPath.join(" → ") || "—"}
         />
         <StatTile
-          label="R2 Archived Blobs"
-          value={blobList.length}
-          foot={`${bytes(blobsStoredBytes)} stored (14d TTL)`}
+          label="R2 Archived Objects"
+          value={artifactList.length + blobList.length}
+          foot={`${artifactList.length > 0 ? `${artifactList.length} artifact${artifactList.length === 1 ? "" : "s"} · ` : ""}${bytes(blobsStoredBytes + artifactsStoredBytes)} stored (14d TTL)`}
         />
       </div>
       {run.status === "running" && runETA.progress !== null && (
@@ -289,7 +313,7 @@ export function CIRunPage() {
         <TabsList>
           <TabsTrigger value="dag">DAG &amp; Node Reruns ({jobList.length})</TabsTrigger>
           <TabsTrigger value="logs">Logs &amp; Outputs</TabsTrigger>
-          <TabsTrigger value="blobs">R2 Object Store ({blobList.length})</TabsTrigger>
+          <TabsTrigger value="blobs">R2 Object Store ({artifactList.length + blobList.length})</TabsTrigger>
           <TabsTrigger value="annotations">Annotations ({annotations.length})</TabsTrigger>
         </TabsList>
 
@@ -646,8 +670,59 @@ export function CIRunPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="blobs" className="pt-3">
-          <Card title="R2 Object Store Blobs" sub="Completed job logs, large outputs (>4 KiB), and artifacts stored in R2 with automatic TTL expiration.">
+        <TabsContent value="blobs" className="space-y-4 pt-3">
+          <Card
+            title="Uploaded Artifacts"
+            sub={`Archives uploaded via actions/upload-artifact. Download here or run \`hotbed ci download ${id} NAME\`.`}
+          >
+            {artifactError && (
+              <div className="mb-3 rounded border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                {artifactError}
+              </div>
+            )}
+            {artifactList.length === 0 ? (
+              <Empty>No artifacts uploaded in this run.</Empty>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Artifact</TableHead>
+                    <TableHead className="text-right">Size</TableHead>
+                    <TableHead className="text-right">Uploaded</TableHead>
+                    <TableHead className="text-right">Expires</TableHead>
+                    <TableHead className="text-right">Action</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {artifactList.map((a) => (
+                    <TableRow key={a.name}>
+                      <TableCell className="font-mono text-xs font-medium">{a.name}</TableCell>
+                      <TableCell className="text-right font-mono text-xs">{bytes(Number(a.sizeBytes))}</TableCell>
+                      <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                        {a.uploadedAt > 0n ? new Date(Number(a.uploadedAt)).toISOString().slice(0, 16).replace("T", " ") : "—"}
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                        {a.expiresAt > 0n ? new Date(Number(a.expiresAt)).toISOString().slice(0, 16).replace("T", " ") : "—"}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={downloadingArtifact !== null}
+                          onClick={() => void handleDownloadArtifact(a.name)}
+                        >
+                          <Download className="mr-1.5 h-3.5 w-3.5" />
+                          {downloadingArtifact === a.name ? "Downloading…" : "Download .tar"}
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </Card>
+
+          <Card title="R2 Object Store Blobs" sub="Completed job logs and large outputs (>4 KiB) stored in R2 with automatic TTL expiration.">
             {blobList.length === 0 ? (
               <Empty>No R2 blobs archived for this run yet (live jobs stream via Command Durable Objects until completion).</Empty>
             ) : (
