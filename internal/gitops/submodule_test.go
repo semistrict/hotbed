@@ -958,3 +958,95 @@ func TestApplySkipsForceCheckoutOnUnchangedSubmodule(t *testing.T) {
 		t.Fatalf("lib/a.txt after submodule bump = %q, want %q", got, "lib updated upstream\n")
 	}
 }
+
+func TestCheckoutSubAvoidsRedundantPrereqCatFile(t *testing.T) {
+	p := submoduleProject(t)
+	agent := clone(t, p.app)
+	ws := clone(t, p.app)
+	base := subGit(t, ws, "rev-parse", "HEAD")
+
+	// 1. Incremental dirty submodule edit whose prerequisite equals ws/lib HEAD:
+	// checkoutSub should skip `git cat-file` completely (0 forks, down from 2).
+	write(t, filepath.Join(agent, "lib", "a.txt"), "dirty edit 1\n")
+	snap, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	br, err := BundleForSync(t.Context(), snap, base, &buf)
+	if err != nil {
+		t.Fatalf("BundleForSync: %v", err)
+	}
+	if len(br.Subs) != 1 {
+		t.Fatalf("expected 1 submodule bundle, got %d", len(br.Subs))
+	}
+	bundlePath := writeBundle(t, buf.Bytes())
+	_, subs := fileBundles(t, br.Subs)
+
+	var subCatFiles int
+	subDir := filepath.Join(ws, "lib")
+	countingGit := Git{
+		Dir: ws,
+		Env: identity,
+		Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
+			if filepath.Clean(dir) == filepath.Clean(subDir) && slices.Contains(args, "cat-file") {
+				subCatFiles++
+			}
+			cmd := exec.CommandContext(ctx, "git", args...)
+			cmd.Dir = dir
+			return cmd, nil
+		},
+	}
+	if _, err := Apply(t.Context(), countingGit, bundlePath, br.Commit, base, subs); err != nil {
+		t.Fatalf("Apply dirty sub: %v", err)
+	}
+	if subCatFiles != 0 {
+		t.Fatalf("Apply ran `git cat-file` %d times in submodule when prereq matched HEAD, want 0", subCatFiles)
+	}
+	if got := readFile(t, filepath.Join(ws, "lib", "a.txt")); got != "dirty edit 1\n" {
+		t.Fatalf("ws/lib/a.txt = %q, want %q", got, "dirty edit 1\n")
+	}
+
+	// 2. Submodule edit built on an upstream commit absent from ws/lib:
+	// checkoutSub should check prereqs once (1 cat-file fork, down from 2),
+	// fetch the missing prerequisite from origin, and check out cleanly.
+	write(t, filepath.Join(p.lib, "a.txt"), "upstream v2\n")
+	subGit(t, p.lib, "add", "a.txt")
+	subGit(t, p.lib, "commit", "--quiet", "-m", "lib v2")
+	libV2 := subGit(t, p.lib, "rev-parse", "HEAD")
+
+	subGit(t, filepath.Join(agent, "lib"), "fetch", "--quiet", "origin")
+	subGit(t, filepath.Join(agent, "lib"), "checkout", "--quiet", "--detach", "--force", libV2)
+	write(t, filepath.Join(agent, "lib", "a.txt"), "upstream v2 + local edit\n")
+
+	// Pretend the workspace base recorded libV2 even though ws/lib does not have it yet.
+	subGit(t, agent, "add", "lib")
+	subGit(t, agent, "commit", "--quiet", "-m", "advance parent to libV2")
+	newBase := subGit(t, agent, "rev-parse", "HEAD")
+	subGit(t, ws, "fetch", "--quiet", agent, newBase)
+	subGit(t, ws, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+
+	write(t, filepath.Join(agent, "lib", "a.txt"), "upstream v2 + local edit 2\n")
+	snap2, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot 2: %v", err)
+	}
+	buf.Reset()
+	br2, err := BundleForSync(t.Context(), snap2, newBase, &buf)
+	if err != nil {
+		t.Fatalf("BundleForSync 2: %v", err)
+	}
+	bundlePath2 := writeBundle(t, buf.Bytes())
+	_, subs2 := fileBundles(t, br2.Subs)
+
+	subCatFiles = 0
+	if _, err := Apply(t.Context(), countingGit, bundlePath2, br2.Commit, newBase, subs2); err != nil {
+		t.Fatalf("Apply missing prereq sub: %v", err)
+	}
+	if subCatFiles != 1 {
+		t.Fatalf("Apply ran `git cat-file` %d times in submodule with missing prereq, want 1", subCatFiles)
+	}
+	if got := readFile(t, filepath.Join(ws, "lib", "a.txt")); got != "upstream v2 + local edit 2\n" {
+		t.Fatalf("ws/lib/a.txt = %q, want %q", got, "upstream v2 + local edit 2\n")
+	}
+}

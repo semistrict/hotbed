@@ -2939,18 +2939,33 @@ var errSubmoduleCleanup = errors.New("cleanup failed submodule")
 // (e.g. a rewound submodule on a --filter=blob:none clone whose historical
 // blobs are missing) and falls back to "git bundle unbundle" only if a bundle
 // advertises an unfamiliar v3 capability.
+type unbundleOptions struct {
+	// knownCommit is a commit OID already verified in g's object store (e.g.
+	// HEAD of a checked-out worktree with an index), allowing unbundlePack to
+	// skip spawning `git cat-file` for any prerequisite matching it.
+	knownCommit string
+	// fetchMissingPrereqs fetches any bundle prerequisites missing locally from
+	// origin before piping the packfile into index-pack (used for submodules
+	// whose base recorded a different commit than the upstream anchor, issue 46).
+	fetchMissingPrereqs bool
+}
+
 func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error {
-	return fetchBundleCommitWithKnown(ctx, g, bundle, commit, "")
+	return fetchBundleCommitWithOptions(ctx, g, bundle, commit, unbundleOptions{})
 }
 
 func fetchBundleCommitWithKnown(ctx context.Context, g Git, bundle, commit, knownCommit string) error {
+	return fetchBundleCommitWithOptions(ctx, g, bundle, commit, unbundleOptions{knownCommit: knownCommit})
+}
+
+func fetchBundleCommitWithOptions(ctx context.Context, g Git, bundle, commit string, opts unbundleOptions) error {
 	if err := ValidateSHA(commit); err != nil {
 		return fmt.Errorf("invalid commit: %w", err)
 	}
 	if err := validateBundlePath(bundle); err != nil {
 		return fmt.Errorf("invalid bundle: %w", err)
 	}
-	refOID, err := unbundlePack(ctx, g, bundle, commit, knownCommit)
+	refOID, err := unbundlePack(ctx, g, bundle, commit, opts)
 	if err != nil {
 		return err
 	}
@@ -2972,7 +2987,7 @@ func fetchBundleCommitWithKnown(ctx context.Context, g Git, bundle, commit, know
 	return nil
 }
 
-func unbundlePack(ctx context.Context, g Git, bundle, wantCommit, knownCommit string) (string, error) {
+func unbundlePack(ctx context.Context, g Git, bundle, wantCommit string, opts unbundleOptions) (string, error) {
 	f, err := os.Open(bundle)
 	if err != nil {
 		return "", err
@@ -2985,6 +3000,11 @@ func unbundlePack(ctx context.Context, g Git, bundle, wantCommit, knownCommit st
 	}
 	if h.unknownCap {
 		_ = f.Close()
+		if opts.fetchMissingPrereqs && len(h.prereqs) > 0 {
+			if err := verifyOrFetchPrereqCommits(ctx, g, bundle, filterKnownPrereqs(h.prereqs, opts.knownCommit), true); err != nil {
+				return "", err
+			}
+		}
 		return unbundleWithGit(ctx, g, bundle)
 	}
 	defer f.Close()
@@ -2997,15 +3017,8 @@ func unbundlePack(ctx context.Context, g Git, bundle, wantCommit, knownCommit st
 	if !strings.EqualFold(h.syncRefOID, wantCommit) {
 		return "", fmt.Errorf("bundle %s carries commit %s for %s, want %s", bundle, h.syncRefOID, SyncRef, wantCommit)
 	}
-	var uncheckedPrereqs []string
-	for _, p := range h.prereqs {
-		if knownCommit != "" && strings.EqualFold(p, knownCommit) {
-			continue
-		}
-		uncheckedPrereqs = append(uncheckedPrereqs, p)
-	}
-	if len(uncheckedPrereqs) > 0 {
-		if err := checkPrereqCommits(ctx, g, bundle, uncheckedPrereqs); err != nil {
+	if unchecked := filterKnownPrereqs(h.prereqs, opts.knownCommit); len(unchecked) > 0 {
+		if err := verifyOrFetchPrereqCommits(ctx, g, bundle, unchecked, opts.fetchMissingPrereqs); err != nil {
 			return "", err
 		}
 	}
@@ -3021,6 +3034,20 @@ func unbundlePack(ctx context.Context, g Git, bundle, wantCommit, knownCommit st
 	return h.syncRefOID, nil
 }
 
+func filterKnownPrereqs(prereqs []string, knownCommit string) []string {
+	if knownCommit == "" || len(prereqs) == 0 {
+		return prereqs
+	}
+	var out []string
+	for _, p := range prereqs {
+		if strings.EqualFold(p, knownCommit) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 func unbundleWithGit(ctx context.Context, g Git, bundle string) (string, error) {
 	lines, err := g.Lines(ctx, "--no-lazy-fetch", "bundle", "unbundle", "--", bundle)
 	if err != nil {
@@ -3034,7 +3061,10 @@ func unbundleWithGit(ctx context.Context, g Git, bundle string) (string, error) 
 	return "", nil
 }
 
-func checkPrereqCommits(ctx context.Context, g Git, bundle string, prereqs []string) error {
+func verifyOrFetchPrereqCommits(ctx context.Context, g Git, bundle string, prereqs []string, fetchMissing bool) error {
+	if len(prereqs) == 0 {
+		return nil
+	}
 	var in strings.Builder
 	for _, p := range prereqs {
 		in.WriteString(p)
@@ -3048,12 +3078,22 @@ func checkPrereqCommits(ctx context.Context, g Git, bundle string, prereqs []str
 	if len(lines) != len(prereqs) {
 		return fmt.Errorf("verify prerequisites of bundle %s: got %d results for %d commits", bundle, len(lines), len(prereqs))
 	}
-	for i, got := range lines {
-		if strings.TrimSpace(got) != "commit" {
-			return fmt.Errorf("bundle %s requires missing prerequisite commit %s (%s)", bundle, prereqs[i], strings.TrimSpace(got))
+	var missing []string
+	for i, line := range lines {
+		got := strings.TrimSpace(line)
+		if got == "commit" {
+			continue
 		}
+		if fetchMissing && strings.HasSuffix(got, " missing") {
+			missing = append(missing, prereqs[i])
+			continue
+		}
+		return fmt.Errorf("bundle %s requires missing prerequisite commit %s (%s)", bundle, prereqs[i], got)
 	}
-	return nil
+	if len(missing) == 0 {
+		return nil
+	}
+	return fetchPrereqOIDsFromOrigin(ctx, g, missing)
 }
 
 func checkoutFetched(ctx context.Context, g Git, commit string) error {
@@ -3097,14 +3137,6 @@ func checkoutFetchedWithOptions(ctx context.Context, g Git, gitDir, commit strin
 	return err
 }
 
-// checkout fetches commit from bundle into g.Dir's repo and checks it out.
-func checkout(ctx context.Context, g Git, bundle, commit string) error {
-	if err := fetchBundleCommit(ctx, g, bundle, commit); err != nil {
-		return err
-	}
-	return checkoutFetched(ctx, g, commit)
-}
-
 // fetchSubPrerequisites fetches from a submodule repo's origin each commit a
 // bundle for it needs that the repo lacks, as git submodule update fetches a
 // commit its checkout lacks. bundleSubs leaves out what the submodule commit
@@ -3130,6 +3162,10 @@ func fetchSubPrerequisites(ctx context.Context, g Git, bundle string) error {
 	if len(missing) == 0 {
 		return nil
 	}
+	return fetchPrereqOIDsFromOrigin(ctx, g, missing)
+}
+
+func fetchPrereqOIDsFromOrigin(ctx context.Context, g Git, missing []string) error {
 	slog.Warn("submodule lacks commits its sync bundle builds on: fetching them from its origin", "dir", g.Dir, "commits", missing)
 	args := []string{"-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head"}
 	if isPromisorOriginFromGitDir(ctx, g, resolveGitDir(g.Dir)) {
@@ -3274,10 +3310,22 @@ func checkoutSub(ctx context.Context, pg Git, rel string, s SubCheckout) (retErr
 	sg := pg
 	sg.Dir = filepath.Join(pg.Dir, filepath.FromSlash(rel))
 	if _, err := os.Lstat(filepath.Join(sg.Dir, ".git")); err == nil {
-		if err := fetchSubPrerequisites(ctx, sg, s.Bundle); err != nil {
+		subGitDir := resolveGitDir(sg.Dir)
+		knownHead := ""
+		if subGitDir != "" {
+			if subHead := readHEAD(sg.Dir); subHead != "" {
+				if _, statErr := os.Stat(filepath.Join(subGitDir, "index")); statErr == nil {
+					knownHead = subHead
+				}
+			}
+		}
+		if err := fetchBundleCommitWithOptions(ctx, sg, s.Bundle, s.Commit, unbundleOptions{
+			knownCommit:         knownHead,
+			fetchMissingPrereqs: true,
+		}); err != nil {
 			return err
 		}
-		return checkout(ctx, sg, s.Bundle, s.Commit)
+		return checkoutFetchedWithGitDir(ctx, sg, subGitDir, s.Commit)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -3322,10 +3370,7 @@ func checkoutSub(ctx context.Context, pg Git, rel string, s SubCheckout) (retErr
 	if _, err := os.Stat(kept); err == nil {
 		mg := pg
 		mg.Dir = kept
-		if err := fetchSubPrerequisites(ctx, mg, s.Bundle); err != nil {
-			return err
-		}
-		if err := fetchBundleCommit(ctx, mg, s.Bundle, s.Commit); err != nil {
+		if err := fetchBundleCommitWithOptions(ctx, mg, s.Bundle, s.Commit, unbundleOptions{fetchMissingPrereqs: true}); err != nil {
 			return err
 		}
 		_, err := pg.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "-c", "checkout.workers=0", "submodule", "update", "--quiet", "--no-fetch", "--force", "--", rel)
@@ -3355,10 +3400,10 @@ func checkoutSub(ctx context.Context, pg Git, rel string, s SubCheckout) (retErr
 	if _, err := sg.Run(ctx, "remote", "add", "--", "origin", url); err != nil {
 		return err
 	}
-	if err := fetchSubPrerequisites(ctx, sg, s.Bundle); err != nil {
+	if err := fetchBundleCommitWithOptions(ctx, sg, s.Bundle, s.Commit, unbundleOptions{fetchMissingPrereqs: true}); err != nil {
 		return err
 	}
-	if err := checkout(ctx, sg, s.Bundle, s.Commit); err != nil {
+	if err := checkoutFetched(ctx, sg, s.Commit); err != nil {
 		return err
 	}
 	if _, err := pg.Run(ctx, "submodule", "absorbgitdirs", "--", rel); err != nil {
