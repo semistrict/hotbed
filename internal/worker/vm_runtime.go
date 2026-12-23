@@ -563,13 +563,14 @@ func (e *Engine) adoptPeerBases(b cladefsBackend, bases []*pb.SharedBase) {
 		if rt := sb.GetCell().GetRuntime(); rt != "" && rt != b.Kind() {
 			continue
 		}
-		baseID, proj, adopted, ok := b.heldBases().adoptForBuild(sb, b.tenantID(), createdAt)
+		baseID, proj, adopted, cancelBuild, ok := b.heldBases().adoptForBuild(sb, b.tenantID(), createdAt)
 		if !ok {
 			continue
 		}
-		if proj != nil {
-			e.recordWarmCladefsBase(proj, adopted, goruntime.GOARCH)
-		}
+		// Inspect the active freshen command BEFORE recordWarmCladefsBaseLocked:
+		// when a peer built the exact same recipe, adopted.BaseID == baseID, so
+		// recording the warm base replaces e.bases[baseID] (clearing Command and
+		// setting State=warm) and a later lookup would miss the duplicate command.
 		var cmdID string
 		e.mu.Lock()
 		if base := e.bases[baseID]; base != nil && base.State == building && base.Command != "" {
@@ -577,9 +578,19 @@ func (e *Engine) adoptPeerBases(b cladefsBackend, bases []*pb.SharedBase) {
 				cmdID = base.Command
 			}
 		}
+		if cmdID == "" {
+			if rec := e.baseBuilds[baseID]; rec != nil && rec.GetCommandId() != "" {
+				if c, exists := e.commands[rec.GetCommandId()]; exists && api.Live(c.cmd().State) && !c.stopping {
+					cmdID = rec.GetCommandId()
+				}
+			}
+		}
+		if proj != nil {
+			e.recordWarmCladefsBaseLocked(proj, adopted, goruntime.GOARCH)
+		}
+		why := fmt.Sprintf("adopted base %s already published by a peer", adopted.BaseID)
 		if cmdID != "" {
 			stopCmdID := cmdID
-			why := fmt.Sprintf("adopted base %s already published by a peer", adopted.BaseID)
 			slog.Info("adopted peer base while local base build was running; cancelling duplicate freshen",
 				"project", sb.GetCell().GetProject(), "buildingBase", baseID, "adoptedBase", adopted.BaseID,
 				"cell", adopted.Ref.Cell, "command", stopCmdID)
@@ -588,8 +599,15 @@ func (e *Engine) adoptPeerBases(b cladefsBackend, bases []*pb.SharedBase) {
 					slog.Warn("stop duplicate base build after adopting peer base", "command", stopCmdID, "adoptedBase", adopted.BaseID, "err", err)
 				}
 			})
+		} else if cancelBuild != nil {
+			slog.Info("adopted peer base while local base build was preparing; cancelling duplicate build",
+				"project", sb.GetCell().GetProject(), "buildingBase", baseID, "adoptedBase", adopted.BaseID,
+				"cell", adopted.Ref.Cell)
 		}
 		e.mu.Unlock()
+		if cancelBuild != nil {
+			cancelBuild(&peerBaseAdoptedError{adoptedBaseID: adopted.BaseID})
+		}
 	}
 }
 

@@ -214,11 +214,26 @@ func pickBase(held, shared *projectBase, fresh bool, p *pb.HostedProject, baseKe
 // (HeartbeatRequest.held_bases), so that no node deletes one while it is
 // handed out here, and keeps them in its cache directory across restarts. The
 // zero value holds nothing and keeps nothing on disk.
+// errPeerBaseAdopted is the cancellation cause applied to an in-flight local
+// base build's context when a peer publishes an equivalent or newer SharedBase.
+var errPeerBaseAdopted = errors.New("adopted peer-published base")
+
+type peerBaseAdoptedError struct {
+	adoptedBaseID string
+}
+
+func (e *peerBaseAdoptedError) Error() string {
+	return fmt.Sprintf("adopted base %s already published by a peer", e.adoptedBaseID)
+}
+
+func (e *peerBaseAdoptedError) Unwrap() error { return errPeerBaseAdopted }
+
 type activeBaseBuild struct {
 	project *pb.HostedProject
 	baseID  string
 	baseKey string
 	recipe  string
+	cancel  context.CancelCauseFunc
 }
 
 type heldBases struct {
@@ -475,24 +490,24 @@ func (h *heldBases) buildingBase(project string) string {
 // non-drifted base captured after buildCreatedAtMs). When it does, h adopts sb
 // immediately and records it under the cancelled build's baseID so settle
 // returns the adopted base cleanly without recording a build failure.
-func (h *heldBases) adoptForBuild(sb *pb.SharedBase, tenant uint64, buildCreatedAtMs func(baseID string) int64) (baseID string, proj *pb.HostedProject, adopted *projectBase, ok bool) {
+func (h *heldBases) adoptForBuild(sb *pb.SharedBase, tenant uint64, buildCreatedAtMs func(baseID string) int64) (baseID string, proj *pb.HostedProject, adopted *projectBase, cancel context.CancelCauseFunc, ok bool) {
 	cand := sharedProjectBase(sb, tenant)
 	if !cand.usable() {
-		return "", nil, nil, false
+		return "", nil, nil, nil, false
 	}
 	project := sb.GetCell().GetProject()
 	if project == "" {
-		return "", nil, nil, false
+		return "", nil, nil, nil, false
 	}
 	h.mu.Lock()
 	if h.missing[versionOf(cand.Ref)] {
 		h.mu.Unlock()
-		return "", nil, nil, false
+		return "", nil, nil, nil, false
 	}
 	ab, building := h.building[project]
 	h.mu.Unlock()
 	if !building || ab.baseID == "" {
-		return "", nil, nil, false
+		return "", nil, nil, nil, false
 	}
 	logSkipOnce := func(reason string) {
 		sig := fmt.Sprintf("%d/%d:%s", cand.Ref.Cell, cand.Ref.Version, reason)
@@ -530,7 +545,7 @@ func (h *heldBases) adoptForBuild(sb *pb.SharedBase, tenant uint64, buildCreated
 		}
 	}
 	if !matched {
-		return "", nil, nil, false
+		return "", nil, nil, nil, false
 	}
 	held := h.hold(project, cand, false, true)
 	h.mu.Lock()
@@ -539,7 +554,7 @@ func (h *heldBases) adoptForBuild(sb *pb.SharedBase, tenant uint64, buildCreated
 	}
 	h.adopted[ab.baseID] = held.clone()
 	h.mu.Unlock()
-	return ab.baseID, ab.project, held, true
+	return ab.baseID, ab.project, held, ab.cancel, true
 }
 
 func (h *heldBases) takeAdopted(baseID string) *projectBase {
@@ -842,14 +857,17 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 		if r.onBaseTarget != nil {
 			r.onBaseTarget(r.baseID)
 		}
+		buildCtx, cancelBuild := context.WithCancelCause(ctx)
+		defer cancelBuild(nil)
 		h.setBuilding(name, &activeBaseBuild{
 			project: p,
 			baseID:  r.baseID,
 			baseKey: r.baseKey,
 			recipe:  r.recipe,
+			cancel:  cancelBuild,
 		})
 		defer h.setBuilding(name, nil)
-		built, err := r.build(ctx, plan)
+		built, err := r.build(buildCtx, plan)
 		// A base to build on that cannot be forked is gone (retired while this
 		// node still had it to hand): build on the held base instead, if that is
 		// another, else from the base image.
@@ -865,7 +883,7 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 			if held, _ := h.get(name); held.usable() && held.Ref != failed.Ref && buildableOn(held, p, r.baseKey) {
 				fallback, plan.prev, plan.coldReason = held, held, ""
 			}
-			built, err = r.build(ctx, plan)
+			built, err = r.build(buildCtx, plan)
 		}
 		return h.settle(ctx, r, plan, fallback, built, err)
 	})
@@ -990,7 +1008,8 @@ func (h *heldBases) settle(ctx context.Context, r baseRequest, plan basePlan, fa
 		// The build carries on once the worker is back (resumeBaseBuild).
 		return ensureBaseResult{}, err
 	}
-	if adopted := h.takeAdopted(r.baseID); adopted != nil && err != nil {
+	adopted := h.takeAdopted(r.baseID)
+	if adopted != nil && err != nil {
 		opts.Budget.recordAdopted(name, r.runtime)
 		slog.Info("adopted peer-published base; cancelled duplicate local build",
 			"project", name, "runtime", r.runtime, "cancelledBase", r.baseID, "adoptedBase", adopted.BaseID)
@@ -1054,14 +1073,17 @@ func (h *heldBases) settle(ctx context.Context, r baseRequest, plan basePlan, fa
 // fall back on, since no caller waits on it now (a workspace that waited
 // asks again). Call with r.project's lock held.
 func (h *heldBases) resume(ctx context.Context, r baseRequest, plan basePlan, run func(context.Context) (builtBase, error)) (ensureBaseResult, error) {
+	buildCtx, cancelBuild := context.WithCancelCause(ctx)
+	defer cancelBuild(nil)
 	h.setBuilding(r.project.GetName(), &activeBaseBuild{
 		project: r.project,
 		baseID:  plan.baseID,
 		baseKey: r.baseKey,
 		recipe:  r.recipe,
+		cancel:  cancelBuild,
 	})
 	defer h.setBuilding(r.project.GetName(), nil)
-	built, err := run(ctx)
+	built, err := run(buildCtx)
 	return h.settle(ctx, r, plan, nil, built, err)
 }
 

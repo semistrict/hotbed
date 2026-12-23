@@ -3,6 +3,7 @@ package worker
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -260,6 +261,14 @@ func (e *Engine) recordWarmCladefsBase(p *pb.HostedProject, pbBase *projectBase,
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.recordWarmCladefsBaseLocked(p, pbBase, arch)
+}
+
+// recordWarmCladefsBaseLocked is recordWarmCladefsBase with e.mu already held.
+func (e *Engine) recordWarmCladefsBaseLocked(p *pb.HostedProject, pbBase *projectBase, arch string) {
+	if p == nil || pbBase == nil || pbBase.BaseID == "" || pbBase.Ref.Cell == 0 {
+		return
+	}
 	if cur, ok := e.bases[pbBase.BaseID]; ok && cur.State == warm {
 		return
 	}
@@ -487,9 +496,12 @@ func (p *preparingBase) interrupt(why string) {
 // startManagedFreshen registers a VM or cladefs-FUSE project base build in
 // e.bases and queues its freshen command in e.commands so it passes through
 // normal admission control, parking/thawing, live logging, and telemetry.
-func (e *Engine) startManagedFreshen(_ context.Context, spec managedFreshenSpec) (*managedFreshenHandle, error) {
+func (e *Engine) startManagedFreshen(ctx context.Context, spec managedFreshenSpec) (*managedFreshenHandle, error) {
 	if spec.Project == nil || spec.BaseID == "" {
 		return nil, fmt.Errorf("managed freshen missing project or base ID")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, context.Cause(ctx)
 	}
 	cmdID := spec.CommandID
 	if cmdID == "" {
@@ -505,6 +517,10 @@ func (e *Engine) startManagedFreshen(_ context.Context, spec managedFreshenSpec)
 	if e.closing {
 		e.mu.Unlock()
 		return nil, fmt.Errorf("worker is shutting down")
+	}
+	if err := ctx.Err(); err != nil {
+		e.mu.Unlock()
+		return nil, context.Cause(ctx)
 	}
 	gen := e.nextCladefsBaseGenLocked(spec.Project.Name)
 	createdAt := spec.CreatedAt
@@ -647,7 +663,11 @@ func (h *managedFreshenHandle) Wait(ctx context.Context) (managedFreshenResult, 
 			return managedFreshenResult{BaseID: h.baseID, CommandID: h.cmdID}, errWorkerStopping
 		}
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if _, err := h.e.Stop(stopCtx, h.cmdID, "base build cancelled"); err != nil && api.CodeOf(err) != api.CodeNotFound {
+		reason := "base build cancelled"
+		if cause := context.Cause(ctx); errors.Is(cause, errPeerBaseAdopted) {
+			reason = cause.Error()
+		}
+		if _, err := h.e.Stop(stopCtx, h.cmdID, reason); err != nil && api.CodeOf(err) != api.CodeNotFound {
 			slog.Warn("stop cancelled managed freshen command", "command", h.cmdID, "base", h.baseID, "err", err)
 		}
 		cancel()

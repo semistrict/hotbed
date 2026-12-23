@@ -715,9 +715,28 @@ func (e *Engine) reconcileLoaded() {
 			}
 		}
 	}
-	// A record of a build no longer under way is left over.
+	// A record of a build no longer under way is left over. If its freshen
+	// command is still live (e.g. a peer base superseded e.bases[id] to warm
+	// right before the worker restarted, before Stop finished), cancel it
+	// cleanly now so reaping its VM does not record a false systemd failure.
+	buildIDs := make([]string, 0, len(e.baseBuilds))
 	for id := range e.baseBuilds {
-		if b := e.bases[id]; b == nil || b.State != building || !e.resumingBaseLocked(id) {
+		buildIDs = append(buildIDs, id)
+	}
+	sort.Strings(buildIDs)
+	for _, id := range buildIDs {
+		rec := e.baseBuilds[id]
+		b := e.bases[id]
+		if b == nil || b.State != building || !e.resumingBaseLocked(id) {
+			if cmdID := rec.GetCommandId(); cmdID != "" {
+				if c, ok := e.commands[cmdID]; ok && api.Live(c.cmd().State) {
+					why := "interrupted by worker restart"
+					if b != nil && b.State == warm {
+						why = "superseded before worker restart"
+					}
+					e.end(c, cancelled, nil, why)
+				}
+			}
 			e.forgetBaseBuildLocked(id)
 		}
 	}

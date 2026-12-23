@@ -550,7 +550,7 @@ func TestAdoptForBuildSettlesCancelledDuplicateCleanly(t *testing.T) {
 		StepHashes:   map[string]string{"build": "stale-hash"},
 		CapturedAt:   2000,
 	}
-	if _, _, _, ok := h.adoptForBuild(drifted, tenant, func(string) int64 { return 1000 }); ok {
+	if _, _, _, _, ok := h.adoptForBuild(drifted, tenant, func(string) int64 { return 1000 }); ok {
 		t.Fatal("adopted peer base with stale step hash, want rejection")
 	}
 
@@ -565,7 +565,7 @@ func TestAdoptForBuildSettlesCancelledDuplicateCleanly(t *testing.T) {
 		CapturedAt:   3000,
 		AutoCaptured: true,
 	}
-	gotBaseID, gotProj, adopted, ok := h.adoptForBuild(newerCap, tenant, func(string) int64 { return 1000 })
+	gotBaseID, gotProj, adopted, _, ok := h.adoptForBuild(newerCap, tenant, func(string) int64 { return 1000 })
 	if !ok || gotBaseID != baseID || gotProj != p || adopted == nil || adopted.BaseID != "demo-vm-cap-fresh" {
 		t.Fatalf("adoptForBuild(newerCap) = (%q, %v, %+v, %v), want adopted demo-vm-cap-fresh", gotBaseID, gotProj, adopted, ok)
 	}
@@ -604,7 +604,7 @@ func TestAdoptForBuildSettlesCancelledDuplicateCleanly(t *testing.T) {
 		Cell:    &pb.CladefsCell{Tenant: tenant, Cell: 101, Version: 2, Project: "demo", Runtime: runtime.KindVM, BaseId: baseID, Recipe: recipe},
 		BaseKey: baseKey,
 	}
-	if _, _, adoptedExact, ok := h.adoptForBuild(exactPeer, tenant, nil); !ok || adoptedExact.Ref.Cell != 101 {
+	if _, _, adoptedExact, _, ok := h.adoptForBuild(exactPeer, tenant, nil); !ok || adoptedExact.Ref.Cell != 101 {
 		t.Fatalf("adoptForBuild(exactPeer) = (%+v, %v), want cell 101", adoptedExact, ok)
 	}
 }

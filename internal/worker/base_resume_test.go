@@ -1058,3 +1058,200 @@ func TestAnUnadoptedBuildVMThatMayRunKeepsItsCell(t *testing.T) {
 		t.Fatalf("discard deleted cell 42 (deleted %v) while an unadopted VM may run on it", api.deleted)
 	}
 }
+
+// Regression test: when a peer publishes a SharedBase with the EXACT same
+// baseID as a local build currently running on this node (identical recipe),
+// adoptPeerBases must look up and cancel the duplicate freshen command BEFORE
+// recordWarmCladefsBaseLocked overwrites e.bases[baseID] to warm (clearing
+// Command). Otherwise the duplicate build keeps running and burning RAM/CPU
+// until a restart reaps its VM and records a false "systemd unit disappeared"
+// failure.
+func TestAdoptPeerBaseWithSameBaseIDCancelsDuplicateFreshen(t *testing.T) {
+	t.Parallel()
+	r := newRestartRig(t)
+	p := stepProject()
+	r.createVMWorkspace("wsa", p, "")
+	baseID, freshen := r.freshening(p)
+
+	r.eng.mu.Lock()
+	b := r.eng.bases[baseID]
+	recipe := b.GetRecipe()
+	r.eng.mu.Unlock()
+
+	// Seed the peer-published cell in the fake cladefs server so the waiting
+	// workspace can fork from it immediately after adoption.
+	const peerCell uint64 = 999
+	r.api.mu.Lock()
+	r.api.cells[peerCell] = true
+	r.api.mu.Unlock()
+
+	r.eng.adoptPeerBases(r.vmb, []*pb.SharedBase{{
+		Cell: &pb.CladefsCell{
+			Tenant:  0,
+			Cell:    peerCell,
+			Version: 7,
+			Project: p.Name,
+			Runtime: runtime.KindVM,
+			BaseId:  baseID,
+			Recipe:  recipe,
+		},
+		BaseKey: r.vmb.baseKeyFor(baseimage.Spec{}),
+	}})
+
+	// 1. The duplicate local freshen command MUST be cancelled (not left running).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.eng.mu.Lock()
+		c := r.eng.commands[freshen]
+		done := c != nil && c.cmd().State == cancelled
+		r.eng.mu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("duplicate freshen %s was not cancelled after adopting same-ID peer base", freshen)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	r.eng.mu.Lock()
+	reason := r.eng.commands[freshen].cmd().Reason
+	warmBase := r.eng.bases[baseID]
+	r.eng.mu.Unlock()
+	if !strings.Contains(reason, "adopted base "+baseID) {
+		t.Fatalf("cancelled freshen reason = %q, want mention of adopted base %s", reason, baseID)
+	}
+	if warmBase == nil || warmBase.State != warm || warmBase.GetCladefsCell().GetCell() != peerCell {
+		t.Fatalf("base %s = %+v, want warm with peer cell %d", baseID, warmBase, peerCell)
+	}
+
+	// 2. The waiting workspace finishes preparing on the adopted peer base.
+	r.wantReady("wsa", baseID)
+}
+
+// Regression test: when a peer base is adopted while a local build is still in
+// preparation (before startManagedFreshen queues its command), its buildCtx is
+// cancelled immediately and startManagedFreshen refuses to overwrite the
+// adopted warm base back to building.
+func TestAdoptPeerBaseDuringPrepCancelsBeforeQueueingFreshen(t *testing.T) {
+	t.Parallel()
+	r := newRestartRig(t)
+	p := stepProject()
+	const (
+		baseID  = "demo-vm-prep1234"
+		recipe  = "prep1234deadbeef"
+		baseKey = "img-prep"
+	)
+
+	inPrep := make(chan struct{})
+	releasePrep := make(chan struct{})
+	var buildCtxErr error
+	var startErr error
+
+	resCh := make(chan ensureBaseResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, err := r.vmb.heldBases().ensure(t.Context(), baseRequest{
+			project: p,
+			runtime: runtime.KindVM,
+			tenant:  0,
+			baseKey: baseKey,
+			recipe:  recipe,
+			baseID:  baseID,
+			opts:    ensureBaseOpts{Budget: r.eng.freshenBudget},
+			build: func(ctx context.Context, plan basePlan) (builtBase, error) {
+				prep := r.eng.beginManagedBase(managedFreshenSpec{
+					Project: p, BaseID: baseID, Recipe: recipe, Runtime: runtime.KindVM,
+				})
+				close(inPrep)
+				<-ctx.Done()
+				buildCtxErr = context.Cause(ctx)
+				// Even if a caller races into startManagedFreshen after adoption,
+				// it must reject the cancelled ctx and leave e.bases[baseID] warm.
+				_, startErr = r.eng.startManagedFreshen(ctx, managedFreshenSpec{
+					Project: p, BaseID: baseID, CommandID: prep.commandID(), Recipe: recipe, Runtime: runtime.KindVM,
+				})
+				close(releasePrep)
+				prep.interrupt(buildCtxErr.Error())
+				return builtBase{}, buildCtxErr
+			},
+		})
+		resCh <- res
+		errCh <- err
+	}()
+
+	<-inPrep
+	r.eng.adoptPeerBases(r.vmb, []*pb.SharedBase{{
+		Cell: &pb.CladefsCell{
+			Tenant:  0,
+			Cell:    888,
+			Version: 3,
+			Project: p.Name,
+			Runtime: runtime.KindVM,
+			BaseId:  baseID,
+			Recipe:  recipe,
+		},
+		BaseKey: baseKey,
+	}})
+
+	<-releasePrep
+	if !errors.Is(buildCtxErr, errPeerBaseAdopted) {
+		t.Fatalf("buildCtx cause = %v, want errPeerBaseAdopted", buildCtxErr)
+	}
+	if !errors.Is(startErr, errPeerBaseAdopted) {
+		t.Fatalf("startManagedFreshen(adopted ctx) err = %v, want errPeerBaseAdopted", startErr)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("ensure after prep adoption err = %v, want nil", err)
+	}
+	if res := <-resCh; res.Base == nil || res.Base.Ref.Cell != 888 {
+		t.Fatalf("ensure Base = %+v, want adopted cell 888", res.Base)
+	}
+	r.eng.mu.Lock()
+	b := r.eng.bases[baseID]
+	r.eng.mu.Unlock()
+	if b == nil || b.State != warm || b.GetCladefsCell().GetCell() != 888 {
+		t.Fatalf("e.bases[%s] = %+v, want warm with peer cell 888", baseID, b)
+	}
+}
+
+// Regression test: if a worker restarts after e.bases[id] has already become
+// warm (e.g. superseded by an adopted peer base) while e.baseBuilds[id] and
+// its freshen command are still persisted as live, reconcileLoaded must cancel
+// the live command cleanly rather than forget the build record and let
+// sweepOrphans reap the VM into a false "systemd unit disappeared" failure.
+func TestReconcileLoadedCancelsSupersededBaseBuildCommand(t *testing.T) {
+	t.Parallel()
+	r := newRestartRig(t)
+	p := stepProject()
+	r.createVMWorkspace("wsa", p, "")
+	baseID, freshen := r.freshening(p)
+
+	// Simulate the restart window: peer base marked e.bases[baseID] warm in
+	// worker.db while e.baseBuilds[baseID] and the live freshen command remain.
+	r.eng.recordWarmCladefsBase(p, &projectBase{
+		Ref:    cladefs.CellRef{Tenant: 0, Cell: 777, Version: 2},
+		BaseID: baseID,
+		Recipe: "peer-recipe",
+	}, "amd64")
+
+	r.restart()
+
+	r.eng.mu.Lock()
+	c := r.eng.commands[freshen]
+	_, hasBuildRec := r.eng.baseBuilds[baseID]
+	b := r.eng.bases[baseID]
+	r.eng.mu.Unlock()
+
+	if hasBuildRec {
+		t.Fatalf("baseBuilds[%s] still present after restart, want forgotten", baseID)
+	}
+	if c == nil || c.cmd().State != cancelled {
+		t.Fatalf("superseded freshen command = %+v, want cancelled", c)
+	}
+	if !strings.Contains(c.cmd().Reason, "superseded before worker restart") {
+		t.Fatalf("superseded freshen reason = %q, want 'superseded before worker restart'", c.cmd().Reason)
+	}
+	if b == nil || b.State != warm || b.GetCladefsCell().GetCell() != 777 {
+		t.Fatalf("base %s after restart = %+v, want warm cell 777", baseID, b)
+	}
+}
