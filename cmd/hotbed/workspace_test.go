@@ -2,14 +2,21 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -431,5 +438,150 @@ func TestCaptureResumeCommandFormattingAndHint(t *testing.T) {
 		!strings.Contains(out, "hotbed run --resume-capture cap-1234abcd") ||
 		!strings.Contains(out, "-- make -j") {
 		t.Fatalf("maybePrintCaptureResume stderr = %q", out)
+	}
+}
+
+// Regression test for #19597: long-running workspace unary RPCs
+// (CaptureWorkspaceBase, SnapshotWorkspace, PrepareSnapshot, MigrateWorkspace,
+// and VM-booting file RPCs) must use d.stream (no short ResponseHeaderTimeout)
+// rather than d.http, otherwise slow R2 uploads or VM boots fail with
+// "http2: timeout awaiting response headers" even while the worker succeeds.
+func TestLongWorkspaceRPCsUseStreamClientNotShortHTTPTimeout(t *testing.T) {
+	t.Parallel()
+
+	const (
+		headerTimeout = 40 * time.Millisecond
+		handlerDelay  = 140 * time.Millisecond
+	)
+
+	writeProto := func(w http.ResponseWriter, r *http.Request, msg proto.Message) {
+		if strings.Contains(r.Header.Get("Content-Type"), "application/proto") {
+			b, err := proto.Marshal(msg)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/proto")
+			_, _ = w.Write(b)
+			return
+		}
+		b, err := protojson.Marshal(msg)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	}
+
+	ws := &pb.Workspace{
+		Id:      "ws-big",
+		NodeId:  "node-1",
+		Node:    "vultr-ord-b92f",
+		Project: "browsish",
+		Runtime: "vm",
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/hotbed.v1.WorkspaceService/GetWorkspace":
+			writeProto(w, r, ws)
+			return
+		case "/hotbed.v1.ClusterService/ListNodes":
+			writeProto(w, r, &pb.ListNodesResponse{
+				Nodes: []*pb.Node{{Id: "node-1", Hostname: "vultr-ord-b92f", Online: true}},
+			})
+			return
+		}
+
+		// Simulate an R2 sync / VM boot longer than d.http's ResponseHeaderTimeout.
+		select {
+		case <-time.After(handlerDelay):
+		case <-r.Context().Done():
+			return
+		}
+
+		switch r.URL.Path {
+		case "/hotbed.v1.WorkspaceService/CaptureWorkspaceBase":
+			writeProto(w, r, &pb.SharedBase{
+				Cell: &pb.CladefsCell{Tenant: 0, Cell: 42, Version: 7, BaseId: "browsish-vm-cap-ws-big", Project: "browsish"},
+			})
+		case "/hotbed.v1.WorkspaceService/SnapshotWorkspace":
+			writeProto(w, r, &pb.WorkspaceSnapshot{
+				Id: "snap-1", WorkspaceId: ws.Id, Project: ws.Project,
+				Cell: &pb.CladefsCell{Tenant: 0, Cell: 43, Version: 1},
+			})
+		case "/hotbed.v1.WorkspaceService/PrepareSnapshot":
+			writeProto(w, r, &pb.PrepareSnapshotResponse{WorkspaceId: ws.Id, Tenant: 0, Cell: 43})
+		case "/hotbed.v1.WorkspaceService/MigrateWorkspace":
+			writeProto(w, r, &pb.MigratedWorkspace{WorkspaceId: ws.Id, SourceNode: "vultr-ord-b92f", TargetNode: "ubu1"})
+		case "/hotbed.v1.WorkspaceService/ListFiles":
+			writeProto(w, r, &pb.ListFilesResponse{})
+		case "/hotbed.v1.WorkspaceService/GetFile":
+			writeProto(w, r, &pb.FileContent{Path: "foo.txt", Text: "hello\n"})
+		case "/hotbed.v1.WorkspaceService/PutFile":
+			writeProto(w, r, &pb.PutFileResponse{Path: "foo.txt", SizeBytes: 2})
+		case "/hotbed.v1.WorkspaceService/DeleteFile":
+			writeProto(w, r, &pb.DeleteFileResponse{Path: "foo.txt"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "unimplemented", "message": r.URL.Path})
+		}
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	baseTr := srv.Client().Transport.(*http.Transport)
+	shortTr := baseTr.Clone()
+	shortTr.ResponseHeaderTimeout = headerTimeout
+	streamTr := baseTr.Clone()
+	streamTr.ResponseHeaderTimeout = 0
+
+	// Sanity check: the short ResponseHeaderTimeout on d.http actually triggers
+	// the HTTP/2 response-header timeout against our delayed endpoint.
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/hotbed.v1.WorkspaceService/CaptureWorkspaceBase", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if resp, err := (&http.Client{Transport: shortTr}).Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatal("expected short ResponseHeaderTimeout client to time out on slow CaptureWorkspaceBase")
+	} else if !strings.Contains(err.Error(), "timeout awaiting response headers") {
+		t.Fatalf("short client err = %v, want timeout awaiting response headers", err)
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"capture", []string{"workspace", "capture", "-w", ws.Id}},
+		{"snapshot", []string{"workspace", "snapshot", "-w", ws.Id}},
+		{"prepare-snapshot", []string{"workspace", "prepare-snapshot", "-w", ws.Id}},
+		{"migrate", []string{"workspace", "migrate", ws.Id}},
+		{"files", []string{"workspace", "files", "-w", ws.Id}},
+		{"file", []string{"workspace", "file", "-w", ws.Id, "foo.txt"}},
+		{"put", []string{"workspace", "put", "-w", ws.Id, "foo.txt", "--text", "hi"}},
+		{"rm", []string{"workspace", "rm", "-w", ws.Id, "foo.txt"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			d := deps{
+				here:       newTestHere(t, nil).here(),
+				http:       &http.Client{Transport: shortTr},
+				stream:     &http.Client{Transport: streamTr},
+				stdout:     &stdout,
+				stderr:     &stderr,
+				stdin:      strings.NewReader(""),
+				controller: func() (string, error) { return srv.URL, nil },
+			}
+			args := append([]string{"--json"}, tc.args...)
+			if code := run(t.Context(), args, d); code != 0 {
+				t.Fatalf("hotbed %v exited %d (stdout=%q stderr=%q)", tc.args, code, stdout.String(), stderr.String())
+			}
+		})
 	}
 }

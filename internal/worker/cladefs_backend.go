@@ -2406,7 +2406,8 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 	}
 	if w.capturing {
 		e.mu.Unlock()
-		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is already being captured", Retryable: true}
+		return nil, (&api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is already being captured", Retryable: true}).
+			WithSuggestion("wait for the in-flight capture to finish, or inspect `hotbed project bases`")
 	}
 	if w.snapshotting {
 		e.mu.Unlock()

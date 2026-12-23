@@ -111,6 +111,11 @@ func unixHTTP(sock string, timeout time.Duration) *http.Client {
 // --diagnose is set (sample + inspect on the worker can take up to a minute).
 const diagnoseCallTimeout = 2 * time.Minute
 
+// fileCallTimeout bounds workspace file RPCs (ListFiles, GetFile, PutFile,
+// DeleteFile) over w.stream: the controller gives workers FILE_RPC_TIMEOUT_MS
+// (90s) because a stopped workspace VM may need to boot first.
+const fileCallTimeout = 2 * time.Minute
+
 // interventionClient returns the worker client and context for a stop or pause
 // call: when diagnose is set, it uses w.stream (no 60s HTTP timeout) bounded
 // by diagnoseCallTimeout.
@@ -120,6 +125,17 @@ func (w workerClients) interventionClient(ctx context.Context, diagnose bool) (c
 	}
 	dctx, cancel := context.WithTimeout(ctx, diagnoseCallTimeout)
 	return dctx, cancel, w.stream
+}
+
+// fileClient returns the worker client and context for file RPCs over w.stream
+// (avoiding d.http's 35s ResponseHeaderTimeout during VM boot), falling back to
+// w.calls in unit tests that construct workerClients without a stream client.
+func (w workerClients) fileClient(ctx context.Context) (context.Context, context.CancelFunc, hotbedv1connect.WorkspaceServiceClient) {
+	if w.stream == nil {
+		return ctx, func() {}, w.calls
+	}
+	fctx, cancel := context.WithTimeout(ctx, fileCallTimeout)
+	return fctx, cancel, w.stream
 }
 
 // command is a command as its worker has it or, once the worker has

@@ -183,7 +183,7 @@ const FILE_RPC_TIMEOUT_MS = 90_000;
 // A sync's bundles pass through the controller to the worker, which applies
 // them: big checkouts over slow links take minutes.
 const SYNC_RPC_TIMEOUT_MS = 15 * 60_000;
-const SNAPSHOT_RPC_TIMEOUT_MS = 5 * 60_000;
+const SNAPSHOT_RPC_TIMEOUT_MS = 10 * 60_000;
 // Keep each forwarded PutFile payload comfortably below Cloudflare DO's 1 MiB
 // WebSocket frame limit (512 KiB raw -> ~683 KiB base64 in tunnel JSON).
 const PUT_FILE_CHUNK_BYTES = 512 * 1024;

@@ -11,11 +11,31 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/filearchive"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
+
+// snapshotRPCTimeout and migrateRPCTimeout bound long-running workspace RPCs
+// over d.stream (no short 35s ResponseHeaderTimeout / 60s Client.Timeout),
+// slightly exceeding the controller's SNAPSHOT_RPC_TIMEOUT_MS (10m) and
+// migration phase timeouts so large R2 uploads complete without hitting
+// http2: timeout awaiting response headers (#19597).
+var (
+	snapshotRPCTimeout = 11 * time.Minute
+	migrateRPCTimeout  = 12 * time.Minute
+)
+
+func (f workspaceOfSession) longControllerClient(ctx context.Context, d deps, timeout time.Duration) (context.Context, context.CancelFunc, clients, error) {
+	cl, err := f.clients(d.stream)
+	if err != nil {
+		return nil, func() {}, clients{}, err
+	}
+	lctx, cancel := context.WithTimeout(ctx, timeout)
+	return lctx, cancel, cl, nil
+}
 
 type workspaceCmd struct {
 	Ls              workspaceLsCmd              `cmd:"" help:"List a session's workspaces, or every session's."`
@@ -101,7 +121,9 @@ func (c *workspaceFilesCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return w.calls.ListFiles(ctx, &pb.ListFilesRequest{WorkspaceId: ws.Id})
+	fctx, cancel, client := w.fileClient(ctx)
+	defer cancel()
+	return client.ListFiles(fctx, &pb.ListFilesRequest{WorkspaceId: ws.Id})
 }
 
 type workspaceFileCmd struct {
@@ -114,7 +136,9 @@ func (c *workspaceFileCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return w.calls.GetFile(ctx, &pb.GetFileRequest{WorkspaceId: ws.Id, Path: c.Path})
+	fctx, cancel, client := w.fileClient(ctx)
+	defer cancel()
+	return client.GetFile(fctx, &pb.GetFileRequest{WorkspaceId: ws.Id, Path: c.Path})
 }
 
 type workspaceDownloadCmd struct {
@@ -313,7 +337,9 @@ func putWorkspaceReader(ctx context.Context, w workerClients, ws *pb.Workspace, 
 			return nil, api.Errorf(api.CodeInvalidArgs, "upload %s: large native-host uploads need an owner-writable mode; use --mode %04o and chmod after upload", req.Path, req.Mode|0o200)
 		}
 		req.Data = data
-		return w.calls.PutFile(ctx, req)
+		fctx, cancel, client := w.fileClient(ctx)
+		defer cancel()
+		return client.PutFile(fctx, req)
 	}
 	var last *pb.PutFileResponse
 	var sent int64
@@ -331,7 +357,9 @@ func putWorkspaceReader(ctx context.Context, w workerClients, ws *pb.Workspace, 
 			return last, nil
 		}
 		req.Data = data
-		res, err := w.calls.PutFile(ctx, req)
+		fctx, cancel, client := w.fileClient(ctx)
+		res, err := client.PutFile(fctx, req)
+		cancel()
 		if err != nil {
 			if sent == 0 {
 				return nil, err
@@ -425,7 +453,9 @@ func (c *workspaceRmCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return w.calls.DeleteFile(ctx, &pb.DeleteFileRequest{
+	fctx, cancel, client := w.fileClient(ctx)
+	defer cancel()
+	return client.DeleteFile(fctx, &pb.DeleteFileRequest{
 		WorkspaceId: ws.Id,
 		Path:        c.Path,
 		Recursive:   c.Recursive,
@@ -440,11 +470,12 @@ func (c *workspacePrepareSnapshotCmd) Exec(ctx context.Context, d deps) (any, er
 	if err != nil {
 		return nil, err
 	}
-	cl, err := c.clients(d.http)
+	lctx, cancel, cl, err := c.longControllerClient(ctx, d, snapshotRPCTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return cl.workspaces.PrepareSnapshot(ctx, &pb.PrepareSnapshotRequest{WorkspaceId: ws.Id})
+	defer cancel()
+	return cl.workspaces.PrepareSnapshot(lctx, &pb.PrepareSnapshotRequest{WorkspaceId: ws.Id})
 }
 
 type workspaceSnapshotCmd struct {
@@ -459,11 +490,12 @@ func (c *workspaceSnapshotCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	cl, err := c.clients(d.http)
+	lctx, cancel, cl, err := c.longControllerClient(ctx, d, snapshotRPCTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return cl.workspaces.SnapshotWorkspace(ctx, &pb.SnapshotWorkspaceRequest{
+	defer cancel()
+	return cl.workspaces.SnapshotWorkspace(lctx, &pb.SnapshotWorkspaceRequest{
 		WorkspaceId:  ws.Id,
 		Name:         c.Name,
 		StopCommands: c.StopCommands,
@@ -533,11 +565,12 @@ func (c *workspaceCaptureCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	cl, err := c.clients(d.http)
+	lctx, cancel, cl, err := c.longControllerClient(ctx, d, snapshotRPCTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return cl.workspaces.CaptureWorkspaceBase(ctx, &pb.CaptureWorkspaceBaseRequest{
+	defer cancel()
+	return cl.workspaces.CaptureWorkspaceBase(lctx, &pb.CaptureWorkspaceBaseRequest{
 		WorkspaceId:  ws.Id,
 		StopCommands: c.StopCommands,
 	})
@@ -598,11 +631,12 @@ func (c *workspaceMigrateCmd) Exec(ctx context.Context, d deps) (any, error) {
 		}
 		wsID = ws.Id
 	}
-	cl, err := c.clients(d.stream)
+	lctx, cancel, cl, err := c.longControllerClient(ctx, d, migrateRPCTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return cl.workspaces.MigrateWorkspace(ctx, &pb.MigrateWorkspaceRequest{
+	defer cancel()
+	return cl.workspaces.MigrateWorkspace(lctx, &pb.MigrateWorkspaceRequest{
 		WorkspaceId: wsID,
 		TargetNode:  c.To,
 	})
