@@ -79,6 +79,12 @@ func cutUTF8Prefix(s string, maxBytes int) string {
 // can be verified without waiting real minutes.
 var jobTimeoutUnit = time.Minute
 
+// postCancelStepTimeout bounds `if: always()` / `if: cancelled()` cleanup
+// steps (such as actions/cache/save and actions/upload-artifact) that run
+// after a job exceeds `timeout-minutes`, matching GitHub Actions' 5-minute
+// post-cancellation grace window. Overridden only in unit tests.
+var postCancelStepTimeout = 5 * time.Minute
+
 // stepPipeDrainGrace bounds how long runCmd waits after a step's main process
 // exits for stdout/stderr pipes to reach EOF before closing the read ends.
 // Normal steps hit EOF immediately; this prevents orphaned background children
@@ -467,21 +473,43 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		res.ErrorMsg = fmt.Sprintf("configure CI build cache: %v", err)
 		return res
 	}
-	if stopCacheShim, err := jr.startActionsCacheShim(jobCtx); err != nil {
+	// Bind the @actions/cache loopback shim to the outer ctx (not jobCtx) so
+	// post-timeout `if: always()` steps and postHooks can still save caches
+	// before defer stopCacheShim() tears the server down.
+	if stopCacheShim, err := jr.startActionsCacheShim(ctx); err != nil {
 		jr.printf("[hotbed/ci/cache] warning: failed to start @actions/cache shim: %v\n", err)
 	} else if stopCacheShim != nil {
 		defer stopCacheShim()
 	}
+	var postCancelCtx context.Context
+	markJobCancelled := func() {
+		jr.jobStatus = "cancelled"
+		jr.evalCtx.Cancelled = true
+		jr.evalCtx.JobStatus = "cancelled"
+		jr.evalCtx.Data["job"] = map[string]any{"status": "cancelled"}
+	}
 	var stepResults []StepResult
 	for i, step := range jobDef.Steps {
+		stepRunCtx := jobCtx
 		if jobCtx.Err() != nil {
 			if jobCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil && res.ErrorMsg == "" {
 				res.ErrorMsg = fmt.Sprintf("job exceeded timeout-minutes (%dm)", timeoutMin)
 				jr.printf("[hotbed/ci] %s; cancelling remaining steps\n", res.ErrorMsg)
 			}
-			jr.jobStatus = "cancelled"
-			jr.evalCtx.Cancelled = true
-			jr.evalCtx.JobStatus = "cancelled"
+			markJobCancelled()
+			// Give `if: always()` / `if: cancelled()` cleanup steps (such as
+			// actions/cache/save and actions/upload-artifact) a fresh bounded
+			// grace context when the job timed out instead of passing the
+			// already-expired jobCtx (which failed uploads immediately with
+			// context deadline exceeded).
+			if ctx.Err() == nil {
+				if postCancelCtx == nil {
+					var cancelPost context.CancelFunc
+					postCancelCtx, cancelPost = context.WithTimeout(ctx, postCancelStepTimeout)
+					defer cancelPost()
+				}
+				stepRunCtx = postCancelCtx
+			}
 		}
 		effStep := step
 		if overrideRun, ok := spec.StepOverrides[i]; ok {
@@ -491,9 +519,9 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 			effStep = &cp
 			jr.printf("[hotbed/ci] step #%d command overridden\n", i)
 		}
-		sr := jr.runStep(jobCtx, i, effStep)
+		sr := jr.runStep(stepRunCtx, i, effStep)
 		stepResults = append(stepResults, sr)
-		if sr.Conclusion == "failure" && !effStep.ContinueOnError.Eval(jr.evalCtx, false) {
+		if sr.Conclusion == "failure" && !effStep.ContinueOnError.Eval(jr.evalCtx, false) && jr.jobStatus != "cancelled" {
 			jr.jobStatus = "failure"
 			jr.evalCtx.JobStatus = "failure"
 			jr.evalCtx.Data["job"] = map[string]any{"status": "failure"}
@@ -504,9 +532,7 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 			res.ErrorMsg = fmt.Sprintf("job exceeded timeout-minutes (%dm)", timeoutMin)
 			jr.printf("[hotbed/ci] %s\n", res.ErrorMsg)
 		}
-		jr.jobStatus = "cancelled"
-		jr.evalCtx.Cancelled = true
-		jr.evalCtx.JobStatus = "cancelled"
+		markJobCancelled()
 	}
 
 	for i := len(jr.postHooks) - 1; i >= 0; i-- {

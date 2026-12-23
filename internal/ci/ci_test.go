@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -538,6 +539,122 @@ jobs:
 	}
 	if strings.Contains(stdout.String(), "SHOULD_NOT_RUN") {
 		t.Fatalf("subsequent step ran after job timeout:\n%s", stdout.String())
+	}
+}
+
+// Regression test: after a job hits `timeout-minutes`, `if: always()` /
+// `if: cancelled()` cleanup steps (such as actions/cache/save and
+// actions/upload-artifact) must run with a fresh bounded post-cancel context
+// and see `${{ job.status }} == "cancelled"`, rather than failing immediately
+// with `context deadline exceeded` on the expired jobCtx.
+func TestExecuteJobRunsAlwaysCleanupAndUploadsAfterTimeoutMinutes(t *testing.T) {
+	origUnit := jobTimeoutUnit
+	origPost := postCancelStepTimeout
+	jobTimeoutUnit = 50 * time.Millisecond
+	postCancelStepTimeout = 5 * time.Second
+	t.Cleanup(func() {
+		jobTimeoutUnit = origUnit
+		postCancelStepTimeout = origPost
+	})
+
+	var uploadedCache, uploadedArtifact bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/ci-cache/"):
+			_, _ = io.Copy(io.Discard, r.Body)
+			uploadedCache = true
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/ci-artifacts/"):
+			_, _ = io.Copy(io.Discard, r.Body)
+			uploadedArtifact = true
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "corpus.bin"), []byte("fuzz-seed-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "report.txt"), []byte("crash-summary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wfYAML := `
+name: TimeoutCleanup
+on: workflow_dispatch
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Slow fuzz step
+        run: sleep 10
+      - name: Normal step skipped
+        run: echo SHOULD_NOT_RUN
+      - name: Check job status
+        if: always()
+        run: echo "JOB_STATUS=${{ job.status }}"
+      - name: Save corpus cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: corpus.bin
+          key: fuzz-corpus-after-timeout
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-report
+          path: report.txt
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(t.Context(), JobSpec{
+		RunID:           "ci-timeout-cleanup",
+		JobID:           "ci-timeout-cleanup/fuzz",
+		JobKey:          "fuzz",
+		Attempt:         1,
+		Repo:            "cladefs",
+		Ref:             "refs/heads/main",
+		Event:           "workflow_dispatch",
+		WorkflowYAML:    wfYAML,
+		WorkDir:         tmp,
+		CacheBaseURL:    srv.URL + "/ci-cache/tok/scope",
+		CacheToken:      "cache-secret",
+		ArtifactBaseURL: srv.URL + "/ci-artifacts/tok/ci-timeout-cleanup",
+		ArtifactToken:   "art-secret",
+	}, &stdout, &stderr)
+
+	if res.Conclusion != "cancelled" {
+		t.Fatalf("conclusion = %q (err=%q), want cancelled\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(res.ErrorMsg, "timeout-minutes (2m)") {
+		t.Fatalf("ErrorMsg = %q, want mention of timeout-minutes (2m)", res.ErrorMsg)
+	}
+	if strings.Contains(stdout.String(), "SHOULD_NOT_RUN") {
+		t.Fatalf("regular step ran after timeout:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "JOB_STATUS=cancelled") {
+		t.Fatalf("expected if: always() step to see job.status=cancelled, got:\n%s", stdout.String())
+	}
+	if !uploadedCache {
+		t.Fatalf("expected actions/cache/save (if: always()) to upload after timeout:\n%s", stdout.String())
+	}
+	if !uploadedArtifact {
+		t.Fatalf("expected actions/upload-artifact (if: always()) to upload after timeout:\n%s", stdout.String())
+	}
+	if len(res.Steps) != 5 {
+		t.Fatalf("len(res.Steps) = %d, want 5", len(res.Steps))
+	}
+	if res.Steps[1].Conclusion != "skipped" {
+		t.Fatalf("step 1 conclusion = %q, want skipped", res.Steps[1].Conclusion)
+	}
+	for _, idx := range []int{2, 3, 4} {
+		if res.Steps[idx].Conclusion != "success" {
+			t.Fatalf("cleanup step %d (%s) conclusion = %q, want success\nstdout:\n%s", idx, res.Steps[idx].Name, res.Steps[idx].Conclusion, stdout.String())
+		}
 	}
 }
 
