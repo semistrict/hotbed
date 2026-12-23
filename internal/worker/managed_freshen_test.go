@@ -17,6 +17,7 @@ import (
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/runtime"
+	"github.com/semistrict/hotbed/internal/statedir"
 )
 
 func TestManagedFreshenAdmissionHoldProgressAndCompletion(t *testing.T) {
@@ -830,5 +831,97 @@ func TestCollectBasesPrunesSupersededFailedCladefsBases(t *testing.T) {
 	}
 	if e.bases["cladefs-fuse-fail1"] == nil {
 		t.Fatal("expected unrelated cladefs-FUSE base to remain untouched")
+	}
+}
+
+func TestCollectBasesPrunesForgottenCladefsBasesAndLegacyChrootBasesOnVMOnlyNode(t *testing.T) {
+	t.Parallel()
+	e, _, _, _ := parkEngine(t)
+	e.mu.Lock()
+	e.projects = map[string]*pb.HostedProject{
+		"hotbed":  {Name: "hotbed"},
+		"cladefs": {Name: "cladefs"},
+		"bouncer": {Name: "bouncer"},
+	}
+	// Stale VM and cladefs-FUSE bases whose CladefsCell was cleared (e.g. by
+	// forgetCladefsCells on a bucket wipe/switch) must still be recognized as
+	// cladefs bases and collected without requiring a newer generation.
+	e.bases["bouncer-vm-cap-73jtvqya"] = &pb.Base{
+		Id:         "bouncer-vm-cap-73jtvqya",
+		Project:    "bouncer",
+		Generation: 1,
+		State:      stale,
+		Runtime:    runtime.KindVM,
+	}
+	e.bases["cladefs-fuse-old"] = &pb.Base{
+		Id:         "cladefs-fuse-old",
+		Project:    "cladefs",
+		Generation: 2,
+		State:      stale,
+		Runtime:    runtime.KindCladefs,
+	}
+	// Legacy local chroot warm bases (empty runtime or "chroot").
+	e.bases["hotbed-g70"] = &pb.Base{
+		Id:         "hotbed-g70",
+		Project:    "hotbed",
+		Generation: 70,
+		State:      warm,
+		Runtime:    "",
+	}
+	e.bases["cladefs-g80"] = &pb.Base{
+		Id:         "cladefs-g80",
+		Project:    "cladefs",
+		Generation: 80,
+		State:      warm,
+		Runtime:    "chroot",
+	}
+	// On a non-VM-only (chroot) worker, warm chroot bases stay untouched while
+	// stale cell-less VM/FUSE bases are collected.
+	e.mu.Unlock()
+
+	e.collectBases(t.Context())
+	e.mu.Lock()
+	if e.bases["bouncer-vm-cap-73jtvqya"] != nil {
+		e.mu.Unlock()
+		t.Fatal("expected stale VM base with nil CladefsCell to be collected")
+	}
+	if e.bases["cladefs-fuse-old"] != nil {
+		e.mu.Unlock()
+		t.Fatal("expected stale cladefs-FUSE base with nil CladefsCell to be collected")
+	}
+	if e.bases["hotbed-g70"] == nil || e.bases["cladefs-g80"] == nil {
+		e.mu.Unlock()
+		t.Fatal("expected warm local chroot bases to remain on a non-VM-only worker")
+	}
+
+	// Switch the engine to a VM-only cladefs worker (no local base image,
+	// runtimes=["vm"]): warm legacy chroot bases can never be used or
+	// superseded and must be collected once unused.
+	vmb := newVMBackend(t.TempDir(), statedir.VMConfig{Enabled: true})
+	e.cfg.VM = vmb
+	e.cfg.BaseImage = nil
+	e.resources.Runtimes = []string{runtime.KindVM}
+	// Keep one warm VM base to ensure it is NOT touched.
+	e.bases["hotbed-vm-cap-live"] = &pb.Base{
+		Id:          "hotbed-vm-cap-live",
+		Project:     "hotbed",
+		Generation:  1,
+		State:       warm,
+		Runtime:     runtime.KindVM,
+		CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 42, Version: 1, BaseId: "hotbed-vm-cap-live", Project: "hotbed", Runtime: runtime.KindVM},
+	}
+	e.mu.Unlock()
+
+	e.collectBases(t.Context())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.bases["hotbed-g70"] != nil {
+		t.Fatal("expected orphaned legacy chroot base hotbed-g70 to be collected on VM-only worker")
+	}
+	if e.bases["cladefs-g80"] != nil {
+		t.Fatal("expected orphaned legacy chroot base cladefs-g80 to be collected on VM-only worker")
+	}
+	if e.bases["hotbed-vm-cap-live"] == nil {
+		t.Fatal("expected warm VM base to remain on VM-only worker")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -842,9 +843,18 @@ func (e *Engine) collectBases(ctx context.Context) {
 		}
 		newest[b.Project] = max(newest[b.Project], b.Generation)
 	}
+	// A VM-only cladefs worker (no local base image, runtime list excludes
+	// chroot/cladefs) cannot use or supersede legacy local ZFS/btrfs chroot
+	// bases (e.g. hotbed-g70, cladefs-g80 left behind after migrating a node
+	// to VM-only). Collect unused legacy local bases even if marked warm.
+	vmOnly := e.cladefs() != nil && e.cfg.BaseImage == nil && !slices.Contains(e.resources.GetRuntimes(), hotbedruntime.KindCladefs)
 	var dead []*pb.Base
 	for _, b := range e.bases {
-		if (b.State != stale && b.State != broken) || e.finalizingBases[b.Id] {
+		if e.finalizingBases[b.Id] {
+			continue
+		}
+		legacyChrootOnVMOnly := vmOnly && !isCladefsBase(b) && b.State != building
+		if b.State != stale && b.State != broken && !legacyChrootOnVMOnly {
 			continue
 		}
 		used := false
@@ -883,7 +893,7 @@ func (e *Engine) collectBases(ctx context.Context) {
 			continue
 		}
 		e.mu.Lock()
-		if b.Generation < newest[b.Project] || e.projectRemoved(b.Project) {
+		if vmOnly || b.Generation < newest[b.Project] || e.projectRemoved(b.Project) {
 			delete(e.bases, b.Id)
 			e.forgetBaseImage(b.Id)
 			e.deleteBase(b, "collected")

@@ -20,8 +20,20 @@ import (
 
 // isCladefsBase reports whether b is an R2-backed cladefs base (Firecracker VM
 // or cladefs host-FUSE) rather than a local ZFS/btrfs chroot base.
+//
+// Checking Runtime and managed base ID markers in addition to CladefsCell keeps
+// a VM or cladefs-FUSE base classified as a cladefs base even after
+// forgetCladefsCells clears CladefsCell on a bucket switch or wipe, so
+// collectBases and MeasureDisk never treat it as a local ZFS/btrfs volume or
+// leak stale rows forever.
 func isCladefsBase(b *pb.Base) bool {
-	return b != nil && b.GetCladefsCell() != nil
+	if b == nil {
+		return false
+	}
+	return b.GetCladefsCell() != nil ||
+		b.Runtime == runtime.KindVM ||
+		strings.Contains(b.Id, "-vm-") ||
+		strings.Contains(b.Id, "-fuse-")
 }
 
 // isManagedFreshen reports whether c is a VM or cladefs-FUSE base freshen

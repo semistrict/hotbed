@@ -191,6 +191,7 @@ func (e *Engine) forgetCladefsCells(wsReason, baseDetailSuffix string) {
 		}
 		e.saveWorkspace(w, change{what: "failed", detail: ws.Reason})
 	}
+	staled := false
 	for _, base := range e.bases {
 		if base.GetCladefsCell() == nil {
 			continue
@@ -198,10 +199,14 @@ func (e *Engine) forgetCladefsCells(wsReason, baseDetailSuffix string) {
 		base.CladefsCell = nil
 		if base.State == warm {
 			base.State = stale
+			staled = true
 		}
 		e.saveBase(base, change{what: "stale", detail: fmt.Sprintf("base %s %s", base.Id, baseDetailSuffix)})
 	}
 	e.mu.Unlock()
+	if staled {
+		e.collectSoon()
+	}
 }
 
 // cladefsSyncRetry is how long a Linux host's worker waits to try moving its
