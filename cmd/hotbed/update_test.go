@@ -29,10 +29,13 @@ func writeExe(t *testing.T, content string) string {
 	return exe
 }
 
-// onHostArch has a worker report this machine's arch, as one that installs a
-// real build over itself must: update.Install takes only a binary it can run.
+// onHostArch has a worker report this machine's OS and arch, as one that
+// installs a real build over itself must: update.Install takes only a binary
+// it can run.
 var onHostArch = []func(*worker.EngineConfig){func(cfg *worker.EngineConfig) {
-	cfg.System.(*fake.System).Arch = runtime.GOARCH
+	sys := cfg.System.(*fake.System)
+	sys.OS = runtime.GOOS
+	sys.Arch = runtime.GOARCH
 }}
 
 func read(t *testing.T, path string) string {

@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -780,10 +779,13 @@ func (u *Units) Close() {
 	u.wg.Wait()
 }
 
-// System is a machine whose architecture, memory, load and pressure tests
+// System is a machine whose OS, architecture, memory, load and pressure tests
 // set.
 type System struct {
-	mu   sync.Mutex
+	mu sync.Mutex
+	// OS is the reported operating system; empty defaults to "linux" so fake
+	// workers behave identically whether tests run on Linux or macOS.
+	OS   string
 	Arch string
 	Mem  sysinfo.Mem
 	Psi  float64
@@ -796,13 +798,13 @@ type System struct {
 }
 
 func NewSystem() *System {
-	return &System{Arch: "arm64", Mem: sysinfo.Mem{Total: 16 << 30, Available: 12 << 30, SwapTotal: 8 << 30, SwapFree: 8 << 30}}
+	return &System{OS: "linux", Arch: "arm64", Mem: sysinfo.Mem{Total: 16 << 30, Available: 12 << 30, SwapTotal: 8 << 30, SwapFree: 8 << 30}}
 }
 
 func (s *System) Resources() (*pb.Resources, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return &pb.Resources{Os: runtime.GOOS, Arch: s.Arch, Cpus: cmp.Or(s.CPUs, 8), MemoryBytes: s.Mem.Total, SwapBytes: s.Mem.SwapTotal, Kernel: "fake", Machine: "Test Machine"}, nil
+	return &pb.Resources{Os: cmp.Or(s.OS, "linux"), Arch: s.Arch, Cpus: cmp.Or(s.CPUs, 8), MemoryBytes: s.Mem.Total, SwapBytes: s.Mem.SwapTotal, Kernel: "fake", Machine: "Test Machine"}, nil
 }
 
 func (s *System) Meminfo() (sysinfo.Mem, error) {

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/fake"
 	"github.com/semistrict/hotbed/internal/worker"
 )
 
@@ -170,7 +171,7 @@ func TestSystemUpgradeCLI(t *testing.T) {
 	})
 
 	// Configure cluster-wide system.cladefsd artifact for both supported arches
-	// (fake.NewSystem reports arm64 regardless of host GOARCH).
+	// (fake.NewSystem reports linux/arm64 regardless of host OS/GOARCH).
 	artJSON := `{"url":"` + srv.URL + `/cladefsd","sha256":"` + sumHex + `","version":"cladefs-test"}`
 	c.okIn(
 		`{"system":{"cladefsd":{"amd64":`+artJSON+`,"arm64":`+artJSON+`},"cladefsdBin":"`+cladefsdBin+`"}}`,
@@ -245,5 +246,26 @@ func TestSystemUpgradeCLI(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("system upgrade command not found in apiSchema")
+	}
+}
+
+func TestSystemUpgradeCLISkipsDarwinNode(t *testing.T) {
+	t.Parallel()
+
+	c := newCluster(t, func(cfg *worker.EngineConfig) {
+		cfg.System.(*fake.System).OS = "darwin"
+	})
+
+	var out struct {
+		Nodes []struct {
+			Node   string `json:"node"`
+			Arch   string `json:"arch"`
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		} `json:"nodes"`
+	}
+	c.ok(&out, "system", "upgrade", "--dry-run")
+	if len(out.Nodes) != 1 || out.Nodes[0].Status != "skipped" || !strings.Contains(out.Nodes[0].Error, "darwin") {
+		t.Fatalf("darwin dry-run out = %+v, want skipped darwin node", out)
 	}
 }
