@@ -2678,3 +2678,191 @@ func TestIsPromisorOriginFromGitDir(t *testing.T) {
 		t.Fatalf("expected 1 git fork on env override fallback, got %d", forks)
 	}
 }
+
+func TestCompactRepoPacksIfMultiple(t *testing.T) {
+	t.Run("non-git and single-pack repos skip without spawning git", func(t *testing.T) {
+		var forks int
+		countingGit := func(dir string) Git {
+			return Git{
+				Dir: dir,
+				Command: func(ctx context.Context, d string, args []string) (*exec.Cmd, error) {
+					forks++
+					c := exec.CommandContext(ctx, "git", args...)
+					c.Dir = d
+					return c, nil
+				},
+			}
+		}
+
+		// Non-git directory.
+		if before, after, compacted := CompactRepoPacksIfMultiple(t.Context(), countingGit(t.TempDir())); compacted || before != 0 || after != 0 {
+			t.Fatalf("non-git dir = (%d, %d, %v), want (0, 0, false)", before, after, compacted)
+		}
+		if forks != 0 {
+			t.Fatalf("non-git dir spawned git %d times, want 0", forks)
+		}
+
+		// Fresh repo with 0 packs and then 1 pack.
+		repo := t.TempDir()
+		git(t, repo, "init", "-q", "-b", "main")
+		write(t, filepath.Join(repo, "a.txt"), "one\n")
+		git(t, repo, "add", ".")
+		git(t, repo, "commit", "-q", "-m", "one")
+		if before, after, compacted := CompactRepoPacksIfMultiple(t.Context(), countingGit(repo)); compacted || before != 0 || after != 0 {
+			t.Fatalf("0-pack repo = (%d, %d, %v), want (0, 0, false)", before, after, compacted)
+		}
+		git(t, repo, "repack", "-a", "-d", "-q")
+		if before, after, compacted := CompactRepoPacksIfMultiple(t.Context(), countingGit(repo)); compacted || before != 1 || after != 1 {
+			t.Fatalf("1-pack repo = (%d, %d, %v), want (1, 1, false)", before, after, compacted)
+		}
+		if forks != 0 {
+			t.Fatalf("0/1-pack repo spawned git %d times, want 0", forks)
+		}
+	})
+
+	t.Run("partial clone compacts multiple non-promisor packs offline", func(t *testing.T) {
+		origin := filepath.Join(t.TempDir(), "origin.git")
+		git(t, "", "init", "--bare", "-q", "-b", "main", origin)
+		git(t, origin, "config", "uploadpack.allowFilter", "true")
+		git(t, origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+		seed := t.TempDir()
+		git(t, "", "clone", "-q", origin, seed)
+		write(t, filepath.Join(seed, "a.txt"), "v1\n")
+		git(t, seed, "add", ".")
+		git(t, seed, "commit", "-q", "-m", "base")
+		base := git(t, seed, "rev-parse", "HEAD")
+		git(t, seed, "push", "-q", "origin", "main")
+
+		agent := t.TempDir()
+		git(t, "", "clone", "-q", origin, agent)
+		ws := t.TempDir()
+		git(t, "", "clone", "-q", "--filter=blob:none", "file://"+origin, ws)
+		// Disconnect origin so any lazy fetch fails hard.
+		if err := os.RemoveAll(origin); err != nil {
+			t.Fatal(err)
+		}
+
+		wsGit := Git{Dir: ws, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+		// Run 3 syncs — well below CompactPackThreshold (16) so Apply leaves
+		// multiple non-promisor packs behind, matching a workspace captured
+		// before threshold.
+		var lastCommit string
+		syncIter := func(i int) {
+			t.Helper()
+			write(t, filepath.Join(agent, "a.txt"), fmt.Sprintf("iter-%d\n", i))
+			snap, err := Snapshot(t.Context(), agent)
+			if err != nil {
+				t.Fatalf("iter %d Snapshot: %v", i, err)
+			}
+			var b bytes.Buffer
+			if _, err := Bundle(t.Context(), snap, base, &b); err != nil {
+				t.Fatalf("iter %d Bundle: %v", i, err)
+			}
+			bundlePath := filepath.Join(t.TempDir(), fmt.Sprintf("sync-%d.bundle", i))
+			if err := os.WriteFile(bundlePath, b.Bytes(), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Apply(t.Context(), wsGit, bundlePath, snap.Commit, base, nil); err != nil {
+				t.Fatalf("iter %d Apply: %v", i, err)
+			}
+			lastCommit = snap.Commit
+		}
+		for i := 1; i <= 3; i++ {
+			syncIter(i)
+		}
+
+		totalBefore, nonPromBefore := countPackFiles(filepath.Join(ws, ".git"))
+		if nonPromBefore < 3 {
+			t.Fatalf("precondition failed: nonPromBefore = %d (total=%d), want >= 3", nonPromBefore, totalBefore)
+		}
+
+		before, after, compacted := CompactRepoPacksIfMultiple(t.Context(), wsGit)
+		if !compacted {
+			t.Fatalf("CompactRepoPacksIfMultiple compacted=false (before=%d after=%d), want true", before, after)
+		}
+		if before != totalBefore || after >= before {
+			t.Fatalf("CompactRepoPacksIfMultiple = (%d, %d), want (%d, <%d)", before, after, totalBefore, totalBefore)
+		}
+		totalAfter, nonPromAfter := countPackFiles(filepath.Join(ws, ".git"))
+		if nonPromAfter != 1 {
+			t.Fatalf("nonPromAfter = %d (total=%d), want 1", nonPromAfter, totalAfter)
+		}
+		if totalAfter <= nonPromAfter {
+			t.Fatalf("promisor packs disappeared: total=%d nonProm=%d", totalAfter, nonPromAfter)
+		}
+		if got := git(t, ws, "rev-parse", "--verify", "--quiet", "HEAD"); got != lastCommit {
+			t.Fatalf("HEAD = %q, want %s", got, lastCommit)
+		}
+		if got := git(t, ws, "rev-parse", "--verify", "--quiet", base+"^{commit}"); got != base {
+			t.Fatalf("base commit = %q, want %s", got, base)
+		}
+		// Calling again must be a no-op.
+		if _, _, compacted2 := CompactRepoPacksIfMultiple(t.Context(), wsGit); compacted2 {
+			t.Fatal("second CompactRepoPacksIfMultiple compacted=true, want false")
+		}
+		// A follow-up offline sync against base must still succeed cleanly.
+		syncIter(4)
+		if got, err := os.ReadFile(filepath.Join(ws, "a.txt")); err != nil || string(got) != "iter-4\n" {
+			t.Fatalf("a.txt after post-compaction sync = %q (err=%v), want %q", got, err, "iter-4\n")
+		}
+	})
+
+	t.Run("full clone compacts multiple packs into one", func(t *testing.T) {
+		origin := filepath.Join(t.TempDir(), "origin.git")
+		git(t, "", "init", "--bare", "-q", "-b", "main", origin)
+		seed := t.TempDir()
+		git(t, "", "clone", "-q", origin, seed)
+		write(t, filepath.Join(seed, "a.txt"), "base\n")
+		git(t, seed, "add", ".")
+		git(t, seed, "commit", "-q", "-m", "base")
+		base := git(t, seed, "rev-parse", "HEAD")
+		git(t, seed, "push", "-q", "origin", "main")
+
+		agent := t.TempDir()
+		git(t, "", "clone", "-q", origin, agent)
+		ws := t.TempDir()
+		git(t, "", "clone", "-q", origin, ws)
+		wsGit := Git{Dir: ws, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+
+		var lastCommit string
+		syncIter := func(i int) {
+			t.Helper()
+			write(t, filepath.Join(agent, "a.txt"), fmt.Sprintf("full-%d\n", i))
+			snap, err := Snapshot(t.Context(), agent)
+			if err != nil {
+				t.Fatalf("iter %d Snapshot: %v", i, err)
+			}
+			var b bytes.Buffer
+			if _, err := Bundle(t.Context(), snap, base, &b); err != nil {
+				t.Fatalf("iter %d Bundle: %v", i, err)
+			}
+			bundlePath := filepath.Join(t.TempDir(), fmt.Sprintf("full-%d.bundle", i))
+			if err := os.WriteFile(bundlePath, b.Bytes(), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Apply(t.Context(), wsGit, bundlePath, snap.Commit, base, nil); err != nil {
+				t.Fatalf("iter %d Apply: %v", i, err)
+			}
+			lastCommit = snap.Commit
+		}
+		for i := 1; i <= 3; i++ {
+			syncIter(i)
+		}
+
+		before, after, compacted := CompactRepoPacksIfMultiple(t.Context(), wsGit)
+		if !compacted || before < 3 || after != 1 {
+			t.Fatalf("CompactRepoPacksIfMultiple = (%d, %d, %v), want (>=3, 1, true)", before, after, compacted)
+		}
+		if got := git(t, ws, "rev-parse", "--verify", "--quiet", "HEAD"); got != lastCommit {
+			t.Fatalf("HEAD = %q, want %s", got, lastCommit)
+		}
+		if got := git(t, ws, "rev-parse", "--verify", "--quiet", base+"^{commit}"); got != base {
+			t.Fatalf("base commit = %q, want %s", got, base)
+		}
+		syncIter(4)
+		if got, err := os.ReadFile(filepath.Join(ws, "a.txt")); err != nil || string(got) != "full-4\n" {
+			t.Fatalf("a.txt after post-compaction sync = %q (err=%v), want %q", got, err, "full-4\n")
+		}
+	})
+}

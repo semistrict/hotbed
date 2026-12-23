@@ -1097,6 +1097,10 @@ func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*
 	}
 	var normErr error
 	if req.GetNormalizeWorkOwner() {
+		// Compact accumulated git sync packs before ownership normalization so
+		// captured warm bases start with <= 1 non-promisor pack and any newly
+		// written pack/idx files are chowned to the workspace user before sync.
+		s.compactWorkReposBeforeCapture(ctx)
 		t0 := time.Now()
 		chowned, err := s.normalizeWorkDirOwner(ctx)
 		if err != nil {

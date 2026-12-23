@@ -1,8 +1,11 @@
 package guestd
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,6 +14,7 @@ import (
 	"testing"
 
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
+	"github.com/semistrict/hotbed/internal/gitops"
 )
 
 // Regression test for board 16212: Shutdown(NormalizeWorkOwner=true) walks
@@ -214,4 +218,154 @@ func TestShutdownSyncPowerOffQuiescesBeforeReturning(t *testing.T) {
 		t.Fatal("Shutdown returned before QuiesceFS ran")
 	}
 	<-powerOffCh
+}
+
+// Regression test: Shutdown(NormalizeWorkOwner=true) must compact multi-pack
+// git repos under /work/<repo> BEFORE normalizing ownership and syncing so
+// captured warm bases never inherit near-threshold pack counts and newly
+// written pack/idx files are chowned back to the workspace user.
+func TestShutdownNormalizeWorkOwnerCompactsMultiPackReposBeforeSync(t *testing.T) {
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+			"GIT_TERMINAL_PROMPT=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	countPacks := func(repoDir string) int {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(repoDir, ".git", "objects", "pack"))
+		if err != nil {
+			t.Fatalf("readdir packs: %v", err)
+		}
+		n := 0
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".pack") {
+				n++
+			}
+		}
+		return n
+	}
+
+	workDir := t.TempDir()
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	runGit("", "init", "--bare", "-q", "-b", "main", origin)
+
+	seed := t.TempDir()
+	runGit("", "clone", "-q", origin, seed)
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(seed, "add", ".")
+	runGit(seed, "commit", "-q", "-m", "base")
+	base := runGit(seed, "rev-parse", "HEAD")
+	runGit(seed, "push", "-q", "origin", "main")
+
+	agent := t.TempDir()
+	runGit("", "clone", "-q", origin, agent)
+	wsRepo := filepath.Join(workDir, "myrepo")
+	runGit("", "clone", "-q", origin, wsRepo)
+
+	wsGit := gitops.Git{Dir: wsRepo, Env: []string{
+		"GIT_AUTHOR_NAME=test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_TERMINAL_PROMPT=0",
+	}}
+	for i := 1; i <= 3; i++ {
+		if err := os.WriteFile(filepath.Join(agent, "a.txt"), []byte(fmt.Sprintf("v%d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := gitops.Snapshot(t.Context(), agent)
+		if err != nil {
+			t.Fatalf("iter %d Snapshot: %v", i, err)
+		}
+		var b bytes.Buffer
+		if _, err := gitops.Bundle(t.Context(), snap, base, &b); err != nil {
+			t.Fatalf("iter %d Bundle: %v", i, err)
+		}
+		bundlePath := filepath.Join(t.TempDir(), fmt.Sprintf("sync-%d.bundle", i))
+		if err := os.WriteFile(bundlePath, b.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gitops.Apply(t.Context(), wsGit, bundlePath, snap.Commit, base, nil); err != nil {
+			t.Fatalf("iter %d Apply: %v", i, err)
+		}
+	}
+	packsBefore := countPacks(wsRepo)
+	if packsBefore < 3 {
+		t.Fatalf("precondition failed: packsBefore = %d, want >= 3", packsBefore)
+	}
+
+	passwd := filepath.Join(t.TempDir(), "passwd")
+	if err := os.WriteFile(passwd, []byte("root:x:0:0:root:/root:/bin/bash\nhotbed:x:1001:1001::/work/.hotbed/home:/bin/bash\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(ServerConfig{
+		WorkDir:  workDir,
+		StateDir: t.TempDir(),
+		RunDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.passwdPath = passwd
+	var mu sync.Mutex
+	var chownedPacks []string
+	var packsAtChown int
+	var packsAtSync int
+	srv.workOwnerNeedsChown = func(path string, _ *syscall.Stat_t) bool {
+		return strings.HasSuffix(path, ".pack")
+	}
+	srv.workOwnerChown = func(path string, _, _ int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		chownedPacks = append(chownedPacks, filepath.Base(path))
+		packsAtChown = countPacks(wsRepo)
+		return nil
+	}
+	srv.syncFS = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		packsAtSync = countPacks(wsRepo)
+	}
+
+	// Normal shutdown without NormalizeWorkOwner must NOT compact packs.
+	if _, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{SyncFs: true}); err != nil {
+		t.Fatalf("Shutdown(SyncFs=true): %v", err)
+	}
+	if got := countPacks(wsRepo); got != packsBefore {
+		t.Fatalf("packs changed without NormalizeWorkOwner: got %d, want %d", got, packsBefore)
+	}
+
+	// Capture shutdown with NormalizeWorkOwner=true must compact packs BEFORE
+	// ownership normalization sees the pack directory and BEFORE syncFS runs.
+	if _, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
+		SyncFs:             true,
+		NormalizeWorkOwner: true,
+	}); err != nil {
+		t.Fatalf("Shutdown(NormalizeWorkOwner=true): %v", err)
+	}
+	if got := countPacks(wsRepo); got != 1 {
+		t.Fatalf("packs after capture Shutdown = %d, want 1", got)
+	}
+	if len(chownedPacks) != 1 || packsAtChown != 1 {
+		t.Fatalf("ownership normalization saw chownedPacks=%v packsAtChown=%d, want 1 compacted pack", chownedPacks, packsAtChown)
+	}
+	if packsAtSync != 1 {
+		t.Fatalf("packsAtSync = %d, want 1", packsAtSync)
+	}
 }

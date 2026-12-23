@@ -2541,12 +2541,12 @@ func readPackedRef(gitDir, ref string) string {
 }
 
 // countPackFiles counts total .pack files and non-promisor .pack files in
-// gitDir/objects/pack. Returns (0, 0) when gitDir is empty or unreadable.
+// gitCommonDir(gitDir)/objects/pack. Returns (0, 0) when gitDir is empty or unreadable.
 func countPackFiles(gitDir string) (total, nonPromisor int) {
 	if gitDir == "" {
 		return 0, 0
 	}
-	entries, err := os.ReadDir(filepath.Join(gitDir, "objects", "pack"))
+	entries, err := os.ReadDir(filepath.Join(gitCommonDir(gitDir), "objects", "pack"))
 	if err != nil {
 		return 0, 0
 	}
@@ -2655,6 +2655,26 @@ func compactRepoPacks(ctx context.Context, g Git, gitDir, base string) {
 		return
 	}
 	_, _ = g.Run(ctx, "-c", "core.fsync=none", "--no-lazy-fetch", "repack", "-a", "-d", "-l", "-q")
+}
+
+// CompactRepoPacksIfMultiple consolidates packfiles in g.Dir when it is a git
+// repository with more than one non-promisor packfile. Used right before base
+// capture so warm bases are never published with near-threshold pack counts
+// that would force every forked child workspace to repack on its first sync.
+// Best-effort and strictly offline; returns compacted=false without spawning
+// git when g.Dir is not a git repo or already has <= 1 non-promisor pack.
+func CompactRepoPacksIfMultiple(ctx context.Context, g Git) (before, after int, compacted bool) {
+	gitDir := resolveGitDir(g.Dir)
+	if gitDir == "" {
+		return 0, 0, false
+	}
+	totalBefore, nonPromBefore := countPackFiles(gitDir)
+	if nonPromBefore <= 1 {
+		return totalBefore, totalBefore, false
+	}
+	compactRepoPacks(ctx, g, gitDir, "")
+	totalAfter, _ := countPackFiles(gitDir)
+	return totalBefore, totalAfter, totalAfter < totalBefore
 }
 
 // compactPartialClonePacks consolidates multiple non-promisor packfiles into a

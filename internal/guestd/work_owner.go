@@ -7,10 +7,55 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
+
+	"github.com/semistrict/hotbed/internal/gitops"
 )
+
+const preCaptureCompactTimeout = 30 * time.Second
+
+// compactWorkReposBeforeCapture consolidates multi-pack git repositories under
+// s.workDir right before a base capture. Must run BEFORE normalizeWorkDirOwner
+// so any pack/idx files written while guestd runs as root are chowned back to
+// the workspace user before the filesystem is synced and quiesced. Best-effort:
+// never fails Shutdown.
+func (s *Server) compactWorkReposBeforeCapture(ctx context.Context) {
+	if s.workDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(s.workDir)
+	if err != nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, preCaptureCompactTimeout)
+	defer cancel()
+	for _, e := range entries {
+		if cctx.Err() != nil {
+			return
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(s.workDir, name)
+		g := repoGit(dir)
+		g.Env = append(g.Env, "GIT_TERMINAL_PROMPT=0")
+		t0 := time.Now()
+		before, after, compacted := gitops.CompactRepoPacksIfMultiple(cctx, g)
+		if compacted {
+			s.log.Info("compacted git packs before capture",
+				"repo", name,
+				"packsBefore", before,
+				"packsAfter", after,
+				"elapsed", time.Since(t0).Round(time.Millisecond),
+			)
+		}
+	}
+}
 
 // resolveWorkOwner returns the target (uid, gid) that should own files under
 // s.workDir when normalizing ownership before a base capture. Returns ok=false
