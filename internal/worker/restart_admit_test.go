@@ -287,3 +287,126 @@ func TestRestartHoldCoversSnapshotsAndShellTickets(t *testing.T) {
 	}
 	eng.cancelRestart()
 }
+
+// Regression test: worker upgrades must hold while idle VM teardown
+// (w.vmRetiring, e.g. guest sync before auto-capture), promoteChecking,
+// workspace migration, workspace release, automatic system upgrades, or
+// cladefsd secret syncs are in flight, and once restarting latches, new
+// retirements/migrations/snapshots must not start.
+func TestRestartHoldCoversInFlightWorkspaceAndSystemOps(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "store")}
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:       dir,
+		Host:      "test-hold-ops",
+		NodeID:    "node-hold-ops",
+		System:    fake.NewSystem(),
+		Store:     store,
+		Units:     units,
+		BaseImage: fake.BaseImage(store),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-hold-ops",
+		SessionId: "sess-hold-ops",
+		Agent:     "agent",
+		Project:   &pb.HostedProject{Name: "scratch"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	waitWorkspaceIdle(t, ctx, eng, ws.GetId())
+
+	cases := []struct {
+		name  string
+		set   func(w *workspace)
+		clear func(w *workspace)
+		check func(h restartHold) bool
+	}{
+		{
+			name:  "vmRetiring",
+			set:   func(w *workspace) { w.vmRetiring = true },
+			clear: func(w *workspace) { w.vmRetiring = false },
+			check: func(h restartHold) bool { return h.retiring == 1 },
+		},
+		{
+			name:  "promoteChecking",
+			set:   func(w *workspace) { w.promoteChecking = true },
+			clear: func(w *workspace) { w.promoteChecking = false },
+			check: func(h restartHold) bool { return h.captures == 1 },
+		},
+		{
+			name:  "migrating",
+			set:   func(w *workspace) { w.migrating = true },
+			clear: func(w *workspace) { w.migrating = false },
+			check: func(h restartHold) bool { return h.migrations == 1 },
+		},
+		{
+			name:  "migrationWaiters",
+			set:   func(w *workspace) { w.migrationWaiters = 1 },
+			clear: func(w *workspace) { w.migrationWaiters = 0 },
+			check: func(h restartHold) bool { return h.migrations == 1 },
+		},
+		{
+			name:  "releasing",
+			set:   func(w *workspace) { w.releasing = true },
+			clear: func(w *workspace) { w.releasing = false },
+			check: func(h restartHold) bool { return h.releases == 1 },
+		},
+		{
+			name:  "systemSyncing",
+			set:   func(_ *workspace) { eng.systemSyncing = true },
+			clear: func(_ *workspace) { eng.systemSyncing = false },
+			check: func(h restartHold) bool { return h.system == 1 },
+		},
+		{
+			name:  "cladefsSyncing",
+			set:   func(_ *workspace) { eng.cladefsSyncing = true },
+			clear: func(_ *workspace) { eng.cladefsSyncing = false },
+			check: func(h restartHold) bool { return h.system == 1 },
+		},
+	}
+
+	for _, tc := range cases {
+		eng.mu.Lock()
+		w := eng.workspaces[ws.GetId()]
+		tc.set(w)
+		eng.mu.Unlock()
+
+		h, ok := eng.tryBeginRestart()
+		if ok || !tc.check(h) {
+			t.Errorf("%s: tryBeginRestart() = (%+v, %v), want hold active and false", tc.name, h, ok)
+		}
+
+		eng.mu.Lock()
+		tc.clear(w)
+		eng.mu.Unlock()
+	}
+
+	// Once tryBeginRestart latches e.restarting, retireReasonLocked must not
+	// initiate new VM retirements and PrepareWorkspaceMigration must refuse
+	// with retryable WORKER_UNREACHABLE.
+	runInVMs(t, eng)
+	if _, ok := eng.tryBeginRestart(); !ok {
+		t.Fatal("tryBeginRestart() = false when idle, want true")
+	}
+	eng.mu.Lock()
+	w := eng.workspaces[ws.GetId()]
+	w.ws().Runtime = "vm"
+	w.vmMeasured = true
+	why := eng.retireReasonLocked(w)
+	eng.mu.Unlock()
+	if why != "" {
+		t.Fatalf("retireReasonLocked while restarting = %q, want empty", why)
+	}
+	eng.cancelRestart()
+}

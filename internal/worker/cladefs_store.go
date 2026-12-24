@@ -241,7 +241,7 @@ func (e *Engine) syncCladefsSecrets(want string, fetch cladefsSecretsFetcher) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.cladefsStore.GetSecretsDigest() == want || e.cladefsSyncing || e.now().Before(e.cladefsSyncRetryAt) {
+	if e.restarting || e.cladefsStore.GetSecretsDigest() == want || e.cladefsSyncing || e.now().Before(e.cladefsSyncRetryAt) {
 		return
 	}
 	e.cladefsSyncing = true

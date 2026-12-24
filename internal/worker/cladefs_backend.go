@@ -2323,7 +2323,7 @@ func (e *Engine) maybeStartCaptureLocked(w *workspace) {
 		return
 	}
 	ws := w.ws()
-	if !w.capturePending || w.capturing || w.snapshotting || w.releasing || w.forking || w.migrating || w.migrationWaiters > 0 || ws.State == released || ws.State == failedWS {
+	if e.restarting || !w.capturePending || w.capturing || w.snapshotting || w.releasing || w.forking || w.migrating || w.migrationWaiters > 0 || ws.State == released || ws.State == failedWS {
 		return
 	}
 	if (!w.rec.CaptureBase && !w.captureEphemeral) || w.rec.NoCapture || (ws.Throwaway && !w.rec.CaptureBase) || ws.Runtime != b.Kind() {
@@ -2497,6 +2497,12 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 	}
 
 	e.mu.Lock()
+	if e.restarting {
+		e.mu.Unlock()
+		err := api.Errorf(api.CodeWorkerUnreachable, "worker is restarting; retry shortly")
+		err.Retryable = true
+		return nil, err
+	}
 	w, ok := e.workspaces[wsID]
 	if !ok || w.ws().State == released || w.releasing {
 		e.mu.Unlock()
@@ -2690,6 +2696,12 @@ func (e *Engine) PrepareSnapshot(ctx context.Context, req *pb.PrepareSnapshotReq
 		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace snapshots require a cladefs backend")
 	}
 	e.mu.Lock()
+	if e.restarting {
+		e.mu.Unlock()
+		err := api.Errorf(api.CodeWorkerUnreachable, "worker is restarting; retry shortly")
+		err.Retryable = true
+		return nil, err
+	}
 	w, ok := e.workspaces[wsID]
 	if !ok || w.ws().State == released || w.releasing {
 		e.mu.Unlock()
@@ -2749,6 +2761,12 @@ func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspac
 	}
 
 	e.mu.Lock()
+	if e.restarting {
+		e.mu.Unlock()
+		err := api.Errorf(api.CodeWorkerUnreachable, "worker is restarting; retry shortly")
+		err.Retryable = true
+		return nil, err
+	}
 	w, ok := e.workspaces[wsID]
 	if !ok || w.ws().State == released || w.releasing {
 		e.mu.Unlock()

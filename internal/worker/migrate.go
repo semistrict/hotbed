@@ -40,6 +40,12 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		cpuFingerprint string
 	)
 	for {
+		if e.restarting {
+			e.mu.Unlock()
+			err := api.Errorf(api.CodeWorkerUnreachable, "worker is restarting; retry shortly")
+			err.Retryable = true
+			return nil, err
+		}
 		var ok bool
 		w, ok = e.workspaces[wsID]
 		if !ok {

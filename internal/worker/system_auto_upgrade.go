@@ -43,7 +43,7 @@ func (e *Engine) syncSystemUpgrade(remote *pb.WorkerConfig) {
 	}
 
 	e.mu.Lock()
-	if e.systemSyncing || e.systemUpgrading || e.systemUpgradeRuns > 0 || e.now().Before(e.systemSyncRetryAt) {
+	if e.restarting || e.systemSyncing || e.systemUpgrading || e.systemUpgradeRuns > 0 || e.now().Before(e.systemSyncRetryAt) {
 		e.mu.Unlock()
 		return
 	}

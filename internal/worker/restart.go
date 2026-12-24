@@ -40,10 +40,13 @@ type restartHold struct {
 	forks          int // workspaces forking, not waiting for a base
 	commands       int // commands being started
 	shells         int // interactive shells and pending SSH tickets
-	captures       int // workspaces being captured as a project's base
+	captures       int // workspaces being captured or checked for auto-capture
 	snapshots      int // workspaces being snapshotted
+	retiring       int // workspaces stopping/flushing idle VMs (e.g. before auto-capture)
+	migrations     int // workspaces migrating or waiting for retirement to migrate
+	releases       int // workspaces currently tearing down in ReleaseWorkspace
 	syncs          int // workspaces checking out a sync, which a restart leaves unknown
-	system         int // system upgrades under way
+	system         int // system upgrades or cladefsd secret syncs under way
 }
 
 func (h restartHold) none() bool {
@@ -52,7 +55,7 @@ func (h restartHold) none() bool {
 
 func (h restartHold) attrs() []any {
 	return []any{"cacheTransfers", h.cacheTransfers, "bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
-		"captures", h.captures, "snapshots", h.snapshots, "syncs", h.syncs, "system", h.system}
+		"captures", h.captures, "snapshots", h.snapshots, "retiring", h.retiring, "migrations", h.migrations, "releases", h.releases, "syncs", h.syncs, "system", h.system}
 }
 
 // restartHold is the work a restart would cut short now.
@@ -78,11 +81,11 @@ func (e *Engine) restartHoldLocked() restartHold {
 		}
 	}
 	h.system = e.systemUpgradeRuns
-	if e.systemUpgrading && h.system == 0 {
+	if (e.systemUpgrading || e.systemSyncing || e.cladefsSyncing) && h.system == 0 {
 		// Hold worker restarts across multi-phase system upgrades (e.g.
-		// --wipe-data between Phase 1 stopOnly and Phase 3 restart) so an
-		// auto-update cannot restart the worker and drop the admission hold
-		// while machined/cladefsd is intentionally stopped.
+		// --wipe-data between Phase 1 stopOnly and Phase 3 restart), background
+		// auto-system upgrades, and cladefsd secret migrations so an auto-update
+		// cannot restart the worker mid-operation.
 		h.system = 1
 	}
 	outliving := map[string]bool{} // projects with a base build that outlives the worker
@@ -105,11 +108,20 @@ func (e *Engine) restartHoldLocked() restartHold {
 		if w.forking && !(w.awaitingBase && w.rec.GetPrepare() != nil) {
 			h.forks++
 		}
-		if w.capturing {
+		if w.capturing || w.promoteChecking {
 			h.captures++
 		}
 		if w.snapshotting {
 			h.snapshots++
+		}
+		if w.vmRetiring {
+			h.retiring++
+		}
+		if w.migrating || w.migrationWaiters > 0 {
+			h.migrations++
+		}
+		if w.releasing {
+			h.releases++
 		}
 		if ws := w.ws(); ws.State != released && ws.State != failedWS && w.isSyncingLocked() {
 			h.syncs++
@@ -195,7 +207,7 @@ func (e *Engine) activityLocked() activity {
 		if w.forking {
 			a.forks++
 		}
-		if w.capturing {
+		if w.capturing || w.promoteChecking || w.snapshotting || w.vmRetiring || w.migrating {
 			a.captures++
 		}
 	}

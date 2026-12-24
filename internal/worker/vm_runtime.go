@@ -321,7 +321,7 @@ func (e *Engine) warmDenyReasonLocked(w *workspace) string {
 // when no command has run in it. Call with e.mu held.
 func (e *Engine) retireReasonLocked(w *workspace) string {
 	ws := w.ws()
-	if !e.usesRuntime(ws.Id) || (!vmWorkspaceSettled(w) && ws.State != failedWS) || w.releasing || w.forking || w.vmRetiring {
+	if e.restarting || !e.usesRuntime(ws.Id) || (!vmWorkspaceSettled(w) && ws.State != failedWS) || w.releasing || w.forking || w.vmRetiring {
 		return ""
 	}
 	if !w.vmRetryAt.IsZero() && e.now().Before(w.vmRetryAt) {
