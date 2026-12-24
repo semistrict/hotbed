@@ -89,7 +89,7 @@ export function SkillDetailPage() {
   const detail = useQuery({
     queryKey: ["skill", id],
     queryFn: () => clients.skills.showSkill({ ref: id }),
-    refetchInterval: 10_000,
+    refetchInterval: (q) => (q.state.status === "error" ? false : 10_000),
   });
   if (!s) return null;
   return (
@@ -176,7 +176,7 @@ function SkillsView({ s }: { s: Snapshot }) {
         query: queryText,
         order: SKILL_ORDER_FROM_SLUG[sort],
       }),
-    refetchInterval: move.moving ? false : 10_000,
+    refetchInterval: (q) => (move.moving || q.state.status === "error" ? false : 10_000),
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === project ? prev : undefined),
   });
 

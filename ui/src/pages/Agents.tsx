@@ -99,17 +99,19 @@ export function AgentDetailPage() {
   const detail = useQuery({
     queryKey: ["agent", id],
     queryFn: () => clients.agents.showAgent({ ref: id }),
-    refetchInterval: 10_000,
+    refetchInterval: (q) => (q.state.status === "error" ? false : 10_000),
   });
   const messages = useQuery({
     queryKey: ["agent-messages", id],
     queryFn: () => clients.agents.listAgentMessages({ ref: id, limit: 50 }),
-    refetchInterval: 5000,
+    enabled: Boolean(detail.data),
+    refetchInterval: (q) => (q.state.status === "error" ? false : 5000),
   });
   const agentMemories = useQuery({
     queryKey: ["agent-memories", id],
     queryFn: () => clients.memories.listMemories({ agent: id, states: [MemoryState.APPROVED] }),
-    refetchInterval: 10_000,
+    enabled: Boolean(detail.data),
+    refetchInterval: (q) => (q.state.status === "error" ? false : 10_000),
   });
   if (!s) return null;
   return (
@@ -135,7 +137,9 @@ export function AgentDetailPage() {
         <AgentDetailCard
           agent={detail.data}
           messages={messages.data?.messages ?? []}
+          messagesError={messages.isError ? messages.error : undefined}
           memories={agentMemories.data?.memories ?? []}
+          memoriesError={agentMemories.isError ? agentMemories.error : undefined}
           memoryBudget={agentMemories.data?.budget}
           s={s}
           onDeleted={() => navigate({ to: "/agents" })}
@@ -188,7 +192,7 @@ function AgentsView({ s }: { s: Snapshot }) {
         query: search.q ?? "",
         order: AGENT_ORDER_FROM_SLUG[sort],
       }),
-    refetchInterval: reorder.moving ? false : 10_000,
+    refetchInterval: (q) => (reorder.moving || q.state.status === "error" ? false : 10_000),
   });
 
   const settle = useSettleAgents();
@@ -372,6 +376,11 @@ function AgentRow({
             <span>updated {ago(agent.updatedAt, now)}</span>
             {agent.created && <span>created by {who(agent.created)}</span>}
           </div>
+          {(archiveMut.isError || restoreMut.isError) && (
+            <p className="font-mono text-[11px] text-critical">
+              {String(archiveMut.error ?? restoreMut.error)}
+            </p>
+          )}
         </div>
       </div>
     </div>
@@ -381,7 +390,9 @@ function AgentRow({
 function AgentDetailCard({
   agent,
   messages,
+  messagesError,
   memories,
+  memoriesError,
   memoryBudget,
   s,
   onDeleted,
@@ -396,7 +407,9 @@ function AgentDetailCard({
     body: string;
     createdAt: bigint;
   }[];
+  messagesError?: unknown;
   memories: Memory[];
+  memoriesError?: unknown;
   memoryBudget?: MemoryBudget;
   s: Snapshot;
   onDeleted: () => void;
@@ -565,6 +578,12 @@ function AgentDetailCard({
           </div>
         </div>
 
+        {(archiveMut.isError || restoreMut.isError || deleteMut.isError) && (
+          <Alert variant="destructive" className="mt-4">
+            <AlertDescription>{String(archiveMut.error ?? restoreMut.error ?? deleteMut.error)}</AlertDescription>
+          </Alert>
+        )}
+
         {editing && (
           <div className="mt-5 space-y-3 border-t border-border pt-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -693,7 +712,11 @@ function AgentDetailCard({
             : `Private working memories scoped to ${agent.name} (survive compaction and takeover).`
         }
       >
-        {memories.length === 0 ? (
+        {memoriesError ? (
+          <Alert variant="destructive">
+            <AlertDescription>Could not load agent memories: {String(memoriesError)}</AlertDescription>
+          </Alert>
+        ) : memories.length === 0 ? (
           <Empty>
             No agent-scoped memories yet. This agent can save them with{" "}
             <code className="font-mono text-foreground">hotbed memory add --agent self --slug …</code>.
@@ -721,7 +744,11 @@ function AgentDetailCard({
       </Card>
 
       <Card title="Recent messages" sub="Messages routed to this persistent agent through Hotbed (`hotbed agent send` or Cockpit)">
-        {messages.length === 0 ? (
+        {messagesError ? (
+          <Alert variant="destructive">
+            <AlertDescription>Could not load recent messages: {String(messagesError)}</AlertDescription>
+          </Alert>
+        ) : messages.length === 0 ? (
           <Empty>No messages sent through Hotbed yet.</Empty>
         ) : (
           <div className="space-y-3">

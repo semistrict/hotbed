@@ -84,7 +84,7 @@ export function ReviewPage() {
   const review = useQuery({
     queryKey: ["review", reviewId],
     queryFn: () => clients.reviews.getReview({ id: reviewId }),
-    refetchInterval: (q) => (q.state.data && ended(q.state.data.state) ? 30_000 : 2000),
+    refetchInterval: (q) => (q.state.status === "error" ? false : q.state.data && ended(q.state.data.state) ? 30_000 : 2000),
     placeholderData: keepPreviousData,
   });
   const walkthroughUpdatedAt = review.data?.walkthroughUpdatedAt ?? 0n;

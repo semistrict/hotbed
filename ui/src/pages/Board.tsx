@@ -166,7 +166,7 @@ export function BoardPage() {
         before,
         limit: 50,
       }),
-    refetchInterval: before ? 30_000 : 5000,
+    refetchInterval: (q) => (q.state.status === "error" ? false : before ? 30_000 : 5000),
   });
 
   const uploadMut = useMutation({
@@ -464,13 +464,15 @@ function ThreadRow({ summary, now }: { summary: BoardThreadSummary; now: number 
 
 export function BoardThreadPage() {
   const { id } = useParams({ from: "/board/$id" });
-  const msgId = BigInt(id);
+  const validId = /^\d+$/.test(id);
+  const msgId = validId ? BigInt(id) : 0n;
   const qc = useQueryClient();
 
   const threadQ = useQuery({
     queryKey: ["board", "thread", id],
     queryFn: () => clients.board.getBoardThread({ id: msgId }),
-    refetchInterval: 4000,
+    enabled: validId,
+    refetchInterval: (q) => (q.state.status === "error" ? false : 4000),
   });
 
   const [replyText, setReplyText] = useState("");
@@ -564,8 +566,16 @@ export function BoardThreadPage() {
         }
       />
 
+      {!validId && (
+        <div className="font-mono text-[11.5px] text-critical">Invalid board thread ID: {JSON.stringify(id)}</div>
+      )}
+
       {threadQ.isError && (
         <div className="font-mono text-[11.5px] text-critical">Could not load thread #{id}: {String(threadQ.error)}</div>
+      )}
+
+      {adoptTaskMut.isError && (
+        <div className="font-mono text-[11.5px] text-critical">Could not convert thread to task: {String(adoptTaskMut.error)}</div>
       )}
 
       {root?.task && (
@@ -608,11 +618,14 @@ export function BoardThreadPage() {
               <span className="ml-auto font-mono text-[11px] text-muted-foreground">
                 next {new Date(Number(s.nextAt)).toLocaleString()}
               </span>
-              <Button variant="ghost" size="sm" onClick={() => cancelSchedMut.mutate(s.id)}>
+              <Button variant="ghost" size="sm" disabled={cancelSchedMut.isPending} onClick={() => cancelSchedMut.mutate(s.id)}>
                 Cancel
               </Button>
             </div>
           ))}
+          {cancelSchedMut.isError && (
+            <div className="font-mono text-[11px] text-critical">Could not cancel scheduled reply: {String(cancelSchedMut.error)}</div>
+          )}
         </Card>
       )}
 

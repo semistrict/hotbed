@@ -49,7 +49,7 @@ export function BenchmarkDetailPage() {
   const detail = useQuery({
     queryKey: ["benchmark", id],
     queryFn: () => clients.benchmarks.getBenchmark({ ref: id }),
-    refetchInterval: 15_000,
+    refetchInterval: (q) => (q.state.status === "error" ? false : 15_000),
   });
 
   const setSearch = useCallback(

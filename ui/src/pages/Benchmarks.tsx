@@ -58,7 +58,7 @@ export function BenchmarksPage() {
         query: q,
         limit: 200,
       }),
-    refetchInterval: 15_000,
+    refetchInterval: (q) => (q.state.status === "error" ? false : 15_000),
   });
 
   // Unfiltered facet source for dropdowns — only fetched when filters are active,

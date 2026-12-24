@@ -91,7 +91,7 @@ export function MemoryDetailPage() {
   const detail = useQuery({
     queryKey: ["memory", id],
     queryFn: () => clients.memories.showMemory({ ref: id }),
-    refetchInterval: 10_000,
+    refetchInterval: (q) => (q.state.status === "error" ? false : 10_000),
   });
   if (!s) return null;
   return (
@@ -186,7 +186,7 @@ function MemoriesView({ s }: { s: Snapshot }) {
         query: queryText,
         order: MEMORY_ORDER_FROM_SLUG[sort],
       }),
-    refetchInterval: move.moving ? false : 10_000,
+    refetchInterval: (q) => (move.moving || q.state.status === "error" ? false : 10_000),
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === project ? prev : undefined),
   });
 
