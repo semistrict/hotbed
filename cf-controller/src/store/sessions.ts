@@ -49,7 +49,7 @@ export class SessionStore {
 		byId: Map<string, Session>;
 	} | null = null;
 	private readonly byIdCache = new Map<string, Session>();
-	/** Immutable session_id -> project_name cache; eliminates repeated JOIN reads in ctrl.views(). */
+	/** Immutable session_id -> project_name cache; eliminates repeated JOIN reads in snapshot/list hydration. */
 	private readonly projectByIdCache = new Map<string, string>();
 	private liveT3Cache: Array<{
 		id: string;

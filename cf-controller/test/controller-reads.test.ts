@@ -1,6 +1,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { INTERNAL_AUTH_HEADER, INTERNAL_ORG_HEADER, type CallerIdentity } from "../src/auth.ts";
+import { hydrateBaseView } from "../src/context.ts";
 import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
 import type { BoardIdentity, BoardStore } from "../src/board/store.ts";
 import { LIVE_CLOUD_STATES } from "../src/store/cloud.ts";
@@ -3380,5 +3381,108 @@ describe("ControllerDO SQLite writes", () => {
 		expect(res.reads).toBe(0);
 		expect(res.s1).toBe("alpha");
 		expect(res.s2).toBe("beta");
+	});
+
+	it("caches NodeStateStore stream cursor for zero-IO duplicate pushes and hydrates bases without mutating cache", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("nodestate-cursor-cache");
+		const res = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			const now = 1_750_000_000_000;
+			store.fleet.join("node-c", "host-c", "user", now);
+			store.nodeState.push(
+				"node-c",
+				create(PushEventsRequestSchema, {
+					epoch: "ep-1",
+					checkpoint: create(CheckpointSchema, {
+						seq: 5n,
+						bases: [
+							create(BaseSchema, {
+								id: "base-1",
+								project: "proj",
+								state: BaseState.WARM,
+								sizeBytes: 100n,
+							}),
+							create(BaseSchema, {
+								id: "base-2",
+								project: "proj",
+								state: BaseState.WARM,
+								sizeBytes: 200n,
+							}),
+						],
+					}),
+				}),
+				now,
+				new Set(),
+			);
+
+			const measure = <T>(fn: () => T): { value: T; reads: number; writes: number } => {
+				let reads = 0;
+				let writes = 0;
+				const origExec = state.storage.sql.exec.bind(state.storage.sql);
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					const cur = origExec(query, ...bindings);
+					reads += cur.rowsRead;
+					writes += cur.rowsWritten;
+					return cur;
+				}) as typeof state.storage.sql.exec;
+				try {
+					return { value: fn(), reads, writes };
+				} finally {
+					state.storage.sql.exec = origExec;
+				}
+			};
+
+			// Duplicate/empty event push with unchanged epoch/seq does 0 SQLite reads and 0 writes.
+			const dupPush = measure(() =>
+				store.nodeState.push(
+					"node-c",
+					create(PushEventsRequestSchema, { epoch: "ep-1", events: [] }),
+					now + 1000,
+					new Set(),
+				),
+			);
+			const cpRead = measure(() => store.nodeState.checkpoint("node-c"));
+
+			// hydrateBaseView reuses cached Base when no heartbeat overlay matches, and clones on overlay.
+			const cached = store.nodeState.allViewsReadonly().get("node-c")!;
+			const b1 = cached.bases[0]!;
+			const b2 = cached.bases[1]!;
+			const hb = create(HeartbeatRequestSchema, {
+				bases: [{ id: "base-1", sizeBytes: 999n }],
+			});
+			const nv = {
+				node: store.fleet.get("node-c").node,
+				hb,
+				online: true,
+				tunnelConnected: true,
+				bases: cached.bases,
+				workspaces: cached.workspaces,
+				commands: cached.commands,
+				projectSteps: cached.projectSteps,
+			};
+			const baseUsage = new Map(hb.bases.map((u) => [u.id, u]));
+			const hydrated1 = hydrateBaseView(b1, nv, baseUsage);
+			const hydrated2 = hydrateBaseView(b2, nv, baseUsage);
+
+			return {
+				dupReads: dupPush.reads,
+				dupWrites: dupPush.writes,
+				dupApplied: dupPush.value.applied,
+				cpReads: cpRead.reads,
+				cpSeq: cpRead.value.seq,
+				hydrated1Size: hydrated1.sizeBytes,
+				cached1SizeAfter: b1.sizeBytes,
+				hydrated2Reused: hydrated2 === b2,
+			};
+		});
+
+		expect(res.dupReads).toBe(0);
+		expect(res.dupWrites).toBe(0);
+		expect(res.dupApplied).toBe(5n);
+		expect(res.cpReads).toBe(0);
+		expect(res.cpSeq).toBe(5n);
+		expect(res.hydrated1Size).toBe(999n);
+		expect(res.cached1SizeAfter).toBe(100n);
+		expect(res.hydrated2Reused).toBe(true);
 	});
 });

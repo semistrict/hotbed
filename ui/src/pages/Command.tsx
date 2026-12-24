@@ -484,7 +484,7 @@ export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; 
     queryKey: ["log", id],
     queryFn: () => clients.workspaces.getLogLines({ id, tail: 2000 }),
     enabled: view === "lines",
-    refetchInterval: live && view === "lines" ? 1000 : false,
+    refetchInterval: (q) => (q.state.status === "error" || !live || view !== "lines" ? false : 1000),
   });
   const filteredOutput = useQuery({
     queryKey: ["output-filtered", id],
@@ -492,7 +492,7 @@ export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; 
     enabled: filtered && view === "filtered",
     // Each read filters the whole output on its worker: less often than
     // the lines, which read only its tail.
-    refetchInterval: live && view === "filtered" ? FILTERED_POLL_MS : false,
+    refetchInterval: (q) => (q.state.status === "error" || !live || view !== "filtered" ? false : FILTERED_POLL_MS),
     placeholderData: keepPreviousData,
   });
   // Polling stops as the command ends: read once more, so what it wrote

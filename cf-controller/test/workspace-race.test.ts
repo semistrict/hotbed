@@ -145,7 +145,6 @@ describe("createWhenFree max queue wait", () => {
 			follows: () => 0,
 			noteSessionWork: () => {},
 			beginActiveSessionWork: () => () => {},
-			views: () => [busyNode("n1", "ubu1"), busyNode("n2", "vm1")],
 			readonlyViews: () => [busyNode("n1", "ubu1"), busyNode("n2", "vm1")],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			store: {
@@ -222,7 +221,6 @@ describe("createWhenFree max queue wait", () => {
 			follows: () => 0,
 			noteSessionWork: () => {},
 			beginActiveSessionWork: () => () => {},
-			views: () => [fullNode],
 			readonlyViews: () => [fullNode],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			store: {
@@ -308,7 +306,6 @@ describe("createWhenFree max queue wait", () => {
 			markBaseCapture: () => {},
 			clearBaseCaptureForWorkspace: () => {},
 			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({ ...n, online: true }),
-			views: () => [makeNode()],
 			readonlyViews: () => [makeNode()],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			tunnel: {
@@ -483,7 +480,6 @@ describe("a --fresh placement and a workspace its session is still making", () =
 			follows: () => 0,
 			noteSessionWork: () => {},
 			beginActiveSessionWork: () => () => {},
-			views: () => [fullNode],
 			readonlyViews: () => [fullNode],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			releaseWorkspace: async (id: string, reason: string) => {
@@ -533,7 +529,7 @@ describe("a --fresh placement and a workspace its session is still making", () =
 			runtime: "vm",
 			state: WorkspaceState.IDLE,
 		});
-		ctrl.views = () => [{ ...fullNode, workspaces: [existing] }];
+		ctrl.readonlyViews = () => [{ ...fullNode, workspaces: [existing] }];
 		await expect(
 			helpers.createWhenFree(
 				create(CreateWorkspaceRequestSchema, {
@@ -726,11 +722,6 @@ describe("ControllerDO cold-start online grace and transient all-offline capacit
 				...n,
 				online: phase !== "offline",
 			}),
-			views: () => {
-				if (phase === "full") return [makeNode(true, true)];
-				if (phase === "offline") return [makeNode(false, false)];
-				return [makeNode(true, false)];
-			},
 			readonlyViews: () => {
 				if (phase === "full") return [makeNode(true, true)];
 				if (phase === "offline") return [makeNode(false, false)];
@@ -1274,7 +1265,6 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		const ctrl = {
 			now: () => 5000,
 			sessionIdleMs: () => 3_600_000,
-			views: () => nvs,
 			readonlyViews: () => nvs,
 			creatingWorkspacesSet: () => new Set<string>(),
 			creatingWS: new Map(),

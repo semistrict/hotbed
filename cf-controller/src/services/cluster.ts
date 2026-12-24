@@ -73,7 +73,7 @@ import {
 	type Step,
 	type Totals,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
-import type { NodeView, ReadonlyNodeView } from "../placement.ts";
+import type { ReadonlyNodeView } from "../placement.ts";
 import { isSupportedPlatform } from "../builds.ts";
 import { isOrgAdminCaller, sha256Hex } from "../auth.ts";
 import { getCaller } from "../connect-adapter.ts";
@@ -81,7 +81,15 @@ import { formatOrgToken } from "../orgs.ts";
 import { linkCloudNode } from "./cloud.ts";
 import { cladefsStoreMismatch } from "../cloud/cladefs-secrets.ts";
 import { ensureRepoProject, hostingFor, projectsWithCounts, repoById } from "../project-scope.ts";
-import { PROJECT_NAME_RE, REPO_ID_RE, STEP_NAME_RE, type ControllerContext } from "../context.ts";
+import {
+	hydrateBaseView,
+	hydrateCommandView,
+	hydrateWorkspaceView,
+	PROJECT_NAME_RE,
+	REPO_ID_RE,
+	STEP_NAME_RE,
+	type ControllerContext,
+} from "../context.ts";
 import { setupStepsReminder } from "../reminders.ts";
 import { ErrorCode, codeOf, hotbedError } from "../errors.ts";
 import { parseDurationMs } from "../durations.ts";
@@ -455,7 +463,7 @@ export function createClusterService(
 	 * each for its part of the charts, its newest events and its log summary,
 	 * which the WorkerDO keeps until its data changes.
 	 */
-	async function workerCockpits(nvs: NodeView[], nowMs: number) {
+	async function workerCockpits(nvs: readonly ReadonlyNodeView[], nowMs: number) {
 		const admission = { kinds: ADMISSION_KINDS, limit: ADMISSION_EVENTS_SHOWN };
 		const cockpits = await Promise.all(
 			nvs.map((nv) =>
@@ -1347,14 +1355,6 @@ export function createClusterService(
 		async getSnapshot() {
 			const nowMs = ctrl.now();
 			const dayMs = nowMs - 24 * 3600_000;
-			const nvs = ctrl.views();
-			const repos = ctrl.store.projects.listRepos();
-			const allHistory = ctrl.store.commands.historySince(dayMs);
-			const recentHistory =
-				allHistory.length > HISTORY_SHOWN
-					? allHistory.slice(allHistory.length - HISTORY_SHOWN)
-					: allHistory;
-			const history = recentHistory.map(slimSnapshotHistoryCommand);
 			const {
 				events,
 				admissionEvents,
@@ -1365,19 +1365,39 @@ export function createClusterService(
 				hourlyR2,
 				r2Totals,
 				oom,
-			} = await workerCockpits(nvs, nowMs);
+			} = await workerCockpits(ctrl.readonlyViews(), nowMs);
+			const nvs = ctrl.readonlyViews();
+			const repos = ctrl.store.projects.listRepos();
+			const allHistory = ctrl.store.commands.historySince(dayMs);
+			const recentHistory =
+				allHistory.length > HISTORY_SHOWN
+					? allHistory.slice(allHistory.length - HISTORY_SHOWN)
+					: allHistory;
+			const history = recentHistory.map(slimSnapshotHistoryCommand);
 			const forks = ctrl.store.workspaces.forksSince(dayMs);
 			const sessions = ctrl.store.sessions.recent(dayMs, "", "");
 			const scheds = schedules.allSchedules("");
 			const memCounts = ctrl.store.memories.pendingCounts();
 			const projects = projectsWithCounts(ctrl, memCounts);
 
+			const sessIds: string[] = [];
+			for (const nv of nvs) {
+				for (const w of nv.workspaces) if (w.sessionId) sessIds.push(w.sessionId);
+				if (nv.online) {
+					for (const c of nv.commands) {
+						if (c.sessionId && (c.kind !== "freshen" || isCommandLive(c.state))) {
+							sessIds.push(c.sessionId);
+						}
+					}
+				}
+			}
+			const sessProj = ctrl.store.sessions.projectsFor(sessIds);
+
 			const nodes = [];
 			const bases: Base[] = [];
 			const workspaces = [];
 			const commands: Command[] = [];
-			for (let i = 0; i < nvs.length; i++) {
-				const nv = nvs[i];
+			for (const nv of nvs) {
 				const node = nv.node;
 				if (!nv.online) {
 					node.usage = create(NodeUsageSchema);
@@ -1388,11 +1408,29 @@ export function createClusterService(
 					node.daemonLogs = logSum.source;
 				}
 				nodes.push(node);
-				bases.push(...nv.bases);
-				workspaces.push(...nv.workspaces);
+				const baseUsage =
+					nv.online && nv.hb && nv.hb.bases.length > 0
+						? new Map(nv.hb.bases.map((u) => [u.id, u]))
+						: undefined;
+				const wsUsage =
+					nv.online && nv.hb && nv.hb.workspaces.length > 0
+						? new Map(nv.hb.workspaces.map((u) => [u.id, u]))
+						: undefined;
+				const cmdUsage =
+					nv.online && nv.hb && nv.hb.commands.length > 0
+						? new Map(nv.hb.commands.map((u) => [u.id, u]))
+						: undefined;
+				for (const b of nv.bases) {
+					bases.push(hydrateBaseView(b, nv, baseUsage));
+				}
+				for (const w of nv.workspaces) {
+					workspaces.push(hydrateWorkspaceView(w, nv, sessProj.get(w.sessionId), wsUsage));
+				}
 				if (nv.online) {
 					for (const c of nv.commands) {
-						if (c.kind !== "freshen" || isCommandLive(c.state)) commands.push(c);
+						if (c.kind !== "freshen" || isCommandLive(c.state)) {
+							commands.push(hydrateCommandView(c, nv, sessProj.get(c.sessionId), cmdUsage));
+						}
 					}
 				}
 			}

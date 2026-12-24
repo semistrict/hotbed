@@ -36,7 +36,6 @@ import { ErrorCode, codeOf, hotbedError } from "./errors.ts";
 import {
 	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
 	type NodeRow,
-	type NodeView,
 	type PendingNodeResources,
 	type ReadonlyNodeView,
 } from "./placement.ts";
@@ -768,49 +767,6 @@ export class ControllerContext {
 		});
 	}
 
-	views(): NodeView[] {
-		const rows = this.store.fleet.list();
-		const all = this.store.nodeState.allViewsReadonly();
-		const sessIds: string[] = [];
-		for (const v of all.values()) {
-			for (const w of v.workspaces) if (w.sessionId) sessIds.push(w.sessionId);
-			for (const c of v.commands) if (c.sessionId) sessIds.push(c.sessionId);
-		}
-		const sessProj = this.store.sessions.projectsFor(sessIds);
-
-		return rows.map((n) => {
-			const raw = all.get(n.node.id);
-			const v = {
-				bases: raw ? raw.bases.map((b) => clone(BaseSchema, b)) : [],
-				workspaces: raw ? raw.workspaces.map((w) => clone(WorkspaceSchema, w)) : [],
-				commands: raw ? raw.commands.map((c) => clone(CommandSchema, c)) : [],
-			};
-			const node = this.withOnline(n.node);
-			for (const w of v.workspaces) {
-				w.node = n.node.hostname;
-				const p = sessProj.get(w.sessionId);
-				if (p) w.project = p;
-			}
-			for (const c of v.commands) {
-				const p = sessProj.get(c.sessionId);
-				if (p) c.project = p;
-			}
-			if (node.online && n.hb) {
-				overlayHeartbeat(v, n.hb);
-			}
-			return {
-				...n,
-				node,
-				online: node.online,
-				tunnelConnected: this.tunnel.isConnected(n.node.id),
-				bases: v.bases,
-				workspaces: v.workspaces,
-				commands: v.commands,
-				projectSteps: [],
-			};
-		});
-	}
-
 	/** Live commands of a session (or all, for ""), by node. See liveFromNodes. */
 	liveNodeCommands(
 		nvs: readonly ReadonlyNodeView[],
@@ -1321,6 +1277,24 @@ export function stamped(st?: Stamp): string {
 }
 
 /**
+ * Returns a base view with live heartbeat size/progress overlaid. When no live
+ * overlay applies, returns the cached read-only Base directly without cloning.
+ */
+export function hydrateBaseView(
+	b: Base,
+	nv: ReadonlyNodeView,
+	baseUsage?: ReadonlyMap<string, HeartbeatRequest["bases"][number]>,
+): Base {
+	if (!nv.online || !nv.hb) return b;
+	const u = baseUsage ? baseUsage.get(b.id) : nv.hb.bases.find((entry) => entry.id === b.id);
+	if (!u) return b;
+	const copy = clone(BaseSchema, b);
+	copy.sizeBytes = u.sizeBytes;
+	if (copy.state === BaseState.BUILDING) copy.progress = u.progress;
+	return copy;
+}
+
+/**
  * Clones a single cached workspace from a ReadonlyNodeView and hydrates its
  * node hostname, session project, and live heartbeat byte counters.
  */
@@ -1373,40 +1347,4 @@ export function hydrateCommandView(
 		}
 	}
 	return copy;
-}
-
-function overlayHeartbeat(
-	v: { bases: Base[]; workspaces: Workspace[]; commands: Command[] },
-	h: HeartbeatRequest,
-): void {
-	const cmds = new Map(h.commands.map((u) => [u.id, u]));
-	for (const c of v.commands) {
-		const u = cmds.get(c.id);
-		if (u && isCommandLive(c.state)) {
-			c.cpuCores = u.cpuCores;
-			c.memoryBytes = u.memoryBytes;
-			c.swapBytes = u.swapBytes;
-			c.droppedOutputBytes = u.droppedOutputBytes;
-			if (c.state === CommandState.QUEUED && u.reason) c.reason = u.reason;
-			if (u.progress && (!c.progress || u.progress.updatedAt >= c.progress.updatedAt)) {
-				c.progress = u.progress;
-			}
-		}
-	}
-	const bases = new Map(h.bases.map((u) => [u.id, u]));
-	for (const b of v.bases) {
-		const u = bases.get(b.id);
-		if (u) {
-			b.sizeBytes = u.sizeBytes;
-			if (b.state === BaseState.BUILDING) b.progress = u.progress;
-		}
-	}
-	const wss = new Map(h.workspaces.map((u) => [u.id, u]));
-	for (const w of v.workspaces) {
-		const u = wss.get(w.id);
-		if (u) {
-			w.exclusiveBytes = u.exclusiveBytes;
-			w.sharedBytes = u.sharedBytes;
-		}
-	}
 }

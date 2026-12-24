@@ -208,6 +208,11 @@ export class NodeStateStore {
 	private readonly buildingBasesCache = new Map<string, Base[]>();
 	private readonly commandCountsCache = new Map<string, CommandStateCounts>();
 	private readonly toReleaseCache = new Map<string, string[]>();
+	/** Cached per-node event-stream cursor `(epoch, applied, applied_at)` to skip SELECT/no-op UPDATE on PushEvents. */
+	private readonly streamCursorCache = new Map<
+		string,
+		{ epoch: string; applied: bigint; appliedAt: bigint }
+	>();
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -229,6 +234,7 @@ export class NodeStateStore {
 		this.buildingBasesCache.clear();
 		this.commandCountsCache.clear();
 		this.toReleaseCache.clear();
+		this.streamCursorCache.clear();
 	}
 
 	private markNodeDirty(nodeId: string, kind?: string): void {
@@ -257,6 +263,7 @@ export class NodeStateStore {
 		this.buildingBasesCache.delete(nodeId);
 		this.commandCountsCache.delete(nodeId);
 		this.toReleaseCache.delete(nodeId);
+		this.streamCursorCache.delete(nodeId);
 	}
 
 	/** Patches any cached node view holding wsId after an external DELETE FROM node_state. */
@@ -278,15 +285,27 @@ export class NodeStateStore {
 				sessions: new Set(),
 				feedEvents: [],
 			};
-			const stRows = this.sql
-				.exec("SELECT epoch, applied, applied_at FROM nodes WHERE id = ?", nodeId)
-				.toArray();
-			if (stRows.length === 0) {
-				throw hotbedError(ErrorCode.NotJoined, `node ${nodeId} has not joined this cluster`);
+			let cursor = this.streamCursorCache.get(nodeId);
+			if (cursor === undefined) {
+				const stRows = this.sql
+					.exec("SELECT epoch, applied, applied_at FROM nodes WHERE id = ?", nodeId)
+					.toArray();
+				if (stRows.length === 0) {
+					throw hotbedError(ErrorCode.NotJoined, `node ${nodeId} has not joined this cluster`);
+				}
+				cursor = {
+					epoch: str(stRows[0].epoch),
+					applied: big(stRows[0].applied),
+					appliedAt: big(stRows[0].applied_at),
+				};
+				this.streamCursorCache.set(nodeId, cursor);
 			}
-			let epoch = str(stRows[0].epoch);
-			out.applied = big(stRows[0].applied);
-			out.appliedAt = big(stRows[0].applied_at);
+			const prevEpoch = cursor.epoch;
+			const prevApplied = cursor.applied;
+			const prevAppliedAt = cursor.appliedAt;
+			let epoch = prevEpoch;
+			out.applied = prevApplied;
+			out.appliedAt = prevAppliedAt;
 
 			if (req.checkpoint) {
 				if (req.epoch !== epoch) {
@@ -310,13 +329,20 @@ export class NodeStateStore {
 				this.applyEvents(nodeId, req.events, out);
 			}
 
-			this.sql.exec(
-				"UPDATE nodes SET epoch = ?, applied = ?, applied_at = ? WHERE id = ?",
-				epoch,
-				out.applied,
-				out.appliedAt,
-				nodeId,
-			);
+			if (epoch !== prevEpoch || out.applied !== prevApplied || out.appliedAt !== prevAppliedAt) {
+				this.sql.exec(
+					"UPDATE nodes SET epoch = ?, applied = ?, applied_at = ? WHERE id = ?",
+					epoch,
+					out.applied,
+					out.appliedAt,
+					nodeId,
+				);
+				this.streamCursorCache.set(nodeId, {
+					epoch,
+					applied: out.applied,
+					appliedAt: out.appliedAt,
+				});
+			}
 			return out;
 		});
 	}
@@ -468,7 +494,7 @@ export class NodeStateStore {
 		creating: Set<string>,
 		out: PushResult,
 	): void {
-		const old = this.view(nodeId);
+		const old = this.cachedView(nodeId);
 		const keptWS = new Set(cp.workspaces.map((w) => w.id));
 		const keptCmd = new Set(cp.commands.map((c) => c.id));
 		const at = BigInt(nowMs);
@@ -1008,10 +1034,14 @@ export class NodeStateStore {
 	}
 
 	checkpoint(nodeId: string): Checkpoint {
-		const r = this.sql.exec("SELECT applied FROM nodes WHERE id = ?", nodeId).one();
+		const cached = this.streamCursorCache.get(nodeId);
+		const seq =
+			cached !== undefined
+				? cached.applied
+				: big(this.sql.exec("SELECT applied FROM nodes WHERE id = ?", nodeId).one().applied);
 		const v = this.view(nodeId);
 		return create(CheckpointSchema, {
-			seq: big(r.applied),
+			seq,
 			bases: v.bases,
 			workspaces: v.workspaces,
 			commands: v.commands,
