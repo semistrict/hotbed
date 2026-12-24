@@ -1346,3 +1346,47 @@ export const gcCellUsage = sqliteTable("gc_cell_usage", {
 	kindsJson: text("kinds_json"),
 	updatedAt: integer("updated_at").notNull(),
 });
+
+// ---- Structured benchmark & profiling results ------------------------------
+
+export const benchmarks = sqliteTable(
+	"benchmarks",
+	{
+		id: integer("id").primaryKey({ autoIncrement: true }),
+		projectId: integer("project_id")
+			.notNull()
+			.references(() => projects.id),
+		slug: text("slug").notNull(),
+		kind: text("kind").notNull(),
+		title: text("title").notNull(),
+		recordedAt: integer("recorded_at").notNull(),
+		updatedAt: integer("updated_at").notNull(),
+		sessionId: text("session_id").notNull().default(""),
+		gitRepo: text("git_repo").notNull().default(""),
+		gitBranch: text("git_branch").notNull().default(""),
+		gitCommit: text("git_commit").notNull().default(""),
+		envHost: text("env_host").notNull().default(""),
+		isolatedBench: integer("isolated_bench").notNull().default(0),
+		baselineId: integer("baseline_id"),
+		tagsJson: text("tags_json").notNull().default("[]"),
+		suitesJson: text("suites_json").notNull().default("[]"),
+		searchText: text("search_text").notNull().default(""),
+		summaryDoc: text("summary_doc").notNull(),
+		doc: text("doc").notNull(),
+	},
+	(t) => [
+		uniqueIndex("benchmarks_project_slug").on(t.projectId, t.slug),
+		index("benchmarks_project_recorded").on(t.projectId, t.recordedAt, t.id),
+		index("benchmarks_recorded").on(t.recordedAt, t.id),
+		index("benchmarks_session").on(t.sessionId, t.recordedAt),
+		index("benchmarks_commit")
+			.on(t.projectId, t.gitCommit)
+			.where(sql`${t.gitCommit} != ''`),
+		index("benchmarks_branch")
+			.on(t.projectId, t.gitBranch)
+			.where(sql`${t.gitBranch} != ''`),
+		index("benchmarks_host")
+			.on(t.projectId, t.envHost)
+			.where(sql`${t.envHost} != ''`),
+	],
+);

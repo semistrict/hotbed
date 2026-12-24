@@ -1963,3 +1963,123 @@ List recent messages sent to a persistent agent through Hotbed.
 | --- | --- | --- |
 | `REF` |  | Persistent agent ID, slug, or T3 thread ID (omit for this T3 thread's agent). |
 | `-n`, `--limit` |  | Maximum messages to return (default 50, max 200). |
+
+## `bench`
+
+Record, view, and compare structured benchmark and profiling results.
+
+### `hotbed bench record`
+
+Record a benchmark or profiling run, automatically capturing full session and git repository details. Pass structured JSON (Hotbed BenchmarkData or cladefs profiles/runs/*.json) on stdin or --file, or pass --metric flags directly. CLI flags (--title, --description, --expectations, --interpretation, --notes, --tag, --baseline, etc.) supplement or override the JSON.
+
+*MCP tool: `bench_record` · uses `-s/--session` · reads JSON from stdin or `--file` · also `add`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project to record into (default: HOTBED_PROJECT, else session's project, else checkout's project). |
+| `--slug` |  | Optional unique kebab-case identifier (auto-generated from date and title if omitted). |
+| `--kind` |  | Benchmark kind (e.g. benchmark, microbench, profile, e2e, simulation; default: benchmark). |
+| `--title` |  | Short human-readable title (overrides JSON title if given). |
+| `--tag` |  | Searchable tags (repeatable; merged with JSON tags). |
+| `--description` |  | Freeform Markdown description of what was benchmarked and how. |
+| `--description-file` |  | Read `--description` from this file (`-` for stdin). |
+| `--expectations` |  | Freeform Markdown expectations, hypotheses, or target budgets. |
+| `--expectations-file` |  | Read `--expectations` from this file (`-` for stdin). |
+| `--interpretation` |  | Freeform Markdown interpretation of the benchmark results and takeaways. |
+| `--interpretation-file` |  | Read `--interpretation` from this file (`-` for stdin). |
+| `--notes` |  | Additional methodology notes or caveats. |
+| `--notes-file` |  | Read `--notes` from this file (`-` for stdin). |
+| `--command` |  | Exact command or script run to collect these numbers. |
+| `--command-id` |  | Hotbed command ID if run through `hotbed run`. |
+| `--ci-run` |  | CI run ID or URL associated with this measurement. |
+| `--baseline` |  | Baseline run reference (numeric ID or slug) for A/B lineage. |
+| `--pr` |  | Optional GitHub PR number (overrides JSON source.pr). |
+| `--board-task` |  | Optional Hotbed board task ID (overrides JSON source.board_task). |
+| `--model` |  | Exact model ID (default: inherited from session). |
+| `--subagent` |  | Optional subagent label if recorded by a delegated subagent. |
+| `--suite` |  | Suite name when recording quick inline metrics via --metric (default: "default"). |
+| `--case` |  | Case name when recording quick inline metrics via --metric (default: "default"). |
+| `--metric` |  | Quick inline metric flag (repeatable): "NAME=VALUE UNIT [lower\|higher\|info]", e.g. --metric "throughput=24617 ops/s higher". Allows recording without JSON. |
+| `--host` |  | Environment host override (e.g. ubu1, vultr-ord-b92f). |
+| `--isolated` |  | Mark run as executed under isolated benchmark mode (hotbed run --bench). |
+| `--build-config` |  | Build configuration label (e.g. "bazel --config=release"). |
+
+### `hotbed bench ls`
+
+List recorded benchmark runs, newest first.
+
+*MCP tool: `bench_ls` · uses `-s/--session` · also `list`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Only this project's benchmarks (default: HOTBED_PROJECT, else session's project, else checkout's). |
+| `--all-projects` |  | Benchmarks across every project. |
+| `--kind` |  | Filter by kind (e.g. benchmark, microbench, profile, e2e, simulation). |
+| `--suite` |  | Filter to runs containing this suite. |
+| `--tag` |  | Filter to runs containing all of these tags (repeatable). |
+| `--branch` |  | Filter by git branch. |
+| `--commit` |  | Filter by git commit prefix. |
+| `--host` |  | Filter by environment host. |
+| `--by-session` |  | Filter by recording session ID. |
+| `--isolated` |  | Only show runs recorded with isolated_bench=true. |
+| `-q`, `--query` |  | Free-text search across title, slug, prose, suites, cases, metrics, tags, git, and host. |
+| `-n`, `--limit` |  | Maximum runs to return (default 50, max 200). |
+
+### `hotbed bench show REF`
+
+Show a recorded benchmark run in full by numeric ID or slug.
+
+*MCP tool: `bench_show` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Benchmark numeric ID (e.g. 42 or #42) or slug. |
+| `-p`, `--project` | `HOTBED_PROJECT` | Optional project disambiguator when looking up by slug. |
+
+### `hotbed bench compare BASELINE CANDIDATE`
+
+Compare two recorded benchmark runs side by side by (suite, case, metric).
+
+*MCP tool: `bench_compare` · uses `-s/--session` · also `cmp`, `diff`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `BASELINE` |  | Baseline benchmark run (numeric ID or slug). |
+| `CANDIDATE` |  | Candidate benchmark run (numeric ID or slug). |
+| `--suite` |  | Optional suite filter. |
+| `--case` |  | Optional case name filter. |
+| `-p`, `--project` | `HOTBED_PROJECT` | Optional project disambiguator when looking up by slug. |
+
+### `hotbed bench edit REF`
+
+Update a recorded benchmark run's freeform description, expectations, interpretation, notes, title, tags, or baseline reference.
+
+*MCP tool: `bench_edit` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Benchmark numeric ID (e.g. 42 or #42) or slug. |
+| `--title` |  |  |
+| `--description` |  |  |
+| `--description-file` |  | Read `--description` from this file (`-` for stdin). |
+| `--expectations` |  |  |
+| `--expectations-file` |  | Read `--expectations` from this file (`-` for stdin). |
+| `--interpretation` |  |  |
+| `--interpretation-file` |  | Read `--interpretation` from this file (`-` for stdin). |
+| `--notes` |  |  |
+| `--notes-file` |  | Read `--notes` from this file (`-` for stdin). |
+| `--baseline` |  |  |
+| `--tag` |  | Replace tags when set (repeatable). |
+| `--replace-tags` |  | Replace tags with the given --tag values (use alone to clear all tags). |
+| `-p`, `--project` | `HOTBED_PROJECT` |  |
+
+### `hotbed bench rm REF`
+
+Permanently delete a recorded benchmark run by numeric ID or slug.
+
+*MCP tool: `bench_rm` · uses `-s/--session` · also `delete`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Benchmark numeric ID (e.g. 42 or #42) or slug. |
+| `-p`, `--project` | `HOTBED_PROJECT` |  |

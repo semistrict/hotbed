@@ -6,6 +6,7 @@
 import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import type * as dbSchema from "../db/schema.ts";
 import { AgentStore } from "./agents.ts";
+import { BenchmarkStore } from "./benchmarks.ts";
 import { CaptureStore } from "./captures.ts";
 import { CIStore } from "./ci.ts";
 import { CladefsStore } from "./cladefs.ts";
@@ -67,6 +68,7 @@ export class ControllerStore {
 	readonly memories: MemoryStore;
 	readonly skills: SkillStore;
 	readonly agents: AgentStore;
+	readonly benchmarks: BenchmarkStore;
 	readonly snapshots: SnapshotStore;
 	readonly captures: CaptureStore;
 	readonly ci: CIStore;
@@ -121,6 +123,7 @@ export class ControllerStore {
 		this.agents = new AgentStore(sql, this.projects, () => {
 			this.memories.invalidateCaches();
 		});
+		this.benchmarks = new BenchmarkStore(sql, this.projects);
 		this.snapshots = new SnapshotStore(sql);
 		this.ci = new CIStore(sql);
 	}

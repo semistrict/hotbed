@@ -6,6 +6,9 @@ import { REVIEWS_TABS, type ReviewsTab } from "./lib/reviews";
 import { keepScrollWithinPage } from "./lib/scroll";
 import type { SessionStatus } from "./lib/sessions";
 import type { AgentsSearch } from "./pages/Agents";
+import type { BenchmarkCompareSearch } from "./pages/BenchmarkCompare";
+import type { BenchmarkDetailSearch } from "./pages/BenchmarkDetail";
+import type { BenchmarksSearch } from "./pages/Benchmarks";
 import type { BoardSearch } from "./pages/Board";
 import type { CIRunSearch, CIRunTab } from "./pages/CIRun";
 import type { DaemonLogsSearch } from "./pages/DaemonLogs";
@@ -23,6 +26,9 @@ import type { TasksSearch, TasksTab } from "./pages/Tasks";
 const AdminAgentPage = lazyRouteComponent(() => import("./pages/AdminAgent"), "AdminAgentPage");
 const AgentDetailPage = lazyRouteComponent(() => import("./pages/Agents"), "AgentDetailPage");
 const AgentsPage = lazyRouteComponent(() => import("./pages/Agents"), "AgentsPage");
+const BenchmarkComparePage = lazyRouteComponent(() => import("./pages/BenchmarkCompare"), "BenchmarkComparePage");
+const BenchmarkDetailPage = lazyRouteComponent(() => import("./pages/BenchmarkDetail"), "BenchmarkDetailPage");
+const BenchmarksPage = lazyRouteComponent(() => import("./pages/Benchmarks"), "BenchmarksPage");
 const BoardPage = lazyRouteComponent(() => import("./pages/Board"), "BoardPage");
 const BoardThreadPage = lazyRouteComponent(() => import("./pages/Board"), "BoardThreadPage");
 const CIPage = lazyRouteComponent(() => import("./pages/CI"), "CIPage");
@@ -130,6 +136,39 @@ const review = createRoute({
   }),
 });
 const schedules = createRoute({ getParentRoute: () => root, path: "/schedules", component: SchedulesPage });
+const benchmarks = createRoute({
+  getParentRoute: () => root,
+  path: "/benchmarks",
+  component: BenchmarksPage,
+  validateSearch: (s: Record<string, unknown>): BenchmarksSearch => ({
+    q: text(s.q),
+    kind: text(s.kind),
+    suite: text(s.suite),
+    host: text(s.host),
+    branch: text(s.branch),
+    isolated: s.isolated === true || s.isolated === "1" || s.isolated === "true" ? true : undefined,
+  }),
+});
+const benchmarkCompare = createRoute({
+  getParentRoute: () => root,
+  path: "/benchmarks/compare",
+  component: BenchmarkComparePage,
+  validateSearch: (s: Record<string, unknown>): BenchmarkCompareSearch => ({
+    baseline: text(s.baseline),
+    candidate: text(s.candidate),
+    suite: text(s.suite),
+    q: text(s.q),
+  }),
+});
+const benchmarkDetail = createRoute({
+  getParentRoute: () => root,
+  path: "/benchmarks/$id",
+  component: BenchmarkDetailPage,
+  validateSearch: (s: Record<string, unknown>): BenchmarkDetailSearch => ({
+    suite: text(s.suite),
+    q: text(s.q),
+  }),
+});
 const ciRuns = createRoute({ getParentRoute: () => root, path: "/ci", component: CIPage });
 const CI_RUN_TABS: readonly CIRunTab[] = ["dag", "logs", "blobs", "annotations"];
 const ciRun = createRoute({
@@ -329,7 +368,7 @@ const history = createRoute({
   },
 });
 
-const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, sandboxes, questions, questionDetail, memories, memoryDetail, skills, skillDetail, agents, agentDetail, reviews, review, schedules, ciRuns, ciRun, overview, adminExplorer, adminAgent, organization, docs, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
+const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, sandboxes, questions, questionDetail, memories, memoryDetail, skills, skillDetail, agents, agentDetail, reviews, review, schedules, benchmarks, benchmarkCompare, benchmarkDetail, ciRuns, ciRun, overview, adminExplorer, adminAgent, organization, docs, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true });
 keepScrollWithinPage(router);

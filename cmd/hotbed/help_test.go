@@ -116,6 +116,7 @@ func TestCLIHelpDoesNotLeakInternalRPCNames(t *testing.T) {
 		{[]string{"daemon-logs", "--help"}, []string{"GetDaemonLogs"}},
 		{[]string{"issue", "--help"}, []string{"IssueService", "ISSUE_PROJECT"}},
 		{[]string{"agent", "--help"}, []string{"AgentService"}},
+		{[]string{"bench", "--help"}, []string{"BenchmarkService"}},
 	}
 	for _, tc := range cases {
 		var stdout, stderr bytes.Buffer

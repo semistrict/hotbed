@@ -15,6 +15,7 @@ export type CockpitRoute =
   | "/commands"
   | "/sandboxes"
   | "/schedules"
+  | "/benchmarks"
   | "/ci"
   | "/cluster"
   | "/nodes"
@@ -724,4 +725,5 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillRow[] = [
   { name: "hotbed-skills", when: "Installing, uploading, updating, or materializing Agent Skills (npx skills + MCP).", route: { to: "/skills", label: "Skills" } },
   { name: "hotbed-ci", when: "Running GitHub-compatible workflow YAML DAGs and surgically rerunning failed cells.", route: { to: "/ci", label: "CI" } },
   { name: "hotbed-schedules", when: "Running recurring cron jobs such as nightly builds or isolated benchmarks.", route: { to: "/schedules", label: "Schedules" } },
+  { name: "hotbed-benchmarks", when: "Recording, viewing, and comparing structured benchmark runs with session and git provenance.", route: { to: "/benchmarks", label: "Benchmarks" } },
 ];

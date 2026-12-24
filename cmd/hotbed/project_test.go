@@ -321,6 +321,7 @@ func TestListingsScopeAlike(t *testing.T) {
 		"hotbed.v1.ListSessionsRequest":       {"session", "ls"},
 		"hotbed.v1.ListSchedulesRequest":      {"schedule", "ls"},
 		"hotbed.v1.ListReviewsRequest":        {"review", "ls"},
+		"hotbed.v1.ListBenchmarksRequest":     {"bench", "ls"},
 		"hotbed.v1.ListBoardThreadsRequest":   {"board", "read"},
 		"hotbed.v1.ListBoardEventsRequest":    {"board", "wait", "--timeout", "0s"},
 		"hotbed.v1.ListBoardActorsRequest":    {"board", "actors"},

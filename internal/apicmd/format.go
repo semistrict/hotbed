@@ -278,6 +278,8 @@ var formatFuncs = template.FuncMap{
 		}
 		return strings.Join(parts, "  ")
 	},
+	"benchShow":    formatBenchmarkShow,
+	"benchCompare": formatBenchmarkCompare,
 }
 
 // filterOf is an OutputFilter as protojson rendered it into a template's

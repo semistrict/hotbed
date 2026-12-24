@@ -3,6 +3,7 @@ import { Code, ConnectError, createClient, type Interceptor, type Transport } fr
 import { createConnectTransport } from "@connectrpc/connect-web";
 import {
   AgentService,
+  BenchmarkService,
   BoardService,
   CIService,
   CloudflareAuthService,
@@ -38,6 +39,7 @@ export function createClients(transport: Transport) {
     memories: createClient(MemoryService, transport),
     skills: createClient(SkillService, transport),
     agents: createClient(AgentService, transport),
+    benchmarks: createClient(BenchmarkService, transport),
     board: createClient(BoardService, transport),
     cloud: createClient(CloudService, transport),
     ci: createClient(CIService, transport),

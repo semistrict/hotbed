@@ -909,6 +909,8 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		"ci covers":       {"", []string{"--", "go", "vet", "./..."}, "project is required"},
 		"agent set":       {"", []string{"--name", "Helper", "-d", "Helps out"}, "name the session making the change"},
 		"agent takeover":  {"", []string{"1"}, "name the session making the change"},
+		"bench record":    {"", []string{"--title", "t", "--metric", "x=1 ms lower"}, "could not determine which project"},
+		"bench ls":        {"", nil, "say which project"},
 	}
 	// Commands that legitimately act as the user when called outside a session
 	// (e.g. review respond, and cross-project persistent agent ls/send).
@@ -917,6 +919,10 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		"review submit":  true,
 		"agent ls":       true,
 		"agent send":     true,
+		"bench show":     true,
+		"bench compare":  true,
+		"bench edit":     true,
+		"bench rm":       true,
 	}
 	s, err := apiSchema()
 	if err != nil {

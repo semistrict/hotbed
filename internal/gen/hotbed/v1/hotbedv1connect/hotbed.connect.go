@@ -47,6 +47,8 @@ const (
 	CIServiceName = "hotbed.v1.CIService"
 	// AgentServiceName is the fully-qualified name of the AgentService service.
 	AgentServiceName = "hotbed.v1.AgentService"
+	// BenchmarkServiceName is the fully-qualified name of the BenchmarkService service.
+	BenchmarkServiceName = "hotbed.v1.BenchmarkService"
 )
 
 // These constants are the procedure names of the RPCs defined in this package. They're exposed at
@@ -679,6 +681,24 @@ const (
 	// AgentServiceListAgentMessagesProcedure is the procedure name of the AgentService's
 	// ListAgentMessages RPC.
 	AgentServiceListAgentMessagesProcedure = "/hotbed.v1.AgentService/ListAgentMessages"
+	// BenchmarkServiceRecordBenchmarkProcedure is the procedure name of the BenchmarkService's
+	// RecordBenchmark RPC.
+	BenchmarkServiceRecordBenchmarkProcedure = "/hotbed.v1.BenchmarkService/RecordBenchmark"
+	// BenchmarkServiceListBenchmarksProcedure is the procedure name of the BenchmarkService's
+	// ListBenchmarks RPC.
+	BenchmarkServiceListBenchmarksProcedure = "/hotbed.v1.BenchmarkService/ListBenchmarks"
+	// BenchmarkServiceGetBenchmarkProcedure is the procedure name of the BenchmarkService's
+	// GetBenchmark RPC.
+	BenchmarkServiceGetBenchmarkProcedure = "/hotbed.v1.BenchmarkService/GetBenchmark"
+	// BenchmarkServiceCompareBenchmarksProcedure is the procedure name of the BenchmarkService's
+	// CompareBenchmarks RPC.
+	BenchmarkServiceCompareBenchmarksProcedure = "/hotbed.v1.BenchmarkService/CompareBenchmarks"
+	// BenchmarkServiceUpdateBenchmarkProcedure is the procedure name of the BenchmarkService's
+	// UpdateBenchmark RPC.
+	BenchmarkServiceUpdateBenchmarkProcedure = "/hotbed.v1.BenchmarkService/UpdateBenchmark"
+	// BenchmarkServiceDeleteBenchmarkProcedure is the procedure name of the BenchmarkService's
+	// DeleteBenchmark RPC.
+	BenchmarkServiceDeleteBenchmarkProcedure = "/hotbed.v1.BenchmarkService/DeleteBenchmark"
 )
 
 var (
@@ -10622,6 +10642,271 @@ func (h agentServiceHandler) listAgentMessages(ctx context.Context, _ connect.Sp
 		return err
 	}
 	res, err := h.svc.ListAgentMessages(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+var (
+	benchmarkServiceRecordBenchmarkSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("BenchmarkService").Methods().ByName("RecordBenchmark"),
+			Procedure:  BenchmarkServiceRecordBenchmarkProcedure,
+		}
+	})
+	benchmarkServiceListBenchmarksSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("BenchmarkService").Methods().ByName("ListBenchmarks"),
+			Procedure:        BenchmarkServiceListBenchmarksProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	benchmarkServiceGetBenchmarkSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("BenchmarkService").Methods().ByName("GetBenchmark"),
+			Procedure:        BenchmarkServiceGetBenchmarkProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	benchmarkServiceCompareBenchmarksSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("BenchmarkService").Methods().ByName("CompareBenchmarks"),
+			Procedure:        BenchmarkServiceCompareBenchmarksProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	benchmarkServiceUpdateBenchmarkSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("BenchmarkService").Methods().ByName("UpdateBenchmark"),
+			Procedure:  BenchmarkServiceUpdateBenchmarkProcedure,
+		}
+	})
+	benchmarkServiceDeleteBenchmarkSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("BenchmarkService").Methods().ByName("DeleteBenchmark"),
+			Procedure:  BenchmarkServiceDeleteBenchmarkProcedure,
+		}
+	})
+)
+
+// BenchmarkServiceClient is a client for the hotbed.v1.BenchmarkService service.
+type BenchmarkServiceClient interface {
+	// Record a benchmark or profiling run, automatically capturing full session
+	// and git repository details. Pass structured JSON (Hotbed BenchmarkData or
+	// cladefs profiles/runs/*.json) on stdin or --file, or pass --metric flags
+	// directly. CLI flags (--title, --description, --expectations,
+	// --interpretation, --notes, --tag, --baseline, etc.) supplement or override
+	// the JSON.
+	RecordBenchmark(context.Context, *v1.RecordBenchmarkRequest) (*v1.BenchmarkRun, error)
+	// List recorded benchmark runs, newest first.
+	ListBenchmarks(context.Context, *v1.ListBenchmarksRequest) (*v1.ListBenchmarksResponse, error)
+	// Show a recorded benchmark run in full by numeric ID or slug.
+	GetBenchmark(context.Context, *v1.GetBenchmarkRequest) (*v1.BenchmarkRun, error)
+	// Compare two recorded benchmark runs side by side by (suite, case, metric).
+	CompareBenchmarks(context.Context, *v1.CompareBenchmarksRequest) (*v1.CompareBenchmarksResponse, error)
+	// Update a recorded benchmark run's freeform description, expectations,
+	// interpretation, notes, title, tags, or baseline reference.
+	UpdateBenchmark(context.Context, *v1.UpdateBenchmarkRequest) (*v1.BenchmarkRun, error)
+	// Permanently delete a recorded benchmark run by numeric ID or slug.
+	DeleteBenchmark(context.Context, *v1.DeleteBenchmarkRequest) (*v1.DeleteBenchmarkResponse, error)
+}
+
+// NewBenchmarkServiceClient constructs a client for the hotbed.v1.BenchmarkService service.
+// Multiple service clients may share a single connect.Client.
+func NewBenchmarkServiceClient(client *connect.Client) BenchmarkServiceClient {
+	return &benchmarkServiceClient{client: client}
+}
+
+// BenchmarkServiceHandler is an implementation of the hotbed.v1.BenchmarkService service.
+type BenchmarkServiceHandler interface {
+	// Record a benchmark or profiling run, automatically capturing full session
+	// and git repository details. Pass structured JSON (Hotbed BenchmarkData or
+	// cladefs profiles/runs/*.json) on stdin or --file, or pass --metric flags
+	// directly. CLI flags (--title, --description, --expectations,
+	// --interpretation, --notes, --tag, --baseline, etc.) supplement or override
+	// the JSON.
+	RecordBenchmark(context.Context, *v1.RecordBenchmarkRequest) (*v1.BenchmarkRun, error)
+	// List recorded benchmark runs, newest first.
+	ListBenchmarks(context.Context, *v1.ListBenchmarksRequest) (*v1.ListBenchmarksResponse, error)
+	// Show a recorded benchmark run in full by numeric ID or slug.
+	GetBenchmark(context.Context, *v1.GetBenchmarkRequest) (*v1.BenchmarkRun, error)
+	// Compare two recorded benchmark runs side by side by (suite, case, metric).
+	CompareBenchmarks(context.Context, *v1.CompareBenchmarksRequest) (*v1.CompareBenchmarksResponse, error)
+	// Update a recorded benchmark run's freeform description, expectations,
+	// interpretation, notes, title, tags, or baseline reference.
+	UpdateBenchmark(context.Context, *v1.UpdateBenchmarkRequest) (*v1.BenchmarkRun, error)
+	// Permanently delete a recorded benchmark run by numeric ID or slug.
+	DeleteBenchmark(context.Context, *v1.DeleteBenchmarkRequest) (*v1.DeleteBenchmarkResponse, error)
+}
+
+// RegisterBenchmarkServiceHandler registers svc as the hotbed.v1.BenchmarkService implementation on
+// server.
+func RegisterBenchmarkServiceHandler(server *connect.Server, svc BenchmarkServiceHandler) {
+	adapter := benchmarkServiceHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: benchmarkServiceRecordBenchmarkSpec(), Handler: adapter.recordBenchmark},
+		connect.Method{Spec: benchmarkServiceListBenchmarksSpec(), Handler: adapter.listBenchmarks},
+		connect.Method{Spec: benchmarkServiceGetBenchmarkSpec(), Handler: adapter.getBenchmark},
+		connect.Method{Spec: benchmarkServiceCompareBenchmarksSpec(), Handler: adapter.compareBenchmarks},
+		connect.Method{Spec: benchmarkServiceUpdateBenchmarkSpec(), Handler: adapter.updateBenchmark},
+		connect.Method{Spec: benchmarkServiceDeleteBenchmarkSpec(), Handler: adapter.deleteBenchmark},
+	)
+}
+
+// UnimplementedBenchmarkServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedBenchmarkServiceHandler struct{}
+
+func (UnimplementedBenchmarkServiceHandler) RecordBenchmark(context.Context, *v1.RecordBenchmarkRequest) (*v1.BenchmarkRun, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.BenchmarkService.RecordBenchmark is not implemented")
+}
+
+func (UnimplementedBenchmarkServiceHandler) ListBenchmarks(context.Context, *v1.ListBenchmarksRequest) (*v1.ListBenchmarksResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.BenchmarkService.ListBenchmarks is not implemented")
+}
+
+func (UnimplementedBenchmarkServiceHandler) GetBenchmark(context.Context, *v1.GetBenchmarkRequest) (*v1.BenchmarkRun, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.BenchmarkService.GetBenchmark is not implemented")
+}
+
+func (UnimplementedBenchmarkServiceHandler) CompareBenchmarks(context.Context, *v1.CompareBenchmarksRequest) (*v1.CompareBenchmarksResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.BenchmarkService.CompareBenchmarks is not implemented")
+}
+
+func (UnimplementedBenchmarkServiceHandler) UpdateBenchmark(context.Context, *v1.UpdateBenchmarkRequest) (*v1.BenchmarkRun, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.BenchmarkService.UpdateBenchmark is not implemented")
+}
+
+func (UnimplementedBenchmarkServiceHandler) DeleteBenchmark(context.Context, *v1.DeleteBenchmarkRequest) (*v1.DeleteBenchmarkResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.BenchmarkService.DeleteBenchmark is not implemented")
+}
+
+type benchmarkServiceClient struct {
+	client *connect.Client
+}
+
+func (c *benchmarkServiceClient) RecordBenchmark(ctx context.Context, req *v1.RecordBenchmarkRequest) (*v1.BenchmarkRun, error) {
+	var res v1.BenchmarkRun
+	if err := c.client.CallUnary(ctx, benchmarkServiceRecordBenchmarkSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *benchmarkServiceClient) ListBenchmarks(ctx context.Context, req *v1.ListBenchmarksRequest) (*v1.ListBenchmarksResponse, error) {
+	var res v1.ListBenchmarksResponse
+	if err := c.client.CallUnary(ctx, benchmarkServiceListBenchmarksSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *benchmarkServiceClient) GetBenchmark(ctx context.Context, req *v1.GetBenchmarkRequest) (*v1.BenchmarkRun, error) {
+	var res v1.BenchmarkRun
+	if err := c.client.CallUnary(ctx, benchmarkServiceGetBenchmarkSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *benchmarkServiceClient) CompareBenchmarks(ctx context.Context, req *v1.CompareBenchmarksRequest) (*v1.CompareBenchmarksResponse, error) {
+	var res v1.CompareBenchmarksResponse
+	if err := c.client.CallUnary(ctx, benchmarkServiceCompareBenchmarksSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *benchmarkServiceClient) UpdateBenchmark(ctx context.Context, req *v1.UpdateBenchmarkRequest) (*v1.BenchmarkRun, error) {
+	var res v1.BenchmarkRun
+	if err := c.client.CallUnary(ctx, benchmarkServiceUpdateBenchmarkSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *benchmarkServiceClient) DeleteBenchmark(ctx context.Context, req *v1.DeleteBenchmarkRequest) (*v1.DeleteBenchmarkResponse, error) {
+	var res v1.DeleteBenchmarkResponse
+	if err := c.client.CallUnary(ctx, benchmarkServiceDeleteBenchmarkSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type benchmarkServiceHandler struct{ svc BenchmarkServiceHandler }
+
+func (h benchmarkServiceHandler) recordBenchmark(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.RecordBenchmarkRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.RecordBenchmark(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h benchmarkServiceHandler) listBenchmarks(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListBenchmarksRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListBenchmarks(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h benchmarkServiceHandler) getBenchmark(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetBenchmarkRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetBenchmark(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h benchmarkServiceHandler) compareBenchmarks(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CompareBenchmarksRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CompareBenchmarks(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h benchmarkServiceHandler) updateBenchmark(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.UpdateBenchmarkRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.UpdateBenchmark(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h benchmarkServiceHandler) deleteBenchmark(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteBenchmarkRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteBenchmark(ctx, &req)
 	if err != nil {
 		return err
 	}

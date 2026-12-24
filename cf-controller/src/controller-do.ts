@@ -31,6 +31,7 @@ import { decodeCrockfordBase32, decodePathSegment, encodeCrockfordBase32 } from 
 import { connectErrorResponse, ErrorCode, fromUnknownError } from "./errors.ts";
 import {
 	AgentService,
+	BenchmarkService,
 	BoardService,
 	CIService,
 	CloudflareAuthService,
@@ -52,6 +53,7 @@ import { controllerCall } from "./mcp-tools.ts";
 import { handleMcp } from "./mcp-events.ts";
 import { QuestionBridgeHub } from "./question-bridge.ts";
 import { createAgentService } from "./services/agents.ts";
+import { createBenchmarkService } from "./services/benchmarks.ts";
 import {
 	createBoardService,
 	serveBoardAttachment,
@@ -458,6 +460,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			memory: createMemoryService(this.ctrl),
 			skill: createSkillService(this.ctrl),
 			agent: createAgentService(this.ctrl),
+			benchmark: createBenchmarkService(this.ctrl),
 			review: createReviewService(this.ctrl, this.boardSvc),
 			issue: createIssueService(this.ctrl, this.boardSvc),
 			gitAuth: createGitAuthService(this.ctrl),
@@ -470,6 +473,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			router.service(MemoryService, services.memory);
 			router.service(SkillService, services.skill);
 			router.service(AgentService, services.agent);
+			router.service(BenchmarkService, services.benchmark);
 			router.service(ReviewService, services.review);
 			router.service(IssueService, services.issue);
 			router.service(CloudService, this.cloudSvc.impl);

@@ -199,7 +199,7 @@ func (c *Command) MCPArgs(raw json.RawMessage) (Args, error) {
 		}
 		a.Input = b
 	}
-	if c.Input != nil && a.Input == nil {
+	if c.Input != nil && a.Input == nil && (c.Input.Unless == nil || a.Given[c.Input.Unless] == nil) {
 		return a, api.Errorf(api.CodeInvalidArgs, "%s needs %s", c.Tool(), c.Input.Field.JSONName())
 	}
 	return a, nil

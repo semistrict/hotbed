@@ -11438,6 +11438,627 @@ message AgentMessageUpdate {
   string agent_name = 3;
 }
 
+// ---- Benchmarks: structured benchmark & profiling results -------------------
+
+// Record, view, and compare structured benchmark and profiling results across
+// sessions and commits. Every run stores full session and git repository
+// provenance alongside flexible metrics, samples, breakdowns, hotspots,
+// histograms, time series, counters, and freeform description, expectations,
+// and result interpretation.
+service BenchmarkService {
+  option (group) = {
+    name: "bench"
+    help: "Record, view, and compare structured benchmark and profiling results."
+  };
+  // Record a benchmark or profiling run, automatically capturing full session
+  // and git repository details. Pass structured JSON (Hotbed BenchmarkData or
+  // cladefs profiles/runs/*.json) on stdin or --file, or pass --metric flags
+  // directly. CLI flags (--title, --description, --expectations,
+  // --interpretation, --notes, --tag, --baseline, etc.) supplement or override
+  // the JSON.
+  rpc RecordBenchmark(RecordBenchmarkRequest) returns (BenchmarkRun) {
+    option (command) = {
+      name: "bench record"
+      aliases: ["add"]
+      session: true
+      input: {
+        field: "data"
+        hook: "BenchmarkInput"
+        unless: "metrics"
+      }
+      before: ["PopulateBenchmarkRecord"]
+      format: "#{{.id}}  {{.slug}}  [{{.project}}]  {{.kind}}  {{.title}}{{with .git}}{{if .commit}}  commit={{printf \"%.9s\" .commit}}{{end}}{{if .branch}} ({{.branch}}){{end}}{{if .dirty}} dirty{{end}}{{end}}{{with .environment}}{{if .host}}  host={{.host}}{{end}}{{end}}  cases={{len .cases}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}"
+    };
+  }
+  // List recorded benchmark runs, newest first.
+  rpc ListBenchmarks(ListBenchmarksRequest) returns (ListBenchmarksResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "bench ls"
+      aliases: ["list"]
+      session: true
+      read_only: true
+      format: "{{range .benchmarks}}#{{pad 4 .id}}  {{pad 10 .kind}}  {{pad 28 (short 28 .slug)}}  {{with .git}}{{if .commit}}{{pad 9 (printf \"%.9s\" .commit)}}{{else}}-        {{end}}{{else}}-        {{end}}  {{with .environment}}{{pad 14 (short 14 (or .host \"-\"))}}{{else}}-             {{end}}  {{pad 4 .caseCount}}c  {{short 56 .title}}\n{{else}}(no benchmark runs)\n{{end}}"
+    };
+  }
+  // Show a recorded benchmark run in full by numeric ID or slug.
+  rpc GetBenchmark(GetBenchmarkRequest) returns (BenchmarkRun) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "bench show"
+      session: true
+      read_only: true
+      format: "{{benchShow .}}"
+    };
+  }
+  // Compare two recorded benchmark runs side by side by (suite, case, metric).
+  rpc CompareBenchmarks(CompareBenchmarksRequest) returns (CompareBenchmarksResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "bench compare"
+      aliases: ["cmp", "diff"]
+      session: true
+      read_only: true
+      format: "{{benchCompare .}}"
+    };
+  }
+  // Update a recorded benchmark run's freeform description, expectations,
+  // interpretation, notes, title, tags, or baseline reference.
+  rpc UpdateBenchmark(UpdateBenchmarkRequest) returns (BenchmarkRun) {
+    option (command) = {
+      name: "bench edit"
+      session: true
+      format: "#{{.id}}  {{.slug}}  updated  {{.title}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}"
+    };
+  }
+  // Permanently delete a recorded benchmark run by numeric ID or slug.
+  rpc DeleteBenchmark(DeleteBenchmarkRequest) returns (DeleteBenchmarkResponse) {
+    option (command) = {
+      name: "bench rm"
+      aliases: ["delete"]
+      session: true
+      destructive: true
+      format: "#{{.id}}  {{.slug}}  removed"
+    };
+  }
+}
+
+enum BenchmarkDirection {
+  BENCHMARK_DIRECTION_UNSPECIFIED = 0;
+  BENCHMARK_DIRECTION_LOWER_IS_BETTER = 1;
+  BENCHMARK_DIRECTION_HIGHER_IS_BETTER = 2;
+  BENCHMARK_DIRECTION_INFORMATIONAL = 3;
+}
+
+enum BenchmarkCompareVerdict {
+  BENCHMARK_COMPARE_VERDICT_UNSPECIFIED = 0;
+  BENCHMARK_COMPARE_VERDICT_IMPROVED = 1;
+  BENCHMARK_COMPARE_VERDICT_REGRESSED = 2;
+  BENCHMARK_COMPARE_VERDICT_UNCHANGED = 3;
+  BENCHMARK_COMPARE_VERDICT_NOISY = 4;
+  BENCHMARK_COMPARE_VERDICT_INFORMATIONAL = 5;
+}
+
+// Full Hotbed session provenance captured when a benchmark run is recorded.
+message BenchmarkSession {
+  string session_id = 1;
+  string agent = 2;
+  string model = 3;
+  string subagent = 4;
+  ActorKind actor_kind = 5;
+  string user = 6;
+  string host = 7;
+  string project = 8;
+  string t3code_thread_id = 9;
+  string t3code_thread_url = 10;
+  string schedule = 11;
+  int64 started_at = 12;
+  repeated string workspace_ids = 13;
+  repeated string command_ids = 14;
+}
+
+// Full git repository provenance captured from the caller's checkout or
+// explicit source metadata.
+message BenchmarkGit {
+  // Canonical remote (e.g. github.com/semistrict/cladefs).
+  string repo = 1;
+  // Raw origin remote URL.
+  string remote_url = 2;
+  // Checkout root directory on the recording host.
+  string dir = 3;
+  // Full (or short) commit SHA that was measured.
+  string commit = 4;
+  string commit_subject = 5;
+  string commit_author = 6;
+  int64 commit_at = 7;
+  string tree_sha = 8;
+  string branch = 9;
+  // Upstream / base ref (e.g. origin/main) and merge-base commit.
+  string base_ref = 10;
+  string base_commit = 11;
+  int32 ahead = 12;
+  int32 behind = 13;
+  // git describe output (tags/commits).
+  string describe = 14;
+  bool dirty = 15;
+  int32 dirty_files = 16;
+  repeated string dirty_paths = 17;
+  string diff_stat = 18;
+  // Optional GitHub PR number and Hotbed board task ID.
+  int32 pr = 19;
+  int32 board_task = 20;
+}
+
+// Hardware, OS, filesystem, and build context of the measured environment.
+message BenchmarkEnvironment {
+  string host = 1;
+  string arch = 2;
+  string os = 3;
+  string kernel = 4;
+  string cpu_model = 5;
+  int32 cpus = 6;
+  int64 memory_bytes = 7;
+  string filesystem = 8;
+  bool isolated_bench = 9;
+  string build_config = 10;
+  // Arbitrary JSON object for extra host/cluster/topology metadata.
+  string extra_json = 11;
+}
+
+message BenchmarkParam {
+  string key = 1;
+  // Human-readable canonical string value.
+  string value = 2;
+  // Lossless JSON-encoded scalar or structured value.
+  string json_value = 3;
+}
+
+// Optional structured expectation, budget, or regression gate on a metric.
+message BenchmarkExpectation {
+  optional double min = 1;
+  optional double max = 2;
+  optional double target = 3;
+  optional double gate_abs = 4;
+  optional double gate_pct = 5;
+  optional bool passed = 6;
+  string note = 7;
+}
+
+message BenchmarkMetric {
+  string name = 1;
+  double value = 2;
+  string unit = 3;
+  BenchmarkDirection direction = 4;
+  // Individual repeat measurements in collection order (for noise/spread analysis).
+  repeated double samples = 5;
+  // Optional summary statistic label (e.g. "median", "mean", "p99", "min", "max").
+  string summary_stat = 6;
+  BenchmarkExpectation expected = 7;
+  // Arbitrary JSON object for future metric-level metadata.
+  string extra_json = 8;
+}
+
+// Per-phase latency breakdown within a case.
+message BenchmarkPhase {
+  string phase = 1;
+  double mean_us = 2;
+  optional double p50_us = 3;
+  optional double p99_us = 4;
+  optional double max_us = 5;
+  optional double share_pct = 6;
+}
+
+// CPU, allocation, or off-CPU profiler hotspot within a case.
+message BenchmarkHotspot {
+  string symbol = 1;
+  double self_pct = 2;
+  optional double inclusive_pct = 3;
+  optional int64 samples = 4;
+  string metric = 5;
+}
+
+message BenchmarkHistogramBucket {
+  // Upper bound (or empty for +Inf) and optional human-readable bucket label.
+  optional double le = 1;
+  string label = 2;
+  int64 count = 3;
+}
+
+// Latency, bpftrace, ftrace, or size distribution histogram.
+message BenchmarkHistogram {
+  string name = 1;
+  string unit = 2;
+  repeated BenchmarkHistogramBucket buckets = 3;
+}
+
+message BenchmarkSeriesPoint {
+  double x = 1;
+  double y = 2;
+  string label = 3;
+}
+
+// Time-series, memory-growth curve, or density ramp within a case.
+message BenchmarkSeries {
+  string name = 1;
+  string x_label = 2;
+  string x_unit = 3;
+  string y_label = 4;
+  string y_unit = 5;
+  repeated BenchmarkSeriesPoint points = 6;
+}
+
+// Hardware PMU, lock-contention, or custom counter within a case.
+message BenchmarkCounter {
+  string name = 1;
+  double value = 2;
+  string unit = 3;
+}
+
+message BenchmarkCase {
+  string suite = 1;
+  string name = 2;
+  string description = 3;
+  repeated BenchmarkParam parameters = 4;
+  repeated BenchmarkMetric metrics = 5;
+  repeated BenchmarkPhase breakdown = 6;
+  repeated BenchmarkHotspot hotspots = 7;
+  repeated BenchmarkHistogram histograms = 8;
+  repeated BenchmarkSeries series = 9;
+  repeated BenchmarkCounter counters = 10;
+  // Arbitrary JSON object for future case-level structured data (e.g. flamegraphs).
+  string extra_json = 11;
+}
+
+// Structured benchmark payload accepted on stdin/--file (or as MCP `data`).
+// Also accepts cladefs profiles/runs/*.json (v1/v2) seamlessly via the CLI hook.
+message BenchmarkData {
+  string slug = 1;
+  string kind = 2;
+  string title = 3;
+  repeated string tags = 4;
+  // Freeform Markdown describing what was benchmarked, workload, and methodology.
+  string description = 5;
+  // Freeform Markdown stating hypotheses, target budgets, or expected results.
+  string expectations = 6;
+  // Freeform Markdown interpreting the observed results, anomalies, and takeaways.
+  string interpretation = 7;
+  // Optional extra methodology notes or caveats (cladefs `notes`).
+  string notes = 8;
+  // Exact reproducible command or script used to collect the run.
+  string command = 9;
+  // Optional Hotbed command ID if executed via `hotbed run`.
+  string command_id = 10;
+  // Optional CI run ID or URL.
+  string ci_run_id = 11;
+  // Optional baseline benchmark reference (numeric ID or slug).
+  string baseline_ref = 12;
+  // Optional measurement timestamp in unix ms (defaults to now).
+  int64 recorded_at = 13;
+  BenchmarkGit git = 14;
+  BenchmarkEnvironment environment = 15;
+  repeated BenchmarkCase cases = 16;
+  // Arbitrary JSON object for future run-level structured metadata.
+  string extra_json = 17;
+}
+
+// A recorded benchmark run in full.
+message BenchmarkRun {
+  int32 id = 1;
+  string slug = 2;
+  string project = 3;
+  string kind = 4;
+  string title = 5;
+  repeated string tags = 6;
+  string description = 7;
+  string expectations = 8;
+  string interpretation = 9;
+  string notes = 10;
+  string command = 11;
+  string command_id = 12;
+  string ci_run_id = 13;
+  // Resolved baseline run ID and slug when the baseline exists in Hotbed.
+  int32 baseline_id = 14;
+  string baseline_slug = 15;
+  // Raw baseline reference string as recorded (kept even if external).
+  string baseline_ref = 16;
+  int64 recorded_at = 17;
+  int64 updated_at = 18;
+  Stamp recorded_by = 19;
+  BenchmarkSession session = 20;
+  BenchmarkGit git = 21;
+  BenchmarkEnvironment environment = 22;
+  repeated BenchmarkCase cases = 23;
+  string extra_json = 24;
+  string cockpit_url = 25;
+}
+
+// Lightweight summary returned by ListBenchmarks (without full case arrays).
+message BenchmarkSummary {
+  int32 id = 1;
+  string slug = 2;
+  string project = 3;
+  string kind = 4;
+  string title = 5;
+  repeated string tags = 6;
+  repeated string suites = 7;
+  int32 case_count = 8;
+  int32 metric_count = 9;
+  bool has_description = 10;
+  bool has_expectations = 11;
+  bool has_interpretation = 12;
+  int32 baseline_id = 13;
+  string baseline_slug = 14;
+  string baseline_ref = 15;
+  int64 recorded_at = 16;
+  int64 updated_at = 17;
+  string command_id = 18;
+  string ci_run_id = 19;
+  BenchmarkSession session = 20;
+  BenchmarkGit git = 21;
+  BenchmarkEnvironment environment = 22;
+  // Up to a few representative metrics for quick scanning in lists.
+  repeated BenchmarkHeadlineMetric headline_metrics = 23;
+  string cockpit_url = 24;
+}
+
+message BenchmarkHeadlineMetric {
+  string suite = 1;
+  string case_name = 2;
+  string name = 3;
+  double value = 4;
+  string unit = 5;
+  BenchmarkDirection direction = 6;
+}
+
+message RecordBenchmarkRequest {
+  // Structured benchmark payload JSON (stdin or --file on CLI; object in MCP).
+  BenchmarkData data = 1;
+  // Project to record into (default: HOTBED_PROJECT, else session's project, else checkout's project).
+  string project = 2 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // Optional unique kebab-case identifier (auto-generated from date and title if omitted).
+  string slug = 3;
+  // Benchmark kind (e.g. benchmark, microbench, profile, e2e, simulation; default: benchmark).
+  string kind = 4;
+  // Short human-readable title (overrides JSON title if given).
+  string title = 5;
+  // Searchable tags (repeatable; merged with JSON tags).
+  repeated string tags = 6 [(param) = {name: "tag"}];
+  // Freeform Markdown description of what was benchmarked and how.
+  string description = 7 [(param) = {file_flag: "description-file"}];
+  // Freeform Markdown expectations, hypotheses, or target budgets.
+  string expectations = 8 [(param) = {file_flag: "expectations-file"}];
+  // Freeform Markdown interpretation of the benchmark results and takeaways.
+  string interpretation = 9 [(param) = {file_flag: "interpretation-file"}];
+  // Additional methodology notes or caveats.
+  string notes = 10 [(param) = {file_flag: "notes-file"}];
+  // Exact command or script run to collect these numbers.
+  string command = 11;
+  // Hotbed command ID if run through `hotbed run`.
+  string command_id = 12;
+  // CI run ID or URL associated with this measurement.
+  string ci_run_id = 13 [(param) = {name: "ci-run"}];
+  // Baseline run reference (numeric ID or slug) for A/B lineage.
+  string baseline_ref = 14 [(param) = {name: "baseline"}];
+  // Optional GitHub PR number (overrides JSON source.pr).
+  int32 pr = 15;
+  // Optional Hotbed board task ID (overrides JSON source.board_task).
+  int32 board_task = 16;
+  // Exact model ID (default: inherited from session).
+  string model = 17;
+  // Optional subagent label if recorded by a delegated subagent.
+  string subagent = 18;
+  // Suite name when recording quick inline metrics via --metric (default: "default").
+  string suite = 19 [(param) = {local: true}];
+  // Case name when recording quick inline metrics via --metric (default: "default").
+  string case_name = 20 [(param) = {
+    name: "case"
+    local: true
+  }];
+  // Quick inline metric flag (repeatable): "NAME=VALUE UNIT [lower|higher|info]",
+  // e.g. --metric "throughput=24617 ops/s higher". Allows recording without JSON.
+  repeated string metrics = 21 [(param) = {
+    name: "metric"
+    local: true
+  }];
+  // Environment host override (e.g. ubu1, vultr-ord-b92f).
+  string host = 22 [(param) = {local: true}];
+  // Mark run as executed under isolated benchmark mode (hotbed run --bench).
+  bool isolated = 23 [(param) = {local: true}];
+  // Build configuration label (e.g. "bazel --config=release").
+  string build_config = 24 [(param) = {local: true}];
+  // Recording session ID (auto-populated from -s, HOTBED_SESSION, or T3/worktree binding).
+  string session_id = 25 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string remote = 26 [(param) = {
+    hidden: true
+    default: "checkout_remote"
+  }];
+  string caller_t3code_thread_id = 27 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
+  }];
+  string caller_t3code_thread_url = 28 [(param) = {
+    hidden: true
+    hook: "BenchmarkT3CodeThreadURL"
+  }];
+}
+
+message ListBenchmarksRequest {
+  oneof scope {
+    // Only this project's benchmarks (default: HOTBED_PROJECT, else session's project, else checkout's).
+    string project = 1 [(param) = {
+      short: "p"
+      default: "env:HOTBED_PROJECT"
+    }];
+    // Benchmarks across every project.
+    bool all_projects = 2;
+  }
+  // Filter by kind (e.g. benchmark, microbench, profile, e2e, simulation).
+  string kind = 3;
+  // Filter to runs containing this suite.
+  string suite = 4;
+  // Filter to runs containing all of these tags (repeatable).
+  repeated string tags = 5 [(param) = {name: "tag"}];
+  // Filter by git branch.
+  string branch = 6;
+  // Filter by git commit prefix.
+  string commit = 7;
+  // Filter by environment host.
+  string host = 8;
+  // Filter by recording session ID.
+  string by_session = 9;
+  // Only show runs recorded with isolated_bench=true.
+  bool isolated_only = 10 [(param) = {name: "isolated"}];
+  // Free-text search across title, slug, prose, suites, cases, metrics, tags, git, and host.
+  string query = 11 [(param) = {short: "q"}];
+  // Maximum runs to return (default 50, max 200).
+  int32 limit = 12 [(param) = {short: "n"}];
+  string session_id = 13 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string remote = 14 [(param) = {
+    hidden: true
+    default: "checkout_remote"
+  }];
+}
+
+message ListBenchmarksResponse {
+  repeated BenchmarkSummary benchmarks = 1;
+}
+
+message GetBenchmarkRequest {
+  // Benchmark numeric ID (e.g. 42 or #42) or slug.
+  string ref = 1 [(param) = {positional: true}];
+  // Optional project disambiguator when looking up by slug.
+  string project = 2 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string remote = 4 [(param) = {
+    hidden: true
+    default: "checkout_remote"
+  }];
+}
+
+message CompareBenchmarksRequest {
+  // Baseline benchmark run (numeric ID or slug).
+  string baseline = 1 [(param) = {positional: true}];
+  // Candidate benchmark run (numeric ID or slug).
+  string candidate = 2 [(param) = {positional: true}];
+  // Optional suite filter.
+  string suite = 3;
+  // Optional case name filter.
+  string case_name = 4 [(param) = {name: "case"}];
+  // Optional project disambiguator when looking up by slug.
+  string project = 5 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  string session_id = 6 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string remote = 7 [(param) = {
+    hidden: true
+    default: "checkout_remote"
+  }];
+}
+
+message BenchmarkCompareRow {
+  string suite = 1;
+  string case_name = 2;
+  string metric = 3;
+  string unit = 4;
+  BenchmarkDirection direction = 5;
+  double baseline_value = 6;
+  double candidate_value = 7;
+  double delta = 8;
+  optional double delta_pct = 9;
+  optional double speedup = 10;
+  optional double baseline_spread_pct = 11;
+  optional double candidate_spread_pct = 12;
+  int32 baseline_samples = 13;
+  int32 candidate_samples = 14;
+  BenchmarkCompareVerdict verdict = 15;
+}
+
+message BenchmarkUnmatchedMetric {
+  string suite = 1;
+  string case_name = 2;
+  string metric = 3;
+  double value = 4;
+  string unit = 5;
+  BenchmarkDirection direction = 6;
+}
+
+message CompareBenchmarksResponse {
+  BenchmarkSummary baseline = 1;
+  BenchmarkSummary candidate = 2;
+  repeated string warnings = 3;
+  repeated BenchmarkCompareRow rows = 4;
+  repeated BenchmarkUnmatchedMetric baseline_only = 5;
+  repeated BenchmarkUnmatchedMetric candidate_only = 6;
+}
+
+message UpdateBenchmarkRequest {
+  // Benchmark numeric ID (e.g. 42 or #42) or slug.
+  string ref = 1 [(param) = {positional: true}];
+  optional string title = 2;
+  optional string description = 3 [(param) = {file_flag: "description-file"}];
+  optional string expectations = 4 [(param) = {file_flag: "expectations-file"}];
+  optional string interpretation = 5 [(param) = {file_flag: "interpretation-file"}];
+  optional string notes = 6 [(param) = {file_flag: "notes-file"}];
+  optional string baseline_ref = 7 [(param) = {name: "baseline"}];
+  // Replace tags when set (repeatable).
+  repeated string tags = 8 [(param) = {name: "tag"}];
+  // Replace tags with the given --tag values (use alone to clear all tags).
+  bool replace_tags = 9;
+  string project = 10 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  string session_id = 11 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string remote = 12 [(param) = {
+    hidden: true
+    default: "checkout_remote"
+  }];
+}
+
+message DeleteBenchmarkRequest {
+  // Benchmark numeric ID (e.g. 42 or #42) or slug.
+  string ref = 1 [(param) = {positional: true}];
+  string project = 2 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string remote = 4 [(param) = {
+    hidden: true
+    default: "checkout_remote"
+  }];
+}
+
+message DeleteBenchmarkResponse {
+  int32 id = 1;
+  string slug = 2;
+}
+
 // ---- commands and tools -----------------------------------------------------
 //
 // An RPC that names a command is a command of the CLI (hotbed question ls)

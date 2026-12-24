@@ -12,6 +12,7 @@ import {
   Cpu,
   DatabaseZap,
   FolderKanban,
+  Gauge,
   GitPullRequestDraft,
   Layers,
   ListChecks,
@@ -84,6 +85,7 @@ interface NavItem {
     | "/commands"
     | "/sandboxes"
     | "/schedules"
+    | "/benchmarks"
     | "/ci"
     | "/cluster"
     | "/admin-explorer"
@@ -112,6 +114,7 @@ const WORKSPACE_NAV: readonly NavItem[] = [
   { to: "/commands", label: "Commands", icon: Cpu },
   { to: "/sandboxes", label: "Sandboxes", icon: Box },
   { to: "/schedules", label: "Schedules", icon: CalendarClock },
+  { to: "/benchmarks", label: "Benchmarks", icon: Gauge },
   { to: "/ci", label: "CI", icon: Workflow },
 ];
 

@@ -83,6 +83,41 @@ export class CommandStore {
 		return r ? str(r.node_id) : null;
 	}
 
+	/** Recent command IDs belonging to a session (live and finished, newest first). */
+	idsForSession(sessionId: string, limit = 50): string[] {
+		if (!sessionId) return [];
+		const seen = new Set<string>();
+		const out: string[] = [];
+		const live = this.sql.rows(
+			"SELECT id FROM commands WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+			sessionId,
+			limit,
+		);
+		for (const r of live) {
+			const id = str(r.id);
+			if (id && !seen.has(id)) {
+				seen.add(id);
+				out.push(id);
+			}
+		}
+		if (out.length < limit) {
+			const finished = this.sql.rows(
+				"SELECT id FROM history WHERE session_id = ? ORDER BY ended_at DESC LIMIT ?",
+				sessionId,
+				limit,
+			);
+			for (const r of finished) {
+				const id = str(r.id);
+				if (id && !seen.has(id)) {
+					seen.add(id);
+					out.push(id);
+					if (out.length >= limit) break;
+				}
+			}
+		}
+		return out;
+	}
+
 	/** Reassigns command routing rows after their workspace migrates to newNodeId. */
 	reassignNode(ids: string[], newNodeId: string): void {
 		for (const c of idChunks(ids)) {

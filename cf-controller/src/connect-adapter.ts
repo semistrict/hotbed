@@ -150,6 +150,10 @@ export const VIEWER_ALLOWED_PROCEDURES = new Set([
 	// CIService (read-only)
 	"/hotbed.v1.CIService/ListCIArtifacts",
 	"/hotbed.v1.CIService/GetCIArtifact",
+	// BenchmarkService (read-only)
+	"/hotbed.v1.BenchmarkService/ListBenchmarks",
+	"/hotbed.v1.BenchmarkService/GetBenchmark",
+	"/hotbed.v1.BenchmarkService/CompareBenchmarks",
 ]);
 
 const roleScopeInterceptor: Interceptor = (next) => async (req) => {

@@ -22,6 +22,10 @@ var Descriptors []byte
 type Hooks interface {
 	// AskedFrom fills in a field (question add, memory add, memory propose).
 	AskedFrom(ctx context.Context, c *apicmd.Call) (*v1.AskedFrom, error)
+	// BenchmarkInput reads the JSON of bench record.
+	BenchmarkInput(ctx context.Context, c *apicmd.Call, input []byte) (*v1.BenchmarkData, error)
+	// BenchmarkT3CodeThreadURL fills in a field (bench record).
+	BenchmarkT3CodeThreadURL(ctx context.Context, c *apicmd.Call, req *v1.RecordBenchmarkRequest) (string, error)
 	// BuildReviewBatch runs before review submit, and may change its request.
 	BuildReviewBatch(ctx context.Context, c *apicmd.Call, req *v1.SubmitReviewCommentsRequest) error
 	// BuildWalkthrough runs before review walkthrough, and may change its request.
@@ -36,6 +40,8 @@ type Hooks interface {
 	PinReviewedVersion(ctx context.Context, c *apicmd.Call, req *v1.RequestReviewRequest) error
 	// PollCursor fills in a field (poll).
 	PollCursor(ctx context.Context, c *apicmd.Call, req *v1.PollRequest) (int64, error)
+	// PopulateBenchmarkRecord runs before bench record, and may change its request.
+	PopulateBenchmarkRecord(ctx context.Context, c *apicmd.Call, req *v1.RecordBenchmarkRequest) error
 	// PrepareLocalCICovers runs before ci covers, and may change its request.
 	PrepareLocalCICovers(ctx context.Context, c *apicmd.Call, req *v1.FindCoveringCIJobsRequest) error
 	// PrepareLocalCIRun runs before ci run, and may change its request.
@@ -80,6 +86,12 @@ func Table(h Hooks) apicmd.Hooks {
 	t.Fields["AskedFrom"] = func(ctx context.Context, c *apicmd.Call, _ proto.Message) (any, error) {
 		return h.AskedFrom(ctx, c)
 	}
+	t.Inputs["BenchmarkInput"] = func(ctx context.Context, c *apicmd.Call, input []byte) (proto.Message, error) {
+		return h.BenchmarkInput(ctx, c, input)
+	}
+	t.Fields["BenchmarkT3CodeThreadURL"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) (any, error) {
+		return h.BenchmarkT3CodeThreadURL(ctx, c, req.(*v1.RecordBenchmarkRequest))
+	}
 	t.Before["BuildReviewBatch"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.BuildReviewBatch(ctx, c, req.(*v1.SubmitReviewCommentsRequest))
 	}
@@ -100,6 +112,9 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.Fields["PollCursor"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) (any, error) {
 		return h.PollCursor(ctx, c, req.(*v1.PollRequest))
+	}
+	t.Before["PopulateBenchmarkRecord"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
+		return h.PopulateBenchmarkRecord(ctx, c, req.(*v1.RecordBenchmarkRequest))
 	}
 	t.Before["PrepareLocalCICovers"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.PrepareLocalCICovers(ctx, c, req.(*v1.FindCoveringCIJobsRequest))

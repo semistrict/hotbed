@@ -16,6 +16,9 @@ describe("Shell navigation helpers", () => {
     expect(isNavActive("/skills", "/skills")).toBe(true);
     expect(isNavActive("/skills/42", "/skills")).toBe(true);
     expect(isNavActive("/reviews/7", "/reviews")).toBe(true);
+    expect(isNavActive("/benchmarks", "/benchmarks")).toBe(true);
+    expect(isNavActive("/benchmarks/42", "/benchmarks")).toBe(true);
+    expect(isNavActive("/benchmarks/compare", "/benchmarks")).toBe(true);
     expect(isNavActive("/sessions/bold-otter", "/sessions")).toBe(true);
     expect(isNavActive("/commands/cmd-9", "/commands")).toBe(true);
     expect(isNavActive("/sandboxes", "/sandboxes")).toBe(true);
@@ -38,6 +41,8 @@ describe("Shell navigation helpers", () => {
     expect(routeTitle("/")).toBe("Projects");
     expect(routeTitle("/workspaces/ws-1")).toBe("Workspace");
     expect(routeTitle("/reviews/42")).toBe("Reviews");
+    expect(routeTitle("/benchmarks/42")).toBe("Benchmarks");
+    expect(routeTitle("/benchmarks/compare")).toBe("Benchmarks");
     expect(routeTitle("/memories/11")).toBe("Memories");
     expect(routeTitle("/skills/11")).toBe("Skills");
     expect(routeTitle("/nodes/ubu1")).toBe("Nodes");
@@ -56,6 +61,8 @@ describe("Shell navigation helpers", () => {
     expect(routeParent("/sessions/warm-fox")).toBe("/sessions");
     expect(routeParent("/commands/abc")).toBe("/commands");
     expect(routeParent("/reviews/42")).toBe("/reviews");
+    expect(routeParent("/benchmarks/42")).toBe("/benchmarks");
+    expect(routeParent("/benchmarks/compare")).toBe("/benchmarks");
     expect(routeParent("/memories/11")).toBe("/memories");
     expect(routeParent("/skills/11")).toBe("/skills");
     expect(routeParent("/workspaces/ws-1")).toBe("/");
