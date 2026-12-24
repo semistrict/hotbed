@@ -560,3 +560,150 @@ func TestPrepareSnapshotIdempotentAndDeleteAbortsPromotion(t *testing.T) {
 	}
 	capi.mu.Unlock()
 }
+
+// TestSnapshotPreservesSetupStepHashesAndRepoTrees verifies that taking a
+// durable workspace snapshot records the workspace's completed setup step
+// hashes, setup metadata, and repo heads/trees, and that forking a new
+// workspace with --from-snapshot restores them so unchanged setup steps are
+// NOT re-run while changed steps ARE run.
+func TestSnapshotPreservesSetupStepHashesAndRepoTrees(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	vmb.imagesMu.Lock()
+	vmb.baseImages[vmb.baseKeyFor(baseimage.Spec{})] = cladefs.CellRef{Tenant: 1, Cell: 999, Version: 1}
+	vmb.imagesMu.Unlock()
+	store := &fake.Store{Root: t.TempDir()}
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              t.TempDir(),
+		NodeID:           "n-snap-steps",
+		Host:             "vm-snap-steps",
+		ControllerNodeID: "ctrl-1",
+		Store:            store,
+		VM:               vmb,
+		Units:            units,
+		System:           fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	proj := &pb.HostedProject{
+		Name:          "cladefs",
+		ScratchEpoch:  3,
+		SetupRevision: 12,
+		Repos:         []*pb.Repo{{Id: "cladefs", Url: "https://github.com/semistrict/cladefs.git"}},
+	}
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-orig",
+		SessionId: "s1",
+		Agent:     "agent-1",
+		Project:   proj,
+		Fresh:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace orig: %v", err)
+	}
+	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
+		t.Fatalf("orig workspace state = %v (%s), want IDLE", ws.State, ws.Reason)
+	}
+
+	// Simulate completed setup steps + synced checkout state on ws-orig.
+	eng.mu.Lock()
+	origW := eng.workspaces["ws-orig"]
+	origW.rec.SetupHash = "setup-hash-12"
+	origW.rec.ScratchEpoch = 3
+	origW.rec.StepHashes = map[string]string{
+		"cladefs/010-host-packages": "h-pkg",
+		"cladefs/160-bazel-build":   "h-bazel",
+	}
+	rev := int64(12)
+	origW.ws().SetupRevision = &rev
+	origW.ws().Repos[0].Head = "deadbeef1111"
+	origW.ws().Repos[0].AnchorCommit = "deadbeef1111"
+	origW.ws().Repos[0].Tree = "treeaaaa2222"
+	origW.ws().Repos[0].BaseCommitTime = 1798000000
+	eng.mu.Unlock()
+
+	snap, err := eng.SnapshotWorkspace(ctx, &pb.SnapshotWorkspaceRequest{
+		WorkspaceId:  "ws-orig",
+		SnapshotId:   "snap-steps",
+		FencingToken: 88,
+	})
+	if err != nil {
+		t.Fatalf("SnapshotWorkspace: %v", err)
+	}
+	if snap.GetMeta() == nil {
+		t.Fatal("SnapshotWorkspace returned nil Meta")
+	}
+	if got := snap.GetMeta().GetStepHashes(); got["cladefs/010-host-packages"] != "h-pkg" || got["cladefs/160-bazel-build"] != "h-bazel" {
+		t.Fatalf("snapshot Meta.StepHashes = %v, want both completed steps", got)
+	}
+	if got := snap.GetMeta().GetRepoTrees()["cladefs"]; got != "treeaaaa2222" {
+		t.Fatalf("snapshot Meta.RepoTrees[cladefs] = %q, want treeaaaa2222", got)
+	}
+
+	// Fork a new workspace from the snapshot, forwarding snap.Meta as the controller does.
+	forked, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:               "ws-from-snap",
+		SessionId:        "s2",
+		Agent:            "agent-2",
+		Project:          proj,
+		FromSnapshot:     snap.Id,
+		FromSnapshotCell: snap.Cell,
+		FromSnapshotMeta: snap.Meta,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace from_snapshot: %v", err)
+	}
+	if forked.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
+		t.Fatalf("forked workspace state = %v (%s), want IDLE", forked.State, forked.Reason)
+	}
+	if len(forked.Repos) != 1 || forked.Repos[0].Head != "deadbeef1111" || forked.Repos[0].Tree != "treeaaaa2222" {
+		t.Fatalf("forked repos = %+v, want head=deadbeef1111 tree=treeaaaa2222", forked.Repos)
+	}
+	if forked.GetSetupRevision() != 12 {
+		t.Fatalf("forked SetupRevision = %d, want 12", forked.GetSetupRevision())
+	}
+
+	// Syncing the same unchanged steps must start ZERO setup commands.
+	eng.mu.Lock()
+	forkedW := eng.workspaces["ws-from-snap"]
+	setupID, waiting := eng.syncedStepsLocked(forkedW, &pb.SyncHeader{
+		WorkspaceId: "ws-from-snap",
+		Repo:        "cladefs",
+		Steps: []*pb.Step{
+			{Name: "cladefs/010-host-packages", Hash: "h-pkg", Script: "true"},
+			{Name: "cladefs/160-bazel-build", Hash: "h-bazel", Script: "true"},
+		},
+	})
+	if setupID != "" || len(waiting) != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("unchanged steps on snapshot fork started setup=%q waiting=%v, want none", setupID, waiting)
+	}
+
+	// Changing one step's hash runs ONLY that changed step.
+	setupID, waiting = eng.syncedStepsLocked(forkedW, &pb.SyncHeader{
+		WorkspaceId: "ws-from-snap",
+		Repo:        "cladefs",
+		Steps: []*pb.Step{
+			{Name: "cladefs/010-host-packages", Hash: "h-pkg", Script: "true"},
+			{Name: "cladefs/160-bazel-build", Hash: "h-bazel-v2", Script: "true"},
+		},
+	})
+	if setupID == "" || len(waiting) != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("changed step on snapshot fork = (setup=%q, waiting=%v), want setup command", setupID, waiting)
+	}
+	setupCmd := eng.commands[setupID]
+	eng.mu.Unlock()
+	if setupCmd == nil || setupCmd.cmd().Argv != "setup cladefs/160-bazel-build" {
+		t.Fatalf("setup command = %+v, want only cladefs/160-bazel-build", setupCmd)
+	}
+}

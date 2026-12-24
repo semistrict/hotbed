@@ -68,6 +68,7 @@ import {
 	StopCommandRequestSchema,
 	TraceCommandChunkSchema,
 	TraceCommandRequestSchema,
+	WorkspaceCaptureMetaSchema,
 	WorkspaceCaptureSchema,
 	WorkspaceSchema,
 	WorkspaceSnapshotSchema,
@@ -813,6 +814,9 @@ export function createWorkspaceService(
 			fromSnapshotCell: req.fromSnapshotCell
 				? clone(CladefsCellSchema, req.fromSnapshotCell)
 				: undefined,
+			fromSnapshotMeta: req.fromSnapshotMeta
+				? clone(WorkspaceCaptureMetaSchema, req.fromSnapshotMeta)
+				: undefined,
 			resumeCapture: req.resumeCapture,
 			resumeCaptureTarget: req.resumeCaptureTarget
 				? clone(WorkspaceCaptureSchema, req.resumeCaptureTarget)
@@ -1371,6 +1375,7 @@ export function createWorkspaceService(
 			}
 			req.placement = placement;
 			req.fromSnapshotCell = clone(CladefsCellSchema, snap.cell);
+			req.fromSnapshotMeta = snap.meta ? clone(WorkspaceCaptureMetaSchema, snap.meta) : undefined;
 		}
 		const skip = new Set<string>();
 		// Nodes skipped as they said they had no room (NODES_BUSY): once no

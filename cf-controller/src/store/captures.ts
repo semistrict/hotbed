@@ -162,6 +162,9 @@ export class CaptureStore {
 			if (Object.keys(ws.captureMeta.repos).length > 0) {
 				meta.repos = { ...ws.captureMeta.repos };
 			}
+			if (Object.keys(ws.captureMeta.repoTrees).length > 0) {
+				meta.repoTrees = { ...ws.captureMeta.repoTrees };
+			}
 			if (ws.captureMeta.baseCommitTime > 0n) {
 				meta.baseCommitTime = ws.captureMeta.baseCommitTime;
 			}
@@ -177,6 +180,9 @@ export class CaptureStore {
 			const commit = r.anchorCommit || r.head || r.baseCommit;
 			if (r.repo && commit) {
 				meta.repos[r.repo] = commit;
+			}
+			if (r.repo && r.tree) {
+				meta.repoTrees[r.repo] = r.tree;
 			}
 			if (r.baseCommitTime > maxCommitTime) {
 				maxCommitTime = r.baseCommitTime;

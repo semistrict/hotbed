@@ -1685,6 +1685,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		baseSetupRevision *int64
 		scratchEpoch      = p.GetScratchEpoch()
 		resumedRepos      map[string]string
+		resumedTrees      map[string]string
 		resumedCommitTime int64
 		note              string
 		captureBase       bool
@@ -1692,6 +1693,23 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		cell              *pb.CladefsCell
 		err               error
 	)
+	applyMeta := func(meta *pb.WorkspaceCaptureMeta) {
+		if meta == nil {
+			return
+		}
+		if meta.GetBaseKey() != "" {
+			baseKey = meta.GetBaseKey()
+		}
+		baseSetupHash = meta.GetSetupHash()
+		baseStepHashes = maps.Clone(meta.GetStepHashes())
+		baseSetupRevision = clonePtr(meta.SetupRevision)
+		if meta.GetScratchEpoch() > 0 {
+			scratchEpoch = meta.GetScratchEpoch()
+		}
+		resumedRepos = maps.Clone(meta.GetRepos())
+		resumedTrees = maps.Clone(meta.GetRepoTrees())
+		resumedCommitTime = meta.GetBaseCommitTime()
+	}
 	initBoot, skipBoot := workspaceInitVMBoot(req)
 	if customBaseErr != nil {
 		err = customBaseErr
@@ -1713,19 +1731,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 			baseID = cmp.Or(capTarget.GetId(), fmt.Sprintf("capture-%d-%d", tenant, capCell.GetCell()))
 			captureBase = true
 			preserveCapture = true
-			if meta := capTarget.GetMeta(); meta != nil {
-				if meta.GetBaseKey() != "" {
-					baseKey = meta.GetBaseKey()
-				}
-				baseSetupHash = meta.GetSetupHash()
-				baseStepHashes = maps.Clone(meta.GetStepHashes())
-				baseSetupRevision = clonePtr(meta.SetupRevision)
-				if meta.GetScratchEpoch() > 0 {
-					scratchEpoch = meta.GetScratchEpoch()
-				}
-				resumedRepos = maps.Clone(meta.GetRepos())
-				resumedCommitTime = meta.GetBaseCommitTime()
-			}
+			applyMeta(capTarget.GetMeta())
 			cell, err = e.resumeCladefsCaptureCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), initBoot, skipBoot)
 			if err != nil && cladefs.IsGone(err) {
 				err = fmt.Errorf("capture %s (cell %d/%d) is no longer available in cladefs: %w", baseID, tenant, capCell.GetCell(), err)
@@ -1746,6 +1752,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		} else {
 			fromRef = cladefs.CellRef{Tenant: tenant, Cell: snapCell.GetCell(), Version: snapCell.GetVersion()}
 			baseID = cmp.Or(req.GetFromSnapshot(), fmt.Sprintf("snapshot-%d-%d", snapCell.GetCell(), snapCell.GetVersion()))
+			applyMeta(req.GetFromSnapshotMeta())
 			if !noCapture && req.GetCaptureBase() {
 				captureBase = true
 				preserveCapture = req.GetPreserveCaptureCell()
@@ -1971,13 +1978,16 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 				r.BaseCommitTime = projBase.BaseCommitTime
 			}
 		}
-	} else if len(resumedRepos) > 0 {
+	} else if len(resumedRepos) > 0 || len(resumedTrees) > 0 {
 		for _, r := range w.ws().Repos {
 			if head, ok := resumedRepos[r.Repo]; ok && head != "" {
 				r.Head = head
 				r.BaseCommit = head
 				r.AnchorCommit = head
 				r.BaseCommitTime = resumedCommitTime
+			}
+			if tree, ok := resumedTrees[r.Repo]; ok && tree != "" {
+				r.Tree = tree
 			}
 		}
 	}
@@ -2068,6 +2078,33 @@ func workspaceCaptureMetaLocked(w *workspace, nowMs int64) (*projectBase, map[st
 	}, repos
 }
 
+// workspaceMetaProtoLocked builds the portable WorkspaceCaptureMeta describing
+// w's completed setup steps, base lineage, and synced repo heads/trees so both
+// resumable captures and durable workspace snapshots preserve setup state
+// across forks and nodes. Call with e.mu held.
+func workspaceMetaProtoLocked(w *workspace) *pb.WorkspaceCaptureMeta {
+	meta, repos := workspaceCaptureMetaLocked(w, 0)
+	var repoTrees map[string]string
+	for _, r := range w.ws().Repos {
+		if r.Repo != "" && r.Tree != "" {
+			if repoTrees == nil {
+				repoTrees = make(map[string]string, len(w.ws().Repos))
+			}
+			repoTrees[r.Repo] = r.Tree
+		}
+	}
+	return &pb.WorkspaceCaptureMeta{
+		BaseKey:        meta.BaseKey,
+		SetupHash:      meta.SetupHash,
+		StepHashes:     maps.Clone(meta.StepHashes),
+		ScratchEpoch:   meta.ScratchEpoch,
+		Repos:          repos,
+		RepoTrees:      repoTrees,
+		BaseCommitTime: meta.BaseCommitTime,
+		SetupRevision:  clonePtr(meta.SetupRevision),
+	}
+}
+
 // refreshWorkspaceCaptureMetaLocked updates w.ws().CaptureMeta when w is an
 // active resumable capture workspace, or clears it otherwise. Call with e.mu held.
 func refreshWorkspaceCaptureMetaLocked(w *workspace) {
@@ -2079,16 +2116,7 @@ func refreshWorkspaceCaptureMetaLocked(w *workspace) {
 		ws.CaptureMeta = nil
 		return
 	}
-	meta, repos := workspaceCaptureMetaLocked(w, 0)
-	ws.CaptureMeta = &pb.WorkspaceCaptureMeta{
-		BaseKey:        meta.BaseKey,
-		SetupHash:      meta.SetupHash,
-		StepHashes:     maps.Clone(meta.StepHashes),
-		ScratchEpoch:   meta.ScratchEpoch,
-		Repos:          repos,
-		BaseCommitTime: meta.BaseCommitTime,
-		SetupRevision:  clonePtr(meta.SetupRevision),
-	}
+	ws.CaptureMeta = workspaceMetaProtoLocked(w)
 }
 
 // autoCaptureMaxWorkDiskPct caps guest /work disk utilization for automatic
@@ -2849,6 +2877,7 @@ func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspac
 
 	now := e.nowMs()
 	e.mu.Lock()
+	snapMeta := workspaceMetaProtoLocked(w)
 	w.capturePending = false
 	w.rec.CaptureBase = false
 	w.rec.PreserveCaptureCell = false
@@ -2893,6 +2922,7 @@ func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspac
 		SegmentsUploaded: res.SegmentsUploaded,
 		ExtentsUploaded:  res.ExtentsUploaded,
 		BytesUploaded:    res.BytesUploaded,
+		Meta:             snapMeta,
 	}, nil
 }
 

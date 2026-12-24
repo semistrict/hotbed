@@ -1842,6 +1842,11 @@ message CreateWorkspaceRequest {
   // runner workspaces; forks directly from the provisioned OS base image
   // without running project setup steps or auto-capturing a project base.
   string base_image = 32;
+  // Set by the controller when forwarding to a worker: workspace base/setup
+  // metadata captured with from_snapshot (completed step hashes, setup hash,
+  // repo heads/trees) so forked workspaces do not re-run already-completed
+  // setup steps.
+  WorkspaceCaptureMeta from_snapshot_meta = 33;
 }
 
 // Placement narrows where a run may go. The controller picks among the nodes
@@ -2093,6 +2098,10 @@ message WorkspaceSnapshot {
   uint64 segments_uploaded = 11;
   uint64 extents_uploaded = 12;
   uint64 bytes_uploaded = 13;
+  // Workspace setup/base metadata (completed step hashes, setup hash, repo
+  // heads/trees) recorded when the snapshot was taken so workspaces forked via
+  // --from-snapshot skip already-completed setup steps.
+  WorkspaceCaptureMeta meta = 14;
 }
 
 message PrepareSnapshotRequest {
@@ -2172,6 +2181,9 @@ message WorkspaceCaptureMeta {
   map<string, string> repos = 5;
   int64 base_commit_time = 6;
   optional int64 setup_revision = 7;
+  // Last synced Git tree SHA per repo (when known) so forks from a snapshot
+  // or resumed capture know the exact checkout tree already on disk.
+  map<string, string> repo_trees = 8;
 }
 
 // A durable, resumable in-progress workspace capture (--capture-base).
