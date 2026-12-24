@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/unit"
@@ -205,4 +206,84 @@ func TestBeginRestartBlocksNewAdmitAtomically(t *testing.T) {
 	}
 	// Let the detached fake unit finish writing its log before TempDir cleanup.
 	waitCommandDone(t, ctx, eng, cmd.GetId())
+}
+
+func TestRestartHoldCoversSnapshotsAndShellTickets(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "store")}
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:       dir,
+		Host:      "test-hold",
+		NodeID:    "node-hold",
+		System:    fake.NewSystem(),
+		Store:     store,
+		Units:     units,
+		BaseImage: fake.BaseImage(store),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	eng.SetShellServer(NewShellServer(eng))
+
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-hold",
+		SessionId: "sess-hold",
+		Agent:     "agent",
+		Project:   &pb.HostedProject{Name: "scratch"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	waitWorkspaceIdle(t, ctx, eng, ws.GetId())
+
+	// 1. In-flight workspace snapshot holds worker restarts.
+	eng.mu.Lock()
+	eng.workspaces[ws.GetId()].snapshotting = true
+	eng.mu.Unlock()
+	if h, ok := eng.tryBeginRestart(); ok || h.snapshots != 1 {
+		t.Fatalf("tryBeginRestart during snapshot = (%+v, %v), want snapshots=1, false", h, ok)
+	}
+	eng.mu.Lock()
+	eng.workspaces[ws.GetId()].snapshotting = false
+	eng.mu.Unlock()
+
+	// 2. Unexpired OpenShell ticket holds worker restarts until claimed or expired.
+	_, pubStr, err := newShellHostKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := eng.OpenShell(ctx, &pb.OpenShellRequest{
+		WorkspaceId: ws.GetId(),
+		PublicKey:   pubStr,
+	})
+	if err != nil {
+		t.Fatalf("OpenShell: %v", err)
+	}
+	if h, ok := eng.tryBeginRestart(); ok || h.shells != 1 {
+		t.Fatalf("tryBeginRestart with pending shell ticket = (%+v, %v), want shells=1, false", h, ok)
+	}
+
+	// Clearing the ticket lets tryBeginRestart succeed, after which OpenShell
+	// refuses new shells with retryable WORKER_UNREACHABLE.
+	eng.mu.Lock()
+	delete(eng.shellTickets, resp.User)
+	eng.mu.Unlock()
+	if _, ok := eng.tryBeginRestart(); !ok {
+		t.Fatal("tryBeginRestart() = false after clearing ticket, want true")
+	}
+	_, err = eng.OpenShell(ctx, &pb.OpenShellRequest{
+		WorkspaceId: ws.GetId(),
+		PublicKey:   pubStr,
+	})
+	if api.CodeOf(err) != api.CodeWorkerUnreachable {
+		t.Fatalf("OpenShell while restarting = %v, want WORKER_UNREACHABLE", err)
+	}
+	eng.cancelRestart()
 }

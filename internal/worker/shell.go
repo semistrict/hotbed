@@ -152,6 +152,13 @@ func (e *Engine) OpenShell(ctx context.Context, req *pb.OpenShellRequest) (*pb.O
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.restarting {
+		return nil, &api.Error{
+			Code:      api.CodeWorkerUnreachable,
+			Message:   "worker is restarting for an upgrade",
+			Retryable: true,
+		}
+	}
 	if e.shellServer == nil {
 		return nil, api.Errorf(api.CodePlatformNotSupported, "this worker is not serving SSH shells").
 			WithSuggestion("upgrade or restart the worker so its SSH shell server starts")

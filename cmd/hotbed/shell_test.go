@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/coder/websocket"
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/sysinfo"
@@ -190,5 +195,54 @@ func TestShellRuntimeDoesNotReuseExistingWorkspace(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "vm") {
 		t.Errorf("shell --runtime vm: stderr %q does not say what is wrong with the runtime", stderr)
+	}
+}
+
+func TestLocalPipeReportsRemoteDisconnect(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	runCase := func(t *testing.T, status websocket.StatusCode, reason string) (bool, error) {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = ws.Write(r.Context(), websocket.MessageText, []byte(`{"type":"opened"}`))
+			_ = ws.Close(status, reason)
+		}))
+		defer srv.Close()
+
+		var stderr bytes.Buffer
+		d := deps{
+			here:   here{getenv: func(string) string { return "" }, getwd: os.Getwd},
+			stream: srv.Client(),
+			stderr: &stderr,
+		}
+		cc := controllerClient{Controller: srv.URL}
+		p, err := cc.localPipe(ctx, d, "ws-1", "ssh", 0)
+		if err != nil {
+			t.Fatalf("localPipe: %v", err)
+		}
+		conn, err := net.Dial("tcp", p.addr)
+		if err != nil {
+			t.Fatalf("dial localPipe: %v", err)
+		}
+		_, _ = io.ReadAll(conn)
+		_ = conn.Close()
+		return p.remoteInterrupt()
+	}
+
+	// Abnormal 1011 / rollout tunnel close reports remoteInterrupt=true with reason.
+	dropped, err := runCase(t, websocket.StatusInternalError, "worker tunnel closed")
+	if !dropped || err == nil || !strings.Contains(err.Error(), "worker tunnel closed") {
+		t.Fatalf("abnormal pipe close = (dropped=%v, err=%v), want dropped=true with reason", dropped, err)
+	}
+
+	// Clean 1000 close does NOT report an abnormal remote interrupt.
+	dropped, err = runCase(t, websocket.StatusNormalClosure, "")
+	if dropped {
+		t.Fatalf("clean pipe close = (dropped=%v, err=%v), want dropped=false", dropped, err)
 	}
 }

@@ -121,11 +121,11 @@ func (c *shellCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	// it relays over the worker's tunnel, served on loopback here.
 	pipeCtx, stopPipe := context.WithCancel(ctx)
 	defer stopPipe()
-	local, err := c.localPipe(pipeCtx, d, ws.Id, "ssh", 0)
+	pipe, err := c.localPipe(pipeCtx, d, ws.Id, "ssh", 0)
 	if err != nil {
 		return 0, false, err
 	}
-	host, port, err := net.SplitHostPort(local)
+	host, port, err := net.SplitHostPort(pipe.addr)
 	if err != nil {
 		return 0, false, err
 	}
@@ -188,6 +188,15 @@ func (c *shellCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if err := cmd.Run(); err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
+			if ee.ExitCode() == 255 {
+				if dropped, rerr := pipe.remoteInterrupt(); dropped {
+					why := ""
+					if rerr != nil {
+						why = fmt.Sprintf(" (%v)", toAPIError(rerr))
+					}
+					fmt.Fprintf(d.stderr, "hotbed: shell connection to %s on %s was interrupted by a controller/worker rollout or tunnel disconnect%s; the workspace is intact — retry the command (or use `hotbed run` for commands that should survive rollouts)\n", ws.Id, ws.Node, why)
+				}
+			}
 			return ee.ExitCode(), true, nil
 		}
 		if ctx.Err() != nil {

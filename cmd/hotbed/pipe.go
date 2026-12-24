@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -73,38 +74,111 @@ func (f controllerClient) dialPipe(ctx context.Context, d deps, workspace, kind 
 	return websocket.NetConn(context.WithoutCancel(ctx), conn, websocket.MessageBinary), nil
 }
 
+type pipeHandle struct {
+	addr string
+
+	done          chan struct{}
+	mu            sync.Mutex
+	remoteDropped bool
+	remoteErr     error
+}
+
+// remoteInterrupt waits briefly for the relay goroutine to settle after the
+// local client exits and reports whether the remote WebSocket/tunnel dropped
+// abnormally (e.g. controller DO code update or worker restart).
+func (p *pipeHandle) remoteInterrupt() (bool, error) {
+	if p == nil {
+		return false, nil
+	}
+	select {
+	case <-p.done:
+	case <-time.After(250 * time.Millisecond):
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.remoteDropped, p.remoteErr
+}
+
+// dialPipeWithRetry retries transient /ws/pipe dial errors (e.g. controller DO
+// rollover or brief worker tunnel reconnect right after OpenShell) for a few
+// seconds so starting a shell across a rollout succeeds smoothly.
+func (f controllerClient) dialPipeWithRetry(ctx context.Context, d deps, workspace, kind string, port int) (net.Conn, error) {
+	const maxAttempts = 4
+	delay := 300 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		conn, err := f.dialPipe(ctx, d, workspace, kind, port)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if api.CodeOf(err) != api.CodeWorkerUnreachable || attempt == maxAttempts-1 {
+			return nil, err
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, lastErr
+		case <-t.C:
+		}
+		delay = min(delay*2, 1500*time.Millisecond)
+	}
+	return nil, lastErr
+}
+
 // localPipe serves one connection to a listener on loopback by a pipe the
 // controller relays to workspace's worker (dialPipe): what ssh connects to
-// for hotbed shell. It returns the listener's address; the listener closes
-// after its one connection, or when ctx ends.
-func (f controllerClient) localPipe(ctx context.Context, d deps, workspace, kind string, port int) (string, error) {
+// for hotbed shell. It returns a handle holding the listener's address and any
+// abnormal remote tunnel disconnect; the listener closes after its one
+// connection, or when ctx ends.
+func (f controllerClient) localPipe(ctx context.Context, d deps, workspace, kind string, port int) (*pipeHandle, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", err
+		return nil, err
+	}
+	h := &pipeHandle{
+		addr: ln.Addr().String(),
+		done: make(chan struct{}),
 	}
 	go func() {
 		<-ctx.Done()
 		ln.Close()
 	}()
 	go func() {
+		defer close(h.done)
 		conn, err := ln.Accept()
 		ln.Close()
 		if err != nil {
 			return
 		}
 		defer conn.Close()
-		remote, err := f.dialPipe(ctx, d, workspace, kind, port)
+		remote, err := f.dialPipeWithRetry(ctx, d, workspace, kind, port)
 		if err != nil {
+			h.mu.Lock()
+			h.remoteDropped = true
+			h.remoteErr = err
+			h.mu.Unlock()
 			fmt.Fprintf(d.stderr, "hotbed: %v\n", toAPIError(err))
 			return
 		}
 		defer remote.Close()
-		done := make(chan struct{}, 2)
-		go func() { _, _ = io.Copy(remote, conn); done <- struct{}{} }()
-		go func() { _, _ = io.Copy(conn, remote); done <- struct{}{} }()
-		<-done
+		type copyRes struct {
+			fromRemote bool
+			err        error
+		}
+		done := make(chan copyRes, 2)
+		go func() { _, err := io.Copy(remote, conn); done <- copyRes{fromRemote: false, err: err} }()
+		go func() { _, err := io.Copy(conn, remote); done <- copyRes{fromRemote: true, err: err} }()
+		first := <-done
+		if first.fromRemote && first.err != nil && ctx.Err() == nil {
+			h.mu.Lock()
+			h.remoteDropped = true
+			h.remoteErr = first.err
+			h.mu.Unlock()
+		}
 	}()
-	return ln.Addr().String(), nil
+	return h, nil
 }
 
 // portServing reports whether a server takes connections on port in

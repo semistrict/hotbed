@@ -39,8 +39,9 @@ type restartHold struct {
 	freshens       int // background freshens not yet building a base that outlives it
 	forks          int // workspaces forking, not waiting for a base
 	commands       int // commands being started
-	shells         int // interactive shells
+	shells         int // interactive shells and pending SSH tickets
 	captures       int // workspaces being captured as a project's base
+	snapshots      int // workspaces being snapshotted
 	syncs          int // workspaces checking out a sync, which a restart leaves unknown
 	system         int // system upgrades under way
 }
@@ -51,7 +52,7 @@ func (h restartHold) none() bool {
 
 func (h restartHold) attrs() []any {
 	return []any{"cacheTransfers", h.cacheTransfers, "bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
-		"captures", h.captures, "syncs", h.syncs, "system", h.system}
+		"captures", h.captures, "snapshots", h.snapshots, "syncs", h.syncs, "system", h.system}
 }
 
 // restartHold is the work a restart would cut short now.
@@ -70,6 +71,12 @@ func (e *Engine) restartHoldLocked() restartHold {
 		}
 	}
 	h.shells = len(e.shells)
+	now := e.now()
+	for _, t := range e.shellTickets {
+		if now.Before(t.expiresAt) {
+			h.shells++
+		}
+	}
 	h.system = e.systemUpgradeRuns
 	if e.systemUpgrading && h.system == 0 {
 		// Hold worker restarts across multi-phase system upgrades (e.g.
@@ -100,6 +107,9 @@ func (e *Engine) restartHoldLocked() restartHold {
 		}
 		if w.capturing {
 			h.captures++
+		}
+		if w.snapshotting {
+			h.snapshots++
 		}
 		if ws := w.ws(); ws.State != released && ws.State != failedWS && w.isSyncingLocked() {
 			h.syncs++
