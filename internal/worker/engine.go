@@ -315,7 +315,8 @@ type Engine struct {
 	// background. Keyed by "<runtime>:<project>".
 	pendingFreshens  map[string]*pendingOptionalFreshen
 	bgFreshenCancels map[string]*bgFreshenHandle
-	lastUserWorkAt   time.Time
+	lastUserWorkAt    time.Time
+	lastHungTaskCheck time.Time
 	// projects is what the controller's last heartbeat said this node keeps
 	// bases of; nil until one has.
 	projects map[string]*pb.HostedProject
@@ -507,8 +508,14 @@ type workspace struct {
 	// Guarded by e.mu.
 	vmUsed bool
 	// vmRetiring says a background retireOneVM goroutine is currently stopping
-	// this workspace's VM while holding w.vm exclusively. Guarded by e.mu.
-	vmRetiring bool
+	// this workspace's VM while holding w.vm exclusively. vmRetireDone closes
+	// when that retirement finishes. Guarded by e.mu.
+	vmRetiring   bool
+	vmRetireDone chan struct{}
+	// migrationWaiters counts PrepareWorkspaceMigration calls waiting for
+	// vmRetireDone so retireOneVM does not immediately start background
+	// auto-capture ahead of a pending migration. Guarded by e.mu.
+	migrationWaiters int
 	// vmMeasured says a measurement started in the workspace's current VM,
 	// which runs in the measurement's slice, its vCPUs pinned to the
 	// measurement CPUs: it stops once nothing runs in it, a shell open in

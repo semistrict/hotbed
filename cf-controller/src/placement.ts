@@ -1357,7 +1357,7 @@ export function chooseCandidate(
 			return pickFromFit(
 				fit,
 				p,
-				"the run syncs no checkout, so it stays in the session's workspace",
+				"the run syncs no checkout, so it keeps the session's workspace",
 				Boolean(p?.node) || fit.length <= 1,
 				waitForCapacity,
 				archPref,

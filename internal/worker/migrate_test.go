@@ -1,7 +1,9 @@
 package worker
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -242,5 +244,129 @@ func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
 	}
 	if gotBack, err := srcEng.Workspace("ws-mig-1"); err != nil || gotBack.SessionId != "s-mig" {
 		t.Fatalf("after round-trip srcEng.Workspace = (%+v, %v), want s-mig", gotBack, err)
+	}
+}
+
+// PrepareWorkspaceMigration waits for an in-flight idle VM retirement
+// (w.vmRetiring) instead of failing with a retryable conflict that forces the
+// controller to skip automatic migration and keep the workspace on a busy node.
+// It also holds off background auto-capture during the handoff so retireOneVM
+// cannot race ahead into capture before migration claims the workspace.
+func TestPrepareWorkspaceMigrationWaitsForRetiringVM(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	vmb, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
+	vmb.imagesMu.Lock()
+	vmb.baseImages[vmb.baseKeyFor(baseimage.Spec{})] = cladefs.CellRef{Tenant: 1, Cell: 999, Version: 1}
+	vmb.imagesMu.Unlock()
+
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              t.TempDir(),
+		NodeID:           "n-retire",
+		Host:             "vm-retire",
+		ControllerNodeID: "ctrl-1",
+		Store:            &fake.Store{Root: t.TempDir()},
+		VM:               vmb,
+		Units:            units,
+		System:           fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-retire",
+		SessionId: "s-retire",
+		Agent:     "agent-1",
+		Project:   &pb.HostedProject{Name: "scratch"},
+	}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+
+	// Simulate an in-flight retireOneVM holding w.vm exclusively.
+	eng.mu.Lock()
+	w := eng.workspaces["ws-retire"]
+	w.vm.Lock()
+	w.vmRetiring = true
+	w.vmRetireDone = make(chan struct{})
+	w.capturePending = true
+	w.rec.CaptureBase = true
+	eng.mu.Unlock()
+
+	type res struct {
+		prep *pb.PrepareWorkspaceMigrationResponse
+		err  error
+	}
+	done := make(chan res, 1)
+	go func() {
+		prep, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
+			WorkspaceId:  "ws-retire",
+			FencingToken: 42,
+		})
+		done <- res{prep, err}
+	}()
+
+	// Wait until PrepareWorkspaceMigration is parked on w.vmRetireDone.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		eng.mu.Lock()
+		waiters := w.migrationWaiters
+		eng.mu.Unlock()
+		if waiters == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("PrepareWorkspaceMigration did not wait on vmRetireDone")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Finish retirement and call maybeStartCaptureLocked just as retireOneVM
+	// does: auto-capture must defer to the waiting migration.
+	eng.mu.Lock()
+	w.finishRetirementLocked()
+	eng.maybeStartCaptureLocked(w)
+	capturing := w.capturing
+	eng.mu.Unlock()
+	if capturing {
+		t.Fatal("maybeStartCaptureLocked started capture while migrationWaiters > 0")
+	}
+
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("PrepareWorkspaceMigration after vmRetiring finished: %v", got.err)
+	}
+	if got.prep.GetHasLiveVm() {
+		t.Fatalf("PrepareWorkspaceMigration HasLiveVm = true, want false")
+	}
+
+	// Abort so we can also verify context cancellation while waiting.
+	if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: "ws-retire"}); err != nil {
+		t.Fatalf("AbortWorkspaceMigration: %v", err)
+	}
+	eng.mu.Lock()
+	w.vm.Lock()
+	w.vmRetiring = true
+	w.vmRetireDone = make(chan struct{})
+	eng.mu.Unlock()
+
+	cctx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	if _, err := eng.PrepareWorkspaceMigration(cctx, &pb.PrepareWorkspaceMigrationRequest{
+		WorkspaceId:  "ws-retire",
+		FencingToken: 43,
+	}); err == nil {
+		t.Fatal("PrepareWorkspaceMigration with canceled ctx succeeded, want error")
+	}
+	eng.mu.Lock()
+	waitersAfterCancel := w.migrationWaiters
+	w.finishRetirementLocked()
+	eng.mu.Unlock()
+	if waitersAfterCancel != 0 {
+		t.Fatalf("migrationWaiters after cancel = %d, want 0", waitersAfterCancel)
 	}
 }

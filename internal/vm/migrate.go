@@ -318,6 +318,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		cfAuth:            cfAuthBridge,
 		progress:          progressBridge,
 	}
+	inst.hungScan.init(inst.ConsoleLog, false)
 	slog.Info("vm live-migrated and resumed", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB)
 	m.mu.Lock()
 	m.instances[spec.ID] = inst

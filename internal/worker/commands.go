@@ -655,6 +655,7 @@ func (e *Engine) step(ctx context.Context) {
 	e.admit(ctx)
 	e.limit(ctx)
 	e.stopIdleHogs()
+	e.checkVMHungTasks(ctx)
 	e.retireVMs(ctx)
 	e.releaseSpentThrowaways()
 	e.maybeStartPendingFreshens(ctx)

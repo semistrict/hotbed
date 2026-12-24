@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"text/template"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -480,5 +481,36 @@ func TestFormatCIReportsHumanReadable(t *testing.T) {
 	}
 	if strings.Contains(bigOut, "err 55") {
 		t.Errorf("ci show printed annotation past terminal cap:\n%s", bigOut)
+	}
+}
+
+func TestOutputQueryWarningFormat(t *testing.T) {
+	t.Parallel()
+	schema, err := apiSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outCmd := schema.Command("output")
+	if outCmd == nil || outCmd.FormatTmpl == nil {
+		t.Fatal("output command missing FormatTmpl")
+	}
+	res := &pb.OutputQuery{
+		CommandId:  "cmd-1",
+		State:      pb.CommandState_COMMAND_STATE_RUNNING,
+		TotalLines: 1,
+		Lines:      []*pb.OutputLine{{Number: 1, Text: "running"}},
+		Warning:    "warning: guest kernel hung task cladefsd:37653 blocked >120s in kvm_async_pf_task_wait_schedule",
+	}
+	var plain bytes.Buffer
+	if err := apicmd.FormatPlain(&plain, outCmd.FormatTmpl, res); err != nil {
+		t.Fatal(err)
+	}
+	wantLine := "[" + res.Warning + "]"
+	if !strings.Contains(plain.String(), wantLine) {
+		t.Errorf("plain output format missing %q:\n%s", wantLine, plain.String())
+	}
+	ts := formatOutputQueryWithTimestamps(res, time.Unix(1_700_000_000, 0))
+	if !strings.Contains(ts, wantLine) {
+		t.Errorf("timestamped output format missing %q:\n%s", wantLine, ts)
 	}
 }

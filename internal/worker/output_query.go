@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -203,6 +204,9 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 		cmd := c.cmd()
 		out.State, out.ExitCode = cmd.State, cmd.ExitCode
 		out.Progress = clone(cmd.Progress)
+		if cmd.State == running && strings.HasPrefix(cmd.Reason, "warning: ") {
+			out.Warning = cmd.Reason
+		}
 		if !api.Live(cmd.State) {
 			out.NextLine = ans.Total
 		}

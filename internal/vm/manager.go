@@ -70,6 +70,7 @@ type Instance struct {
 	gitAuth  *gitAuthBridge
 	cfAuth   *gitAuthBridge
 	progress *gitAuthBridge
+	hungScan hungTaskScanner
 }
 
 // BootTimes is how long each step of a VM's boot took, from Start's call to
@@ -517,6 +518,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		cfAuth:            cfAuthBridge,
 		progress:          progressBridge,
 	}
+	inst.hungScan.init(inst.ConsoleLog, false)
 	slog.Info("vm booted", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB, "total", boot.Total(),
 		"prepare", boot.Prepare, "launch", boot.Launch, "guest", boot.Guest, "health_checks", boot.HealthChecks)
 	m.mu.Lock()
@@ -826,6 +828,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			cfAuth:            cfAuthBridge,
 			progress:          progressBridge,
 		}
+		inst.hungScan.init(inst.ConsoleLog, true)
 		m.mu.Lock()
 		m.instances[meta.ID] = inst
 		if meta.GuestCID >= 3 {

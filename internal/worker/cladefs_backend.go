@@ -2323,7 +2323,7 @@ func (e *Engine) maybeStartCaptureLocked(w *workspace) {
 		return
 	}
 	ws := w.ws()
-	if !w.capturePending || w.capturing || w.snapshotting || w.releasing || w.forking || ws.State == released || ws.State == failedWS {
+	if !w.capturePending || w.capturing || w.snapshotting || w.releasing || w.forking || w.migrating || w.migrationWaiters > 0 || ws.State == released || ws.State == failedWS {
 		return
 	}
 	if (!w.rec.CaptureBase && !w.captureEphemeral) || w.rec.NoCapture || (ws.Throwaway && !w.rec.CaptureBase) || ws.Runtime != b.Kind() {

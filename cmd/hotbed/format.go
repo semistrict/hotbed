@@ -191,6 +191,9 @@ func formatOutputQueryWithTimestamps(res *pb.OutputQuery, now time.Time) string 
 	if res.Omitted != "" {
 		fmt.Fprintf(&b, "\n[%s]", res.Omitted)
 	}
+	if res.Warning != "" {
+		fmt.Fprintf(&b, "\n[%s]", res.Warning)
+	}
 	b.WriteByte('\n')
 	return b.String()
 }

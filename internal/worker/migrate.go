@@ -31,54 +31,92 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 	}
 
 	e.mu.Lock()
-	w, ok := e.workspaces[wsID]
-	if !ok {
-		e.mu.Unlock()
-		return nil, notFound("workspace", wsID)
-	}
-	ws := w.ws()
-	switch {
-	case !e.isVMWorkspace(wsID):
-		e.mu.Unlock()
-		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace %s runs on %q, not vm; only VM workspaces support migration", wsID, ws.Runtime)
-	case ws.State == released || ws.State == failedWS:
-		e.mu.Unlock()
-		return nil, api.Errorf(api.CodeConflict, "workspace %s is %s and cannot be migrated", wsID, ws.State)
-	case ws.State == preparing || w.forking || w.releasing || w.capturing || w.promoteChecking || w.snapshotting:
-		e.mu.Unlock()
-		return nil, api.Errorf(api.CodeConflict, "workspace %s is busy (preparing, releasing, capturing, or snapshotting)", wsID)
-	case w.vmRetiring:
-		e.mu.Unlock()
-		err := api.Errorf(api.CodeConflict, "workspace %s is stopping its idle VM; retry shortly", wsID)
-		err.Retryable = true
-		return nil, err
-	case w.migrating:
-		e.mu.Unlock()
-		return nil, api.Errorf(api.CodeConflict, "workspace %s is already migrating", wsID)
-	}
-	var liveCmds int32
-	var residentBytes int64
-	for _, c := range e.commands {
-		if c.cmd().WorkspaceId != wsID || !api.Live(c.cmd().State) {
-			continue
-		}
-		if c.cmd().Bench && started(c.cmd().State) {
+	var (
+		w              *workspace
+		liveCmds       int32
+		residentBytes  int64
+		shellOpen      bool
+		cpuVendor      string
+		cpuFingerprint string
+	)
+	for {
+		var ok bool
+		w, ok = e.workspaces[wsID]
+		if !ok {
 			e.mu.Unlock()
-			return nil, api.Errorf(api.CodeConflict, "workspace %s is running an active measurement (%s); wait for it to finish or stop it before migrating", wsID, c.cmd().Id)
+			return nil, notFound("workspace", wsID)
 		}
-		liveCmds++
-		residentBytes += max(c.cmd().MemoryBytes, c.rec.PeakHeldBytes)
+		ws := w.ws()
+		switch {
+		case !e.isVMWorkspace(wsID):
+			e.mu.Unlock()
+			return nil, api.Errorf(api.CodePlatformNotSupported, "workspace %s runs on %q, not vm; only VM workspaces support migration", wsID, ws.Runtime)
+		case ws.State == released || ws.State == failedWS:
+			e.mu.Unlock()
+			return nil, api.Errorf(api.CodeConflict, "workspace %s is %s and cannot be migrated", wsID, ws.State)
+		case ws.State == preparing || w.forking || w.releasing || w.capturing || w.promoteChecking || w.snapshotting:
+			e.mu.Unlock()
+			return nil, api.Errorf(api.CodeConflict, "workspace %s is busy (preparing, releasing, capturing, or snapshotting)", wsID)
+		case w.vmRetiring:
+			// An idle VM retirement is already stopping the VM this cold
+			// migration needs stopped. Wait for it instead of failing with a
+			// conflict that forces the controller to keep the workspace on an
+			// overloaded source node.
+			done := w.vmRetireDone
+			if done == nil {
+				e.mu.Unlock()
+				err := api.Errorf(api.CodeConflict, "workspace %s is stopping its idle VM; retry shortly", wsID)
+				err.Retryable = true
+				return nil, err
+			}
+			w.migrationWaiters++
+			e.mu.Unlock()
+			select {
+			case <-done:
+				e.mu.Lock()
+				w.migrationWaiters--
+				continue
+			case <-ctx.Done():
+				e.mu.Lock()
+				w.migrationWaiters--
+				if w.migrationWaiters == 0 && !w.migrating {
+					e.maybeStartCaptureLocked(w)
+				}
+				e.mu.Unlock()
+				return nil, ctx.Err()
+			}
+		case w.migrating:
+			e.mu.Unlock()
+			return nil, api.Errorf(api.CodeConflict, "workspace %s is already migrating", wsID)
+		}
+		liveCmds = 0
+		residentBytes = 0
+		for _, c := range e.commands {
+			if c.cmd().WorkspaceId != wsID || !api.Live(c.cmd().State) {
+				continue
+			}
+			if c.cmd().Bench && started(c.cmd().State) {
+				e.mu.Unlock()
+				return nil, api.Errorf(api.CodeConflict, "workspace %s is running an active measurement (%s); wait for it to finish or stop it before migrating", wsID, c.cmd().Id)
+			}
+			liveCmds++
+			residentBytes += max(c.cmd().MemoryBytes, c.rec.PeakHeldBytes)
+		}
+		shellOpen = e.shellOpenLocked(wsID)
+		w.migrating = true
+		cpuVendor = e.resources.GetCpuVendor()
+		cpuFingerprint = e.resources.GetCpuFingerprint()
+		e.mu.Unlock()
+		break
 	}
-	shellOpen := e.shellOpenLocked(wsID)
-	w.migrating = true
-	cpuVendor := e.resources.GetCpuVendor()
-	cpuFingerprint := e.resources.GetCpuFingerprint()
-	e.mu.Unlock()
 
 	rollbackFlag := func() {
 		e.mu.Lock()
 		w.migrating = false
 		w.migrationFrozen = false
+		if w.migrationWaiters == 0 {
+			e.maybeStartCaptureLocked(w)
+		}
 		e.mu.Unlock()
 	}
 

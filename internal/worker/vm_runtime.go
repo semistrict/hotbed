@@ -406,6 +406,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		// so a slow guest sync/shutdown (up to 3.5m for capture-eligible VMs)
 		// never freezes Engine.step() for other workspaces (board #17038).
 		w.vmRetiring = true
+		w.vmRetireDone = make(chan struct{})
 		started := e.startBgLocked(func(bgCtx context.Context) {
 			retireCtx, cancel := context.WithCancel(bgCtx)
 			defer cancel()
@@ -427,6 +428,10 @@ func (e *Engine) retireVMs(ctx context.Context) {
 func (w *workspace) finishRetirementLocked() {
 	w.vm.Unlock()
 	w.vmRetiring = false
+	if w.vmRetireDone != nil {
+		close(w.vmRetireDone)
+		w.vmRetireDone = nil
+	}
 }
 
 // retireOneVM tears down a single workspace VM in the background while holding

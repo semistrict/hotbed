@@ -14077,7 +14077,10 @@ type OutputQuery struct {
 	// unset when it applied none.
 	Filter *OutputFilter `protobuf:"bytes,13,opt,name=filter,proto3" json:"filter,omitempty"`
 	// The run's own filter, when it has one, applied or not.
-	RunFilter     *OutputFilter `protobuf:"bytes,14,opt,name=run_filter,json=runFilter,proto3" json:"run_filter,omitempty"`
+	RunFilter *OutputFilter `protobuf:"bytes,14,opt,name=run_filter,json=runFilter,proto3" json:"run_filter,omitempty"`
+	// Live warning observed while the command runs (for example, a guest kernel
+	// hung-task report on a VM console). Empty when none.
+	Warning       string `protobuf:"bytes,15,opt,name=warning,proto3" json:"warning,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -14208,6 +14211,13 @@ func (x *OutputQuery) GetRunFilter() *OutputFilter {
 		return x.RunFilter
 	}
 	return nil
+}
+
+func (x *OutputQuery) GetWarning() string {
+	if x != nil {
+		return x.Warning
+	}
+	return ""
 }
 
 type DetachCommandRequest struct {
@@ -61249,7 +61259,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12\x14\n" +
 	"\x05match\x18\x03 \x01(\bR\x05match\x12\x1f\n" +
 	"\vreceived_at\x18\x04 \x01(\x03R\n" +
-	"receivedAt\"\xba\x04\n" +
+	"receivedAt\"\xd4\x04\n" +
 	"\vOutputQuery\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12-\n" +
@@ -61269,7 +61279,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\bprogress\x18\f \x01(\v2\x1a.hotbed.v1.CommandProgressR\bprogress\x12/\n" +
 	"\x06filter\x18\r \x01(\v2\x17.hotbed.v1.OutputFilterR\x06filter\x126\n" +
 	"\n" +
-	"run_filter\x18\x0e \x01(\v2\x17.hotbed.v1.OutputFilterR\trunFilterB\f\n" +
+	"run_filter\x18\x0e \x01(\v2\x17.hotbed.v1.OutputFilterR\trunFilter\x12\x18\n" +
+	"\awarning\x18\x0f \x01(\tR\awarningB\f\n" +
 	"\n" +
 	"_exit_codeB\n" +
 	"\n" +
@@ -66430,7 +66441,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{else}}{{if not .ended}}nothing yet ({{.live}} live)\n" +
 	"{{end}}{{end}}{{if .ended}}session ended: {{.endReason}}\n" +
 	"{{end}}{{with .reminder}}{{.}}\n" +
-	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\xff*\n" +
+	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\x9f+\n" +
 	"\x10WorkspaceService\x12J\n" +
 	"\x0fCreateWorkspace\x12!.hotbed.v1.CreateWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\x12I\n" +
 	"\fGetWorkspace\x12\x1e.hotbed.v1.GetWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\"\x03\x90\x02\x02\x12O\n" +
@@ -66467,11 +66478,12 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rResumeCommand\x12\x1f.hotbed.v1.ResumeCommandRequest\x1a\x12.hotbed.v1.Command\x12B\n" +
 	"\fStartCommand\x12\x1e.hotbed.v1.StartCommandRequest\x1a\x12.hotbed.v1.Command\x12D\n" +
 	"\tFollowLog\x12\x1b.hotbed.v1.FollowLogRequest\x1a\x13.hotbed.v1.LogChunk\"\x03\x90\x02\x020\x01\x12H\n" +
-	"\vGetLogLines\x12\x1d.hotbed.v1.GetLogLinesRequest\x1a\x15.hotbed.v1.CommandLog\"\x03\x90\x02\x02\x12\x8d\x05\n" +
-	"\vQueryOutput\x12\x1d.hotbed.v1.QueryOutputRequest\x1a\x16.hotbed.v1.OutputQuery\"\xc6\x04\x82\xb5\x18\xbe\x04\n" +
-	"\x06output\x12\x8a\x01Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw.H\x01P\x01b\xa2\x03{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n" +
+	"\vGetLogLines\x12\x1d.hotbed.v1.GetLogLinesRequest\x1a\x15.hotbed.v1.CommandLog\"\x03\x90\x02\x02\x12\xad\x05\n" +
+	"\vQueryOutput\x12\x1d.hotbed.v1.QueryOutputRequest\x1a\x16.hotbed.v1.OutputQuery\"\xe6\x04\x82\xb5\x18\xde\x04\n" +
+	"\x06output\x12\x8a\x01Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw.H\x01P\x01b\xc2\x03{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n" +
 	"{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with filterNote .}}\n" +
 	"[{{.}}]{{end}}{{with .omitted}}\n" +
+	"[{{.}}]{{end}}{{with .warning}}\n" +
 	"[{{.}}]{{end}}\x90\x02\x02\x12\xc0\x01\n" +
 	"\rDetachCommand\x12\x1f.hotbed.v1.DetachCommandRequest\x1a\x12.hotbed.v1.Command\"z\x82\xb5\x18v\n" +
 	"\x06detach\x12EDetach an attached command so it continues running in the background.\x18\x01b#{{.id}}  {{state .state}}  detached\x12\x9d\x01\n" +

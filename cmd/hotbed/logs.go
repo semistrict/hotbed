@@ -251,7 +251,15 @@ func followLogStream(ctx context.Context, wk workerClients, id string, timestamp
 								lastMsg = msg
 							}
 						case pb.CommandState_COMMAND_STATE_RUNNING:
-							lastMsg = ""
+							if cmd.Reason != "" {
+								msg := fmt.Sprintf("hotbed: %s %s\n", id, cmd.Reason)
+								if msg != lastMsg {
+									_, _ = io.WriteString(stderr, msg)
+									lastMsg = msg
+								}
+							} else {
+								lastMsg = ""
+							}
 						}
 					}
 				}
