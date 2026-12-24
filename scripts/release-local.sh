@@ -328,11 +328,14 @@ echo "==> Built binaries:"
 ls -lh "$OUT_DIR"/hotbed-* "$OUT_DIR"/SHA256SUMS
 
 # 4. Upload all binaries + SHA256SUMS to R2 BEFORE deploying the Worker.
+# Upload tiny SHA256SUMS serially first so any expired `cf` OAuth access token
+# refreshes once in a single process instead of two concurrent uploads racing
+# on the same single-use refresh token after the Go compile window.
 # Cap upload concurrency (default 2) so simultaneous 50-65 MiB PUTs do not
 # saturate the uplink and trigger transient `fetch failed` timeouts.
 echo "==> Uploading build-${BUILD_NUM} assets to r2://${BUCKET}/builds/${BUILD_NUM}/ (concurrency=${UPLOAD_CONCURRENCY})..."
+r2_put_with_retry "builds/${BUILD_NUM}/SHA256SUMS" "application/octet-stream" "$OUT_DIR/SHA256SUMS" "SHA256SUMS"
 UPLOAD_FILES=(
-  "$OUT_DIR/SHA256SUMS"
   "$OUT_DIR/hotbed-darwin-arm64"
   "$OUT_DIR/hotbed-guestd-linux-amd64"
   "$OUT_DIR/hotbed-guestd-linux-arm64"
@@ -352,7 +355,7 @@ done
 for pid in "${upload_pids[@]}"; do
   wait "$pid"
 done
-echo "==> Uploaded all ${#UPLOAD_FILES[@]} files to r2://${BUCKET}/builds/${BUILD_NUM}/"
+echo "==> Uploaded all $((${#UPLOAD_FILES[@]} + 1)) files to r2://${BUCKET}/builds/${BUILD_NUM}/"
 
 if [[ -n "$UI_BUILD_PID" ]]; then
   echo "==> Waiting for ui/dist build to finish..."
