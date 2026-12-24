@@ -137,9 +137,7 @@ function GettingStartedSection({
           Alpha software · trusted code on machines you control
         </AlertTitle>
         <AlertDescription className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
-          Hotbed drives cgroups, memory pressure, swap/zram, FUSE, KVM/Firecracker VMs, and eBPF profiling directly on your
-          workers. Host-mode workspaces share the worker OS and grant passwordless <code className="font-mono text-foreground">sudo</code>.
-          Only run it for your own trusted code on machines you exclusively control.
+          Linux workspaces run inside Firecracker microVMs with passwordless <code className="font-mono text-foreground">sudo</code> inside the guest, while macOS <code className="font-mono text-foreground">host</code>-runtime workspaces run directly on the Mac with no VM boundary. Treat neither as a hardened multi-tenant sandbox — only run Hotbed for your own trusted code on machines you exclusively control.
         </AlertDescription>
       </Alert>
 
@@ -207,7 +205,7 @@ function GettingStartedSection({
               See how Hotbed is actually used across daily multi-project T3 Code sessions
             </h2>
             <p className="text-[12.5px] text-muted-foreground">
-              From offloading Rust and Go test suites off macOS to persistent Fixer agents, 30-minute Minder sweeps, and 4-round Codex reviews.
+              From offloading Rust and Go test suites off macOS to persistent Fixer agents, 30-minute Minder sweeps, and 4-round cross-model reviews.
             </p>
           </div>
           <button

@@ -114,7 +114,7 @@ export const LIFECYCLE_STAGES = [
   {
     step: "04",
     label: "Review & CI",
-    detail: "Pin an immutable diff for cross-model Codex review (max 4 rounds) and rerun single CI matrix cells surgically.",
+    detail: "Pin an immutable diff for cross-model review (max 4 rounds) and rerun single CI matrix cells surgically.",
   },
   {
     step: "05",
@@ -148,7 +148,7 @@ export const QUICKSTART_STEPS: readonly QuickstartStep[] = [
     summary: "Workers connect outbound to the controller over HTTPS/WSS. Mix always-on Linux boxes, Apple Silicon Macs, and hourly Vultr bare-metal burst nodes.",
     details: [
       "Mint a join token (hbj_...) from the Organization page, or omit --token to approve the machine interactively via device code.",
-      "On Linux, worker-setup.sh provisions /var/lib/hotbed, cladefsd, Firecracker, guest kernel, hotbed-guestd, systemd units, and zero-intervention auto-upgrades.",
+      "On Linux, worker-setup.sh provisions /var/lib/hotbed, machined, Firecracker, guest kernel, hotbed-guestd, systemd units, and zero-intervention auto-upgrades.",
       "On macOS, run without sudo so Apple-specific builds (Swift, Metal, WKWebView, macOS virtualization) can schedule onto your Mac worker when requested with --runtime host.",
       "Need 24–48 cores for a big Rust or Chromium build? Rent a Vultr bare-metal node on demand — it boots onto your shared CladeFS bucket and auto-destroys after 30 minutes idle.",
     ],
@@ -337,8 +337,8 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
         code: `hotbed agent set --name "Bouncer Fixer" \\\n  -d "Owns Bouncer bugs, @bouncer/client SDK, and consumer repo upgrades." -p bouncer\n\n# Later, hand the role to a fresh thread cleanly:\nhotbed agent takeover bouncer-fixer --reason "fresh context window"`,
       },
       {
-        label: "Contact a persistent agent & maintain its private memory",
-        code: `hotbed agent send hotbed-fixer "ubu2 hit cladefsd 1.5 GiB DAX floor during build jqagtbvb"\n\n# Inside a persistent agent, save maps/ledgers aggressively in private scope:\nhotbed memory add --agent self --slug sweep-log \\\n  --summary "Active overlap checks and resolved clashes across running T3 threads." \\\n  --body "..."`,
+        label: "Contact a persistent agent (board-first) & maintain its private memory",
+        code: `hotbed board post -p hotbed "@hotbed-fixer ubu2 hit cladefsd 1.5 GiB DAX floor during build jqagtbvb"\n# Direct-message fallback when a board post does not fit:\nhotbed agent send hotbed-fixer "Quick follow-up note"\n\n# Inside a persistent agent, save maps/ledgers aggressively in private scope:\nhotbed memory add --agent self --slug sweep-log \\\n  --summary "Active overlap checks and resolved clashes across running T3 threads." \\\n  --body "..."`,
       },
     ],
     habits: [
@@ -450,14 +450,14 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
     observedIn: "hotbed Verify workflow, cladefs multi-arch CI matrix, and CI Failure Investigation threads",
     howItWorks: [
       "Register any repo's GitHub Actions YAML with hotbed ci register. The controller parses triggers (push, pull_request, schedule, workflow_dispatch) and runs the job DAG on warm copy-on-write workspaces with live log streaming.",
-      "Failed jobs keep their workspaces alive by default (--keep-on-fail), so instead of guessing from truncated logs you jump straight into the failing workspace with hotbed shell -w WS_ID or inspect its eBPF profile in the Cockpit.",
+      "Failed jobs keep their workspaces alive by default (--keep-on-fail), so instead of guessing from truncated logs you jump straight into the failing workspace with hotbed shell -w WS_ID, inspect uploaded artifacts (hotbed ci artifacts / hotbed ci download), or open its eBPF profile in the Cockpit.",
       "After diagnosing or tweaking a hypothesis, rerun just that single job or matrix cell (--mode single --job-id ...), optionally overriding --env, --vm-mem, or even a single step command (--step-override) while transparently reusing upstream needs: outputs and artifacts from R2.",
-      "When multiple jobs failed due to a transient flake or an upstream fix, --mode failed reruns only failed/cancelled nodes and their downstream dependents.",
+      "When multiple jobs failed due to a transient flake or an upstream fix, --mode failed reruns only failed/cancelled nodes and their downstream dependents. For docs-only commits or trivial rebases, call hotbed ci skip --all --reason '...' to skip unnecessary jobs cleanly.",
     ],
     commands: [
       {
-        label: "Register, trigger, inspect, and surgically rerun a single CI cell",
-        code: `hotbed ci register Verify -p hotbed -r hotbed --workflow .github/workflows/ci.yml\nhotbed ci trigger Verify -p hotbed --ref refs/heads/main\nhotbed ci show ci-006b20e5\nhotbed ci log ci-006b20e5 --job-id ci-006b20e5/test-linux\n\n# Rerun just one failing matrix cell with extra RAM or a verbose flag:\nhotbed ci rerun-node ci-006b20e5 --mode single --job-id ci-006b20e5/test-linux \\\n  --env GOFLAGS=-v --vm-mem 32G\n\n# Or rerun all failed nodes and their dependents:\nhotbed ci rerun-node ci-006b20e5 --mode failed`,
+        label: "Register, trigger, inspect logs/artifacts, and surgically rerun a single CI cell",
+        code: `hotbed ci register Verify -p hotbed -r hotbed --workflow .github/workflows/ci.yml\nhotbed ci trigger Verify -p hotbed --ref refs/heads/main\nhotbed ci show ci-006b20e5\nhotbed ci log ci-006b20e5 --job-id ci-006b20e5/test-linux --tail 100\nhotbed ci artifacts ci-006b20e5 && hotbed ci download ci-006b20e5 test-logs -o ./out\n\n# Rerun just one failing matrix cell with extra RAM or a verbose flag:\nhotbed ci rerun-node ci-006b20e5 --mode single --job-id ci-006b20e5/test-linux \\\n  --env GOFLAGS=-v --vm-mem 32G\n\n# Or rerun all failed nodes and their dependents:\nhotbed ci rerun-node ci-006b20e5 --mode failed`,
       },
     ],
     habits: [
@@ -604,6 +604,12 @@ export const REFERENCE_GROUPS: readonly ReferenceGroup[] = [
         route: { to: "/", label: "Projects" },
       },
       {
+        job: "Promote workspace to shared warm base",
+        command: "hotbed workspace capture [-w ID]",
+        detail: "Captures a workspace's CladeFS disk (including /work/.hotbed caches) as the project's shared warm base.",
+        route: { to: "/", label: "Projects" },
+      },
+      {
         job: "Force clean base rebuild",
         command: "hotbed project rebuild PROJECT",
         detail: "Rebuilds the project's next base from scratch when incremental state goes bad.",
@@ -631,7 +637,7 @@ export const REFERENCE_GROUPS: readonly ReferenceGroup[] = [
       {
         job: "Start a cross-model review",
         command: "hotbed review request --title '...'",
-        detail: "Pins commits, instructs Codex delegation (max 4 rounds), closes itself once every finding is resolved, filing deferred ones.",
+        detail: "Pins commits, instructs default reviewer delegation (max 4 rounds), closes itself once every finding is resolved, filing deferred ones.",
         route: { to: "/reviews", label: "Reviews" },
       },
       {
@@ -679,9 +685,9 @@ export const REFERENCE_GROUPS: readonly ReferenceGroup[] = [
     subtitle: "Surgical CI reruns, cron jobs, bare-metal cloud bursting, and live migration.",
     rows: [
       {
-        job: "Register & rerun a CI DAG node",
+        job: "Register, inspect & rerun CI jobs",
         command: "hotbed ci register NAME -p PROJ -r REPO --workflow .github/workflows/ci.yml",
-        detail: "Use hotbed ci rerun-node RUN_ID --mode single|failed to rerun individual matrix cells.",
+        detail: "Use hotbed ci log --tail, hotbed ci artifacts / download, hotbed ci skip, and hotbed ci rerun-node --mode single|failed.",
         route: { to: "/ci", label: "CI" },
       },
       {
@@ -707,10 +713,11 @@ export const REFERENCE_GROUPS: readonly ReferenceGroup[] = [
 ];
 
 export const BUILTIN_SKILLS: readonly BuiltinSkillRow[] = [
+  { name: "hotbed-session-start", when: "Opening any task in a git checkout: binding a session and reading applicable skills & memories.", route: { to: "/sessions", label: "Sessions" } },
   { name: "hotbed", when: "Core loop: sessions, runs, output, poll, workspaces, Docker, and progress URLs.", route: { to: "/commands", label: "Commands" } },
   { name: "hotbed-setup-steps", when: "Adding committed .hotbed/steps scripts, inspecting or rebuilding warm bases.", route: { to: "/", label: "Projects" } },
   { name: "hotbed-board", when: "Coordinating via project Board threads, labels, reactions, and leased DAG Tasks.", route: { to: "/board", label: "Board" } },
-  { name: "hotbed-reviews", when: "Requesting, delegating (Codex), triaging, and closing recorded cross-model reviews.", route: { to: "/reviews", label: "Reviews" } },
+  { name: "hotbed-reviews", when: "Requesting, delegating, triaging, and closing recorded cross-model reviews and PR walkthroughs.", route: { to: "/reviews", label: "Reviews" } },
   { name: "hotbed-questions", when: "Asking non-blocking decisions with implemented defaults and acknowledging answers.", route: { to: "/questions", label: "Questions" } },
   { name: "hotbed-memories", when: "Reading startup summaries, saving global/project lessons, or archiving stale rules.", route: { to: "/memories", label: "Memories" } },
   { name: "hotbed-agents", when: "Creating, taking over, messaging, or storing private memories for persistent agents.", route: { to: "/agents", label: "Agents" } },

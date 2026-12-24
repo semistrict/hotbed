@@ -66,6 +66,9 @@ describe("Docs content and tab helpers", () => {
 
     const groupIds = REFERENCE_GROUPS.map((g) => g.id);
     expect(new Set(groupIds).size).toBe(groupIds.length);
-    expect(BUILTIN_SKILLS.length).toBeGreaterThanOrEqual(10);
+    const skillNames = BUILTIN_SKILLS.map((s) => s.name);
+    expect(new Set(skillNames).size).toBe(skillNames.length);
+    expect(skillNames).toContain("hotbed-session-start");
+    expect(BUILTIN_SKILLS.length).toBeGreaterThanOrEqual(11);
   });
 });
