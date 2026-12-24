@@ -13,6 +13,17 @@ import type { ProjectStore } from "./projects.ts";
 
 const MAX_HEADLINE_METRICS = 4;
 
+/** Smallest string strictly greater than every string starting with prefix (BINARY collation). */
+function prefixUpperBound(prefix: string): string | null {
+	for (let i = prefix.length - 1; i >= 0; i--) {
+		const code = prefix.charCodeAt(i);
+		if (code < 0xffff) {
+			return prefix.slice(0, i) + String.fromCharCode(code + 1);
+		}
+	}
+	return null;
+}
+
 const BENCHMARK_SELECT = `SELECT b.id, p.name AS project, b.doc
 	FROM benchmarks b JOIN projects p ON p.id = b.project_id`;
 
@@ -243,7 +254,8 @@ export class BenchmarkStore {
 			return this.tryGetById(Number(bare));
 		}
 		try {
-			return this.tryGetBySlug(ref.toLowerCase(), project) ?? this.tryGetBySlug(ref.toLowerCase());
+			const norm = ref.toLowerCase();
+			return this.tryGetBySlug(norm, project) ?? (project ? this.tryGetBySlug(norm) : null);
 		} catch {
 			return null;
 		}
@@ -278,7 +290,7 @@ export class BenchmarkStore {
 					session_id, git_repo, git_branch, git_commit, env_host,
 					isolated_bench, baseline_id, tags_json, suites_json,
 					search_text, summary_doc, doc
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '')`,
 				pid,
 				run.slug,
 				run.kind,
@@ -288,19 +300,17 @@ export class BenchmarkStore {
 				run.session?.sessionId ?? "",
 				run.git?.repo ?? "",
 				run.git?.branch ?? "",
-				run.git?.commit ?? "",
+				(run.git?.commit ?? "").trim().toLowerCase(),
 				run.environment?.host ?? "",
 				run.environment?.isolatedBench ? 1 : 0,
 				run.baselineId > 0 ? run.baselineId : null,
 				JSON.stringify(run.tags),
 				JSON.stringify(suites),
 				searchText,
-				marshal(BenchmarkSummarySchema, summary),
-				marshal(BenchmarkRunSchema, run),
 			);
 			run.id = id;
 			summary.id = id;
-			// Persist final docs with the assigned autoincrement ID.
+			// Marshal once with the assigned autoincrement ID.
 			this.sql.exec(
 				"UPDATE benchmarks SET summary_doc = ?, doc = ? WHERE id = ?",
 				marshal(BenchmarkSummarySchema, summary),
@@ -338,7 +348,10 @@ export class BenchmarkStore {
 	delete(id: number): void {
 		this.sql.tx(() => {
 			// Clear resolved baseline_id pointers on dependent runs while keeping their raw baseline_ref.
-			const dependents = this.sql.rows(`${BENCHMARK_SELECT} WHERE b.baseline_id = ?`, id);
+			const dependents = this.sql.rows(
+				`${BENCHMARK_SELECT} WHERE b.baseline_id IS NOT NULL AND b.baseline_id = ?`,
+				id,
+			);
 			for (const row of dependents) {
 				const dep = this.fromFullRow(row);
 				dep.baselineId = 0;
@@ -370,15 +383,24 @@ export class BenchmarkStore {
 			args.push(filter.kind);
 		}
 		if (filter.branch) {
-			conds.push("b.git_branch = ?");
+			conds.push("b.git_branch != '' AND b.git_branch = ?");
 			args.push(filter.branch);
 		}
 		if (filter.commit) {
-			conds.push("b.git_commit LIKE ?");
-			args.push(`${filter.commit}%`);
+			const prefix = filter.commit.trim().toLowerCase();
+			if (prefix) {
+				const upper = prefixUpperBound(prefix);
+				if (upper !== null) {
+					conds.push("b.git_commit != '' AND b.git_commit >= ? AND b.git_commit < ?");
+					args.push(prefix, upper);
+				} else {
+					conds.push("b.git_commit != '' AND b.git_commit >= ?");
+					args.push(prefix);
+				}
+			}
 		}
 		if (filter.host) {
-			conds.push("b.env_host = ?");
+			conds.push("b.env_host != '' AND b.env_host = ?");
 			args.push(filter.host);
 		}
 		if (filter.bySession) {

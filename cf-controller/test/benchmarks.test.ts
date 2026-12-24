@@ -257,5 +257,40 @@ describe("BenchmarkService", () => {
 		);
 		expect(del.status).toBe(200);
 		expect(del.data.id).toBe(2);
+
+		// Commit prefix filter is case-insensitive and treats SQL LIKE wildcards literally.
+		const upperRec = await rpc<{ id: number; git?: { commit?: string } }>(
+			doName,
+			"/hotbed.v1.BenchmarkService/RecordBenchmark",
+			{
+				project: "cladefs",
+				title: "Upper SHA check",
+				data: {
+					git: { commit: "DEADBEEF1234", branch: "main" },
+					cases: [{ suite: "s", name: "c", metrics: [{ name: "m", value: 1, unit: "ms" }] }],
+				},
+			},
+			admin,
+		);
+		expect(upperRec.status).toBe(200);
+		expect(upperRec.data.git?.commit).toBe("deadbeef1234");
+
+		const byCommitPrefix = await rpc<{ benchmarks: Array<{ id: number }> }>(
+			doName,
+			"/hotbed.v1.BenchmarkService/ListBenchmarks",
+			{ project: "cladefs", commit: "DEAD" },
+			viewer,
+		);
+		expect(byCommitPrefix.status).toBe(200);
+		expect(byCommitPrefix.data.benchmarks.map((b) => b.id)).toEqual([upperRec.data.id]);
+
+		const byWildcard = await rpc<{ benchmarks: Array<{ id: number }> }>(
+			doName,
+			"/hotbed.v1.BenchmarkService/ListBenchmarks",
+			{ project: "cladefs", commit: "%" },
+			viewer,
+		);
+		expect(byWildcard.status).toBe(200);
+		expect(byWildcard.data.benchmarks ?? []).toEqual([]);
 	});
 });

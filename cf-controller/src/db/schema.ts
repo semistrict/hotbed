@@ -1376,17 +1376,21 @@ export const benchmarks = sqliteTable(
 	},
 	(t) => [
 		uniqueIndex("benchmarks_project_slug").on(t.projectId, t.slug),
+		index("benchmarks_slug").on(t.slug, t.recordedAt, t.id),
 		index("benchmarks_project_recorded").on(t.projectId, t.recordedAt, t.id),
 		index("benchmarks_recorded").on(t.recordedAt, t.id),
 		index("benchmarks_session").on(t.sessionId, t.recordedAt),
+		index("benchmarks_baseline")
+			.on(t.baselineId)
+			.where(sql`${t.baselineId} IS NOT NULL`),
 		index("benchmarks_commit")
 			.on(t.projectId, t.gitCommit)
 			.where(sql`${t.gitCommit} != ''`),
 		index("benchmarks_branch")
-			.on(t.projectId, t.gitBranch)
+			.on(t.projectId, t.gitBranch, t.recordedAt, t.id)
 			.where(sql`${t.gitBranch} != ''`),
 		index("benchmarks_host")
-			.on(t.projectId, t.envHost)
+			.on(t.projectId, t.envHost, t.recordedAt, t.id)
 			.where(sql`${t.envHost} != ''`),
 	],
 );

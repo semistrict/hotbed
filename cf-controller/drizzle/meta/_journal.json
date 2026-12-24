@@ -470,6 +470,13 @@
 			"when": 1798077919388,
 			"tag": "0066_redundant_miracleman",
 			"breakpoints": true
+		},
+		{
+			"idx": 67,
+			"version": "6",
+			"when": 1798079476667,
+			"tag": "0067_silky_invisible_woman",
+			"breakpoints": true
 		}
 	]
 }

@@ -66,6 +66,7 @@ import m0063 from "./0063_public_brood.sql";
 import m0064 from "./0064_peaceful_mauler.sql";
 import m0065 from "./0065_bright_the_captain.sql";
 import m0066 from "./0066_redundant_miracleman.sql";
+import m0067 from "./0067_silky_invisible_woman.sql";
 
 export default {
 	journal,
@@ -137,5 +138,6 @@ export default {
 		m0064,
 		m0065,
 		m0066,
+		m0067,
 	},
 };

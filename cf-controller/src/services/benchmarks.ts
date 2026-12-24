@@ -557,6 +557,9 @@ export function createBenchmarkService(
 
 			// Capture full git provenance.
 			const git = data?.git ? clone(BenchmarkGitSchema, data.git) : create(BenchmarkGitSchema, {});
+			if (git.commit) {
+				git.commit = git.commit.trim().toLowerCase();
+			}
 			if (!git.repo && (git.remoteUrl || req.remote)) {
 				git.repo = canonicalRemote(git.remoteUrl || req.remote);
 			} else if (git.repo) {

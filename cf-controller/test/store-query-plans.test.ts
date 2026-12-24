@@ -1830,4 +1830,58 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 			"_ci/c/logs/r1/never-expires.log.gz",
 		]);
 	});
+
+	it("uses indexes for BenchmarkStore slug, baseline, commit prefix, branch, and host lookups", async () => {
+		const plans = await inController((store) => {
+			const planOf = (sql: string, ...args: unknown[]) =>
+				store.kernel
+					.rows(`EXPLAIN QUERY PLAN ${sql}`, ...args)
+					.map((r) => str(r.detail))
+					.join(" | ");
+
+			return {
+				bySlug: planOf(
+					`SELECT b.id FROM benchmarks b JOIN projects p ON p.id = b.project_id
+					 WHERE b.slug = ? ORDER BY b.recorded_at DESC, b.id DESC LIMIT 2`,
+					"2026-12-20-pgbench",
+				),
+				byBaseline: planOf(
+					`SELECT b.id FROM benchmarks b JOIN projects p ON p.id = b.project_id
+					 WHERE b.baseline_id IS NOT NULL AND b.baseline_id = ?`,
+					1,
+				),
+				byProjectCommit: planOf(
+					`SELECT b.id FROM benchmarks b JOIN projects p ON p.id = b.project_id
+					 WHERE b.project_id = ? AND b.git_commit != '' AND b.git_commit >= ? AND b.git_commit < ?
+					 ORDER BY b.recorded_at DESC, b.id DESC LIMIT 50`,
+					1,
+					"deadbeef",
+					"deadbeeg",
+				),
+				byProjectBranch: planOf(
+					`SELECT b.id FROM benchmarks b JOIN projects p ON p.id = b.project_id
+					 WHERE b.project_id = ? AND b.git_branch != '' AND b.git_branch = ?
+					 ORDER BY b.recorded_at DESC, b.id DESC LIMIT 50`,
+					1,
+					"main",
+				),
+				byProjectHost: planOf(
+					`SELECT b.id FROM benchmarks b JOIN projects p ON p.id = b.project_id
+					 WHERE b.project_id = ? AND b.env_host != '' AND b.env_host = ?
+					 ORDER BY b.recorded_at DESC, b.id DESC LIMIT 50`,
+					1,
+					"vultr-ord-b92f",
+				),
+			};
+		});
+
+		expect(plans.bySlug).toMatch(/USING (COVERING )?INDEX benchmarks_slug/);
+		expect(plans.bySlug).not.toContain("USE TEMP B-TREE");
+		expect(plans.byBaseline).toMatch(/USING (COVERING )?INDEX benchmarks_baseline/);
+		expect(plans.byProjectCommit).toMatch(/USING (COVERING )?INDEX benchmarks_commit/);
+		expect(plans.byProjectBranch).toMatch(/USING (COVERING )?INDEX benchmarks_branch/);
+		expect(plans.byProjectBranch).not.toContain("USE TEMP B-TREE");
+		expect(plans.byProjectHost).toMatch(/USING (COVERING )?INDEX benchmarks_host/);
+		expect(plans.byProjectHost).not.toContain("USE TEMP B-TREE");
+	});
 });
