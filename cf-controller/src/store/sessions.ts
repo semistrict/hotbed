@@ -621,14 +621,6 @@ export class SessionStore {
 			args.push(project);
 		}
 		const where = clauses.join(" AND ");
-		const countRow = this.sql
-			.exec(
-				`SELECT COUNT(*) AS cnt FROM sessions s
-				 WHERE ${where}`,
-				...args,
-			)
-			.one();
-		const total = num(countRow.cnt);
 		const lim = limit > 0 ? limit : -1;
 		const rows = this.sql
 			.exec(
@@ -640,6 +632,18 @@ export class SessionStore {
 				lim,
 			)
 			.toArray();
+		const total =
+			limit > 0 && rows.length >= limit
+				? num(
+						this.sql
+							.exec(
+								`SELECT COUNT(*) AS cnt FROM sessions s
+								 WHERE ${where}`,
+								...args,
+							)
+							.one().cnt,
+					)
+				: rows.length;
 		return { sessions: this.hydrateAll(rows), total };
 	}
 

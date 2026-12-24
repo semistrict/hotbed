@@ -15,9 +15,11 @@ import {
 	FindingDecision,
 	FindingSchema,
 	FindingSeverity,
+	FinishedCommandSchema,
 	GitCredentialSchema,
 	MemoryContentSchema,
 	MemoryScope,
+	PersistentAgentState,
 	PromptSchema,
 	QuestionOrder,
 	QuestionState,
@@ -2295,5 +2297,169 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.inheritedReplyCount).toBe(2);
 		expect(res.replyOnlyReplyCount).toBe(1);
 		expect(res.cursorMatches).toBe(true);
+	});
+
+	it("serves active AgentStore/MemoryStore lookups from cache and skips redundant COUNT(*) below limit", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("store-cache-count-opt-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const now = 1_700_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(now) });
+				store.projects.add("optproj", [], stamp);
+
+				const active = store.agents.create({
+					slug: "active-fixer",
+					name: "Active Fixer",
+					description: "active agent",
+					avatarSeed: "",
+					project: "optproj",
+					t3codeThreadId: "thread-active",
+					t3codeThreadUrl: "",
+					sessionId: "",
+					by: stamp,
+				});
+				const archived = store.agents.create({
+					slug: "old-fixer",
+					name: "Old Fixer",
+					description: "archived agent",
+					avatarSeed: "",
+					project: "optproj",
+					t3codeThreadId: "thread-archived",
+					t3codeThreadUrl: "",
+					sessionId: "",
+					by: stamp,
+				});
+				store.agents.change(archived.id, "archived", stamp, (a) => {
+					a.state = PersistentAgentState.ARCHIVED;
+					a.archived = stamp;
+				});
+
+				store.memories.propose({
+					scope: MemoryScope.AGENT,
+					project: "",
+					agentId: active.id,
+					agentSlug: active.slug,
+					repo: "",
+					content: create(MemoryContentSchema, {
+						slug: "agent-note",
+						summary: "summary",
+						body: "body",
+					}),
+					supersedesIds: [],
+					by: stamp,
+				});
+
+				// Warm caches once before counting SQLite reads.
+				expect(store.agents.findActiveBySlug("active-fixer")?.id).toBe(active.id);
+				expect(store.memories.agentStartupBudget(active.id).count).toBe(1);
+
+				// Create 2 sessions on the same T3 thread and 2 finished commands.
+				store.sessions.start("sess-a", "agent", "optproj", { id: "thread-search", url: "" }, now);
+				store.sessions.start(
+					"sess-b",
+					"agent",
+					"optproj",
+					{ id: "thread-search", url: "" },
+					now + 1,
+				);
+				store.commands.addHistory(
+					"n1",
+					create(FinishedCommandSchema, {
+						id: "cmd-1",
+						sessionId: "sess-a",
+						endedAt: BigInt(now + 10),
+					}),
+				);
+				store.commands.addHistory(
+					"n1",
+					create(FinishedCommandSchema, {
+						id: "cmd-2",
+						sessionId: "sess-a",
+						endedAt: BigInt(now + 20),
+					}),
+				);
+
+				const measure = <T>(fn: () => T): { value: T; reads: number; countQueries: number } => {
+					let reads = 0;
+					let countQueries = 0;
+					const origExec = state.storage.sql.exec.bind(state.storage.sql);
+					state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+						const cur = origExec(query, ...bindings);
+						reads += cur.rowsRead;
+						if (/SELECT\s+COUNT\(\*\)/i.test(query)) countQueries++;
+						return cur;
+					}) as typeof state.storage.sql.exec;
+					try {
+						return { value: fn(), reads, countQueries };
+					} finally {
+						state.storage.sql.exec = origExec;
+					}
+				};
+
+				const cachedAgentReads = measure(() => ({
+					byId: store.agents.tryGet(active.id)?.slug,
+					bySlug: store.agents.findAnyBySlug("active-fixer")?.id,
+					byThread: store.agents.findAnyByT3CodeThread("thread-active")?.id,
+					memCount: store.memories.countApprovedForAgent(active.id),
+				}));
+
+				// Archived agent still resolves cleanly via SQLite fallback.
+				const archivedById = store.agents.tryGet(archived.id)?.slug;
+				const archivedBySlug = store.agents.findAnyBySlug("old-fixer")?.id;
+				const archivedByThread = store.agents.findAnyByT3CodeThread("thread-archived")?.id;
+
+				const histUnderLimit = measure(() =>
+					store.commands.historyMatching({ project: "", session: "sess-a", match: "" }, 10),
+				);
+				const histAtLimit = measure(() =>
+					store.commands.historyMatching({ project: "", session: "sess-a", match: "" }, 1),
+				);
+				const sessUnderLimit = measure(() =>
+					store.sessions.searchByT3CodeThread("thread-search", "", false, 10),
+				);
+				const sessAtLimit = measure(() =>
+					store.sessions.searchByT3CodeThread("thread-search", "", false, 1),
+				);
+
+				return {
+					activeId: active.id,
+					archivedId: archived.id,
+					cachedAgentReads,
+					archivedById,
+					archivedBySlug,
+					archivedByThread,
+					histUnderLimit,
+					histAtLimit,
+					sessUnderLimit,
+					sessAtLimit,
+				};
+			},
+		);
+
+		expect(res.cachedAgentReads.reads).toBe(0);
+		expect(res.cachedAgentReads.value).toEqual({
+			byId: "active-fixer",
+			bySlug: res.activeId,
+			byThread: res.activeId,
+			memCount: 1,
+		});
+		expect(res.archivedById).toBe("old-fixer");
+		expect(res.archivedBySlug).toBe(res.archivedId);
+		expect(res.archivedByThread).toBe(res.archivedId);
+
+		expect(res.histUnderLimit.countQueries).toBe(0);
+		expect(res.histUnderLimit.value.total).toBe(2);
+		expect(res.histUnderLimit.value.items.length).toBe(2);
+		expect(res.histAtLimit.countQueries).toBe(1);
+		expect(res.histAtLimit.value.total).toBe(2);
+		expect(res.histAtLimit.value.items.length).toBe(1);
+
+		expect(res.sessUnderLimit.countQueries).toBe(0);
+		expect(res.sessUnderLimit.value.total).toBe(2);
+		expect(res.sessUnderLimit.value.sessions.length).toBe(2);
+		expect(res.sessAtLimit.countQueries).toBe(1);
+		expect(res.sessAtLimit.value.total).toBe(2);
+		expect(res.sessAtLimit.value.sessions.length).toBe(1);
 	});
 });

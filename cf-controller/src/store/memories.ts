@@ -578,6 +578,8 @@ export class MemoryStore {
 	/** Number of active memories scoped to `agentId`. */
 	countApprovedForAgent(agentId: number): number {
 		if (agentId <= 0) return 0;
+		const cached = this.agentStartupIndexCache.get(agentId);
+		if (cached) return cached.totalApproved;
 		return num(
 			this.sql
 				.exec(

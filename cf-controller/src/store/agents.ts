@@ -85,6 +85,7 @@ interface ActiveAgentEntry {
 
 interface ActiveAgentCache {
 	entries: ActiveAgentEntry[];
+	byId: Map<number, PersistentAgent>;
 	bySlug: Map<string, PersistentAgent>;
 	byThread: Map<string, PersistentAgent>;
 }
@@ -129,18 +130,20 @@ export class AgentStore {
 			stateName(PersistentAgentState.ACTIVE),
 		);
 		const entries: ActiveAgentEntry[] = [];
+		const byId = new Map<number, PersistentAgent>();
 		const bySlug = new Map<string, PersistentAgent>();
 		const byThread = new Map<string, PersistentAgent>();
 		for (const r of rows) {
 			const agent = this.fromRow(r);
 			const entry = toAgentIndexEntry(agent);
 			entries.push({ agent, entry, bytes: entryByteSize(entry) });
+			byId.set(agent.id, agent);
 			bySlug.set(agent.slug, agent);
 			if (agent.t3codeThreadId) {
 				byThread.set(agent.t3codeThreadId, agent);
 			}
 		}
-		this.activeCache = { entries, bySlug, byThread };
+		this.activeCache = { entries, byId, bySlug, byThread };
 		return this.activeCache;
 	}
 
@@ -157,6 +160,8 @@ export class AgentStore {
 	}
 
 	tryGet(id: number): PersistentAgent | null {
+		const hit = this.loadActive().byId.get(id);
+		if (hit) return clone(PersistentAgentSchema, hit);
 		const r = this.sql.first(`${AGENT_SELECT} WHERE a.id = ?`, id);
 		return r ? this.fromRow(r) : null;
 	}
@@ -177,6 +182,8 @@ export class AgentStore {
 	}
 
 	findAnyBySlug(slug: string): PersistentAgent | null {
+		const active = this.findActiveBySlug(slug);
+		if (active) return active;
 		const r = this.sql.first(
 			`${AGENT_SELECT} WHERE a.slug = ? ORDER BY CASE WHEN a.state = ? THEN 0 ELSE 1 END, a.updated_at DESC, a.id DESC LIMIT 1`,
 			slug,
@@ -193,6 +200,8 @@ export class AgentStore {
 
 	findAnyByT3CodeThread(threadId: string): PersistentAgent | null {
 		if (!threadId) return null;
+		const active = this.findActiveByT3CodeThread(threadId);
+		if (active) return active;
 		const r = this.sql.first(
 			`${AGENT_SELECT} WHERE a.t3code_thread_id = ? ORDER BY CASE WHEN a.state = ? THEN 0 ELSE 1 END, a.updated_at DESC, a.id DESC LIMIT 1`,
 			threadId,

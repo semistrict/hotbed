@@ -272,9 +272,6 @@ export class CommandStore {
 			args.push(filter.match, filter.match);
 		}
 		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-		const total = num(
-			this.sql.exec(`SELECT COUNT(*) AS cnt FROM history h ${where}`, ...args).one().cnt,
-		);
 		const items = this.sql
 			.rows(
 				`${HISTORY_SELECT} ${where} ORDER BY h.ended_at DESC LIMIT ?`,
@@ -282,6 +279,10 @@ export class CommandStore {
 				limit > 0 ? limit : -1,
 			)
 			.map(historyRow);
+		const total =
+			limit > 0 && items.length >= limit
+				? num(this.sql.exec(`SELECT COUNT(*) AS cnt FROM history h ${where}`, ...args).one().cnt)
+				: items.length;
 		return { items, total };
 	}
 
