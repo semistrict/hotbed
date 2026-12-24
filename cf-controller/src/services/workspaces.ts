@@ -95,7 +95,12 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { getCaller } from "../connect-adapter.ts";
 import { hostedProject } from "../project-scope.ts";
-import { WORKER_RPC_TIMEOUT_MS, type ControllerContext } from "../context.ts";
+import {
+	WORKER_RPC_TIMEOUT_MS,
+	hydrateCommandView,
+	hydrateWorkspaceView,
+	type ControllerContext,
+} from "../context.ts";
 import { parseDurationMs } from "../durations.ts";
 import { waitAtMost } from "../waits.ts";
 import { ErrorCode, codeOf, fromWorkerError, hotbedError } from "../errors.ts";
@@ -109,7 +114,7 @@ import {
 	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
 	type Candidate,
 	type CIPlacementWait,
-	type NodeView,
+	type ReadonlyNodeView,
 } from "../placement.ts";
 import { isCommandLive } from "../wakeups.ts";
 import { queryStoredOutputPages } from "../output-query.ts";
@@ -1186,7 +1191,7 @@ export function createWorkspaceService(
 		const placement = req.placement;
 		if (!placement?.kvm) return;
 		const project = ctrl.store.projects.get(projectName);
-		const candidates = buildCandidates(ctrl.views(), projectName, new Map());
+		const candidates = buildCandidates(ctrl.readonlyViews(), projectName, new Map());
 		const { err } = chooseCandidate(candidates, placement, project.hosts, true, {
 			requiredCapability,
 		});
@@ -1584,7 +1589,7 @@ export function createWorkspaceService(
 							? "base-image"
 							: undefined;
 				const held = cur ? ctrl.store.workspaces.ofSession(cur.id) : [];
-				const nvs = ctrl.views();
+				const nvs = ctrl.readonlyViews();
 				const needRelease: Array<{ row: WorkspaceRow; reason: string }> = [];
 				const needProbe: WorkspaceRow[] = [];
 				const mine = new Map<string, Pick<Workspace, "id" | "state">>();
@@ -2116,22 +2121,32 @@ export function createWorkspaceService(
 		async listWorkspaces(req) {
 			const sess = req.sessionId ? ctrl.store.sessions.live(req.sessionId, ctrl.now()) : null;
 			if (req.project) ctrl.store.projects.get(req.project);
-			const nvs = ctrl.views();
+			const nvs = ctrl.readonlyViews();
 			const viewIds: string[] = [];
+			const sessIds: string[] = [];
 			for (const nv of nvs) {
 				for (const ws of nv.workspaces) {
-					if (ws.state !== WorkspaceState.RELEASED) viewIds.push(ws.id);
+					if (ws.state !== WorkspaceState.RELEASED) {
+						viewIds.push(ws.id);
+						if (ws.sessionId) sessIds.push(ws.sessionId);
+					}
 				}
 			}
 			const releasedWS = ctrl.store.workspaces.released(viewIds);
+			const sessProj = ctrl.store.sessions.projectsFor(sessIds);
 			const out: Workspace[] = [];
 			const seen = new Set<string>();
 			for (const nv of nvs) {
+				const wsUsage =
+					nv.online && nv.hb && nv.hb.workspaces.length > 0
+						? new Map(nv.hb.workspaces.map((u) => [u.id, u]))
+						: undefined;
 				for (const ws of nv.workspaces) {
 					if (ws.state === WorkspaceState.RELEASED || releasedWS.has(ws.id)) continue;
 					if (req.sessionId && ws.sessionId !== req.sessionId) continue;
-					if (req.project && ws.project !== req.project) continue;
-					out.push(ws);
+					const proj = sessProj.get(ws.sessionId) || ws.project;
+					if (req.project && proj !== req.project) continue;
+					out.push(hydrateWorkspaceView(ws, nv, proj, wsUsage));
 					seen.add(ws.id);
 				}
 			}
@@ -2818,7 +2833,7 @@ export function createWorkspaceService(
 				sess = ctrl.store.sessions.tryGet(req.sessionId);
 			}
 			if (req.project) ctrl.store.projects.get(req.project);
-			const nvs = ctrl.views();
+			const nvs = ctrl.readonlyViews();
 			let targetNodes: Set<string> | null = null;
 			if (req.sessionId) {
 				targetNodes = new Set<string>();
@@ -2842,17 +2857,46 @@ export function createWorkspaceService(
 				targetNodes !== null && targetNodes.size === 0
 					? new Map<string, Command[]>()
 					: await ctrl.liveNodeCommands(nvs, targetNodes, req.sessionId);
+			const fallbackSessIds: string[] = [];
+			for (const nv of nvs) {
+				if (live.has(nv.node.id)) continue;
+				for (const c of nv.commands) {
+					if (req.sessionId && c.sessionId !== req.sessionId) continue;
+					if (c.sessionId) fallbackSessIds.push(c.sessionId);
+				}
+			}
+			const fallbackProj =
+				fallbackSessIds.length > 0
+					? ctrl.store.sessions.projectsFor(fallbackSessIds)
+					: new Map<string, string>();
 			const running: Command[] = [];
 			const endedView: Command[] = [];
 			for (const nv of nvs) {
-				const cmds = live.get(nv.node.id) ?? nv.commands;
-				for (const c of cmds) {
+				const liveCmds = live.get(nv.node.id);
+				if (liveCmds) {
+					for (const c of liveCmds) {
+						if (req.sessionId && c.sessionId !== req.sessionId) continue;
+						if (req.project && c.project !== req.project) continue;
+						if (req.match && !c.argv.includes(req.match) && !c.description.includes(req.match))
+							continue;
+						if (c.endedAt === undefined) running.push(c);
+						else endedView.push(c);
+					}
+					continue;
+				}
+				const cmdUsage =
+					nv.online && nv.hb && nv.hb.commands.length > 0
+						? new Map(nv.hb.commands.map((u) => [u.id, u]))
+						: undefined;
+				for (const c of nv.commands) {
 					if (req.sessionId && c.sessionId !== req.sessionId) continue;
-					if (req.project && c.project !== req.project) continue;
+					const proj = fallbackProj.get(c.sessionId) || c.project;
+					if (req.project && proj !== req.project) continue;
 					if (req.match && !c.argv.includes(req.match) && !c.description.includes(req.match))
 						continue;
-					if (c.endedAt === undefined) running.push(c);
-					else endedView.push(c);
+					const hydrated = hydrateCommandView(c, nv, proj, cmdUsage);
+					if (hydrated.endedAt === undefined) running.push(hydrated);
+					else endedView.push(hydrated);
 				}
 			}
 			const limit = req.limit !== undefined ? req.limit : DEFAULT_COMMAND_LIMIT;
@@ -3801,7 +3845,7 @@ function sliceCommandLog(
 	});
 }
 
-function findWSInViews(nvs: NodeView[], id: string): Workspace | undefined {
+function findWSInViews(nvs: readonly ReadonlyNodeView[], id: string): Workspace | undefined {
 	for (const nv of nvs) {
 		const w = nv.workspaces.find((ws) => ws.id === id);
 		if (w) return w;

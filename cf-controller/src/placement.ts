@@ -119,7 +119,7 @@ export interface ReadonlyNodeView extends NodeRow {
 }
 
 export interface Candidate {
-	view: NodeView;
+	view: ReadonlyNodeView;
 	host: string;
 	mine: string;
 	mineState?: WorkspaceState;
@@ -612,7 +612,7 @@ function isDeterministicStepFailure(b: Base | undefined): boolean {
 // live freshen command runs at non-negative priority (optional freshens run at
 // priority -10). Sibling nodes with the same (arch, runtime) and only an older
 // warm base would have to run the same required build if placed on.
-function isRequiredBaseBuild(b: Base, nv: NodeView): boolean {
+function isRequiredBaseBuild(b: Base, nv: ReadonlyNodeView): boolean {
 	if (b.cold) return true;
 	if (nv.workspaces.some((w) => w.state === WorkspaceState.PREPARING && w.baseId === b.id)) {
 		return true;
@@ -633,7 +633,7 @@ function isRequiredBaseBuild(b: Base, nv: NodeView): boolean {
 }
 
 export function buildCandidates(
-	nvs: NodeView[],
+	nvs: readonly ReadonlyNodeView[],
 	project: string,
 	mine: ReadonlyMap<string, Pick<Workspace, "id" | "state">>,
 	sharedWarm?: (arch: string, runtimes: string[], os: string) => boolean,
@@ -790,12 +790,17 @@ export function buildCandidates(
 		const isVMNode = nodeRuntimes.includes("vm");
 		const vmFloor = isVMNode ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
 		const accountedWorkspaces = new Set<string>();
+		const hbCmdMem =
+			nv.online && nv.hb && nv.hb.commands.length > 0
+				? new Map(nv.hb.commands.map((u) => [u.id, u.memoryBytes]))
+				: undefined;
 		for (const cmd of nv.commands) {
 			const memLow = cmd.limits?.memoryLowBytes ?? 0n;
+			const cmdMem = hbCmdMem?.get(cmd.id) ?? cmd.memoryBytes;
 			if (cmd.state === CommandState.RUNNING) {
 				running++;
 				if (cmd.workspaceId) accountedWorkspaces.add(cmd.workspaceId);
-				let need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
+				let need = memLow > cmdMem ? memLow : cmdMem;
 				if (vmFloor > need) need = vmFloor;
 				if (need > 0n) knownRunningMem += need;
 			} else if (cmd.state === CommandState.QUEUED) {
@@ -805,7 +810,7 @@ export function buildCandidates(
 			} else if (cmd.state === CommandState.PARKED) {
 				parked++;
 				if (cmd.workspaceId) accountedWorkspaces.add(cmd.workspaceId);
-				let need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
+				let need = memLow > cmdMem ? memLow : cmdMem;
 				if (vmFloor > need) need = vmFloor;
 				if (need > 0n) knownRunningMem += need;
 			}
@@ -1465,7 +1470,7 @@ export function nodeTemplateFingerprint(res?: {
 	return "";
 }
 
-export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions): string {
+export function migrationTargetUnfit(nv: ReadonlyNodeView, opts: MigrationTargetOptions): string {
 	const host = nv.node.hostname || nv.node.id;
 	if (nv.node.id === opts.sourceNodeId) {
 		return `${host} is the source node`;
@@ -1558,7 +1563,7 @@ export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions)
 	return "";
 }
 
-function migrationTargetScore(nv: NodeView, opts: MigrationTargetOptions): number {
+function migrationTargetScore(nv: ReadonlyNodeView, opts: MigrationTargetOptions): number {
 	const res = nv.hb?.resources;
 	const cpus = Math.max(res?.cpus ?? 1, 1);
 	const cpuBusy = nv.hb?.usage?.cpuBusy ?? 0;
@@ -1579,7 +1584,10 @@ function migrationTargetScore(nv: NodeView, opts: MigrationTargetOptions): numbe
 	return score;
 }
 
-export function chooseMigrationTarget(views: NodeView[], opts: MigrationTargetOptions): NodeView {
+export function chooseMigrationTarget<T extends ReadonlyNodeView>(
+	views: readonly T[],
+	opts: MigrationTargetOptions,
+): T {
 	const wantTarget = (opts.targetNode ?? "").trim();
 	if (wantTarget) {
 		const match = views.find((v) => v.node.hostname === wantTarget || v.node.id === wantTarget);
@@ -1615,7 +1623,7 @@ export function chooseMigrationTarget(views: NodeView[], opts: MigrationTargetOp
 			"no other node in the cluster can receive migrated workspaces",
 		).withSuggestion("bring another compatible node online before migrating or draining");
 	}
-	const fit: NodeView[] = [];
+	const fit: T[] = [];
 	const reasons: string[] = [];
 	for (const nv of others) {
 		const unfit = migrationTargetUnfit(nv, opts);

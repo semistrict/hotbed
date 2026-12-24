@@ -146,6 +146,7 @@ describe("createWhenFree max queue wait", () => {
 			noteSessionWork: () => {},
 			beginActiveSessionWork: () => () => {},
 			views: () => [busyNode("n1", "ubu1"), busyNode("n2", "vm1")],
+			readonlyViews: () => [busyNode("n1", "ubu1"), busyNode("n2", "vm1")],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			store: {
 				fleet: {
@@ -222,6 +223,7 @@ describe("createWhenFree max queue wait", () => {
 			noteSessionWork: () => {},
 			beginActiveSessionWork: () => () => {},
 			views: () => [fullNode],
+			readonlyViews: () => [fullNode],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			store: {
 				fleet: { addPlacement: () => {} },
@@ -307,6 +309,7 @@ describe("createWhenFree max queue wait", () => {
 			clearBaseCaptureForWorkspace: () => {},
 			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({ ...n, online: true }),
 			views: () => [makeNode()],
+			readonlyViews: () => [makeNode()],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			tunnel: {
 				callUnary: async (
@@ -481,6 +484,7 @@ describe("a --fresh placement and a workspace its session is still making", () =
 			noteSessionWork: () => {},
 			beginActiveSessionWork: () => () => {},
 			views: () => [fullNode],
+			readonlyViews: () => [fullNode],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			releaseWorkspace: async (id: string, reason: string) => {
 				released.push({ id, reason });
@@ -723,6 +727,11 @@ describe("ControllerDO cold-start online grace and transient all-offline capacit
 				online: phase !== "offline",
 			}),
 			views: () => {
+				if (phase === "full") return [makeNode(true, true)];
+				if (phase === "offline") return [makeNode(false, false)];
+				return [makeNode(true, false)];
+			},
+			readonlyViews: () => {
 				if (phase === "full") return [makeNode(true, true)];
 				if (phase === "offline") return [makeNode(false, false)];
 				return [makeNode(true, false)];
@@ -1266,6 +1275,7 @@ describe("session and command listing skip tunnel polls for released workspaces 
 			now: () => 5000,
 			sessionIdleMs: () => 3_600_000,
 			views: () => nvs,
+			readonlyViews: () => nvs,
 			creatingWorkspacesSet: () => new Set<string>(),
 			creatingWS: new Map(),
 			liveNodeCommands,
@@ -1274,6 +1284,7 @@ describe("session and command listing skip tunnel polls for released workspaces 
 				sessions: {
 					get: (id: string) => sessionsById.get(id)!,
 					tryGet: (id: string) => sessionsById.get(id) ?? null,
+					projectsFor: () => new Map<string, string>(),
 					touch: () => {},
 				},
 				commands: {

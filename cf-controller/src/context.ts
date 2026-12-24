@@ -1,7 +1,9 @@
-import { create } from "@bufbuild/protobuf";
+import { clone, create } from "@bufbuild/protobuf";
 import {
 	ActorKind,
+	BaseSchema,
 	BaseState,
+	CommandSchema,
 	CommandState,
 	DaemonLogLevel,
 	ReleaseWorkspaceRequestSchema,
@@ -12,6 +14,7 @@ import {
 	ListWorkspacesResponseSchema,
 	RunOutcome,
 	StampSchema,
+	WorkspaceSchema,
 	WorkspaceState,
 	type Base,
 	type CladefsStore,
@@ -550,7 +553,7 @@ export class ControllerContext {
 	}
 
 	pendingNodeResources(
-		views: readonly NodeView[],
+		views: readonly ReadonlyNodeView[],
 		nowMs = this.now(),
 	): Map<string, PendingNodeResources> {
 		const out = new Map<
@@ -767,7 +770,7 @@ export class ControllerContext {
 
 	views(): NodeView[] {
 		const rows = this.store.fleet.list();
-		const all = this.store.nodeState.allViews();
+		const all = this.store.nodeState.allViewsReadonly();
 		const sessIds: string[] = [];
 		for (const v of all.values()) {
 			for (const w of v.workspaces) if (w.sessionId) sessIds.push(w.sessionId);
@@ -776,11 +779,11 @@ export class ControllerContext {
 		const sessProj = this.store.sessions.projectsFor(sessIds);
 
 		return rows.map((n) => {
-			const v = all.get(n.node.id) ?? {
-				bases: [],
-				workspaces: [],
-				commands: [],
-				projectSteps: [],
+			const raw = all.get(n.node.id);
+			const v = {
+				bases: raw ? raw.bases.map((b) => clone(BaseSchema, b)) : [],
+				workspaces: raw ? raw.workspaces.map((w) => clone(WorkspaceSchema, w)) : [],
+				commands: raw ? raw.commands.map((c) => clone(CommandSchema, c)) : [],
 			};
 			const node = this.withOnline(n.node);
 			for (const w of v.workspaces) {
@@ -803,14 +806,14 @@ export class ControllerContext {
 				bases: v.bases,
 				workspaces: v.workspaces,
 				commands: v.commands,
-				projectSteps: v.projectSteps,
+				projectSteps: [],
 			};
 		});
 	}
 
 	/** Live commands of a session (or all, for ""), by node. See liveFromNodes. */
 	liveNodeCommands(
-		nvs: NodeView[],
+		nvs: readonly ReadonlyNodeView[],
 		nodeIds: Set<string> | null,
 		sessionId: string,
 	): Promise<Map<string, Command[]>> {
@@ -830,7 +833,7 @@ export class ControllerContext {
 
 	/** Live workspaces, by node. See liveFromNodes. */
 	liveNodeWorkspaces(
-		nvs: NodeView[],
+		nvs: readonly ReadonlyNodeView[],
 		nodeIds: Set<string> | null,
 	): Promise<Map<string, Workspace[]>> {
 		return this.liveFromNodes(nvs, nodeIds, async (nv) => {
@@ -855,9 +858,9 @@ export class ControllerContext {
 	 * falls back to the cached node_state view.
 	 */
 	private async liveFromNodes<T extends { sessionId: string; project: string }>(
-		nvs: NodeView[],
+		nvs: readonly ReadonlyNodeView[],
 		nodeIds: Set<string> | null,
-		ask: (nv: NodeView) => Promise<T[]>,
+		ask: (nv: ReadonlyNodeView) => Promise<T[]>,
 	): Promise<Map<string, T[]>> {
 		const targets = nvs.filter(
 			(nv) =>
@@ -1315,6 +1318,61 @@ export function stamped(st?: Stamp): string {
 	if (st?.host) who += ` on ${st.host}`;
 	const d = new Date(Number(st?.at ?? 0n));
 	return `${who} at ${d.toISOString().replace("T", " ").slice(0, 19)}`;
+}
+
+/**
+ * Clones a single cached workspace from a ReadonlyNodeView and hydrates its
+ * node hostname, session project, and live heartbeat byte counters.
+ */
+export function hydrateWorkspaceView(
+	ws: Workspace,
+	nv: ReadonlyNodeView,
+	project?: string,
+	wsUsage?: ReadonlyMap<string, HeartbeatRequest["workspaces"][number]>,
+): Workspace {
+	const copy = clone(WorkspaceSchema, ws);
+	copy.node = nv.node.hostname;
+	if (project) copy.project = project;
+	if (nv.online && nv.hb) {
+		const u = wsUsage
+			? wsUsage.get(copy.id)
+			: nv.hb.workspaces.find((entry) => entry.id === copy.id);
+		if (u) {
+			copy.exclusiveBytes = u.exclusiveBytes;
+			copy.sharedBytes = u.sharedBytes;
+		}
+	}
+	return copy;
+}
+
+/**
+ * Clones a single cached command from a ReadonlyNodeView and hydrates its
+ * session project and live heartbeat resource/progress counters.
+ */
+export function hydrateCommandView(
+	c: Command,
+	nv: ReadonlyNodeView,
+	project?: string,
+	cmdUsage?: ReadonlyMap<string, HeartbeatRequest["commands"][number]>,
+): Command {
+	const copy = clone(CommandSchema, c);
+	if (project) copy.project = project;
+	if (nv.online && nv.hb && isCommandLive(copy.state)) {
+		const u = cmdUsage
+			? cmdUsage.get(copy.id)
+			: nv.hb.commands.find((entry) => entry.id === copy.id);
+		if (u) {
+			copy.cpuCores = u.cpuCores;
+			copy.memoryBytes = u.memoryBytes;
+			copy.swapBytes = u.swapBytes;
+			copy.droppedOutputBytes = u.droppedOutputBytes;
+			if (copy.state === CommandState.QUEUED && u.reason) copy.reason = u.reason;
+			if (u.progress && (!copy.progress || u.progress.updatedAt >= copy.progress.updatedAt)) {
+				copy.progress = u.progress;
+			}
+		}
+	}
+	return copy;
 }
 
 function overlayHeartbeat(

@@ -11,6 +11,7 @@ import {
 	CommandLimitsSchema,
 	CommandSchema,
 	CommandState,
+	CommandUsageSchema,
 	HeartbeatRequestSchema,
 	NodeSchema,
 	NodeUsageSchema,
@@ -19,8 +20,9 @@ import {
 	SharedBaseSchema,
 	WorkspaceSchema,
 	WorkspaceState,
+	WorkspaceUsageSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import { ControllerContext } from "../src/context.ts";
+import { ControllerContext, hydrateCommandView, hydrateWorkspaceView } from "../src/context.ts";
 import {
 	CIMemoryQueue,
 	type Candidate,
@@ -2270,5 +2272,59 @@ describe("syncing workspace placement reservations (#19275)", () => {
 		expect(c.queued).toBe(1);
 		// 20 GiB - 4 GiB (ws-running vmFloor) - 4 GiB (ws-syncing vmFloor) = 12 GiB.
 		expect(c.free).toBe(12n * GiB);
+	});
+
+	it("reads live heartbeat command memory on ReadonlyNodeView without mutating cached protos", () => {
+		const cachedCmd = create(CommandSchema, {
+			id: "cmd-live",
+			workspaceId: "ws-live",
+			state: CommandState.RUNNING,
+			memoryBytes: 0n,
+		});
+		const cachedWs = create(WorkspaceSchema, {
+			id: "ws-live",
+			state: WorkspaceState.ACTIVE,
+		});
+		const ubu1 = mkVmView("n-ubu1", "ubu1", 16, 20n, {
+			workspaces: [cachedWs],
+			commands: [cachedCmd],
+		});
+		ubu1.hb!.commands = [
+			create(CommandUsageSchema, {
+				id: "cmd-live",
+				cpuCores: 2.5,
+				memoryBytes: 12n * GiB,
+			}),
+		];
+		ubu1.hb!.workspaces = [
+			create(WorkspaceUsageSchema, {
+				id: "ws-live",
+				exclusiveBytes: 3n * GiB,
+				sharedBytes: 1n * GiB,
+			}),
+		];
+
+		const [c] = buildCandidates([ubu1], "cladefs", new Map());
+		expect(c.running).toBe(1);
+		// 20 GiB - 12 GiB live heartbeat command RSS = 8 GiB free.
+		expect(c.free).toBe(8n * GiB);
+		// Cached command proto must remain untouched.
+		expect(cachedCmd.memoryBytes).toBe(0n);
+
+		const hydratedWs = hydrateWorkspaceView(cachedWs, ubu1, "cladefs");
+		expect(hydratedWs.node).toBe("ubu1");
+		expect(hydratedWs.project).toBe("cladefs");
+		expect(hydratedWs.exclusiveBytes).toBe(3n * GiB);
+		expect(hydratedWs.sharedBytes).toBe(1n * GiB);
+		expect(cachedWs.node).toBe("");
+		expect(cachedWs.project).toBe("");
+		expect(cachedWs.exclusiveBytes).toBe(0n);
+
+		const hydratedCmd = hydrateCommandView(cachedCmd, ubu1, "cladefs");
+		expect(hydratedCmd.project).toBe("cladefs");
+		expect(hydratedCmd.cpuCores).toBe(2.5);
+		expect(hydratedCmd.memoryBytes).toBe(12n * GiB);
+		expect(cachedCmd.project).toBe("");
+		expect(cachedCmd.memoryBytes).toBe(0n);
 	});
 });

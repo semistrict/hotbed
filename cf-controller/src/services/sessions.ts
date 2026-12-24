@@ -23,6 +23,8 @@ import {
 	MAX_WAIT_MS,
 	STREAM_KEEPALIVE_MS,
 	effectiveSessionIdleMs,
+	hydrateCommandView,
+	hydrateWorkspaceView,
 	validateT3CodeThread,
 	validateT3CodeThreadId,
 	type ControllerContext,
@@ -261,7 +263,7 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				sess = ctrl.store.sessions.get(id);
 			}
 
-			const nvs = ctrl.views();
+			const nvs = ctrl.readonlyViews();
 			const nodeHosts: Record<string, string> = {};
 			const wsTargetNodes = new Set<string>();
 			const cmdTargetNodes = new Set<string>();
@@ -328,21 +330,27 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 			const wsList: Workspace[] = [];
 			const cmdList: Command[] = [];
 			for (const nv of nvs) {
-				const wss = liveWSByNode.get(nv.node.id) ?? nv.workspaces;
+				const liveWss = liveWSByNode.get(nv.node.id);
+				const wss = liveWss ?? nv.workspaces;
 				for (const ws of wss) {
 					if (
 						ws.state !== WorkspaceState.RELEASED &&
 						!releasedWS.has(ws.id) &&
 						ws.sessionId === id
 					) {
-						if (!ws.project) ws.project = sess.project;
-						wsList.push(ws);
+						if (liveWss) {
+							if (!ws.project) ws.project = sess.project;
+							wsList.push(ws);
+						} else {
+							wsList.push(hydrateWorkspaceView(ws, nv, sess.project || ws.project));
+						}
 					}
 				}
-				const cmds = liveCmds.get(nv.node.id) ?? nv.commands;
+				const liveNodeCmds = liveCmds.get(nv.node.id);
+				const cmds = liveNodeCmds ?? nv.commands;
 				for (const c of cmds) {
 					if (c.kind !== "freshen" && c.sessionId === id) {
-						cmdList.push(c);
+						cmdList.push(liveNodeCmds ? c : hydrateCommandView(c, nv, sess.project || c.project));
 					}
 				}
 			}

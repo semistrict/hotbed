@@ -73,7 +73,7 @@ export async function migrateWorkspace(
 			throw hotbedError(ErrorCode.Conflict, `workspace ${workspaceId} has already been released`);
 		}
 		const sourceId = wsRow.node;
-		const views = ctrl.views();
+		const views = ctrl.readonlyViews();
 		const sourceView = views.find((v) => v.node.id === sourceId);
 		if (!sourceView) {
 			throw hotbedError(
@@ -180,7 +180,7 @@ export async function migrateWorkspace(
 
 		let targetView;
 		try {
-			targetView = chooseMigrationTarget(ctrl.views(), {
+			targetView = chooseMigrationTarget(ctrl.readonlyViews(), {
 				sourceNodeId: sourceId,
 				runtime: wsProto?.runtime || "vm",
 				arch: sourceView.hb.resources?.arch ?? "",
