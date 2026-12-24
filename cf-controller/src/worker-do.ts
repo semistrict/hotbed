@@ -897,23 +897,34 @@ export class WorkerDO extends DurableObject<Env> {
 	private exactInfoLogCount(): number {
 		return num(
 			this.sql
-				.exec("SELECT COUNT(*) AS n FROM worker_logs WHERE level = ?", DaemonLogLevel.INFO)
+				.exec(
+					"SELECT COUNT(*) AS n FROM worker_logs INDEXED BY worker_logs_level_at WHERE level = ?",
+					DaemonLogLevel.INFO,
+				)
 				.one().n,
 		);
 	}
 
 	private exactOtherLogCount(): number {
-		// Split around INFO so SQLite uses worker_logs_level_at (level<? / level>?)
-		// and never scans the up to 100k INFO rows.
-		return num(
+		// Split around INFO into two pinned covering-index seeks on worker_logs_level_at
+		// so SQLite never scans up to 100k INFO rows.
+		const low = num(
 			this.sql
 				.exec(
-					"SELECT COUNT(*) AS n FROM worker_logs WHERE level < ? OR level > ?",
-					DaemonLogLevel.INFO,
+					"SELECT COUNT(*) AS n FROM worker_logs INDEXED BY worker_logs_level_at WHERE level < ?",
 					DaemonLogLevel.INFO,
 				)
 				.one().n,
 		);
+		const high = num(
+			this.sql
+				.exec(
+					"SELECT COUNT(*) AS n FROM worker_logs INDEXED BY worker_logs_level_at WHERE level > ?",
+					DaemonLogLevel.INFO,
+				)
+				.one().n,
+		);
+		return low + high;
 	}
 
 	private pruneLogsLocked(nowMs: number, caps?: LogPruneCaps): void {
@@ -954,7 +965,7 @@ export class WorkerDO extends DurableObject<Env> {
 		if (infoUpper > infoCap) {
 			const cut = this.sql
 				.exec(
-					`SELECT at, id FROM worker_logs
+					`SELECT at, id FROM worker_logs INDEXED BY worker_logs_level_at
 					 WHERE level = ?
 					 ORDER BY at DESC, id DESC
 					 LIMIT 1 OFFSET ?`,
@@ -965,10 +976,13 @@ export class WorkerDO extends DurableObject<Env> {
 			if (cut.length > 0) {
 				const cutAt = num(cut[0].at);
 				const cutId = num(cut[0].id);
+				// Leading `at <= ?` lets SQLite range-seek worker_logs_level_at(level, at DESC, id DESC)
+				// directly to rows at or before cutAt instead of scanning all kept INFO rows.
 				this.sql.exec(
-					`DELETE FROM worker_logs
+					`DELETE FROM worker_logs INDEXED BY worker_logs_level_at
 					 WHERE level = ?
-					   AND (at < ? OR (at = ? AND id <= ?))`,
+					   AND at <= ?
+					   AND (at < ? OR id <= ?)`,
 					DaemonLogLevel.INFO,
 					cutAt,
 					cutAt,
@@ -989,8 +1003,11 @@ export class WorkerDO extends DurableObject<Env> {
 		if (otherUpper > otherCap) {
 			const cut = this.sql
 				.exec(
-					`SELECT at, id FROM worker_logs
-					 WHERE level < ? OR level > ?
+					`SELECT at, id FROM (
+					   SELECT at, id FROM worker_logs INDEXED BY worker_logs_level_at WHERE level < ?
+					   UNION ALL
+					   SELECT at, id FROM worker_logs INDEXED BY worker_logs_level_at WHERE level > ?
+					 )
 					 ORDER BY at DESC, id DESC
 					 LIMIT 1 OFFSET ?`,
 					DaemonLogLevel.INFO,
@@ -1002,18 +1019,20 @@ export class WorkerDO extends DurableObject<Env> {
 				const cutAt = num(cut[0].at);
 				const cutId = num(cut[0].id);
 				this.sql.exec(
-					`DELETE FROM worker_logs
+					`DELETE FROM worker_logs INDEXED BY worker_logs_level_at
 					 WHERE level IN (?, ?, ?)
-					   AND (at < ? OR (at = ? AND id <= ?))`,
+					   AND at <= ?
+					   AND (at < ? OR id <= ?)`,
 					...NON_INFO_LOW_LEVELS,
 					cutAt,
 					cutAt,
 					cutId,
 				);
 				this.sql.exec(
-					`DELETE FROM worker_logs
+					`DELETE FROM worker_logs INDEXED BY worker_logs_level_at
 					 WHERE level > ?
-					   AND (at < ? OR (at = ? AND id <= ?))`,
+					   AND at <= ?
+					   AND (at < ? OR id <= ?)`,
 					DaemonLogLevel.INFO,
 					cutAt,
 					cutAt,

@@ -1059,4 +1059,81 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 		expect(c2.result.admissionEvents.map((e) => e.kind)).toEqual(["unhold", "wait", "hold"]);
 		expect(c2.rowsRead).toBe(0);
 	});
+
+	it("prunes worker_logs caps via worker_logs_level_at range seeks without scanning unrelated INFO rows", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.WORKER.getByName(workerDoName("cluster-prune-plan", "node-prune-plan"));
+		const now = Date.now();
+
+		// Seed 600 INFO rows + 20 WARN/ERROR rows (including timestamp ties).
+		await stub.appendLogs({
+			nodeId: "node-prune-plan",
+			host: "prune-host",
+			epoch: "ep-prune",
+			entries: [
+				...Array.from({ length: 600 }, (_, i) => ({
+					at: now - 10_000 + Math.floor(i / 2),
+					level: DaemonLogLevel.INFO,
+					msg: `info-${i}`,
+					attrsJson: "",
+					sourceLoc: "",
+					seq: i + 1,
+				})),
+				...Array.from({ length: 20 }, (_, i) => ({
+					at: now - 5_000 + Math.floor(i / 2),
+					level: i % 2 === 0 ? DaemonLogLevel.WARN : DaemonLogLevel.ERROR,
+					msg: `other-${i}`,
+					attrsJson: "",
+					sourceLoc: "",
+					seq: 1000 + i,
+				})),
+			],
+			nowMs: now,
+		});
+
+		// Pruning non-INFO cap down to 10 must NOT scan the 600 INFO rows.
+		const otherPrune = await rowsReadBy(stub, (inst) => {
+			inst.pruneNow(now, { info: 1000, other: 10 });
+			return inst.queryLogs({
+				level: DaemonLogLevel.UNSPECIFIED,
+				includeInfo: false,
+				query: "",
+				fromMs: 0,
+				toMs: 0,
+				limit: 50,
+				nowMs: now,
+			});
+		});
+		expect(otherPrune.result.entries).toHaveLength(10);
+		expect(otherPrune.result.entries[0]!.msg).toBe("other-19");
+		expect(otherPrune.result.entries[9]!.msg).toBe("other-10");
+		expect(otherPrune.rowsRead).toBeLessThan(200);
+
+		// Verify EXPLAIN QUERY PLAN for INFO cap DELETE seeks on (level=? AND at<=?)
+		// and confirm pruning INFO cap down to 590 keeps exact newest 590 rows.
+		const infoCheck = await runInDurableObject(stub, (inst, state) => {
+			const plan = state.storage.sql
+				.exec<{ detail: string }>(
+					`EXPLAIN QUERY PLAN DELETE FROM worker_logs INDEXED BY worker_logs_level_at
+					 WHERE level = ? AND at <= ? AND (at < ? OR id <= ?)`,
+					DaemonLogLevel.INFO,
+					now - 9_900,
+					now - 9_900,
+					10,
+				)
+				.toArray()
+				.map((r) => r.detail)
+				.join(" | ");
+			inst.pruneNow(now, { info: 590, other: 10 });
+			const remainingInfo = Number(
+				state.storage.sql
+					.exec("SELECT COUNT(*) AS n FROM worker_logs WHERE level = ?", DaemonLogLevel.INFO)
+					.one().n,
+			);
+			return { plan, remainingInfo };
+		});
+		expect(infoCheck.plan).toContain("USING INDEX worker_logs_level_at");
+		expect(infoCheck.plan).toMatch(/at\s*<=|at\s*</);
+		expect(infoCheck.remainingInfo).toBe(590);
+	});
 });
