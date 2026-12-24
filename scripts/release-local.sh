@@ -170,13 +170,39 @@ fi
 # 2. Pick a strictly monotonic build number above live controller, R2 builds/, and local build-* tags.
 MAX_BUILD="$LIVE_BUILD"
 
-# Check existing R2 builds/<N>/ prefixes (pass --per-page 1000 so pagination does
-# not hide recent builds past the default 20-object page size).
+# Check existing R2 builds/<N>/ prefixes across all pages so >1000 objects and
+# digit-width rollovers (e.g. 999 -> 1000) never hide higher build numbers.
 R2_MAX="$(
-  cf r2 objects list --quiet --bucket-name "$BUCKET" --prefix "builds/" --per-page 1000 2>/dev/null \
-    | jq -r '(if type == "array" then . else (.objects // .result // []) end)[]? | .key // empty' \
-    | sed -n 's|^builds/\([0-9][0-9]*\)/.*|\1|p' \
-    | sort -n | tail -n 1 || true
+  last_key=""
+  max_n=0
+  while :; do
+    if [[ -n "$last_key" ]]; then
+      page="$(cf r2 objects list --quiet --bucket-name "$BUCKET" --prefix "builds/" --per-page 1000 --start-after "$last_key" 2>/dev/null || true)"
+    else
+      page="$(cf r2 objects list --quiet --bucket-name "$BUCKET" --prefix "builds/" --per-page 1000 2>/dev/null || true)"
+    fi
+    count="$(printf '%s' "$page" | jq -r '(if type == "array" then . else (.objects // .result // []) end) | length' 2>/dev/null || echo 0)"
+    if ! [[ "$count" =~ ^[0-9]+$ ]] || (( count == 0 )); then
+      break
+    fi
+    page_max="$(
+      printf '%s' "$page" \
+        | jq -r '(if type == "array" then . else (.objects // .result // []) end)[]? | .key // empty' 2>/dev/null \
+        | sed -n 's|^builds/\([0-9][0-9]*\)/.*|\1|p' \
+        | sort -n | tail -n 1 || true
+    )"
+    if [[ "$page_max" =~ ^[0-9]+$ ]] && (( page_max > max_n )); then
+      max_n="$page_max"
+    fi
+    if (( count < 1000 )); then
+      break
+    fi
+    last_key="$(printf '%s' "$page" | jq -r '(if type == "array" then . else (.objects // .result // []) end)[-1].key // empty' 2>/dev/null || true)"
+    if [[ -z "$last_key" ]]; then
+      break
+    fi
+  done
+  printf '%s' "$max_n"
 )"
 if [[ "$R2_MAX" =~ ^[0-9]+$ ]] && (( R2_MAX > MAX_BUILD )); then
   MAX_BUILD="$R2_MAX"
@@ -415,12 +441,12 @@ cf workers deployments create \
   --durable-objects-code-update-mode deferred \
   --durable-objects-code-update-max-delay 30 >/dev/null
 
-# 7. Wait for deferred DO rollout (max-delay 30s) to report build-${BUILD_NUM}, then upgrade local CLI.
+# 7. Wait for deferred DO rollout (edge propagation + max-delay 30s) to report build-${BUILD_NUM}, then upgrade local CLI.
 echo "==> Waiting for live controller DO to roll over to build ${BUILD_NUM}..."
 NEW_BUILD=""
 NEW_VER=""
-for _ in $(seq 1 30); do
-  NEW_HEALTH="$(curl -fsS -m 15 "${CONTROLLER_URL%/}/healthz" 2>/dev/null || true)"
+for _ in $(seq 1 45); do
+  NEW_HEALTH="$(curl -fsS -m 15 -H 'Cache-Control: no-cache' "${CONTROLLER_URL%/}/healthz" 2>/dev/null || true)"
   NEW_BUILD="$(printf '%s' "$NEW_HEALTH" | jq -r '.build // 0' 2>/dev/null || echo 0)"
   NEW_VER="$(printf '%s' "$NEW_HEALTH" | jq -r '.version // ""' 2>/dev/null || true)"
   if [[ "$NEW_BUILD" == "$BUILD_NUM" ]]; then

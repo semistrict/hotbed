@@ -514,3 +514,27 @@ func TestOutputQueryWarningFormat(t *testing.T) {
 		t.Errorf("timestamped output format missing %q:\n%s", wantLine, ts)
 	}
 }
+
+func TestEmptyListFormatMessages(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		data any
+		want string
+	}{
+		{"session ls", &pb.ListSessionsResponse{}, "(no sessions)\n"},
+		{"session search", &pb.SearchSessionsResponse{}, "(no matching sessions)\n"},
+		{"step ls", &pb.ListStepsResponse{}, "(no setup steps)\n"},
+		{"workspace snapshots", &pb.ListWorkspaceSnapshotsResponse{}, "(no snapshots)\n"},
+		{"workspace captures", &pb.ListWorkspaceCapturesResponse{}, "(no captures)\n"},
+	}
+	for _, tc := range cases {
+		var out bytes.Buffer
+		if err := writeOutput(&out, tc.name, nil, tc.data, outputOpts{}); err != nil {
+			t.Fatalf("%s: writeOutput: %v", tc.name, err)
+		}
+		if got := out.String(); got != tc.want {
+			t.Errorf("%s empty output = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
