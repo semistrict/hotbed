@@ -109,9 +109,13 @@ func resolveFreshenPolicy(cfg *statedir.FreshenConfig) freshenPolicy {
 type freshenBudgetState struct {
 	// Local measurements outlive the base cells. A shared capture has no
 	// local memory sample and must not reset admission history (#14974).
-	HeldBytes    map[string]int64                 `json:"heldBytes,omitempty"`
-	NodeNextAtMs int64                            `json:"nodeNextAtMs,omitempty"`
-	Projects     map[string]*freshenProjectBudget `json:"projects,omitempty"`
+	HeldBytes map[string]int64 `json:"heldBytes,omitempty"`
+	// HeldAuthoritative marks projects whose HeldBytes came from at least one
+	// completed local build, so freshenPeak trusts HeldBytes and lets a smaller
+	// completed build shrink the reservation past older retained base rows.
+	HeldAuthoritative map[string]bool                  `json:"heldAuthoritative,omitempty"`
+	NodeNextAtMs      int64                            `json:"nodeNextAtMs,omitempty"`
+	Projects          map[string]*freshenProjectBudget `json:"projects,omitempty"`
 }
 
 type freshenProjectBudget struct {
@@ -221,6 +225,18 @@ func (b *freshenBudget) heldBytes(project string) int64 {
 	return b.state.HeldBytes[project]
 }
 
+// authoritativeHeldBytes returns the persisted local measurement and true when
+// at least one completed local build has recorded it.
+func (b *freshenBudget) authoritativeHeldBytes(project string) (int64, bool) {
+	if b == nil {
+		return 0, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	peak := b.state.HeldBytes[project]
+	return peak, peak > 0 && b.state.HeldAuthoritative[project]
+}
+
 // A partial build can raise the estimate. Only a completed local build
 // can show that the project now needs less memory.
 func (b *freshenBudget) recordHeld(project string, peak int64, completed bool) {
@@ -230,13 +246,23 @@ func (b *freshenBudget) recordHeld(project string, peak int64, completed bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	old := b.state.HeldBytes[project]
-	if peak == old || (!completed && peak < old) {
+	alreadyAuth := b.state.HeldAuthoritative[project]
+	if !completed && peak < old {
+		return
+	}
+	if peak == old && (!completed || alreadyAuth) {
 		return
 	}
 	if b.state.HeldBytes == nil {
 		b.state.HeldBytes = make(map[string]int64)
 	}
 	b.state.HeldBytes[project] = peak
+	if completed {
+		if b.state.HeldAuthoritative == nil {
+			b.state.HeldAuthoritative = make(map[string]bool)
+		}
+		b.state.HeldAuthoritative[project] = true
+	}
 	b.saveLocked()
 }
 

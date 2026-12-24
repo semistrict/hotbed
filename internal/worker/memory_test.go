@@ -500,6 +500,85 @@ func TestCommandAndShellMemoryBudgetEnv(t *testing.T) {
 	}
 }
 
+func TestVMFreshenCapsGuestSizeAndShrinksPeak(t *testing.T) {
+	t.Parallel()
+	const GiB = int64(1 << 30)
+	e, _, _, _ := parkEngine(t)
+	vmb := &VMBackend{}
+	vmb.SetHostDefaults(48, 168*1024)
+	e.mu.Lock()
+	e.cfg.VM = vmb
+	runInVMs(t, e)
+	e.resources.Cpus = 48
+	e.resources.MemoryBytes = 168 * GiB
+	// Simulate an old 68 GiB base row + ratcheted freshenBudget measurement.
+	e.bases["cladefs-vm-old"] = &pb.Base{
+		Id:              "cladefs-vm-old",
+		Project:         "cladefs",
+		State:           stale,
+		PeakMemoryBytes: 68 * GiB,
+	}
+	e.freshenBudget.recordHeld("cladefs", 68*GiB, true)
+	e.mu.Unlock()
+
+	// 1. VMBackend.buildVMSize caps guest dimensions to 16 vCPUs / 24 GiB.
+	if gotVCPUs, gotMemMiB := vmb.buildVMSize(); gotVCPUs != defaultFreshenMaxVCPUs || gotMemMiB != int(defaultFreshenMaxMemoryBytes>>20) {
+		t.Fatalf("buildVMSize() = (%d, %d MiB), want (%d, %d MiB)", gotVCPUs, gotMemMiB, defaultFreshenMaxVCPUs, int(defaultFreshenMaxMemoryBytes>>20))
+	}
+
+	// 2. startManagedFreshen caps VmCpus, VmMemoryBytes, HOTBED_MEMORY_BYTES,
+	//    and admission MemoryLowBytes at 24 GiB even when history held 68 GiB.
+	h, err := e.startManagedFreshen(t.Context(), managedFreshenSpec{
+		Project: &pb.HostedProject{Name: "cladefs"},
+		BaseID:  "cladefs-vm-new",
+		VMID:    "base-cladefs-vm-new",
+		Script:  "true",
+	})
+	if err != nil {
+		t.Fatalf("startManagedFreshen: %v", err)
+	}
+	e.mu.Lock()
+	c := e.commands[h.CommandID()]
+	if c == nil {
+		e.mu.Unlock()
+		t.Fatalf("missing freshen command %s", h.CommandID())
+	}
+	if c.cmd().VmCpus != defaultFreshenMaxVCPUs || c.cmd().VmMemoryBytes != defaultFreshenMaxMemoryBytes {
+		e.mu.Unlock()
+		t.Fatalf("freshen VM size = (%d vcpus, %d bytes), want (%d, %d)",
+			c.cmd().VmCpus, c.cmd().VmMemoryBytes, defaultFreshenMaxVCPUs, defaultFreshenMaxMemoryBytes)
+	}
+	if got := c.cmd().Limits.GetMemoryLowBytes(); got != defaultFreshenMaxMemoryBytes {
+		e.mu.Unlock()
+		t.Fatalf("freshen MemoryLowBytes = %s, want %s", gib(got), gib(defaultFreshenMaxMemoryBytes))
+	}
+	spec, err := e.guestSpec(c)
+	if err != nil {
+		e.mu.Unlock()
+		t.Fatalf("guestSpec: %v", err)
+	}
+	if got, want := envValue(spec.Env, "HOTBED_MEMORY_BYTES"), strconv.FormatInt(defaultFreshenMaxMemoryBytes, 10); got != want {
+		e.mu.Unlock()
+		t.Fatalf("freshen HOTBED_MEMORY_BYTES = %q, want %q", got, want)
+	}
+
+	// 3. Once a completed build measures 14 GiB, freshenPeak shrinks to 14 GiB
+	//    instead of staying pinned at the stale 68 GiB row in e.bases.
+	e.freshenBudget.recordHeld("cladefs", 14*GiB, true)
+	gotPeak := e.freshenPeak("cladefs")
+	e.mu.Unlock()
+	if gotPeak != 14*GiB {
+		t.Fatalf("freshenPeak after smaller completed build = %s, want 14.0 GiB", gib(gotPeak))
+	}
+
+	// 4. Smaller nodes keep their natural VM defaults untouched.
+	smallVMB := &VMBackend{}
+	smallVMB.SetHostDefaults(8, 12*1024)
+	if gotVCPUs, gotMemMiB := smallVMB.buildVMSize(); gotVCPUs != 8 || gotMemMiB != 12*1024 {
+		t.Fatalf("small node buildVMSize() = (%d, %d MiB), want (8, 12288 MiB)", gotVCPUs, gotMemMiB)
+	}
+}
+
 // When running reservations already equal admitLimit (room == 0), such as a
 // base freshen whose guarantee was capped at admitLimit, a new command with no
 // explicit --mem-low (want == 0) must NOT sneak onto the node, whatever its

@@ -504,10 +504,48 @@ func (e *Engine) startFreshenWithOpts(ctx context.Context, p *pb.HostedProject, 
 	return clone(b), nil
 }
 
+const (
+	// defaultFreshenMaxVCPUs and defaultFreshenMaxMemoryBytes bound temporary
+	// VM base-freshen guests so large hosts (e.g. 48-64 core, 168 GiB nodes)
+	// do not hand the whole node to a base build. Without this ceiling,
+	// self-sizing build scripts expand parallelism to full host RAM, push
+	// sibling VMs into swap, and ratchet the freshen memory reservation up to
+	// ~68 GiB.
+	defaultFreshenMaxVCPUs       = 16
+	defaultFreshenMaxMemoryBytes = 24 << 30 // 24 GiB
+)
+
+// freshenVMSizeLocked returns the vCPU count and guest RAM budget for a VM
+// base freshen on this worker, capped at defaultFreshenMaxVCPUs and
+// defaultFreshenMaxMemoryBytes. Call with e.mu held.
+func (e *Engine) freshenVMSizeLocked() (vcpus int32, memBytes int64) {
+	if e.cfg.VM != nil {
+		if v := e.cfg.VM.EffectiveVCPUs(); v > 0 {
+			vcpus = int32(v)
+		}
+		if mib := e.cfg.VM.EffectiveMemMiB(); mib > 0 {
+			memBytes = int64(mib) << 20
+		}
+	}
+	if vcpus <= 0 && e.resources.GetCpus() > 0 {
+		vcpus = e.resources.GetCpus()
+	}
+	if memBytes <= 0 && e.resources.GetMemoryBytes() > 0 {
+		memBytes = e.resources.GetMemoryBytes()
+	}
+	if vcpus > defaultFreshenMaxVCPUs {
+		vcpus = defaultFreshenMaxVCPUs
+	}
+	if memBytes > defaultFreshenMaxMemoryBytes {
+		memBytes = defaultFreshenMaxMemoryBytes
+	}
+	return vcpus, memBytes
+}
+
 // freshenGuarantee is the memory a freshen of project is guaranteed: the
-// larger of the last local measurement and any retained base peak.
-// Reserve it before the first step, capped at the current node budget
-// so a drained node can always start the build. Call with e.mu held.
+// last local measurement (or retained base peak when unmeasured), capped at
+// the current node budget so a drained node can always start the build.
+// Call with e.mu held.
 func (e *Engine) freshenGuarantee(project string) int64 {
 	peak := e.freshenPeak(project)
 	if lim := e.admitLimit(); lim > 0 {
@@ -516,7 +554,14 @@ func (e *Engine) freshenGuarantee(project string) int64 {
 	return peak
 }
 
+// freshenPeak returns the project's measured local freshen peak. Once a
+// completed local build has recorded HeldBytes, trust it so a smaller completed
+// build can shrink the reservation instead of staying pinned forever to an
+// older retained base row in e.bases. Call with e.mu held.
 func (e *Engine) freshenPeak(project string) int64 {
+	if peak, ok := e.freshenBudget.authoritativeHeldBytes(project); ok {
+		return peak
+	}
 	peak := e.freshenBudget.heldBytes(project)
 	for _, b := range e.bases {
 		if b.Project == project {

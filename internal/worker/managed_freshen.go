@@ -617,10 +617,17 @@ func (e *Engine) startManagedFreshen(ctx context.Context, spec managedFreshenSpe
 		onStartFail: spec.OnStartFail,
 		done:        done,
 	}
-	c.cmd().Limits.MemoryLowBytes = e.freshenGuarantee(spec.Project.Name)
+	guarantee := e.freshenGuarantee(spec.Project.Name)
 	if spec.VMID != "" {
+		vmCPUs, vmMem := e.freshenVMSizeLocked()
+		c.cmd().VmCpus = vmCPUs
+		c.cmd().VmMemoryBytes = vmMem
+		if vmMem > 0 && guarantee > vmMem {
+			guarantee = vmMem
+		}
 		e.vmWorkspaces.Store(spec.VMID, struct{}{})
 	}
+	c.cmd().Limits.MemoryLowBytes = guarantee
 	from := "from nothing"
 	if !spec.Cold && spec.PrevBase != nil {
 		from = "from " + spec.PrevBase.BaseID

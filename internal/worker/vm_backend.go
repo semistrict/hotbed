@@ -365,6 +365,39 @@ func (b *VMBackend) EffectiveMemMiB() int {
 	return cmp.Or(b.cfg.MemMiB, b.hostMemMiB)
 }
 
+// EffectiveVCPUs returns the default vCPU count for new VMs: an explicit
+// per-node vm.vcpus override if set, else the host's usable CPUs.
+func (b *VMBackend) EffectiveVCPUs() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return cmp.Or(b.cfg.VCPUs, b.hostVCPUs)
+}
+
+// buildVMSize returns the vCPU count and guest RAM (MiB) for temporary base
+// build VMs, bounded by defaultFreshenMaxVCPUs and defaultFreshenMaxMemoryBytes
+// so large hosts do not hand the whole node to a single background freshen.
+func (b *VMBackend) buildVMSize() (vcpus, memMiB int) {
+	vcpus = b.EffectiveVCPUs()
+	memMiB = b.EffectiveMemMiB()
+	if b.mgr != nil {
+		mc := b.mgr.Config()
+		if vcpus <= 0 {
+			vcpus = mc.DefaultVCPUs
+		}
+		if memMiB <= 0 {
+			memMiB = mc.DefaultMemMiB
+		}
+	}
+	if vcpus > defaultFreshenMaxVCPUs {
+		vcpus = defaultFreshenMaxVCPUs
+	}
+	maxMiB := int(defaultFreshenMaxMemoryBytes >> 20)
+	if memMiB > maxMiB {
+		memMiB = maxMiB
+	}
+	return vcpus, memMiB
+}
+
 func (b *VMBackend) pushManagerConfig(cfg statedir.VMConfig, vcpus, memMiB int) {
 	if b.mgr == nil {
 		return
@@ -728,10 +761,13 @@ func (b *VMBackend) stopBuildVM(ctx context.Context, vmID string, syncFS bool) e
 
 // startBuildVM boots build VM vmID on cell.
 func (b *VMBackend) startBuildVM(ctx context.Context, vmID string, cell cladefs.CellRef) error {
+	vcpus, memMiB := b.buildVMSize()
 	_, err := b.mgr.Start(ctx, vm.LaunchSpec{
 		ID:            vmID,
 		CellHostPath:  cell.CellID(),
 		CladefsVMSock: b.currentStore().VMSock(),
+		VCPUs:         vcpus,
+		MemMiB:        memMiB,
 	})
 	return err
 }
