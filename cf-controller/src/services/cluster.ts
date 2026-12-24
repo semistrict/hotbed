@@ -1,6 +1,7 @@
 import { ConnectError, type ServiceImpl } from "@connectrpc/connect";
 import { clone, create, toBinary } from "@bufbuild/protobuf";
 import {
+	BaseSchema,
 	BaseState,
 	CladefsCellSchema,
 	CloudflareAuthStatusSchema,
@@ -72,7 +73,7 @@ import {
 	type Step,
 	type Totals,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
-import type { NodeView } from "../placement.ts";
+import type { NodeView, ReadonlyNodeView } from "../placement.ts";
 import { isSupportedPlatform } from "../builds.ts";
 import { isOrgAdminCaller, sha256Hex } from "../auth.ts";
 import { getCaller } from "../connect-adapter.ts";
@@ -97,7 +98,7 @@ import { drainNode } from "./migration.ts";
 import type { ScheduleRunner } from "./schedules.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
 
-function knownStepsForProject(nvs: NodeView[], projectName: string): Step[] {
+function knownStepsForProject(nvs: readonly ReadonlyNodeView[], projectName: string): Step[] {
 	let newest: ProjectSteps | undefined;
 	for (const nv of nvs) {
 		for (const ps of nv.projectSteps ?? []) {
@@ -946,7 +947,7 @@ export function createClusterService(
 				}
 				const at = p.steps.findIndex((o) => o.name === req.name);
 				if (at < 0) {
-					const known = findKnownStep(knownStepsForProject(ctrl.views(), p.name), req.name);
+					const known = findKnownStep(knownStepsForProject(ctrl.readonlyViews(), p.name), req.name);
 					if (known) {
 						if (known.name.startsWith(".hotbed/")) {
 							const short = known.name.slice(".hotbed/".length);
@@ -976,7 +977,7 @@ export function createClusterService(
 
 		listSteps(req) {
 			const proj = ctrl.store.projects.get(req.project);
-			const nvs = ctrl.views();
+			const nvs = ctrl.readonlyViews();
 			const nodes: Array<{ node: string; base?: Base }> = [];
 			for (const nv of nvs) {
 				if (proj.hosts.length > 0 && !proj.hosts.includes(nv.node.hostname)) continue;
@@ -1107,7 +1108,7 @@ export function createClusterService(
 					}
 				}
 			}
-			const nvs = ctrl.views();
+			const nvs = ctrl.readonlyViews();
 			if (target && matchProjects && matchProjects.size === 0) {
 				if (nvs.some((nv) => nv.bases.some((b) => b.project === target))) {
 					matchProjects.add(target);
@@ -1130,9 +1131,16 @@ export function createClusterService(
 			const bases = [];
 			for (const nv of nvs) {
 				if (nodeId && nv.node.id !== nodeId) continue;
-				for (const b of nv.bases) {
-					if (matchProjects && !matchProjects.has(b.project)) continue;
-					if (req.state !== BaseState.UNSPECIFIED && b.state !== req.state) continue;
+				const hbBases = nv.online && nv.hb ? new Map(nv.hb.bases.map((u) => [u.id, u])) : null;
+				for (const rawBase of nv.bases) {
+					if (matchProjects && !matchProjects.has(rawBase.project)) continue;
+					if (req.state !== BaseState.UNSPECIFIED && rawBase.state !== req.state) continue;
+					const b = clone(BaseSchema, rawBase);
+					const hbUsage = hbBases?.get(b.id);
+					if (hbUsage) {
+						b.sizeBytes = hbUsage.sizeBytes;
+						if (b.state === BaseState.BUILDING) b.progress = hbUsage.progress;
+					}
 					let failedStep = "";
 					if (b.state === BaseState.FAILED) {
 						const st = b.steps.find((s) => s.ran && !s.ok);
@@ -1186,7 +1194,7 @@ export function createClusterService(
 				);
 			}
 
-			const nvs = ctrl.views();
+			const nvs = ctrl.readonlyViews();
 			const target = req.project.trim();
 			let matchProjects: Set<string> | null = null;
 			if (target) {
@@ -1278,7 +1286,7 @@ export function createClusterService(
 				throw hotbedError(ErrorCode.InvalidArgs, "freshen command ID or base ID is required");
 			}
 			const nowMs = ctrl.now();
-			const nvs = ctrl.views();
+			const nvs = ctrl.readonlyViews();
 			let nodeId = "";
 			if (req.node) {
 				const found = nvs.find((nv) => nv.node.hostname === req.node || nv.node.id === req.node);
@@ -2051,11 +2059,12 @@ export function createClusterService(
 				}
 				targets.push(n);
 			} else {
-				const nvs = ctrl.views().filter((nv) => nv.online);
-				nvs.sort((a, b) => a.node.hostname.localeCompare(b.node.hostname));
-				for (const nv of nvs) {
-					targets.push(nv.node);
-				}
+				const onlineNodes = ctrl.store.fleet
+					.list()
+					.map((r) => ctrl.withOnline(r.node))
+					.filter((n) => n.online);
+				onlineNodes.sort((a, b) => a.hostname.localeCompare(b.hostname));
+				targets.push(...onlineNodes);
 				if (targets.length === 0) {
 					throw hotbedError(ErrorCode.WorkerUnreachable, "no online workers to upgrade", {
 						retryable: true,

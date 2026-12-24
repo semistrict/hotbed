@@ -109,6 +109,15 @@ export interface NodeView extends NodeRow {
 	projectSteps?: ProjectSteps[];
 }
 
+export interface ReadonlyNodeView extends NodeRow {
+	online: boolean;
+	tunnelConnected?: boolean;
+	readonly bases: readonly Base[];
+	readonly workspaces: readonly Workspace[];
+	readonly commands: readonly Command[];
+	readonly projectSteps?: readonly ProjectSteps[];
+}
+
 export interface Candidate {
 	view: NodeView;
 	host: string;

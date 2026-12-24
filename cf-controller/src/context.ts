@@ -35,6 +35,7 @@ import {
 	type NodeRow,
 	type NodeView,
 	type PendingNodeResources,
+	type ReadonlyNodeView,
 } from "./placement.ts";
 import type { QuestionBridgeHub } from "./question-bridge.ts";
 import { DEFAULT_REVIEW_MODEL, DEFAULT_REVIEW_PROVIDER, type ReviewDefaults } from "./reminders.ts";
@@ -738,6 +739,30 @@ export class ControllerContext {
 	follows(res: Resources | undefined): number {
 		if (!this.builds.buildForNode(res)) return 0;
 		return this.builds.currentBuildNumber();
+	}
+
+	/**
+	 * Lightweight read-only view of every node's cached bases, workspaces, commands,
+	 * and steps. Skips per-message deep cloning, heartbeat overlay, and session
+	 * project hydration — callers MUST NOT mutate any returned protobuf message.
+	 */
+	readonlyViews(): ReadonlyNodeView[] {
+		const rows = this.store.fleet.list();
+		const all = this.store.nodeState.allViewsReadonly();
+		return rows.map((n) => {
+			const v = all.get(n.node.id);
+			const node = this.withOnline(n.node);
+			return {
+				...n,
+				node,
+				online: node.online,
+				tunnelConnected: this.tunnel.isConnected(n.node.id),
+				bases: v?.bases ?? [],
+				workspaces: v?.workspaces ?? [],
+				commands: v?.commands ?? [],
+				projectSteps: v?.projectSteps ?? [],
+			};
+		});
 	}
 
 	views(): NodeView[] {

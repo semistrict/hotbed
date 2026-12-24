@@ -26,6 +26,8 @@ const SESSION_SELECT = `SELECT s.id, s.agent, p.name AS project, s.t3code_thread
 const SESSION_TOUCH_THROTTLE_MS = 60_000;
 /** Max hydrated sessions cached by id (positive hits only, bounded FIFO). */
 const MAX_SESSION_BY_ID_CACHE = 256;
+/** Max immutable session_id -> project_name mappings cached in memory (bounded FIFO). */
+const MAX_SESSION_PROJECT_CACHE = 2048;
 /** Retention window before reaping empty "CI job waiting for capacity" sessions. */
 const CAPACITY_WAIT_SESSION_PRUNE_AFTER_MS = 3600_000;
 /** Max empty CI capacity-wait sessions deleted per prune pass. */
@@ -47,6 +49,8 @@ export class SessionStore {
 		byId: Map<string, Session>;
 	} | null = null;
 	private readonly byIdCache = new Map<string, Session>();
+	/** Immutable session_id -> project_name cache; eliminates repeated JOIN reads in ctrl.views(). */
+	private readonly projectByIdCache = new Map<string, string>();
 	private liveT3Cache: Array<{
 		id: string;
 		project: string;
@@ -72,8 +76,18 @@ export class SessionStore {
 	) {
 		this.sql.onRollback(() => {
 			this.lastTouchedAt.clear();
+			this.projectByIdCache.clear();
 			this.invalidateLiveCache();
 		});
+	}
+
+	private cacheProject(id: string, project: string): void {
+		if (!id || !project) return;
+		if (!this.projectByIdCache.has(id) && this.projectByIdCache.size >= MAX_SESSION_PROJECT_CACHE) {
+			const oldest = this.projectByIdCache.keys().next().value;
+			if (oldest !== undefined) this.projectByIdCache.delete(oldest);
+		}
+		this.projectByIdCache.set(id, project);
 	}
 
 	setOnSessionLifecycleChanged(fn: () => void): void {
@@ -239,6 +253,7 @@ export class SessionStore {
 			throw err;
 		}
 		this.lastTouchedAt.set(id, nowMs);
+		this.cacheProject(id, project);
 		this.invalidateLiveCache();
 		return this.get(id);
 	}
@@ -630,12 +645,26 @@ export class SessionStore {
 
 	projectsFor(ids: string[]): Map<string, string> {
 		const out = new Map<string, string>();
-		for (const c of idChunks(ids)) {
+		const missing: string[] = [];
+		for (const id of ids) {
+			if (!id || out.has(id)) continue;
+			const cachedProj = this.projectByIdCache.get(id) ?? this.cachedSession(id)?.project;
+			if (cachedProj) {
+				this.cacheProject(id, cachedProj);
+				out.set(id, cachedProj);
+			} else {
+				missing.push(id);
+			}
+		}
+		for (const c of idChunks(missing)) {
 			for (const r of this.sql.rows(
 				`SELECT s.id, p.name AS project FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.id IN (${c.ph})`,
 				...c.ids,
 			)) {
-				out.set(str(r.id), str(r.project));
+				const sid = str(r.id);
+				const proj = str(r.project);
+				this.cacheProject(sid, proj);
+				out.set(sid, proj);
 			}
 		}
 		return out;
@@ -692,12 +721,14 @@ export class SessionStore {
 		const byId = new Map<string, Session>();
 		for (const r of rows) {
 			const id = str(r.id);
+			const project = str(r.project);
+			this.cacheProject(id, project);
 			byId.set(
 				id,
 				create(SessionSchema, {
 					id,
 					agent: str(r.agent),
-					project: str(r.project),
+					project,
 					t3codeThreadId: str(r.t3code_thread_id),
 					t3codeThreadUrl: str(r.t3code_thread_url),
 					model: str(r.model),
@@ -825,6 +856,7 @@ export class SessionStore {
 			CAPACITY_WAIT_SESSION_PRUNE_BATCH,
 		);
 		if (deadCapWait.rowsWritten > 0) {
+			this.projectByIdCache.clear();
 			this.invalidateRecent();
 		}
 	}

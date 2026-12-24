@@ -3346,4 +3346,39 @@ describe("ControllerDO SQLite writes", () => {
 		});
 		expect(afterUpdate.node2WorkAfterWarm).toBe(false);
 	});
+
+	it("serves warm SessionStore.projectsFor lookups with zero SQLite reads", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("session-projects-cache");
+		const res = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			const now = 1_700_000_000_000;
+			const stamp = create(StampSchema, { at: BigInt(now) });
+			store.projects.add("alpha", [], stamp);
+			store.projects.add("beta", [], stamp);
+			store.sessions.start("s-1", "claude", "alpha", { id: "", url: "" }, now);
+			store.sessions.start("s-2", "claude", "beta", { id: "", url: "" }, now);
+
+			let reads = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				reads += cur.rowsRead;
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				const mapped = store.sessions.projectsFor(["s-1", "s-2", "s-1"]);
+				return {
+					reads,
+					s1: mapped.get("s-1"),
+					s2: mapped.get("s-2"),
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+
+		expect(res.reads).toBe(0);
+		expect(res.s1).toBe("alpha");
+		expect(res.s2).toBe("beta");
+	});
 });

@@ -25,7 +25,7 @@ import {
 	type NodeProjectFreshenSummary,
 	type StepTimingSummary,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
-import type { NodeView } from "./placement.ts";
+import type { ReadonlyNodeView } from "./placement.ts";
 
 export function isFreshenActive(s: FreshenState): boolean {
 	return (
@@ -504,7 +504,7 @@ export function enrichFreshenLive(
  */
 export function withLiveState(
 	stored: BaseFreshen[],
-	views: NodeView[],
+	views: readonly ReadonlyNodeView[],
 	nowMs: number,
 ): BaseFreshen[] {
 	const hostById = new Map<string, string>();
