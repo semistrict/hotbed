@@ -1130,12 +1130,17 @@ func (c *boardTaskLsCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return nil, err
 	}
 	var states []pb.BoardTaskState
-	for _, s := range c.State {
-		st, err := parseBoardTaskState(s)
-		if err != nil {
-			return nil, err
+	for _, raw := range c.State {
+		for _, part := range strings.Split(raw, ",") {
+			if strings.TrimSpace(part) == "" {
+				continue
+			}
+			st, err := parseBoardTaskState(part)
+			if err != nil {
+				return nil, err
+			}
+			states = append(states, st)
 		}
-		states = append(states, st)
 	}
 	sess := sc.session
 	if c.AsUser {

@@ -14,7 +14,6 @@ import {
 	CloudOfferSchema,
 	CloudSecretSchema,
 	CloudService,
-	CommandState,
 	DaemonLogLevel,
 	ListCloudNodesResponseSchema,
 	ListCloudOffersResponseSchema,
@@ -25,8 +24,6 @@ import {
 	StampSchema,
 	WorkerConfigSchema,
 	WorkerVMConfigSchema,
-	WorkspaceState,
-	BaseState,
 	type CladefsPeerTLS,
 	type CloudNode,
 	type HeartbeatRequest,
@@ -149,22 +146,7 @@ export function hasWork(ctrl: ControllerContext, nodeId: string, hb?: HeartbeatR
 	if (a && a.commands + a.shells + a.bases + a.freshens + a.forks + a.captures > 0) {
 		return true;
 	}
-	const v = ctrl.store.nodeState.view(nodeId);
-	const live = [
-		CommandState.QUEUED,
-		CommandState.RUNNING,
-		CommandState.PARKED,
-		CommandState.PAUSED,
-	];
-	if (v.commands.some((c) => live.includes(c.state))) return true;
-	if (
-		v.workspaces.some(
-			(w) => w.state === WorkspaceState.ACTIVE || w.state === WorkspaceState.PREPARING,
-		)
-	) {
-		return true;
-	}
-	return v.bases.some((b) => b.state === BaseState.BUILDING);
+	return ctrl.store.nodeState.hasActiveWork(nodeId);
 }
 
 /** The plan cloud create takes in a region with these in stock, if any. */

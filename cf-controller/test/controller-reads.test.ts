@@ -3195,4 +3195,155 @@ describe("ControllerDO SQLite writes", () => {
 			]);
 		});
 	});
+
+	it("NodeStateStore read-only helpers answer from warm cache with zero SQL reads and stay current across updates", async () => {
+		const stub = env.CONTROLLER.get(env.CONTROLLER.idFromName("node-state-readonly-helpers"));
+		const now = 1_790_000_000_000;
+
+		const result = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.fleet.join("node-1", "w1", "owner", now);
+			store.fleet.join("node-2", "w2", "owner", now);
+			store.projects.add("proj", [], create(StampSchema, { at: BigInt(now) }));
+			store.sessions.start("sess-live", "agent", "proj", { id: "", url: "" }, now);
+			store.sessions.start("sess-idle", "agent", "proj", { id: "", url: "" }, now);
+
+			store.nodeState.push(
+				"node-1",
+				create(PushEventsRequestSchema, {
+					epoch: "ep-1",
+					checkpoint: create(CheckpointSchema, {
+						seq: 1n,
+						bases: [
+							create(BaseSchema, { id: "base-warm", project: "proj", state: BaseState.WARM }),
+						],
+						workspaces: [
+							create(WorkspaceSchema, {
+								id: "ws-idle",
+								sessionId: "sess-idle",
+								state: WorkspaceState.IDLE,
+							}),
+						],
+						commands: [
+							create(CommandSchema, {
+								id: "cmd-run",
+								sessionId: "sess-live",
+								workspaceId: "ws-idle",
+								kind: "run",
+								state: CommandState.RUNNING,
+							}),
+							create(CommandSchema, {
+								id: "cmd-freshen",
+								sessionId: "sess-idle",
+								workspaceId: "",
+								kind: "freshen",
+								state: CommandState.RUNNING,
+							}),
+							create(CommandSchema, {
+								id: "cmd-done",
+								sessionId: "sess-live",
+								workspaceId: "ws-idle",
+								kind: "run",
+								state: CommandState.SUCCEEDED,
+							}),
+						],
+					}),
+				}),
+				now,
+				new Set(),
+			);
+
+			store.nodeState.push(
+				"node-2",
+				create(PushEventsRequestSchema, {
+					epoch: "ep-2",
+					checkpoint: create(CheckpointSchema, {
+						seq: 1n,
+						bases: [
+							create(BaseSchema, { id: "base-build", project: "proj", state: BaseState.BUILDING }),
+						],
+						workspaces: [],
+						commands: [],
+					}),
+				}),
+				now,
+				new Set(),
+			);
+
+			// Prime allViewsReadonly once so subsequent read-only queries take 0 SQL reads.
+			expect(store.nodeState.allViewsReadonly().size).toBe(2);
+
+			let reads = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				reads += cur.rowsRead;
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				const liveCountLive = store.nodeState.liveCommandCountForSession("sess-live");
+				const liveCountIdle = store.nodeState.liveCommandCountForSession("sess-idle");
+				const workSessions = new Set<string>();
+				store.nodeState.addLiveWorkSessionIds(workSessions);
+				const node1Work = store.nodeState.hasActiveWork("node-1");
+				const node2Work = store.nodeState.hasActiveWork("node-2");
+				const ro1 = store.nodeState.allViewsReadonly();
+				const ro2 = store.nodeState.allViewsReadonly();
+				return {
+					reads,
+					liveCountLive,
+					liveCountIdle,
+					workSessions: [...workSessions],
+					node1Work,
+					node2Work,
+					sameBackingView: ro1.get("node-1") === ro2.get("node-1"),
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+
+		expect(result.reads).toBe(0);
+		expect(result.liveCountLive).toBe(1);
+		expect(result.liveCountIdle).toBe(1); // freshen is still a live command for sessionState
+		expect(result.workSessions).toEqual(["sess-live"]); // freshen excluded from activeWorkSessionIds
+		expect(result.node1Work).toBe(true);
+		expect(result.node2Work).toBe(true); // building base counts as active work
+		expect(result.sameBackingView).toBe(true);
+
+		// Incremental updates keep read-only helpers accurate.
+		const afterUpdate = await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.nodeState.push(
+				"node-2",
+				create(PushEventsRequestSchema, {
+					epoch: "ep-2",
+					events: [
+						create(EventSchema, {
+							seq: 2n,
+							at: BigInt(now + 1_000),
+							change: {
+								case: "base",
+								value: {
+									base: create(BaseSchema, {
+										id: "base-build",
+										project: "proj",
+										state: BaseState.WARM,
+									}),
+									what: "warm",
+									detail: "",
+								},
+							},
+						}),
+					],
+				}),
+				now + 1_000,
+				new Set(),
+			);
+			return {
+				node2WorkAfterWarm: store.nodeState.hasActiveWork("node-2"),
+			};
+		});
+		expect(afterUpdate.node2WorkAfterWarm).toBe(false);
+	});
 });

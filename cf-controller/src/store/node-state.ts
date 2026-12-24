@@ -47,6 +47,13 @@ export interface NodeStateView {
 	projectSteps: ProjectSteps[];
 }
 
+export interface ReadonlyNodeStateView {
+	readonly bases: readonly Base[];
+	readonly workspaces: readonly Workspace[];
+	readonly commands: readonly Command[];
+	readonly projectSteps: readonly ProjectSteps[];
+}
+
 export interface CommandStateCounts {
 	running: number;
 	queued: number;
@@ -826,6 +833,68 @@ export class NodeStateStore {
 			}
 		}
 		return out;
+	}
+
+	/**
+	 * Read-only view of all cached node states without deep-cloning protobuf
+	 * messages. Callers MUST NOT mutate returned messages or hold references
+	 * across async boundaries.
+	 */
+	allViewsReadonly(): ReadonlyMap<string, ReadonlyNodeStateView> {
+		this.ensureAllViewsFresh();
+		return this.viewCache;
+	}
+
+	/**
+	 * Counts live commands belonging to sessionId across all nodes directly from
+	 * the warm viewCache (zero protobuf clones), avoiding full-fleet cloning on
+	 * every PollSession wakeup.
+	 */
+	liveCommandCountForSession(sessionId: string): number {
+		this.ensureAllViewsFresh();
+		let live = 0;
+		for (const v of this.viewCache.values()) {
+			for (const c of v.commands) {
+				if (c.sessionId === sessionId && isCommandLive(c.state)) live++;
+			}
+		}
+		return live;
+	}
+
+	/**
+	 * Adds every sessionId with a live non-freshen command across all nodes into
+	 * out without cloning node_state views.
+	 */
+	addLiveWorkSessionIds(out: Set<string>): void {
+		this.ensureAllViewsFresh();
+		for (const v of this.viewCache.values()) {
+			for (const c of v.commands) {
+				if (c.sessionId && c.kind !== "freshen" && isCommandLive(c.state)) {
+					out.add(c.sessionId);
+				}
+			}
+		}
+	}
+
+	/**
+	 * Reports whether nodeId currently has any live command, active/preparing
+	 * workspace, or building base, read directly from the warm viewCache without
+	 * cloning protobuf messages.
+	 */
+	hasActiveWork(nodeId: string): boolean {
+		const v = this.cachedView(nodeId);
+		for (const c of v.commands) {
+			if (isCommandLive(c.state)) return true;
+		}
+		for (const w of v.workspaces) {
+			if (w.state === WorkspaceState.ACTIVE || w.state === WorkspaceState.PREPARING) {
+				return true;
+			}
+		}
+		for (const b of v.bases) {
+			if (b.state === BaseState.BUILDING) return true;
+		}
+		return false;
 	}
 
 	/** Command view by id on the first node (by node_id) holding it, served from cache when warm. */

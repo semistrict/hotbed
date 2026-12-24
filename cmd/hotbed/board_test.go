@@ -200,10 +200,18 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 	single := cliJSON("board", "task", "create", "-p", "cladefs", "Standalone task")
 	t3ID := single["task"].(map[string]any)["id"].(string)
 
-	// Task ls
+	// Task ls (including comma-separated --state filter)
 	tList := cliJSON("board", "task", "ls", "-p", "cladefs")
 	if ts, _ := tList["tasks"].([]any); len(ts) != 3 {
 		t.Fatalf("expected 3 open tasks, got %v", tList)
+	}
+	tFiltered := cliJSON("board", "task", "ls", "-p", "cladefs", "--state", "ready,waiting")
+	if ts, _ := tFiltered["tasks"].([]any); len(ts) != 3 {
+		t.Fatalf("expected 3 tasks for --state ready,waiting, got %v", tFiltered)
+	}
+	tReadyOnly := cliJSON("board", "task", "ls", "-p", "cladefs", "--state", "ready,claimed")
+	if ts, _ := tReadyOnly["tasks"].([]any); len(ts) != 2 {
+		t.Fatalf("expected 2 ready/claimed tasks (t1 + t3), got %v", tReadyOnly)
 	}
 
 	// A claim belongs to the claiming actor (principal + profile): it renews, releases,

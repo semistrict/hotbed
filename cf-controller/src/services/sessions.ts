@@ -134,13 +134,7 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 		const sess = ctrl.store.sessions.get(id);
 		const events = ctrl.store.sessions.eventsAfter(id, after);
 		const cursor = events.length > 0 ? events[events.length - 1].seq : after;
-		const views = ctrl.store.nodeState.allViews();
-		let live = 0;
-		for (const v of views.values()) {
-			for (const c of v.commands) {
-				if (c.sessionId === id && isCommandLive(c.state)) live++;
-			}
-		}
+		const live = ctrl.store.nodeState.liveCommandCountForSession(id);
 		return create(SessionEventsSchema, {
 			events,
 			cursor,

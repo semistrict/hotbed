@@ -417,13 +417,7 @@ export class ControllerContext {
 		for (const entry of this.creatingWS.values()) {
 			if (entry.sessionId) out.add(entry.sessionId);
 		}
-		for (const v of this.store.nodeState.allViews().values()) {
-			for (const c of v.commands) {
-				if (c.sessionId && c.kind !== "freshen" && isCommandLive(c.state)) {
-					out.add(c.sessionId);
-				}
-			}
-		}
+		this.store.nodeState.addLiveWorkSessionIds(out);
 		for (const [wsId, count] of this.activeWorkspaceSaves) {
 			if (count <= 0) continue;
 			try {
@@ -1126,7 +1120,6 @@ export class ControllerContext {
 			const node = this.withOnline(r.node);
 			if (!node.online && recent) offline.add(node.id);
 		}
-		const allViews = this.store.nodeState.allViews();
 		// Never abandon sessions belonging to active CI runs or running CI jobs;
 		// their lifetime is governed by the job's `timeout-minutes` (default 360m),
 		// not the interactive 60m session idle timeout (board #16150).
@@ -1165,7 +1158,7 @@ export class ControllerContext {
 				);
 				const liveWS: Workspace[] = [];
 				const liveCmds: Command[] = [];
-				for (const v of allViews.values()) {
+				for (const v of this.store.nodeState.allViewsReadonly().values()) {
 					for (const ws of v.workspaces) {
 						if (
 							ws.sessionId === id &&

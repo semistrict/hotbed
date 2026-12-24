@@ -100,6 +100,7 @@ function makeCloudHarness() {
 						? [create(CommandSchema, { id: "cmd-1", state: CommandState.RUNNING })]
 						: [],
 				}),
+				hasActiveWork: () => hasActiveCommand,
 			},
 			workerConfigs: { delete: () => {} },
 			daemonLogs: { log: () => {} },
