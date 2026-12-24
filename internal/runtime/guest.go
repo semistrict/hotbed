@@ -2,12 +2,14 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
 
 	"github.com/semistrict/hotbed/internal/api"
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
@@ -120,7 +122,7 @@ func (g *GuestRuntime) SendInput(ctx context.Context, wsID, cmdID string, data [
 	if err != nil {
 		return err
 	}
-	return c.SendInput(ctx, cmdID, data)
+	return mapGuestError(ctx, wsID, "sending input", c.SendInput(ctx, cmdID, data))
 }
 
 // VMExitReporter is optionally implemented by a GuestResolver that can tell
@@ -251,7 +253,8 @@ func (g *GuestRuntime) InspectCommand(ctx context.Context, wsID string, req *pb.
 	if err != nil {
 		return nil, api.Errorf(api.CodeConflict, "workspace %s VM is not running: %v", wsID, err)
 	}
-	return c.InspectCommand(ctx, req)
+	resp, err := c.InspectCommand(ctx, req)
+	return resp, mapGuestError(ctx, wsID, "in-guest inspection", err)
 }
 
 func (g *GuestRuntime) TraceCommand(ctx context.Context, wsID string, req *pb.TraceCommandRequest, emit inspect.Emit) error {
@@ -259,7 +262,7 @@ func (g *GuestRuntime) TraceCommand(ctx context.Context, wsID string, req *pb.Tr
 	if err != nil {
 		return api.Errorf(api.CodeConflict, "workspace %s VM is not running: %v", wsID, err)
 	}
-	return c.TraceCommand(ctx, req, emit)
+	return mapGuestError(ctx, wsID, "in-guest tracing", c.TraceCommand(ctx, req, emit))
 }
 
 func (g *GuestRuntime) SampleCommand(ctx context.Context, wsID string, req *pb.SampleCommandRequest, emit inspect.SampleEmit) error {
@@ -267,7 +270,7 @@ func (g *GuestRuntime) SampleCommand(ctx context.Context, wsID string, req *pb.S
 	if err != nil {
 		return api.Errorf(api.CodeConflict, "workspace %s VM is not running: %v", wsID, err)
 	}
-	return c.SampleCommand(ctx, req, emit)
+	return mapGuestError(ctx, wsID, "in-guest sampling", c.SampleCommand(ctx, req, emit))
 }
 
 func (g *GuestRuntime) CommandProfile(ctx context.Context, wsID string, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
@@ -275,7 +278,8 @@ func (g *GuestRuntime) CommandProfile(ctx context.Context, wsID string, req *pb.
 	if err != nil {
 		return nil, api.Errorf(api.CodeConflict, "workspace %s VM is not running: %v", wsID, err)
 	}
-	return c.CommandProfile(ctx, req)
+	prof, err := c.CommandProfile(ctx, req)
+	return prof, mapGuestError(ctx, wsID, "in-guest continuous profiling", err)
 }
 
 func (g *GuestRuntime) ForgetCommandProfile(ctx context.Context, wsID, cmdID string) error {
@@ -350,7 +354,8 @@ func (g *GuestRuntime) ListFiles(ctx context.Context, wsID string, repos []RepoR
 	for i, r := range repos {
 		req[i] = &guestdv1.RepoBase{Repo: r.Repo, BaseCommit: r.BaseCommit}
 	}
-	return c.ListFiles(ctx, req)
+	files, err := c.ListFiles(ctx, req)
+	return files, mapGuestError(ctx, wsID, "listing files", err)
 }
 
 func (g *GuestRuntime) GetFile(ctx context.Context, wsID, repo, baseCommit, relPath string) (*pb.FileContent, error) {
@@ -358,7 +363,8 @@ func (g *GuestRuntime) GetFile(ctx context.Context, wsID, repo, baseCommit, relP
 	if err != nil {
 		return nil, err
 	}
-	return c.GetFile(ctx, repo, baseCommit, relPath)
+	fc, err := c.GetFile(ctx, repo, baseCommit, relPath)
+	return fc, mapGuestError(ctx, wsID, "reading file", err)
 }
 
 func (g *GuestRuntime) DownloadFiles(ctx context.Context, wsID string, paths []string, send func(*pb.FileArchiveChunk) error) error {
@@ -366,7 +372,7 @@ func (g *GuestRuntime) DownloadFiles(ctx context.Context, wsID string, paths []s
 	if err != nil {
 		return err
 	}
-	return c.DownloadFiles(ctx, paths, send)
+	return mapGuestError(ctx, wsID, "downloading files", c.DownloadFiles(ctx, paths, send))
 }
 
 func (g *GuestRuntime) PutFile(ctx context.Context, wsID string, spec PutFileSpec) (*pb.PutFileResponse, error) {
@@ -384,7 +390,7 @@ func (g *GuestRuntime) PutFile(ctx context.Context, wsID string, spec PutFileSpe
 		Gid:          int32(spec.GID),
 	})
 	if err != nil {
-		return nil, err
+		return nil, mapGuestError(ctx, wsID, "writing file", err)
 	}
 	return &pb.PutFileResponse{Path: resp.GetPath(), SizeBytes: resp.GetSizeBytes()}, nil
 }
@@ -400,9 +406,66 @@ func (g *GuestRuntime) DeleteFile(ctx context.Context, wsID, path string, recurs
 		Force:     force,
 	})
 	if err != nil {
-		return nil, err
+		return nil, mapGuestError(ctx, wsID, "deleting file", err)
 	}
 	return &pb.DeleteFileResponse{Path: resp.GetPath(), Deleted: resp.GetDeleted()}, nil
+}
+
+// mapGuestError translates bare Connect errors from hotbed-guestd into
+// structured *api.Error values at the GuestRuntime boundary. Without this,
+// raw guestd Connect errors propagate into worker RPC handlers and
+// httpx/api.FromConnect, which misclassifies NotFound/InvalidArgument/
+// FailedPrecondition as CodeInternal (logging false server ERRORs and
+// returning HTTP 500), PermissionDenied as CodeNotAuthorized, and vsock
+// Unavailable/DeadlineExceeded as CodeControllerUnreachable.
+func mapGuestError(ctx context.Context, wsID, op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ae *api.Error
+	if errors.As(err, &ae) {
+		return err
+	}
+	var ce *connect.Error
+	if !errors.As(err, &ce) {
+		return err
+	}
+	for _, d := range ce.Details() {
+		msg, derr := connectproto.UnmarshalErrorDetail(d)
+		if derr != nil {
+			continue
+		}
+		if info, ok := msg.(*pb.ErrorInfo); ok {
+			return &api.Error{
+				Code:       api.Code(info.Code),
+				Message:    ce.Message(),
+				Suggestion: info.Suggestion,
+				Retryable:  info.Retryable,
+			}
+		}
+	}
+	switch ce.Code() {
+	case connect.CodeInvalidArgument, connect.CodePermissionDenied, connect.CodeResourceExhausted:
+		return api.Errorf(api.CodeInvalidArgs, "%s", ce.Message())
+	case connect.CodeNotFound:
+		return api.Errorf(api.CodeNotFound, "%s", ce.Message())
+	case connect.CodeAlreadyExists, connect.CodeFailedPrecondition:
+		return api.Errorf(api.CodeConflict, "%s", ce.Message())
+	case connect.CodeUnimplemented:
+		return api.Errorf(api.CodePlatformNotSupported, "VM guest agent (hotbed-guestd) does not support %s", op).
+			WithSuggestion("recreate the workspace after upgrading hotbed-guestd")
+	case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return &api.Error{
+			Code:      api.CodeWorkspaceFailed,
+			Message:   fmt.Sprintf("workspace %s VM unavailable during %s: %s", wsID, op, ce.Message()),
+			Retryable: true,
+		}
+	default:
+		return err
+	}
 }
 
 func (g *GuestRuntime) DialPort(ctx context.Context, wsID string, port uint16) (net.Conn, error) {

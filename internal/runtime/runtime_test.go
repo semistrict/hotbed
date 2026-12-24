@@ -18,8 +18,10 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
+	"github.com/semistrict/hotbed/internal/api"
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	"github.com/semistrict/hotbed/internal/gen/guestd/v1/guestdv1connect"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/unit"
@@ -388,5 +390,185 @@ func TestGuestRuntimeOOMStatusEnsureVMAndReclaim(t *testing.T) {
 	if !gst.Exited || !gst.OOMKilled || gst.Signal != 9 || gst.Result != "oom-kill" || gst.MemoryPeak != 7<<30 || gst.MemorySwapPeak != 1<<30 ||
 		gst.WorkDiskTotalBytes != 256<<30 || gst.WorkDiskAvailBytes != 512<<20 {
 		t.Fatalf("guest OOM status = %+v", gst)
+	}
+}
+
+type errGuestHandler struct {
+	guestdv1connect.UnimplementedGuestServiceHandler
+	putErr error
+}
+
+func (e *errGuestHandler) PutFile(_ context.Context, _ *guestdv1.PutFileRequest) (*guestdv1.PutFileResponse, error) {
+	return nil, e.putErr
+}
+
+// TestGuestRuntimeMapsGuestConnectErrors verifies that bare Connect errors
+// returned by hotbed-guestd over vsock are mapped into structured *api.Error
+// codes at the GuestRuntime boundary instead of leaking raw Connect errors
+// into httpx/api.FromConnect (which turns NotFound/InvalidArgument/
+// FailedPrecondition into CodeInternal + daemon ERROR logs, PermissionDenied
+// into CodeNotAuthorized, and vsock Unavailable into CodeControllerUnreachable).
+func TestGuestRuntimeMapsGuestConnectErrors(t *testing.T) {
+	t.Parallel()
+
+	workDir := t.TempDir()
+	repoDir := filepath.Join(workDir, "demo")
+	if err := os.MkdirAll(filepath.Join(repoDir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "plain.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "subdir", "child.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "rt-err-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	srv, err := guestd.NewServer(guestd.ServerConfig{
+		WorkDir:  workDir,
+		StateDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	realSock := filepath.Join(sockDir, "real.sock")
+	realLn, err := net.Listen("unix", realSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = realLn.Close() })
+	go func() { _ = srv.ServeControl(ctx, realLn) }()
+
+	// Second socket backed by errGuestHandler to inject arbitrary Connect codes.
+	injSock := filepath.Join(sockDir, "inj.sock")
+	injLn, err := net.Listen("unix", injSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = injLn.Close() })
+	inj := &errGuestHandler{}
+	cs := connect.NewServer()
+	guestdv1connect.RegisterGuestServiceHandler(cs, inj)
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, cs)
+	injSrv := &http.Server{Handler: mux}
+	go func() { _ = injSrv.Serve(injLn) }()
+	t.Cleanup(func() { _ = injSrv.Close() })
+
+	deadSock := filepath.Join(sockDir, "dead.sock")
+	res := &fakeResolver{
+		clients: map[string]*guestd.Client{
+			"ws-real": guestd.NewClient(guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: realSock})),
+			"ws-inj":  guestd.NewClient(guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: injSock})),
+			"ws-dead": guestd.NewClient(guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: deadSock})),
+		},
+		stopped: map[string]bool{},
+	}
+	rt := runtime.NewGuestRuntime(res)
+
+	// 1. PutFile with missing parent directory -> CodeNotFound (not CodeInternal).
+	_, err = rt.PutFile(ctx, "ws-real", runtime.PutFileSpec{
+		Path: "/work/demo/no-such-dir/file.txt",
+		Data: []byte("abc"),
+	})
+	if got := api.CodeOf(err); got != api.CodeNotFound {
+		t.Fatalf("PutFile missing parent: code = %s (%v), want %s", got, err, api.CodeNotFound)
+	}
+
+	// 2. PutFile whose parent is a regular file -> CodeInvalidArgs.
+	_, err = rt.PutFile(ctx, "ws-real", runtime.PutFileSpec{
+		Path: "/work/demo/plain.txt/child",
+		Data: []byte("abc"),
+	})
+	if got := api.CodeOf(err); got != api.CodeInvalidArgs {
+		t.Fatalf("PutFile parent not dir: code = %s (%v), want %s", got, err, api.CodeInvalidArgs)
+	}
+
+	// 3. DeleteFile on missing file -> CodeNotFound.
+	_, err = rt.DeleteFile(ctx, "ws-real", "/work/demo/missing.txt", false, false)
+	if got := api.CodeOf(err); got != api.CodeNotFound {
+		t.Fatalf("DeleteFile missing: code = %s (%v), want %s", got, err, api.CodeNotFound)
+	}
+
+	// 4. DeleteFile on non-empty directory without recursive -> CodeInvalidArgs.
+	_, err = rt.DeleteFile(ctx, "ws-real", "/work/demo/subdir", false, false)
+	if got := api.CodeOf(err); got != api.CodeInvalidArgs {
+		t.Fatalf("DeleteFile non-empty dir: code = %s (%v), want %s", got, err, api.CodeInvalidArgs)
+	}
+
+	// 5. GetFile on missing file -> CodeNotFound; on directory -> CodeInvalidArgs.
+	_, err = rt.GetFile(ctx, "ws-real", "demo", "", "missing.txt")
+	if got := api.CodeOf(err); got != api.CodeNotFound {
+		t.Fatalf("GetFile missing: code = %s (%v), want %s", got, err, api.CodeNotFound)
+	}
+	_, err = rt.GetFile(ctx, "ws-real", "demo", "", "subdir")
+	if got := api.CodeOf(err); got != api.CodeInvalidArgs {
+		t.Fatalf("GetFile dir: code = %s (%v), want %s", got, err, api.CodeInvalidArgs)
+	}
+
+	// 6. ListFiles on missing repo -> CodeNotFound.
+	_, err = rt.ListFiles(ctx, "ws-real", []runtime.RepoRef{{Repo: "no-such-repo"}})
+	if got := api.CodeOf(err); got != api.CodeNotFound {
+		t.Fatalf("ListFiles missing repo: code = %s (%v), want %s", got, err, api.CodeNotFound)
+	}
+
+	// 7. DownloadFiles on missing path -> CodeNotFound.
+	err = rt.DownloadFiles(ctx, "ws-real", []string{"/work/demo/missing.txt"}, func(*pb.FileArchiveChunk) error { return nil })
+	if got := api.CodeOf(err); got != api.CodeNotFound {
+		t.Fatalf("DownloadFiles missing: code = %s (%v), want %s", got, err, api.CodeNotFound)
+	}
+
+	// 8. SendInput on unknown command -> CodeNotFound; on non-TTY command -> CodeConflict.
+	err = rt.SendInput(ctx, "ws-real", "no-such-cmd", []byte("hi"))
+	if got := api.CodeOf(err); got != api.CodeNotFound {
+		t.Fatalf("SendInput missing cmd: code = %s (%v), want %s", got, err, api.CodeNotFound)
+	}
+	if err := rt.StartCommand(ctx, "ws-real", runtime.CommandSpec{
+		ID:   "c-notty",
+		Argv: []string{"/bin/sh", "-c", "true"},
+		Dir:  workDir,
+	}); err != nil {
+		t.Fatalf("StartCommand: %v", err)
+	}
+	err = rt.SendInput(ctx, "ws-real", "c-notty", []byte("hi"))
+	if got := api.CodeOf(err); got != api.CodeConflict {
+		t.Fatalf("SendInput non-tty cmd: code = %s (%v), want %s", got, err, api.CodeConflict)
+	}
+
+	// 9. Guest OS PermissionDenied maps to CodeInvalidArgs (never CodeNotAuthorized).
+	inj.putErr = connect.NewError(connect.CodePermissionDenied, "open /etc/shadow: permission denied")
+	_, err = rt.PutFile(ctx, "ws-inj", runtime.PutFileSpec{Path: "/etc/shadow", Data: []byte("x")})
+	if got := api.CodeOf(err); got != api.CodeInvalidArgs {
+		t.Fatalf("PutFile permission denied: code = %s (%v), want %s", got, err, api.CodeInvalidArgs)
+	}
+
+	// 10. Real guest Internal error stays CodeInternal.
+	inj.putErr = connect.NewError(connect.CodeInternal, "disk i/o error")
+	_, err = rt.PutFile(ctx, "ws-inj", runtime.PutFileSpec{Path: "/work/demo/x", Data: []byte("x")})
+	if got := api.CodeOf(err); got != api.CodeInternal {
+		t.Fatalf("PutFile internal error: code = %s (%v), want %s", got, err, api.CodeInternal)
+	}
+
+	// 11. Dead vsock (Unavailable) maps to retryable CodeWorkspaceFailed, never CodeControllerUnreachable.
+	_, err = rt.PutFile(ctx, "ws-dead", runtime.PutFileSpec{Path: "/work/demo/x", Data: []byte("x"), Append: true})
+	ae := api.FromConnect(err)
+	if ae.Code != api.CodeWorkspaceFailed || !ae.Retryable {
+		t.Fatalf("PutFile dead vsock: got %+v, want retryable %s", ae, api.CodeWorkspaceFailed)
+	}
+
+	// 12. Caller-cancelled context stays context.Canceled (not WorkspaceFailed).
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	_, err = rt.PutFile(canceledCtx, "ws-dead", runtime.PutFileSpec{Path: "/work/demo/x", Data: []byte("x"), Append: true})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("PutFile canceled ctx: got %v, want context.Canceled", err)
 	}
 }

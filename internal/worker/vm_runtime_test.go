@@ -13,9 +13,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	"github.com/google/go-cmp/cmp"
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 	"github.com/semistrict/hotbed/internal/api"
@@ -1761,5 +1763,120 @@ func TestPeakMemoryBytesExcludesReclaimablePageCache(t *testing.T) {
 	}, *now)
 	if hostCmd.rec.PeakMemoryBytes != hostAnon {
 		t.Fatalf("host cgroup PeakMemoryBytes = %d, want hostAnon %d (not MemoryCurrent)", hostCmd.rec.PeakMemoryBytes, int64(hostAnon))
+	}
+}
+
+func TestEngineFileOpsViaGuestRuntimeErrorCodes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	workDir := filepath.Join(dir, "guest-work")
+	repoDir := filepath.Join(workDir, "demo")
+	if err := os.MkdirAll(filepath.Join(repoDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "ok.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "sub", "item.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "hb-vmfile-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	srv, err := guestd.NewServer(guestd.ServerConfig{
+		WorkDir:  workDir,
+		StateDir: filepath.Join(dir, "guest-state"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	ctrlSock := filepath.Join(sockDir, "ctrl.sock")
+	ln, err := net.Listen("unix", ctrlSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = srv.ServeControl(ctx, ln) }()
+
+	resolver := &testGuestResolver{
+		clients: map[string]*guestd.Client{
+			"ws-vmfiles": guestd.NewClient(guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})),
+		},
+	}
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:       filepath.Join(dir, "worker-data"),
+		NodeID:    "n-vmfiles",
+		Host:      "vmfiles-host",
+		Store:     store,
+		BaseImage: fake.BaseImage(store),
+		Units:     &fake.Units{},
+		System:    fake.NewSystem(),
+		Runtime:   runtime.NewGuestRuntime(resolver),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	eng.mu.Lock()
+	eng.workspaces["ws-vmfiles"] = &workspace{
+		rec: &pb.WorkspaceRecord{
+			Workspace: &pb.Workspace{
+				Id:      "ws-vmfiles",
+				State:   idle,
+				Runtime: runtime.KindVM,
+				Repos:   []*pb.WorkspaceRepo{{Repo: "demo"}},
+			},
+			Volume: "vol-vmfiles",
+		},
+	}
+	eng.mu.Unlock()
+
+	if _, err := eng.File(ctx, "ws-vmfiles", "demo/missing.txt"); api.CodeOf(err) != api.CodeNotFound {
+		t.Fatalf("Engine.File missing via VM: code = %s (%v), want %s", api.CodeOf(err), err, api.CodeNotFound)
+	}
+	if _, err := eng.File(ctx, "ws-vmfiles", "demo/sub"); api.CodeOf(err) != api.CodeInvalidArgs {
+		t.Fatalf("Engine.File dir via VM: code = %s (%v), want %s", api.CodeOf(err), err, api.CodeInvalidArgs)
+	}
+	if _, err := eng.PutFile(ctx, &pb.PutFileRequest{
+		WorkspaceId: "ws-vmfiles",
+		Path:        "/work/demo/no-such-dir/f.txt",
+		Data:        []byte("hi"),
+	}); api.CodeOf(err) != api.CodeNotFound {
+		t.Fatalf("Engine.PutFile missing parent via VM: code = %s (%v), want %s", api.CodeOf(err), err, api.CodeNotFound)
+	}
+	if _, err := eng.DeleteFile(ctx, &pb.DeleteFileRequest{
+		WorkspaceId: "ws-vmfiles",
+		Path:        "/work/demo/missing.txt",
+	}); api.CodeOf(err) != api.CodeNotFound {
+		t.Fatalf("Engine.DeleteFile missing via VM: code = %s (%v), want %s", api.CodeOf(err), err, api.CodeNotFound)
+	}
+	if _, err := eng.DeleteFile(ctx, &pb.DeleteFileRequest{
+		WorkspaceId: "ws-vmfiles",
+		Path:        "/work/demo/sub",
+	}); api.CodeOf(err) != api.CodeInvalidArgs {
+		t.Fatalf("Engine.DeleteFile non-empty dir via VM: code = %s (%v), want %s", api.CodeOf(err), err, api.CodeInvalidArgs)
+	}
+}
+
+func TestIsUserStartErrorIncludesE2BIG(t *testing.T) {
+	t.Parallel()
+	if !isUserStartError(fmt.Errorf("fork/exec /usr/bin/bash: %w", syscall.E2BIG)) {
+		t.Fatal("isUserStartError(syscall.E2BIG) = false, want true")
+	}
+	if !isUserStartError(connect.NewError(connect.CodeInternal, "start command: fork/exec /usr/bin/bash: argument list too long")) {
+		t.Fatal("isUserStartError(guestd E2BIG message) = false, want true")
+	}
+	if isUserStartError(connect.NewError(connect.CodeInternal, "start command: unexpected cgroup failure")) {
+		t.Fatal("isUserStartError(internal cgroup failure) = true, want false")
 	}
 }

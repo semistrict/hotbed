@@ -833,7 +833,8 @@ func (e *Engine) fileViaRuntime(ctx context.Context, wsID, path string, repos []
 	}
 	fc, err := e.cfg.Runtime.GetFile(ctx, wsID, r.Repo, r.BaseCommit, rel)
 	if err != nil {
-		if api.CodeOf(err) == api.CodeNodesBusy {
+		var ae *api.Error
+		if errors.As(err, &ae) {
 			return nil, err
 		}
 		if errors.Is(err, os.ErrNotExist) {

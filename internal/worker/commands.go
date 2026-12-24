@@ -3006,11 +3006,15 @@ func isUserStartError(err error) bool {
 	if errors.Is(err, exec.ErrNotFound) ||
 		errors.Is(err, os.ErrNotExist) ||
 		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.E2BIG) ||
 		errors.Is(err, syscall.ENAMETOOLONG) ||
 		errors.Is(err, syscall.EACCES) ||
 		errors.Is(err, syscall.ENOEXEC) ||
 		errors.Is(err, syscall.EISDIR) ||
 		errors.Is(err, syscall.ENOTDIR) {
+		return true
+	}
+	if strings.Contains(err.Error(), "argument list too long") {
 		return true
 	}
 	switch connect.CodeOf(err) {
