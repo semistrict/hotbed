@@ -26,6 +26,7 @@ import {
 import { type Candidate, candidateUnfit, chooseCandidate } from "../src/placement.ts";
 import {
 	createCIService,
+	isPreStartWorkspaceInfraFailure,
 	jobSessionId,
 	jobVMMemoryBytes,
 	MAX_LOST_WORKSPACE_LAUNCHES,
@@ -457,6 +458,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 			store: {
 				fleet: { isMember: (id: string) => !opts.retiredNodes?.has(id) },
 				sessions: { touch: () => {} },
+				daemonLogs: { log: () => {} },
 				ci: {
 					activeRuns: () => (run.status === "running" ? [run] : []),
 					getRun: () => run,
@@ -1391,6 +1393,124 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		// What it logged before its workspace went is archived.
 		expect(job.logObjectKey).not.toBe("");
 		expect(h.store.has(job.logObjectKey)).toBe(true);
+	});
+
+	it("classifies transient pre-start workspace infra failures without matching setup-step errors", () => {
+		expect(
+			isPreStartWorkspaceInfraFailure(
+				"its workspace failed: could not start Firecracker VM: dial unix /run/machined/machined.sock: connect: no such file or directory",
+			),
+		).toBe(true);
+		expect(
+			isPreStartWorkspaceInfraFailure(
+				"its workspace failed: workspace w1 failed to boot 3 times in a row (hotbed-guestd timed out)",
+			),
+		).toBe(true);
+		expect(
+			isPreStartWorkspaceInfraFailure(
+				"its workspace failed: workspace w1's cladefs cell is wedged EBUSY; rerun to get a fresh workspace",
+			),
+		).toBe(true);
+		expect(
+			isPreStartWorkspaceInfraFailure(
+				"its workspace failed: this node lost the cladefs cell of workspace w1, so nothing can run in it again",
+			),
+		).toBe(true);
+		expect(
+			isPreStartWorkspaceInfraFailure(
+				"its workspace failed: base foo-vm-abc failed at step 20-deps: exit status 1",
+			),
+		).toBe(false);
+		expect(isPreStartWorkspaceInfraFailure("exit status 1")).toBe(false);
+	});
+
+	it("relaunches a job whose workspace failed to boot before execution, then fails cleanly after MAX_LOST_WORKSPACE_LAUNCHES", async () => {
+		const vmBootErr =
+			"its workspace failed: could not start Firecracker VM: dial unix /run/machined/machined.sock: connect: no such file or directory";
+		const finishedByCmd = new Map([
+			[
+				"cmd-1",
+				{
+					state: CommandState.FAILED,
+					seconds: 0,
+					endedAt: 1200n,
+					reason: vmBootErr,
+				},
+			],
+		]);
+		const h = makeSettleHarness({
+			nowMs: 1300,
+			run: baseRun({ keepOnFail: 1 }),
+			jobs: [baseJob()],
+			finishedByCmd,
+			streamByCmd: new Map([["cmd-1", { chunks: [], eof: false, hasOutput: false }]]),
+		});
+
+		for (let i = 1; i < MAX_LOST_WORKSPACE_LAUNCHES; i++) {
+			await h.runner.settleCI();
+			const job = h.jobs.get("ci-test1/test")!;
+			expect(job.status).toBe("queued");
+			expect(job.workspaceId).toBe("");
+			expect(job.commandId).toBe("");
+			expect(job.errorMsg).toContain(
+				`launching again (${i} of ${MAX_LOST_WORKSPACE_LAUNCHES - 1} relaunches)`,
+			);
+			expect(h.run.status).toBe("running");
+
+			// Simulate the next launch failing the same way before starting.
+			const nextCmd = `cmd-${i + 1}`;
+			finishedByCmd.set(nextCmd, {
+				state: CommandState.FAILED,
+				seconds: 0,
+				endedAt: BigInt(1200 + i * 20_000),
+				reason: vmBootErr,
+			});
+			h.jobs.set("ci-test1/test", {
+				...job,
+				status: "running",
+				workspaceId: `ws-${i + 1}`,
+				commandId: nextCmd,
+				nodeId: "node-1",
+				startedAt: 1000 + i * 20_000,
+			});
+		}
+
+		// Final attempt exhausts MAX_LOST_WORKSPACE_LAUNCHES and settles as an infra failure.
+		await h.runner.settleCI();
+		const finalJob = h.jobs.get("ci-test1/test")!;
+		expect(finalJob.status).toBe("completed");
+		expect(finalJob.conclusion).toBe("failure");
+		expect(finalJob.errorMsg).toBe(
+			`infrastructure error, not the job's: ${vmBootErr} (each of its ${MAX_LOST_WORKSPACE_LAUNCHES} launches failed before the job started)`,
+		);
+		expect(h.run.status).toBe("completed");
+	});
+
+	it("does not relaunch a job that fails before starting due to a broken setup step", async () => {
+		const setupErr = "its workspace failed: base foo-vm-abc failed at step 20-deps: exit status 1";
+		const h = makeSettleHarness({
+			nowMs: 1300,
+			run: baseRun({ keepOnFail: 0 }),
+			jobs: [baseJob()],
+			finishedByCmd: new Map([
+				[
+					"cmd-1",
+					{
+						state: CommandState.FAILED,
+						seconds: 0,
+						endedAt: 1200n,
+						reason: setupErr,
+					},
+				],
+			]),
+			streamByCmd: new Map([["cmd-1", { chunks: [], eof: false, hasOutput: false }]]),
+		});
+
+		await h.runner.settleCI();
+		const job = h.jobs.get("ci-test1/test")!;
+		expect(job.status).toBe("completed");
+		expect(job.conclusion).toBe("failure");
+		expect(job.errorMsg).toBe(setupErr);
 	});
 });
 

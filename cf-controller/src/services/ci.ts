@@ -178,11 +178,33 @@ const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
 const RETRY_BACKOFF_MAX_MS = 120_000;
 /**
- * How many times a job is launched again after its workspace was released
- * under it before its command started (WorkspaceReleasedError), before it
- * fails as an infrastructure error.
+ * How many times a job is launched again after its workspace was released or
+ * failed with a pre-execution infrastructure error before its command started,
+ * before it fails as an infrastructure error.
  */
 export const MAX_LOST_WORKSPACE_LAUNCHES = 3;
+
+const WORKSPACE_FAILED_PREFIX = "its workspace failed: ";
+
+/**
+ * Reports whether a command failure reason (for a command that never started
+ * executing) is a transient node/VM/storage infrastructure failure from
+ * worker failWorkspaceLocked rather than a project setup-step error.
+ */
+export function isPreStartWorkspaceInfraFailure(reason: string): boolean {
+	if (!reason.startsWith(WORKSPACE_FAILED_PREFIX)) return false;
+	const detail = reason.slice(WORKSPACE_FAILED_PREFIX.length);
+	return (
+		detail.includes("could not start Firecracker VM") ||
+		detail.includes("could not start VM") ||
+		detail.includes("hotbed-guestd timed out") ||
+		detail.includes("cladefs cell is wedged EBUSY") ||
+		detail.includes("lost the cladefs cell") ||
+		detail.includes("could not fork its base") ||
+		detail.includes("could not fork") ||
+		detail.includes("interrupted by a worker restart")
+	);
+}
 /** The longest a CI job's session ID is (its random suffix included). */
 const JOB_SESSION_ID_MAX = 32;
 const OUTPUT_EOF_GRACE_MS = 30_000;
@@ -931,11 +953,16 @@ export function createCIService(
 	let tickStartedAt = 0;
 	let settleStartedAt = 0;
 
-	/** Forgets job's launch retries: it launched, or it no longer waits to. */
-	function forgetRetries(jobId: string): void {
+	/** Forgets job's launch backoff once a launch succeeds; keeps lostCount until the job settles. */
+	function forgetLaunchBackoff(jobId: string): void {
 		retryAfter.delete(jobId);
 		retryCount.delete(jobId);
 		memoryQueue.forget(jobId);
+	}
+
+	/** Forgets job's launch retries and relaunch budget once it completes, skips, or reruns. */
+	function forgetRetries(jobId: string): void {
+		forgetLaunchBackoff(jobId);
 		lostCount.delete(jobId);
 	}
 
@@ -2342,7 +2369,7 @@ export function createCIService(
 				// Cancellation or a rerun won the race with placement.
 				throw new Error("merge group leader changed during launch");
 			}
-			forgetRetries(job.id);
+			forgetLaunchBackoff(job.id);
 			ctrl.store.ci.updateJob(job.id, {
 				status: "running",
 				startedAt,
@@ -2758,6 +2785,90 @@ export function createCIService(
 				continue;
 			}
 
+			// If the workspace failed or was released due to a transient node/VM/storage
+			// infrastructure error BEFORE a single byte of the job command ran, relaunch
+			// cleanly on a fresh workspace (bounded by MAX_LOST_WORKSPACE_LAUNCHES) instead
+			// of permanently failing the CI job red with an empty log.
+			let preStartInfraExhausted = "";
+			if (
+				!job.mergeGroup &&
+				!retired &&
+				!commandStarted &&
+				finished.state === CommandState.FAILED
+			) {
+				const liveBeforeRelaunch = ctrl.store.ci.getJob(job.id);
+				if (
+					liveBeforeRelaunch.status !== "running" ||
+					liveBeforeRelaunch.attempt !== job.attempt ||
+					liveBeforeRelaunch.commandId !== job.commandId
+				) {
+					continue;
+				}
+				const preStartLost = workspaceLostUnder(null, job.workspaceId);
+				const preStartInfra = preStartLost
+					? preStartLost.message
+					: isPreStartWorkspaceInfraFailure(finished.reason)
+						? finished.reason
+						: "";
+				if (preStartInfra) {
+					const lostLaunches = (lostCount.get(job.id) ?? 0) + 1;
+					if (lostLaunches < MAX_LOST_WORKSPACE_LAUNCHES) {
+						lostCount.set(job.id, lostLaunches);
+						retryAfter.set(job.id, ctrl.now() + RETRY_BACKOFF_MS);
+						const staleWsId = job.workspaceId;
+						const runSessionId = run.sessionId;
+						ctrl.store.ci.updateJob(job.id, {
+							status: "queued",
+							workspaceId: "",
+							commandId: "",
+							nodeId: "",
+							startedAt: 0,
+							endedAt: 0,
+							durationMs: 0,
+							errorMsg: boundJobErrorMsg(
+								`${preStartInfra}; launching again (${lostLaunches} of ${MAX_LOST_WORKSPACE_LAUNCHES - 1} relaunches)`,
+							),
+						});
+						ctrl.store.daemonLogs.log(
+							DaemonLogLevel.WARN,
+							"ci job failed before starting due to workspace infrastructure error; launching again",
+							{
+								runId: run.id,
+								jobId: job.id,
+								workspace: staleWsId,
+								nodeId: job.nodeId,
+								reason: preStartInfra,
+								relaunch: lostLaunches,
+							},
+							ctrl.now(),
+						);
+						if (staleWsId) {
+							ctrl.waitUntil(
+								(async () => {
+									try {
+										const wsRow = ctrl.store.workspaces.get(staleWsId);
+										await ctrl.releaseWorkspace(
+											staleWsId,
+											`CI job ${job.id} relaunching after pre-start workspace failure`,
+										);
+										if (wsRow.session && wsRow.session !== runSessionId) {
+											await ctrl.endSession(
+												wsRow.session,
+												"CI job's workspace failed before it started",
+											);
+										}
+									} catch {
+										// best effort cleanup
+									}
+								})(),
+							);
+						}
+						continue;
+					}
+					preStartInfraExhausted = `infrastructure error, not the job's: ${preStartInfra} (each of its ${MAX_LOST_WORKSPACE_LAUNCHES} launches failed before the job started)`;
+				}
+			}
+
 			const archived = await archiveCommandLogAndExtractResult(run, job);
 			let conclusion = "failure";
 			if (finished.state === CommandState.SUCCEEDED) conclusion = "success";
@@ -2807,11 +2918,13 @@ export function createCIService(
 				endedAt,
 				durationMs,
 				errorMsg: boundJobErrorMsg(
-					retired
-						? finished.reason
-						: lostMidJob
-							? `infrastructure error, not the job's: ${lostMidJob.message} while the job ran`
-							: archived.envelope?.error_msg || finished.reason || "",
+					preStartInfraExhausted
+						? preStartInfraExhausted
+						: retired
+							? finished.reason
+							: lostMidJob
+								? `infrastructure error, not the job's: ${lostMidJob.message} while the job ran`
+								: archived.envelope?.error_msg || finished.reason || "",
 				),
 			};
 			if (archived.envelope?.steps) {
@@ -2873,6 +2986,7 @@ export function createCIService(
 					}
 				}
 			} else {
+				forgetRetries(job.id);
 				ctrl.store.ci.updateJob(job.id, patch);
 				if (conclusion === "failure") notifyFailure({ jobId: job.id });
 			}
