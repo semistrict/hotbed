@@ -8,21 +8,10 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { num, str } from "../sql-values.ts";
-import { marshal, unmarshal, type Row, type SqlKernel } from "./kernel.ts";
+import { marshal, prefixUpperBound, unmarshal, type Row, type SqlKernel } from "./kernel.ts";
 import type { ProjectStore } from "./projects.ts";
 
 const MAX_HEADLINE_METRICS = 4;
-
-/** Smallest string strictly greater than every string starting with prefix (BINARY collation). */
-function prefixUpperBound(prefix: string): string | null {
-	for (let i = prefix.length - 1; i >= 0; i--) {
-		const code = prefix.charCodeAt(i);
-		if (code < 0xffff) {
-			return prefix.slice(0, i) + String.fromCharCode(code + 1);
-		}
-	}
-	return null;
-}
 
 const BENCHMARK_SELECT = `SELECT b.id, p.name AS project, b.doc
 	FROM benchmarks b JOIN projects p ON p.id = b.project_id`;

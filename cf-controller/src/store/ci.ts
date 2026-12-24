@@ -4,7 +4,7 @@ import {
 	type CIFailureBridgeNotice,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { num, str } from "../sql-values.ts";
-import { desc, eq, lte, gt, and, asc, inArray, like, or, sql } from "drizzle-orm";
+import { desc, eq, gte, lt, lte, gt, and, asc, inArray, or, sql } from "drizzle-orm";
 import {
 	ciAttempts,
 	ciBlobs,
@@ -17,7 +17,7 @@ import {
 } from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { KEEP_HISTORY_MS } from "./commands.ts";
-import { idChunks, type SqlKernel } from "./kernel.ts";
+import { idChunks, prefixUpperBound, type SqlKernel } from "./kernel.ts";
 
 export type CIRunRow = typeof ciRuns.$inferSelect;
 export type CIStatusReport = typeof ciStatusReports.$inferSelect;
@@ -254,7 +254,16 @@ export class CIStore {
 		if (project) conds.push(eq(ciRuns.project, project));
 		const sha = shaFilter.trim().toLowerCase();
 		if (sha) {
-			conds.push(sha.length === 40 ? eq(ciRuns.sha, sha) : like(ciRuns.sha, `${sha}%`));
+			// Include sha != '' so SQLite can use the partial index ci_runs_project_sha,
+			// and use BINARY range bounds so SQL LIKE wildcards ('%', '_') are matched literally.
+			conds.push(sql`${ciRuns.sha} != ''`);
+			if (sha.length === 40) {
+				conds.push(eq(ciRuns.sha, sha));
+			} else {
+				conds.push(gte(ciRuns.sha, sha));
+				const upper = prefixUpperBound(sha);
+				if (upper !== null) conds.push(lt(ciRuns.sha, upper));
+			}
 		}
 		if (conds.length > 0) {
 			return this.sql.db
@@ -531,14 +540,16 @@ export class CIStore {
 		workflowName: string,
 		sha: string,
 	): CIRunRow | undefined {
-		if (!project || !sha) return undefined;
+		const normSha = sha.trim().toLowerCase();
+		if (!project || !normSha) return undefined;
 		const rows = this.sql.db
 			.select()
 			.from(ciRuns)
 			.where(
 				and(
 					eq(ciRuns.project, project),
-					eq(ciRuns.sha, sha),
+					sql`${ciRuns.sha} != ''`,
+					eq(ciRuns.sha, normSha),
 					eq(ciRuns.status, "running"),
 					eq(ciRuns.clean, 1),
 				),
@@ -963,10 +974,21 @@ export class CIStore {
 		if (project) conds.push(eq(ciJobSkips.project, project));
 		const sha = shaFilter.trim().toLowerCase();
 		if (sha) {
-			const match =
-				sha.length === 40
-					? or(eq(ciJobSkips.sha, sha), eq(ciJobSkips.treeSha, sha))
-					: or(like(ciJobSkips.sha, `${sha}%`), like(ciJobSkips.treeSha, `${sha}%`));
+			let match;
+			if (sha.length === 40) {
+				match = or(eq(ciJobSkips.sha, sha), eq(ciJobSkips.treeSha, sha));
+			} else {
+				const upper = prefixUpperBound(sha);
+				const shaMatch =
+					upper !== null
+						? and(gte(ciJobSkips.sha, sha), lt(ciJobSkips.sha, upper))
+						: gte(ciJobSkips.sha, sha);
+				const treeMatch =
+					upper !== null
+						? and(gte(ciJobSkips.treeSha, sha), lt(ciJobSkips.treeSha, upper))
+						: gte(ciJobSkips.treeSha, sha);
+				match = or(shaMatch, treeMatch);
+			}
 			if (match) conds.push(match);
 		}
 		if (conds.length > 0) {

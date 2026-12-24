@@ -461,8 +461,8 @@ export function createWorkspaceService(
 	 * what the call asks and do something else (Resources.capabilities).
 	 */
 	function requireCapability(nodeId: string, host: string, cap: string, what: string): void {
-		const nv = ctrl.views().find((v) => v.node.id === nodeId);
-		const caps = nv?.hb?.resources?.capabilities ?? nv?.node.resources?.capabilities ?? [];
+		const row = ctrl.store.fleet.tryGetActive(nodeId);
+		const caps = row?.hb?.resources?.capabilities ?? row?.node.resources?.capabilities ?? [];
 		if (!caps.includes(cap)) {
 			throw hotbedError(
 				ErrorCode.PlatformNotSupported,
@@ -483,9 +483,25 @@ export function createWorkspaceService(
 	}
 
 	function viewWorkspace(id: string): Workspace {
-		for (const nv of ctrl.views()) {
-			const ws = nv.workspaces.find((w) => w.id === id);
-			if (ws) return ws;
+		for (const [nodeId, state] of ctrl.store.nodeState.allViewsReadonly()) {
+			const raw = state.workspaces.find((w) => w.id === id);
+			if (!raw) continue;
+			const row = ctrl.store.fleet.tryGetActive(nodeId);
+			if (!row) continue;
+			const ws = clone(WorkspaceSchema, raw);
+			ws.node = row.node.hostname;
+			if (ws.sessionId) {
+				const sess = ctrl.store.sessions.tryGet(ws.sessionId);
+				if (sess?.project) ws.project = sess.project;
+			}
+			if (ctrl.withOnline(row.node).online && row.hb) {
+				const hbWs = row.hb.workspaces.find((u) => u.id === ws.id);
+				if (hbWs) {
+					ws.exclusiveBytes = hbWs.exclusiveBytes;
+					ws.sharedBytes = hbWs.sharedBytes;
+				}
+			}
+			return ws;
 		}
 		throw hotbedError(ErrorCode.NotFound, `no workspace ${id}`);
 	}
@@ -1264,16 +1280,19 @@ export function createWorkspaceService(
 					oldRow = null;
 				}
 				if (oldRow && !oldRow.released && oldRow.session === curSessForResume.id) {
-					const nv = ctrl.views().find((v) => v.node.id === oldRow.node);
-					const found = nv?.workspaces.find((w) => w.id === cap.workspaceId);
+					const nodeRow = ctrl.store.fleet.tryGetActive(oldRow.node);
+					const found = ctrl.store.nodeState
+						.allViewsReadonly()
+						.get(oldRow.node)
+						?.workspaces.find((w) => w.id === cap.workspaceId);
 					const nodeFits =
-						Boolean(nv?.online) &&
-						nv?.tunnelConnected !== false &&
-						(!placement.node || nv?.node.hostname === placement.node) &&
-						(!placement.kvm || supportsGuestKvm(nv)) &&
-						(placement.vmCpus === 0 || (nv?.hb?.resources?.cpus ?? 0) >= placement.vmCpus) &&
+						Boolean(nodeRow && ctrl.withOnline(nodeRow.node).online) &&
+						ctrl.tunnel.isConnected(oldRow.node) &&
+						(!placement.node || nodeRow?.node.hostname === placement.node) &&
+						(!placement.kvm || supportsGuestKvm(nodeRow)) &&
+						(placement.vmCpus === 0 || (nodeRow?.hb?.resources?.cpus ?? 0) >= placement.vmCpus) &&
 						(placement.vmMemoryBytes === 0n ||
-							(nv?.hb?.resources?.memoryBytes ?? 0n) >= placement.vmMemoryBytes);
+							(nodeRow?.hb?.resources?.memoryBytes ?? 0n) >= placement.vmMemoryBytes);
 					if (
 						nodeFits &&
 						found &&
@@ -2477,14 +2496,14 @@ export function createWorkspaceService(
 					"hotbed workspace snapshots lists available snapshots",
 				);
 			}
-			const candidates = ctrl
-				.views()
+			const candidates = ctrl.store.fleet
+				.list()
 				.filter(
-					(nv) =>
-						nv.online &&
-						nv.tunnelConnected !== false &&
-						!nv.hb?.cladefsStore?.mismatch &&
-						(nv.hb?.resources?.capabilities ?? []).includes("snapshots"),
+					(n) =>
+						ctrl.withOnline(n.node).online &&
+						ctrl.tunnel.isConnected(n.node.id) &&
+						!n.hb?.cladefsStore?.mismatch &&
+						(n.hb?.resources?.capabilities ?? []).includes("snapshots"),
 				);
 			candidates.sort((a, b) => {
 				if (a.node.id === snap.nodeId) return -1;
@@ -2557,8 +2576,8 @@ export function createWorkspaceService(
 			if (base.cell && base.cell.fencingToken === 0n) {
 				base.cell.fencingToken = fwd.fencingToken;
 			}
-			const nv = ctrl.views().find((v) => v.node.id === row.node);
-			const arch = nv?.hb?.resources?.arch ?? nv?.node.resources?.arch ?? "";
+			const nodeRow = ctrl.store.fleet.tryGetActive(row.node);
+			const arch = nodeRow?.hb?.resources?.arch ?? nodeRow?.node.resources?.arch ?? "";
 			const recorded = ctrl.store.cladefs.recordCapturedBase(
 				row.node,
 				arch,
@@ -2615,14 +2634,14 @@ export function createWorkspaceService(
 					);
 				}
 			}
-			const candidates = ctrl
-				.views()
+			const candidates = ctrl.store.fleet
+				.list()
 				.filter(
-					(nv) =>
-						nv.online &&
-						nv.tunnelConnected !== false &&
-						!nv.hb?.cladefsStore?.mismatch &&
-						(nv.hb?.resources?.capabilities ?? []).includes("capture-resume"),
+					(n) =>
+						ctrl.withOnline(n.node).online &&
+						ctrl.tunnel.isConnected(n.node.id) &&
+						!n.hb?.cladefsStore?.mismatch &&
+						(n.hb?.resources?.capabilities ?? []).includes("capture-resume"),
 				);
 			candidates.sort((a, b) => {
 				if (a.node.id === cap.nodeId) return -1;

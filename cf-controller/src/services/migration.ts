@@ -229,8 +229,7 @@ export async function migrateWorkspace(
 			// What the frozen workspace's commands need, now final (one may
 			// have been queued since the target was chosen): a target without
 			// it aborts the migration, and the source resumes.
-			const targetCaps =
-				ctrl.views().find((v) => v.node.id === targetId)?.hb?.resources?.capabilities ?? [];
+			const targetCaps = ctrl.store.fleet.tryGetActive(targetId)?.hb?.resources?.capabilities ?? [];
 			for (const cap of capabilitiesCommandsNeed(
 				freezeRes.payload.commands.flatMap((mc) => (mc.command ? [mc.command] : [])),
 			)) {

@@ -1884,4 +1884,112 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.byProjectHost).toMatch(/USING (COVERING )?INDEX benchmarks_host/);
 		expect(plans.byProjectHost).not.toContain("USE TEMP B-TREE");
 	});
+
+	it("uses ci_runs_project_sha and range bounds for CIStore SHA/skip lookups and treats LIKE wildcards literally", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("ci-sha-plan-test"),
+			(instance) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const planOf = (sql: string, ...args: unknown[]) =>
+					store.kernel
+						.rows(`EXPLAIN QUERY PLAN ${sql}`, ...args)
+						.map((r) => str(r.detail))
+						.join(" | ");
+
+				const plans = {
+					activeCleanRun: planOf(
+						`SELECT id FROM ci_runs
+						 WHERE project = ? AND sha != '' AND sha = ? AND status = 'running' AND clean = 1
+						 ORDER BY created_at DESC LIMIT 10`,
+						"hotbed",
+						"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+					),
+					listRunsPrefix: planOf(
+						`SELECT id FROM ci_runs
+						 WHERE project = ? AND sha != '' AND sha >= ? AND sha < ?
+						 ORDER BY created_at DESC LIMIT 50`,
+						"hotbed",
+						"deadbeef",
+						"deadbeeg",
+					),
+					listSkipsPrefix: planOf(
+						`SELECT id FROM ci_job_skips
+						 WHERE project = ? AND ((sha >= ? AND sha < ?) OR (tree_sha >= ? AND tree_sha < ?))
+						 ORDER BY created_at DESC LIMIT 50`,
+						"hotbed",
+						"deadbeef",
+						"deadbeeg",
+						"deadbeef",
+						"deadbeeg",
+					),
+				};
+
+				const now = Date.now();
+				const sha = "deadbeef0123456789abcdef0123456789abcdef";
+				const tree = "cafebabe0123456789abcdef0123456789abcdef";
+				store.ci.insertRun({
+					id: "ci-sha-1",
+					project: "hotbed",
+					repo: "github.com/semistrict/hotbed",
+					workflowName: "build",
+					workflowFile: ".github/workflows/build.yml",
+					workflowYaml: "name: build\non: push\njobs: {}",
+					ref: "refs/heads/main",
+					sha,
+					treeSha: tree,
+					status: "running",
+					clean: 1,
+					createdAt: now,
+				});
+				store.ci.insertSkip({
+					id: "skip-sha-1",
+					project: "hotbed",
+					repo: "github.com/semistrict/hotbed",
+					sha,
+					treeSha: tree,
+					workflowName: "build",
+					allJobs: 1,
+					jobSelectorsJson: "[]",
+					reason: "test",
+					actor: "agent",
+					sessionId: "",
+					t3codeThreadId: "",
+					createdAt: now,
+				});
+
+				return {
+					plans,
+					activeUpper: store.ci.findActiveCleanRunForSHA(
+						"hotbed",
+						"github.com/semistrict/hotbed",
+						"build",
+						sha.toUpperCase(),
+					)?.id,
+					runsByPrefix: store.ci.listRuns("hotbed", 50, "DEADBEEF").map((r) => r.id),
+					runsByExact: store.ci.listRuns("hotbed", 50, sha).map((r) => r.id),
+					runsByWildcard: store.ci.listRuns("hotbed", 50, "%").map((r) => r.id),
+					runsByUnderscore: store.ci.listRuns("hotbed", 50, "dead_eef").map((r) => r.id),
+					skipsByShaPrefix: store.ci.listSkips("hotbed", 50, "DEADBEEF").map((s) => s.id),
+					skipsByTreePrefix: store.ci.listSkips("hotbed", 50, "CAFEBABE").map((s) => s.id),
+					skipsByWildcard: store.ci.listSkips("hotbed", 50, "%").map((s) => s.id),
+				};
+			},
+		);
+
+		expect(res.plans.activeCleanRun).toMatch(/USING (COVERING )?INDEX ci_runs_project_sha/);
+		expect(res.plans.activeCleanRun).not.toContain("USE TEMP B-TREE");
+		expect(res.plans.listRunsPrefix).toMatch(/USING (COVERING )?INDEX ci_runs_project_sha/);
+		expect(res.plans.listSkipsPrefix).toMatch(/USING (COVERING )?INDEX ci_job_skips_project_/);
+		expect(res.plans.listSkipsPrefix).not.toContain("SCAN");
+		expect(res.plans.listSkipsPrefix).not.toContain("USE TEMP B-TREE");
+
+		expect(res.activeUpper).toBe("ci-sha-1");
+		expect(res.runsByPrefix).toEqual(["ci-sha-1"]);
+		expect(res.runsByExact).toEqual(["ci-sha-1"]);
+		expect(res.runsByWildcard).toEqual([]);
+		expect(res.runsByUnderscore).toEqual([]);
+		expect(res.skipsByShaPrefix).toEqual(["skip-sha-1"]);
+		expect(res.skipsByTreePrefix).toEqual(["skip-sha-1"]);
+		expect(res.skipsByWildcard).toEqual([]);
+	});
 });

@@ -178,6 +178,12 @@ export class FleetStore {
 		return this.ensureActiveCache().list.map(shallowCloneNodeRow);
 	}
 
+	/** Returns the active (non-retired) NodeRow for `id`, or undefined with zero SQLite reads when warm. */
+	tryGetActive(id: string): NodeRow | undefined {
+		const cached = this.ensureActiveCache().byId.get(id);
+		return cached ? shallowCloneNodeRow(cached) : undefined;
+	}
+
 	get(id: string): NodeRow {
 		const cached = this.ensureActiveCache().byId.get(id);
 		if (cached) {

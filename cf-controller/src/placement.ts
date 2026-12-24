@@ -440,7 +440,7 @@ export function candidateCost(
 }
 
 // Host KVM only boots the outer VM. The VMM must also expose nested virtualization.
-export function supportsGuestKvm(view: NodeView | undefined): boolean {
+export function supportsGuestKvm(view: Pick<NodeView, "hb"> | undefined): boolean {
 	return view?.hb?.resources?.capabilities.includes("vm-kvm") ?? false;
 }
 

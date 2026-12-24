@@ -89,6 +89,17 @@ export function optBig(v: unknown): bigint | undefined {
 	return big(v);
 }
 
+/** Smallest string strictly greater than every string starting with `prefix` (BINARY collation). */
+export function prefixUpperBound(prefix: string): string | null {
+	for (let i = prefix.length - 1; i >= 0; i--) {
+		const code = prefix.charCodeAt(i);
+		if (code < 0xffff) {
+			return prefix.slice(0, i) + String.fromCharCode(code + 1);
+		}
+	}
+	return null;
+}
+
 /** IDs as SQL placeholders, a chunk at a time: SQLite caps a statement's bindings. */
 export function* idChunks<T extends string | number>(
 	ids: T[],
