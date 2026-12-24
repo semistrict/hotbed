@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { BoardStore } from "../src/board/store.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import {
+	AnswerSchema,
 	BoardActorKind,
 	BoardActorSchema,
 	BoardAuthorSchema,
@@ -36,6 +37,7 @@ import {
 	SkillFileMetaSchema,
 	SkillScope,
 	StampSchema,
+	WorkspaceCaptureSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { str } from "../src/sql-values.ts";
 import type { ControllerStore } from "../src/store/index.ts";
@@ -2595,5 +2597,290 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.recentReads).toBeLessThan(20);
 		expect(res.liveT3Ids).toEqual(["sess-live"]);
 		expect(res.liveT3Reads).toBeLessThan(10);
+	});
+
+	it("avoids historical scans in QuestionStore, ScheduleStore.recentRuns, CaptureStore, and cold CladefsStore heartbeats", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("q-sched-cap-cladefs-plans-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const now = 1_750_000_000_000;
+				const stamp = (session: string, offset = 0) =>
+					create(StampSchema, { at: BigInt(now + offset), session, host: "test-host" });
+
+				const measure = <T>(fn: () => T): { value: T; reads: number; writes: number } => {
+					let reads = 0;
+					let writes = 0;
+					const origExec = state.storage.sql.exec.bind(state.storage.sql);
+					state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+						const cur = origExec(query, ...bindings);
+						reads += cur.rowsRead;
+						writes += cur.rowsWritten;
+						return cur;
+					}) as typeof state.storage.sql.exec;
+					try {
+						return { value: fn(), reads, writes };
+					} finally {
+						state.storage.sql.exec = origExec;
+					}
+				};
+
+				const planOf = (sql: string, ...args: unknown[]) =>
+					store.kernel
+						.rows(`EXPLAIN QUERY PLAN ${sql}`, ...args)
+						.map((r) => str(r.detail))
+						.join(" | ");
+
+				store.projects.add("proj-q1", [], stamp("init"));
+				store.projects.add("proj-q2", [], stamp("init"));
+
+				// 1. QuestionStore: 120 HANDLED questions + 2 ANSWERED T3 outbox + 1 OPEN.
+				for (let i = 0; i < 120; i++) {
+					const proj = i % 2 === 0 ? "proj-q1" : "proj-q2";
+					store.questions.add(
+						proj,
+						"repo",
+						[create(PromptSchema, { header: `h-${i}`, question: `q-${i}` })],
+						[create(AnswerSchema, { picked: ["yes"] })],
+						stamp("sess-handled", i),
+					);
+				}
+				const [qOpen] = store.questions.add(
+					"proj-q1",
+					"repo",
+					[create(PromptSchema, { header: "open", question: "open?" })],
+					null,
+					stamp("sess-open", 200),
+					undefined,
+					"t3-open",
+				);
+				const [qAns1] = store.questions.add(
+					"proj-q1",
+					"repo",
+					[create(PromptSchema, { header: "ans1", question: "ans1?" })],
+					null,
+					stamp("sess-ans1", 201),
+					undefined,
+					"t3-ans1",
+				);
+				const [qAns2] = store.questions.add(
+					"proj-q2",
+					"repo",
+					[create(PromptSchema, { header: "ans2", question: "ans2?" })],
+					null,
+					stamp("sess-ans2", 202),
+					undefined,
+					"t3-ans2",
+				);
+				store.questions.change(qAns1.id, "answered", stamp("user", 203), (q) => {
+					q.state = QuestionState.ANSWERED;
+					q.answer = create(AnswerSchema, { picked: ["A"] });
+					q.answered = stamp("user", 203);
+				});
+				store.questions.change(qAns2.id, "answered", stamp("user", 204), (q) => {
+					q.state = QuestionState.ANSWERED;
+					q.answer = create(AnswerSchema, { picked: ["B"] });
+					q.answered = stamp("user", 204);
+				});
+
+				const qPlans = {
+					t3Outbox: planOf(
+						`SELECT q.id, q.rank, p.name AS project, q.doc,
+						        q.t3code_thread_id AS q_t3code_thread_id,
+						        COALESCE(s.t3code_thread_id, '') AS s_t3code_thread_id
+						 FROM projects p
+						 CROSS JOIN questions q INDEXED BY questions_project ON q.project_id = p.id
+						 LEFT JOIN sessions s ON s.id = q.asked_by
+						 WHERE q.state IN (?, ?)
+						   AND COALESCE(NULLIF(q.t3code_thread_id, ''), COALESCE(s.t3code_thread_id, '')) != ''
+						 ORDER BY q.updated_at ASC, q.id ASC`,
+						"QUESTION_STATE_ANSWERED",
+						"QUESTION_STATE_DISMISSED",
+					),
+					pendingByProject: planOf(
+						`SELECT p.name, q.state, COUNT(*) AS n
+						 FROM projects p
+						 CROSS JOIN questions q INDEXED BY questions_project ON q.project_id = p.id
+						 WHERE q.state IN (?, ?, ?)
+						 GROUP BY p.name, q.state`,
+						"QUESTION_STATE_OPEN",
+						"QUESTION_STATE_ANSWERED",
+						"QUESTION_STATE_DISMISSED",
+					),
+				};
+
+				const outboxRes = measure(() => store.questions.t3Outbox());
+				const openListRes = measure(() =>
+					store.questions.list({
+						states: [QuestionState.OPEN],
+						order: QuestionOrder.RANK,
+						project: "",
+						askedBy: "",
+						t3codeThreadId: "",
+						limit: 50,
+					}),
+				);
+				const pendingRes = measure(() => store.questions.pendingByProject());
+
+				// 2. ScheduleStore: 2 schedules × 80 historical runs (160 rows), perSchedule = 5.
+				store.schedules.put(
+					create(ScheduledCommandSchema, {
+						name: "sched-a",
+						project: "proj-q1",
+						cron: "0 * * * *",
+						nextAt: BigInt(now + 60_000),
+					}),
+				);
+				store.schedules.put(
+					create(ScheduledCommandSchema, {
+						name: "sched-b",
+						project: "proj-q2",
+						cron: "0 * * * *",
+						nextAt: BigInt(now + 120_000),
+					}),
+				);
+				for (let i = 0; i < 80; i++) {
+					store.schedules.addRun(
+						create(ScheduledRunSchema, {
+							schedule: "sched-a",
+							commandId: `a-${i}`,
+							endedAt: BigInt(now + i),
+						}),
+					);
+					store.schedules.addRun(
+						create(ScheduledRunSchema, {
+							schedule: "sched-b",
+							commandId: `b-${i}`,
+							endedAt: BigInt(now + i),
+						}),
+					);
+				}
+				store.schedules.list(""); // warm listAllCache
+				const schedColdAll = measure(() => store.schedules.recentRuns("", 5));
+				const schedWarmProj = measure(() => store.schedules.recentRuns("proj-q1", 5));
+				store.schedules.setNextAt("sched-a", BigInt(now + 999_000));
+				const schedAfterSetNext = measure(() => ({
+					list: store.schedules.list("proj-q1"),
+					active: store.schedules.hasActive(),
+				}));
+
+				// 3. CaptureStore: empty table populates hasActive=false on first check, then zero reads.
+				store.captures.pruneAbandoned(now);
+				const capEmptySteady = measure(() => ({
+					pruned: store.captures.pruneAbandoned(now),
+					listed: store.captures.list(),
+					byCell: store.captures.completeByCell(0n, 999n),
+					byWs: store.captures.completeByWorkspace("ws-none"),
+					unalloc: store.captures.removeUnallocated("cap-none"),
+				}));
+				store.captures.put(
+					create(WorkspaceCaptureSchema, {
+						id: "cap-1",
+						project: "proj-q1",
+						workspaceId: "ws-cap",
+						cell: create(CladefsCellSchema, { tenant: 0n, cell: 55n, version: 1n }),
+						createdAt: BigInt(now),
+						updatedAt: BigInt(now),
+					}),
+				);
+				const capActiveListed = store.captures.list().map((c) => c.id);
+				const capCompleted = store.captures.completeByWorkspace("ws-cap");
+				store.captures.pruneAbandoned(now); // re-observes empty table
+				const capAfterCompleteSteady = measure(() => store.captures.pruneAbandoned(now));
+
+				// 4. CladefsStore: cold-start 2nd worker with unchanged holders skips UPDATE shared_bases.
+				store.fleet.join("node-1", "n1", "user", now);
+				store.fleet.join("node-2", "n2", "user", now);
+				const base = create(SharedBaseSchema, {
+					cell: create(CladefsCellSchema, {
+						project: "proj-q1",
+						arch: "amd64",
+						runtime: "vm",
+						tenant: 1n,
+						cell: 1001n,
+						version: 1n,
+					}),
+				});
+				store.cladefs.recordHeldBases("node-1", "amd64", [base], [], now, 1n);
+				store.cladefs.recordHeldBases("node-2", "amd64", [base], [], now, 1n);
+				// Simulate cold DO restart.
+				const cladefsInternals = store.cladefs as unknown as {
+					heldByNode: Map<string, Set<string>>;
+					knownCells: Set<string>;
+					retiredNodesReassigned: boolean;
+				};
+				cladefsInternals.heldByNode.clear();
+				cladefsInternals.knownCells.clear();
+				cladefsInternals.retiredNodesReassigned = false;
+				// First worker reconciles retired nodes; warm retireCandidatesCache.
+				store.cladefs.recordHeldBases("node-1", "amd64", [base], [], now + 5_000, 1n);
+				store.cladefs.basesToRetire("node-1", now + 5_000, 60_000);
+				// Second worker's first heartbeat with unchanged holders must write 0 rows
+				// and leave retireCandidatesCache warm.
+				const cladefsSecondNode = measure(() =>
+					store.cladefs.recordHeldBases("node-2", "amd64", [base], [], now + 5_000, 1n),
+				);
+				const cladefsRetireAfterSecond = measure(() =>
+					store.cladefs.basesToRetire("node-2", now + 5_000, 60_000),
+				);
+
+				return {
+					qPlans,
+					qOpenId: qOpen.id,
+					qAnsIds: [qAns1.id, qAns2.id],
+					outboxIds: outboxRes.value.map((q) => q.id),
+					outboxReads: outboxRes.reads,
+					openListIds: openListRes.value.questions.map((q) => q.id),
+					openListReads: openListRes.reads,
+					pendingReads: pendingRes.reads,
+					pendingQ1: pendingRes.value.get("proj-q1"),
+					pendingQ2: pendingRes.value.get("proj-q2"),
+					schedColdReads: schedColdAll.reads,
+					schedColdA: schedColdAll.value.get("sched-a")?.map((r) => r.commandId),
+					schedColdB: schedColdAll.value.get("sched-b")?.map((r) => r.commandId),
+					schedWarmProjReads: schedWarmProj.reads,
+					schedWarmProjKeys: [...schedWarmProj.value.keys()],
+					schedAfterSetNextReads: schedAfterSetNext.reads,
+					schedAfterSetNextAt: schedAfterSetNext.value.list[0]?.nextAt,
+					schedAfterSetNextActive: schedAfterSetNext.value.active,
+					capEmptySteady,
+					capActiveListed,
+					capCompleted,
+					capAfterCompleteReads: capAfterCompleteSteady.reads,
+					cladefsSecondNodeWrites: cladefsSecondNode.writes,
+					cladefsRetireReads: cladefsRetireAfterSecond.reads,
+				};
+			},
+		);
+
+		expect(res.qPlans.t3Outbox).toContain("USING INDEX questions_project");
+		expect(res.qPlans.t3Outbox).not.toContain("SCAN questions");
+		expect(res.qPlans.pendingByProject).toContain("USING COVERING INDEX questions_project");
+		expect(res.qPlans.pendingByProject).not.toContain("SCAN questions");
+		expect(res.outboxIds).toEqual(res.qAnsIds);
+		expect(res.outboxReads).toBeLessThan(25);
+		expect(res.openListIds).toEqual([res.qOpenId]);
+		expect(res.openListReads).toBeLessThan(25);
+		expect(res.pendingReads).toBeLessThan(25);
+		expect(res.pendingQ1).toEqual({ open: 1, outbox: 1 });
+		expect(res.pendingQ2).toEqual({ open: 0, outbox: 1 });
+
+		expect(res.schedColdReads).toBeLessThan(25);
+		expect(res.schedColdA).toEqual(["a-79", "a-78", "a-77", "a-76", "a-75"]);
+		expect(res.schedColdB).toEqual(["b-79", "b-78", "b-77", "b-76", "b-75"]);
+		expect(res.schedWarmProjReads).toBe(0);
+		expect(res.schedWarmProjKeys).toEqual(["sched-a"]);
+		expect(res.schedAfterSetNextReads).toBe(0);
+		expect(res.schedAfterSetNextAt).toBe(BigInt(1_750_000_000_000 + 999_000));
+		expect(res.schedAfterSetNextActive).toBe(true);
+
+		expect(res.capEmptySteady.reads).toBe(0);
+		expect(res.capEmptySteady.writes).toBe(0);
+		expect(res.capActiveListed).toEqual(["cap-1"]);
+		expect(res.capCompleted).toBe(true);
+		expect(res.capAfterCompleteReads).toBe(0);
+
+		expect(res.cladefsSecondNodeWrites).toBe(0);
+		expect(res.cladefsRetireReads).toBe(0);
 	});
 });

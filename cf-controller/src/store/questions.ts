@@ -222,7 +222,7 @@ export class QuestionStore {
 		const projectId = filter.project ? this.projects.idByName(filter.project) : null;
 		const states =
 			filter.states.length > 0
-				? filter.states.map(stateName)
+				? [...new Set(filter.states.map(stateName))]
 				: [
 						QuestionState.OPEN,
 						QuestionState.ANSWERED,
@@ -254,6 +254,21 @@ export class QuestionStore {
 					: filter.order === QuestionOrder.RANK
 						? "q.rank ASC, q.id ASC"
 						: "q.asked_at DESC, q.id DESC";
+		// Drive selective all-project state queries from `projects` into
+		// `questions_project (project_id, state)` so listing OPEN or outbox
+		// questions across all projects never scans historical HANDLED rows.
+		const useProjectsDrive = projectId === null && states.length < 4;
+		const mainFrom = useProjectsDrive
+			? `FROM projects p
+			 CROSS JOIN questions q INDEXED BY questions_project ON q.project_id = p.id
+			 LEFT JOIN sessions s ON s.id = q.asked_by`
+			: projectId !== null
+				? `FROM questions q INDEXED BY questions_project
+			 JOIN projects p ON p.id = q.project_id
+			 LEFT JOIN sessions s ON s.id = q.asked_by`
+				: `FROM questions q
+			 JOIN projects p ON p.id = q.project_id
+			 LEFT JOIN sessions s ON s.id = q.asked_by`;
 		const sessionsById = new Map<string, QuestionSession>();
 		const sessions: QuestionSession[] = [];
 		const rows = this.sql.rows(
@@ -261,17 +276,23 @@ export class QuestionStore {
 			        q.t3code_thread_id AS q_t3code_thread_id,
 			        COALESCE(s.t3code_thread_id, '') AS s_t3code_thread_id,
 			        (s.id IS NOT NULL AND s.ended_at IS NULL) AS s_live
-			 FROM questions q
-			 JOIN projects p ON p.id = q.project_id
-			 LEFT JOIN sessions s ON s.id = q.asked_by
+			 ${mainFrom}
 			 ${where}
 			 ORDER BY ${orderBy} LIMIT ?`,
 			...args,
 			filter.limit > 0 ? filter.limit : -1,
 		);
-		const countFrom = filter.t3codeThreadId
-			? "FROM questions q LEFT JOIN sessions s ON s.id = q.asked_by"
-			: "FROM questions q";
+		const countFrom = useProjectsDrive
+			? filter.t3codeThreadId
+				? "FROM projects p CROSS JOIN questions q INDEXED BY questions_project ON q.project_id = p.id LEFT JOIN sessions s ON s.id = q.asked_by"
+				: "FROM projects p CROSS JOIN questions q INDEXED BY questions_project ON q.project_id = p.id"
+			: projectId !== null
+				? filter.t3codeThreadId
+					? "FROM questions q INDEXED BY questions_project LEFT JOIN sessions s ON s.id = q.asked_by"
+					: "FROM questions q INDEXED BY questions_project"
+				: filter.t3codeThreadId
+					? "FROM questions q LEFT JOIN sessions s ON s.id = q.asked_by"
+					: "FROM questions q";
 		const total =
 			filter.limit > 0 && rows.length >= filter.limit
 				? num(this.sql.exec(`SELECT COUNT(*) AS total ${countFrom} ${where}`, ...args).one().total)
@@ -308,7 +329,12 @@ export class QuestionStore {
 	t3Outbox(): Question[] {
 		return this.sql
 			.rows(
-				`${QUESTION_SELECT}
+				`SELECT q.id, q.rank, p.name AS project, q.doc,
+				        q.t3code_thread_id AS q_t3code_thread_id,
+				        COALESCE(s.t3code_thread_id, '') AS s_t3code_thread_id
+				 FROM projects p
+				 CROSS JOIN questions q INDEXED BY questions_project ON q.project_id = p.id
+				 LEFT JOIN sessions s ON s.id = q.asked_by
 				 WHERE q.state IN (?, ?)
 				   AND COALESCE(NULLIF(q.t3code_thread_id, ''), COALESCE(s.t3code_thread_id, '')) != ''
 				 ORDER BY q.updated_at ASC, q.id ASC`,
@@ -352,7 +378,8 @@ export class QuestionStore {
 			const open = stateName(QuestionState.OPEN);
 			for (const r of this.sql.rows(
 				`SELECT p.name, q.state, COUNT(*) AS n
-				 FROM projects p JOIN questions q ON q.project_id = p.id
+				 FROM projects p
+				 CROSS JOIN questions q INDEXED BY questions_project ON q.project_id = p.id
 				 WHERE q.state IN (?, ?, ?)
 				 GROUP BY p.name, q.state`,
 				open,

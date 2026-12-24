@@ -129,7 +129,7 @@ export class ScheduleStore {
 		return this.list("").filter((sc) => sc.nextAt !== undefined && Number(sc.nextAt) <= nowMs);
 	}
 
-	list(project: string): ScheduledCommand[] {
+	private ensureListAll(): ScheduledCommand[] {
 		if (!this.listAllCache) {
 			this.listAllCache = this.sql
 				.exec(
@@ -145,9 +145,12 @@ export class ScheduleStore {
 					return sc;
 				});
 		}
-		const items = project
-			? this.listAllCache.filter((sc) => sc.project === project)
-			: this.listAllCache;
+		return this.listAllCache;
+	}
+
+	list(project: string): ScheduledCommand[] {
+		const all = this.ensureListAll();
+		const items = project ? all.filter((sc) => sc.project === project) : all;
 		return items.map((sc) => clone(ScheduledCommandSchema, sc));
 	}
 
@@ -166,8 +169,17 @@ export class ScheduleStore {
 			nextAt !== undefined ? Number(nextAt) : null,
 			name,
 		);
-		this.hasActiveCache = null;
-		this.listAllCache = null;
+		if (this.listAllCache !== null) {
+			for (const sc of this.listAllCache) {
+				if (sc.name === name) {
+					sc.nextAt = nextAt;
+					break;
+				}
+			}
+			this.hasActiveCache = this.listAllCache.some((sc) => sc.nextAt !== undefined);
+		} else {
+			this.hasActiveCache = null;
+		}
 	}
 
 	addRun(run: ScheduledRun): ScheduledRun {
@@ -263,34 +275,30 @@ export class ScheduleStore {
 	}
 
 	recentRuns(project: string, perSchedule: number): Map<string, ScheduledRun[]> {
-		if (!project) {
-			if (!this.recentRunsAllCache || this.recentRunsAllCache.perSchedule !== perSchedule) {
-				const bySchedule = new Map<string, ScheduledRun[]>();
-				const rows = this.sql
-					.exec(
-						`SELECT r.id, r.schedule, r.doc FROM (
-							SELECT sr.id, sr.schedule, sr.doc,
-							       ROW_NUMBER() OVER (PARTITION BY sr.schedule ORDER BY sr.id DESC) AS rn
-							FROM schedule_runs sr
-							JOIN schedules s ON s.name = sr.schedule
-							JOIN projects p ON p.id = s.project_id
-						) r WHERE r.rn <= ? ORDER BY r.schedule, r.id DESC`,
-						perSchedule,
-					)
-					.toArray();
-				for (const row of rows) {
-					const sched = str(row.schedule);
-					const run = runRow(row);
-					let list = bySchedule.get(sched);
-					if (!list) {
-						list = [];
-						bySchedule.set(sched, list);
+		const schedules = this.ensureListAll();
+		if (!this.recentRunsAllCache || this.recentRunsAllCache.perSchedule !== perSchedule) {
+			const bySchedule = new Map<string, ScheduledRun[]>();
+			if (perSchedule > 0) {
+				// Per-schedule index seek on schedule_runs_schedule (schedule, id) reads only
+				// `perSchedule` newest runs per schedule instead of scanning up to KEEP_RUNS
+				// historical rows per schedule with a ROW_NUMBER() window sort.
+				for (const sc of schedules) {
+					const rows = this.sql
+						.exec(
+							"SELECT id, doc FROM schedule_runs INDEXED BY schedule_runs_schedule WHERE schedule = ? ORDER BY id DESC LIMIT ?",
+							sc.name,
+							perSchedule,
+						)
+						.toArray();
+					if (rows.length > 0) {
+						bySchedule.set(sc.name, rows.map(runRow));
 					}
-					list.push(run);
 				}
-				this.recentRunsAllCache = { perSchedule, bySchedule };
 			}
-			const copy = new Map<string, ScheduledRun[]>();
+			this.recentRunsAllCache = { perSchedule, bySchedule };
+		}
+		const copy = new Map<string, ScheduledRun[]>();
+		if (!project) {
 			for (const [sched, list] of this.recentRunsAllCache.bySchedule) {
 				copy.set(
 					sched,
@@ -299,43 +307,26 @@ export class ScheduleStore {
 			}
 			return copy;
 		}
-		const out = new Map<string, ScheduledRun[]>();
-		const rows = this.sql
-			.exec(
-				`SELECT r.id, r.schedule, r.doc FROM (
-					SELECT sr.id, sr.schedule, sr.doc,
-					       ROW_NUMBER() OVER (PARTITION BY sr.schedule ORDER BY sr.id DESC) AS rn
-					FROM schedule_runs sr
-					JOIN schedules s ON s.name = sr.schedule
-					JOIN projects p ON p.id = s.project_id
-					WHERE p.name = ?
-				) r WHERE r.rn <= ? ORDER BY r.schedule, r.id DESC`,
-				project,
-				perSchedule,
-			)
-			.toArray();
-		for (const row of rows) {
-			const sched = str(row.schedule);
-			const run = runRow(row);
-			let list = out.get(sched);
-			if (!list) {
-				list = [];
-				out.set(sched, list);
+		for (const sc of schedules) {
+			if (sc.project !== project) continue;
+			const list = this.recentRunsAllCache.bySchedule.get(sc.name);
+			if (list) {
+				copy.set(
+					sc.name,
+					list.map((r) => clone(ScheduledRunSchema, r)),
+				);
 			}
-			list.push(run);
 		}
-		return out;
+		return copy;
 	}
 
 	/** Drops finished runs past each schedule's newest KEEP_RUNS, and those of deleted schedules. */
 	prune(): void {
-		const liveSchedules = new Set(
-			this.sql.rows("SELECT name FROM schedules").map((r) => str(r.name)),
-		);
+		const liveSchedules = new Set(this.ensureListAll().map((sc) => sc.name));
 		// Covering index scan on schedule_runs_schedule instead of scanning every run
 		// row with a correlated `ORDER BY id DESC LIMIT KEEP_RUNS` subquery per row.
 		const runSchedules = this.sql
-			.rows("SELECT DISTINCT schedule FROM schedule_runs")
+			.rows("SELECT DISTINCT schedule FROM schedule_runs INDEXED BY schedule_runs_schedule")
 			.map((r) => str(r.schedule));
 		let deleted = 0;
 		for (const sched of runSchedules) {

@@ -90,11 +90,21 @@ export class CaptureStore {
 		return unmarshal(WorkspaceCaptureSchema, str(rows[0].doc));
 	}
 
+	private ensureHasActive(): boolean {
+		if (this.hasActive === null) {
+			this.hasActive =
+				this.sql.exec("SELECT 1 FROM workspace_captures WHERE deleted_at IS NULL LIMIT 1").toArray()
+					.length > 0;
+		}
+		return this.hasActive;
+	}
+
 	/**
 	 * Lists active (non-deleted) resumable captures that have an allocated
 	 * bucket-backed cell, newest updated first.
 	 */
 	list(opts?: { project?: string; sessionId?: string }): WorkspaceCapture[] {
+		if (!this.ensureHasActive()) return [];
 		const conds = ["deleted_at IS NULL", "cell != '0'"];
 		const params: SqlStorageValue[] = [];
 		if (opts?.project) {
@@ -194,7 +204,7 @@ export class CaptureStore {
 	/** Removes a pending capture row once its cell has been published as a SharedBase. */
 	completeByCell(tenant: bigint, cell: bigint): boolean {
 		if (cell === 0n) return false;
-		if (this.hasActive === false) return false;
+		if (!this.ensureHasActive()) return false;
 		if (this.activeCellsCache === null) {
 			const keys = new Set<string>();
 			for (const r of this.sql
@@ -223,7 +233,7 @@ export class CaptureStore {
 	/** Removes a pending capture row once its workspace reports capture completion. */
 	completeByWorkspace(workspaceId: string): boolean {
 		if (!workspaceId) return false;
-		if (this.hasActive === false) return false;
+		if (!this.ensureHasActive()) return false;
 		const cur = this.sql.exec(
 			"DELETE FROM workspace_captures WHERE deleted_at IS NULL AND workspace_id = ?",
 			workspaceId,
@@ -238,6 +248,7 @@ export class CaptureStore {
 	/** Drops an initial stub row if workspace creation failed before allocating a cell. */
 	removeUnallocated(id: string): boolean {
 		if (!id) return false;
+		if (!this.ensureHasActive()) return false;
 		const cur = this.sql.exec(
 			"DELETE FROM workspace_captures WHERE id = ? AND cell = '0' AND deleted_at IS NULL",
 			id,
@@ -314,7 +325,7 @@ export class CaptureStore {
 	 * `deletedCellsToRetire` drains them on the next online worker heartbeat.
 	 */
 	pruneAbandoned(nowMs: number, ttlMs = ABANDONED_CAPTURE_TTL_MS): number {
-		if (this.hasActive === false) return 0;
+		if (!this.ensureHasActive()) return 0;
 		const cutoff = nowMs - ttlMs;
 		let expired = 0;
 		this.sql.tx(() => {

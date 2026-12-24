@@ -169,6 +169,8 @@ export class CladefsStore {
 
 		const recorded: RecordedSharedBaseKey[] = [];
 		const nextKeys = new Set<string>(nextHeld.keys());
+		let holdersChanged = false;
+		let didReassignCheck = false;
 		this.sql.tx(() => {
 			for (const c of retired) {
 				const tenant = c.tenant.toString();
@@ -196,7 +198,6 @@ export class CladefsStore {
 				}
 			}
 
-			let holdersChanged = prevKeys === undefined;
 			for (const key of currentKeys) {
 				if (!nextKeys.has(key)) {
 					const sep = key.indexOf("\0");
@@ -261,8 +262,9 @@ export class CladefsStore {
 					nodeId,
 				);
 				this.retiredNodesReassigned = true;
+				didReassignCheck = true;
 			}
-			if (holdersChanged || retired.length > 0) {
+			if (holdersChanged || retired.length > 0 || didReassignCheck) {
 				const isHeld = `EXISTS (SELECT 1 FROM shared_base_holders h
 					WHERE h.tenant = shared_bases.tenant AND h.cell = shared_bases.cell)`;
 				this.sql.exec(
@@ -275,7 +277,9 @@ export class CladefsStore {
 			}
 		});
 		this.heldByNode.set(nodeId, nextKeys);
-		this.retireCandidatesCache = null;
+		if (holdersChanged || retired.length > 0 || didReassignCheck) {
+			this.retireCandidatesCache = null;
+		}
 		if (retired.length > 0 || recorded.length > 0) {
 			this.legacyTenantZeroCache = null;
 			this.latestBasesCache = null;
