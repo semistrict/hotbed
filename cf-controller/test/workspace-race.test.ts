@@ -1589,5 +1589,41 @@ describe("session and command listing skip tunnel polls for released workspaces 
 				}),
 			),
 		).rejects.toThrow(/session sess-1 has no workspace nope/);
+
+		// 5. No tight retry loop: if PrepareWorkspaceMigration returns Conflict
+		//    (e.g. workspace capturing on source), placement marks ws-mobile
+		//    unmovable for this attempt and reuses it on source in 1 retry.
+		wsRow.node = "n-ubu2";
+		wsProto.nodeId = "n-ubu2";
+		ubu2HasLiveCmd = false;
+		ubu2Busy = 0.9;
+		vultrBusy = 0.01;
+		rpcLog.length = 0;
+		const origCallUnary = ctrl.tunnel.callUnary;
+		let prepCalls = 0;
+		ctrl.tunnel.callUnary = (async (
+			node: string,
+			host: string,
+			proc: string,
+			...rest: unknown[]
+		) => {
+			if (proc.endsWith("/PrepareWorkspaceMigration")) {
+				prepCalls++;
+				throw hotbedError(ErrorCode.Conflict, "workspace ws-mobile is busy (capturing)");
+			}
+			return (origCallUnary as (...args: unknown[]) => Promise<unknown>)(node, host, proc, ...rest);
+		}) as typeof ctrl.tunnel.callUnary;
+		const fallbackWs = await helpers.createWhenFree(
+			create(CreateWorkspaceRequestSchema, {
+				id: "ws-mobile",
+				sessionId: "sess-1",
+				repo: "cladefs",
+				syncDir: "/repo",
+				waitForCapacity: false,
+			}),
+		);
+		expect(fallbackWs.id).toBe("ws-mobile");
+		expect(fallbackWs.nodeId).toBe("n-ubu2");
+		expect(prepCalls).toBe(1);
 	});
 });

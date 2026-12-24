@@ -1376,6 +1376,11 @@ export function createWorkspaceService(
 		// Nodes skipped as they said they had no room (NODES_BUSY): once no
 		// other node can take the run, it waits for theirs, as for full nodes.
 		const roomless = new Map<string, string>();
+		// Workspaces whose automatic cold migration could not run during this
+		// placement attempt (e.g. capturing, retiring VM, or transient EBUSY):
+		// prevents tight retry loops hammering the source node and lets placement
+		// immediately reuse the workspace in place or pick another path cleanly.
+		const unmovableWs = new Set<string>();
 		let lastErr: unknown = null;
 		let capacityWaitStartedAt = 0;
 		let capacityDeadline = 0;
@@ -1404,6 +1409,7 @@ export function createWorkspaceService(
 				req,
 				syncHost,
 				skip,
+				unmovableWs,
 				signal,
 				capacityWaitStartedAt,
 				reusableCaptureWsId,
@@ -1412,6 +1418,24 @@ export function createWorkspaceService(
 			if (claimed.err && roomless.size > 0) {
 				claimed.allBusy = true;
 				claimed.busyHosts = [...roomless.values()];
+				claimed.busyReasons = [...roomless.values()].map(
+					(h) => `${h}: reported no room to admit workspace`,
+				);
+				for (const id of roomless.keys()) skip.delete(id);
+				roomless.clear();
+				lastErr = null;
+			} else if (claimed.allBusy && roomless.size > 0) {
+				// Include previously skipped roomless nodes in both the capacity wait
+				// wakeups and the user-visible busy summary so no eligible node vanishes
+				// while waiting.
+				const extraHosts = [...roomless.values()].filter(
+					(h) => !(claimed.busyHosts ?? []).includes(h),
+				);
+				claimed.busyHosts = [...(claimed.busyHosts ?? []), ...extraHosts];
+				claimed.busyReasons = [
+					...(claimed.busyReasons ?? []),
+					...extraHosts.map((h) => `${h}: reported no room to admit workspace`),
+				];
 				for (const id of roomless.keys()) skip.delete(id);
 				roomless.clear();
 				lastErr = null;
@@ -1501,24 +1525,52 @@ export function createWorkspaceService(
 				} catch (err) {
 					ctrl.releaseNodeClaim?.(mig.wsId);
 					if (signal?.aborted) throw err;
-					// If the workspace became busy, is already migrating, or changed state
-					// between claim() and PrepareWorkspaceMigration, re-enter claim() so
-					// placement sees the updated state instead of failing spuriously.
 					const errCode = codeOf(err);
-					if (errCode === ErrorCode.Conflict && !explicitWsId) {
-						continue;
-					}
-					if (errCode === ErrorCode.Conflict && explicitWsId) {
-						const errMsg = err instanceof Error ? err.message : String(err);
-						if (errMsg.includes("became busy") || errMsg.includes("already being migrated")) {
+					const errMsg = err instanceof Error ? err.message : String(err);
+					// If another caller is already migrating this exact workspace, await
+					// that in-flight migration once before re-claiming (never busy-spin).
+					if (errCode === ErrorCode.Conflict && errMsg.includes("already being migrated")) {
+						const inflight = ctrl.activeMigrationPromises?.get(mig.wsId);
+						if (inflight) {
+							await inflight;
+							if (signal?.aborted) throw err;
 							continue;
 						}
-						throw err;
 					}
-					if (!explicitWsId && passOver(err)) {
-						skip.add(node.view.node.id);
-						if (errCode === ErrorCode.NodesBusy) roomless.set(node.view.node.id, node.host);
-						lastErr = err;
+					ctrl.store.daemonLogs?.log(
+						DaemonLogLevel.WARN,
+						"automatic workspace migration skipped; keeping workspace on source",
+						{
+							workspace: mig.wsId,
+							source: mig.sourceHost,
+							target: node.host,
+							err: errMsg,
+						},
+						ctrl.now(),
+					);
+					// Mark this workspace unmovable for the remainder of this placement
+					// attempt so claim() never spins retrying the same failed move and
+					// immediately falls back to reusing it on source (or placing cleanly).
+					unmovableWs.add(mig.wsId);
+					if (!explicitWsId) {
+						continue;
+					}
+					// For explicit -w: if the source node itself fits the request without
+					// moving, re-enter claim() to reuse the workspace in place; if the
+					// caller required a move (e.g. --node target or --vm-cpus too large
+					// for source), fail with the migration error directly.
+					const sourceView = ctrl.readonlyViews().find((nv) => nv.node.id === mig.sourceNodeId);
+					const effSourceOk =
+						Boolean(sourceView) &&
+						(!req.placement?.node || req.placement.node === mig.sourceHost) &&
+						(req.placement?.vmCpus === undefined ||
+							req.placement.vmCpus === 0 ||
+							(sourceView?.hb?.resources?.cpus ?? 0) >= req.placement.vmCpus) &&
+						(req.placement?.vmMemoryBytes === undefined ||
+							req.placement.vmMemoryBytes === 0n ||
+							(sourceView?.hb?.resources?.memoryBytes ?? 0n) >= req.placement.vmMemoryBytes) &&
+						(!req.placement?.kvm || supportsGuestKvm(sourceView));
+					if (effSourceOk) {
 						continue;
 					}
 					throw err;
@@ -1626,8 +1678,10 @@ export function createWorkspaceService(
 		w: WorkspaceRow,
 		found: Workspace | undefined,
 		sourceView: ReadonlyNodeView | undefined,
+		unmovableWs?: ReadonlySet<string>,
 	): MovableWorkspace | null {
 		if (w.throwaway || !found || !sourceView) return null;
+		if (unmovableWs?.has(w.id)) return null;
 		if (found.state !== WorkspaceState.IDLE) return null;
 		if (found.runtime !== "vm") return null;
 		if (found.captureBase) return null;
@@ -1656,6 +1710,7 @@ export function createWorkspaceService(
 		req: CreateWorkspaceRequest,
 		syncHost: string,
 		skip: Set<string>,
+		unmovableWs: ReadonlySet<string>,
 		signal?: AbortSignal,
 		waitStartMs = 0,
 		reusableCaptureWsId = "",
@@ -1766,7 +1821,7 @@ export function createWorkspaceService(
 							`workspace ${explicitWsId} is ${wsArch}, not --arch ${req.placement.arch}`,
 						).withSuggestion("drop --arch: -w selects the workspace");
 					}
-					const movableTarget = movableWorkspaceOf(targetRow, found, sourceView);
+					const movableTarget = movableWorkspaceOf(targetRow, found, sourceView, unmovableWs);
 					const eff = req.placement
 						? clone(PlacementSchema, req.placement)
 						: create(PlacementSchema);
@@ -1876,7 +1931,7 @@ export function createWorkspaceService(
 							});
 							if (canAutoMove) {
 								const sourceView = nvs.find((nv) => nv.node.id === w.node);
-								const m = movableWorkspaceOf(w, found, sourceView);
+								const m = movableWorkspaceOf(w, found, sourceView, unmovableWs);
 								if (m) {
 									movableWithAge.push({ m, lastActiveAt: found?.lastActiveAt ?? 0n });
 								}
@@ -3677,7 +3732,12 @@ export function createWorkspaceService(
 					if (target.route.session) ctrl.store.sessions.touch(target.route.session, ctrl.now());
 				} catch (err) {
 					const werr = fromWorkerError(target.host, err);
-					if (werr.code === ErrorCode.WorkerUnreachable && werr.retryable && !ctx.signal.aborted) {
+					if (
+						(werr.code === ErrorCode.WorkerUnreachable ||
+							werr.code === ErrorCode.ControllerUnreachable) &&
+						werr.retryable &&
+						!ctx.signal.aborted
+					) {
 						const now = Date.now();
 						if (unreachableSince === 0) unreachableSince = now;
 						const retryDeadline = Math.min(

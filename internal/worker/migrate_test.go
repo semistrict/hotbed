@@ -94,6 +94,22 @@ func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
 	delete(srcEng.commands, "cmd-live")
 	srcEng.mu.Unlock()
 
+	// 1b-2. While promoteChecking is active (background auto-capture checking
+	// cell own bytes), PrepareWorkspaceMigration returns Conflict instead of
+	// racing promotion.
+	srcEng.mu.Lock()
+	srcEng.workspaces["ws-mig-1"].promoteChecking = true
+	srcEng.mu.Unlock()
+	if _, err := srcEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
+		WorkspaceId:  "ws-mig-1",
+		FencingToken: 9,
+	}); api.CodeOf(err) != api.CodeConflict {
+		t.Fatalf("PrepareWorkspaceMigration while promoteChecking = %v, want CONFLICT", err)
+	}
+	srcEng.mu.Lock()
+	srcEng.workspaces["ws-mig-1"].promoteChecking = false
+	srcEng.mu.Unlock()
+
 	// 1c. Once idle (no live command or open shell), PrepareWorkspaceMigration cleanly
 	// stops any warm idle VM and cold-migrates disk-only without live-migration VMM support.
 	prep1, err := srcEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{

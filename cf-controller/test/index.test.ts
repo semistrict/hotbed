@@ -3097,8 +3097,33 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			clock += 14 * 60_000;
 			expect(await beat(a, [base(2n)])).toEqual([]);
 
-			// ...then its builder, a, is asked to retire it; b is not.
+			// ...while a is holding on cladefs-memory, it is not asked to TakeCell+delete
+			// the retired base (which would fail with ResourceExhausted); once the hold
+			// lifts, its builder a is asked to retire it and b is not.
 			clock += 2 * 60_000;
+			const heldHb = await a.cluster.heartbeat(
+				create(HeartbeatRequestSchema, {
+					clusterId: j.clusterId,
+					resources: create(ResourcesSchema, {
+						arch: "arm64",
+						cpus: 8,
+						memoryBytes: BigInt(16 * 1024 ** 3),
+						runtimes: ["vm"],
+					}),
+					heldBases: [base(2n)],
+					admission: create(AdmissionSchema, {
+						holding: true,
+						reason: "cladefs memory full",
+						signals: [
+							create(AdmissionSignalSchema, {
+								name: "cladefs-memory",
+								holding: true,
+							}),
+						],
+					}),
+				}),
+			);
+			expect(heldHb.retireBases).toEqual([]);
 			expect(await beat(b, [base(2n)])).toEqual([]);
 			expect(await beat(a, [base(2n)])).toEqual([1n]);
 

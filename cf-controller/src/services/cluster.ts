@@ -711,14 +711,27 @@ export function createClusterService(
 				ctrl.cladefsTenantId,
 				caller.hostname,
 			);
-			const retireBases = holdsBases
-				? [
-						...ctrl.store.cladefs.basesToRetire(caller.nodeId, nowMs, SHARED_BASE_RETIRE_GRACE_MS),
-						...ctrl.store.snapshots.deletedCellsToRetire(ctrl.cladefsTenantId),
-						...ctrl.store.captures.deletedCellsToRetire(ctrl.cladefsTenantId),
-						...ctrl.store.cladefs.orphanRetiresToDrain(ctrl.cladefsTenantId, 50),
-					]
-				: [];
+			// Skip asking a worker to TakeCell+delete retired bucket cells while its
+			// cladefs daemon is holding on memory or unreachable: those attempts
+			// always fail with ResourceExhausted and add noisy backoff warnings.
+			const retireBlockedByAdmission = (req.admission?.signals ?? []).some(
+				(s) =>
+					s.holding &&
+					(s.name === "cladefs-memory" || s.name === "cladefsd" || s.name === "memory-pressure"),
+			);
+			const retireBases =
+				holdsBases && !retireBlockedByAdmission
+					? [
+							...ctrl.store.cladefs.basesToRetire(
+								caller.nodeId,
+								nowMs,
+								SHARED_BASE_RETIRE_GRACE_MS,
+							),
+							...ctrl.store.snapshots.deletedCellsToRetire(ctrl.cladefsTenantId),
+							...ctrl.store.captures.deletedCellsToRetire(ctrl.cladefsTenantId),
+							...ctrl.store.cladefs.orphanRetiresToDrain(ctrl.cladefsTenantId, 50),
+						]
+					: [];
 			if (retireBases.length > 0) {
 				const currentToken = ctrl.store.cladefs.currentFencingToken();
 				for (const c of retireBases) {

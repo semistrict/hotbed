@@ -557,6 +557,9 @@ func (g *guestExecutor) StatusMany(ctx context.Context, refs []cmdRef) (map[stri
 		return nil, time.Time{}, errors.Join(errs...)
 	}
 	for _, f := range failed {
+		if ctx.Err() != nil && (errors.Is(f.err, context.Canceled) || strings.Contains(f.err.Error(), "context canceled")) {
+			continue
+		}
 		slog.Warn("read VM commands", "workspace", f.wsID, "count", f.count, "err", f.err)
 	}
 	return out, time.Time{}, nil

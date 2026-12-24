@@ -100,6 +100,13 @@ export function connectCodeFor(code: HotbedErrorCode): Code {
 	}
 }
 
+export function isRetryableDurableObjectError(err: unknown): boolean {
+	if (!err || typeof err !== "object") return false;
+	if ((err as { retryable?: unknown }).retryable === true) return true;
+	const msg = err instanceof Error ? err.message : "";
+	return /durable object.*(reset|code (?:was|has been) updated|overloaded|restarted)/i.test(msg);
+}
+
 export function fromUnknownError(err: unknown): HotbedError {
 	if (err instanceof HotbedError) {
 		return err;
@@ -128,9 +135,19 @@ export function fromUnknownError(err: unknown): HotbedError {
 		if (err.code === Code.AlreadyExists) {
 			return new HotbedError(ErrorCode.Conflict, err.rawMessage);
 		}
+		if (isRetryableDurableObjectError(err)) {
+			return new HotbedError(ErrorCode.ControllerUnreachable, err.rawMessage, {
+				retryable: true,
+			});
+		}
 		return new HotbedError(ErrorCode.Internal, err.rawMessage);
 	}
 	if (err instanceof Error) {
+		if (isRetryableDurableObjectError(err)) {
+			return new HotbedError(ErrorCode.ControllerUnreachable, err.message, {
+				retryable: true,
+			});
+		}
 		return new HotbedError(ErrorCode.Internal, err.message);
 	}
 	return new HotbedError(ErrorCode.Internal, String(err));

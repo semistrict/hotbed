@@ -44,7 +44,7 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 	case ws.State == released || ws.State == failedWS:
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeConflict, "workspace %s is %s and cannot be migrated", wsID, ws.State)
-	case ws.State == preparing || w.forking || w.releasing || w.capturing || w.snapshotting:
+	case ws.State == preparing || w.forking || w.releasing || w.capturing || w.promoteChecking || w.snapshotting:
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeConflict, "workspace %s is busy (preparing, releasing, capturing, or snapshotting)", wsID)
 	case w.vmRetiring:
@@ -151,13 +151,15 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 	}
 
 	precopyStart := e.now()
-	// Start background disk pre-copy while the guest continues running.
-	if _, _, err := b.PrepareWorkspaceSnapshot(ctx, wsID, req.GetFencingToken()); err != nil {
-		rollbackFlag()
-		return nil, fmt.Errorf("prepare disk pre-copy for workspace %s: %w", wsID, err)
-	}
-
 	if hasLiveVM {
+		// Start background disk pre-copy while the live guest continues running.
+		// Cold migrations (!hasLiveVM) already have a stopped VM and promote
+		// directly in FreezeWorkspaceMigration via promoteAfterStop (which retries
+		// transient EBUSY), avoiding a redundant PrepareEphemeralPromotion RPC.
+		if _, _, err := b.PrepareWorkspaceSnapshot(ctx, wsID, req.GetFencingToken()); err != nil {
+			rollbackFlag()
+			return nil, fmt.Errorf("prepare disk pre-copy for workspace %s: %w", wsID, err)
+		}
 		// Promote the VM's ephemeral memory cell to bucket-backed so persist()
 		// writes a shared-bucket version (requires cladefsd memory-cell promotion).
 		if err := b.Manager().PromoteMemoryCell(ctx, wsID, req.GetFencingToken()); err != nil {

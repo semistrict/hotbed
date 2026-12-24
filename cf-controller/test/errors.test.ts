@@ -1,7 +1,7 @@
 import { Code, ConnectError } from "@connectrpc/connect";
 import { errorFromJson } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it } from "vite-plus/test";
-import { connectErrorResponse, ErrorCode, hotbedError } from "../src/errors.ts";
+import { connectErrorResponse, ErrorCode, fromUnknownError, hotbedError } from "../src/errors.ts";
 import { ErrorInfoSchema } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 
 describe("connectErrorResponse", () => {
@@ -37,4 +37,9 @@ describe("connectErrorResponse", () => {
 			});
 		},
 	);
+	it("classifies Durable Object reset errors as retryable ControllerUnreachable", () => {
+		const he = fromUnknownError(new Error("Durable Object reset because its code was updated."));
+		expect(he.code).toBe(ErrorCode.ControllerUnreachable);
+		expect(he.retryable).toBe(true);
+	});
 });

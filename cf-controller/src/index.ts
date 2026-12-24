@@ -12,7 +12,13 @@ import {
 	type EdgeAuthRequestInfo,
 	type EdgeErrorResponseDTO,
 } from "./controller-do.ts";
-import { connectErrorResponse, ErrorCode, fromUnknownError, hotbedError } from "./errors.ts";
+import {
+	connectErrorResponse,
+	ErrorCode,
+	fromUnknownError,
+	hotbedError,
+	isRetryableDurableObjectError,
+} from "./errors.ts";
 import { handleGcRoute } from "./gc.ts";
 import { sweepCIObjects } from "./ci-gc.ts";
 import { doNameForOrg, isValidOrgId } from "./orgs.ts";
@@ -210,13 +216,6 @@ function buildTunnelRequest(
 		body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
 		redirect: request.redirect,
 	});
-}
-
-function isRetryableDOError(err: unknown): boolean {
-	if (!err || typeof err !== "object") return false;
-	if ((err as { retryable?: unknown }).retryable === true) return true;
-	const msg = err instanceof Error ? err.message : "";
-	return /durable object.*(reset|code has been updated|overloaded|restarted)/i.test(msg);
 }
 
 const MAX_GITHUB_WEBHOOK_BYTES = 5 * 1024 * 1024;
@@ -482,7 +481,7 @@ export default {
 					? await stub.fetch(fwd)
 					: await stub.handleHttpRequest(stripRequestSignal(fwd));
 			} catch (err) {
-				if (url.pathname.startsWith("/hotbed.v1.") && isRetryableDOError(err)) {
+				if (url.pathname.startsWith("/hotbed.v1.") && isRetryableDurableObjectError(err)) {
 					const msg = err instanceof Error ? err.message : String(err);
 					return withSetCookie(
 						connectErrorResponse(
