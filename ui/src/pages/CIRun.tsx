@@ -60,12 +60,13 @@ export function CIRunPage() {
   const [overrideStep, setOverrideStep] = useState("");
   const [overrideKeepWs, setOverrideKeepWs] = useState(true);
 
-  const { data } = useQuery({
+  const runQ = useQuery({
     queryKey: ["ci-run", id],
     queryFn: () => clients.ci.getCIRun({ runId: id }),
-    refetchInterval: (q) => (isCIRunActive(q.state.data) ? 1500 : 30_000),
+    refetchInterval: (q) => (q.state.status === "error" ? false : isCIRunActive(q.state.data) ? 1500 : 30_000),
     placeholderData: keepPreviousData,
   });
+  const data = runQ.data;
 
   const jobs = data?.jobs;
   const blobs = data?.blobs;
@@ -116,13 +117,14 @@ export function CIRunPage() {
   const [logLimits, setLogLimits] = useState<Record<string, number>>({});
   const logLimit = logLimits[selectedJobKey] ?? INITIAL_CI_LOG_BYTES;
 
-  const { data: logData } = useQuery({
+  const logQ = useQuery({
     queryKey: ciLogQueryKey(id, selectedJobId, selectedJob?.attempt ?? 1, selectedJob?.status ?? "", logLimit),
     queryFn: () => clients.ci.getCILog({ runId: id, jobId: selectedJobId, afterOffset: 0n, maxBytes: logLimit }),
     enabled: tab === "logs" && Boolean(selectedJobId),
-    refetchInterval: selectedJob?.status === "running" ? 1000 : false,
+    refetchInterval: (q) => (q.state.status === "error" ? false : selectedJob?.status === "running" ? 1000 : false),
     placeholderData: (prev, prevQuery) => keepPreviousForSameJob(prev, prevQuery, selectedJobId),
   });
+  const logData = logQ.data;
 
   const { data: hydratedOutputs } = useQuery({
     queryKey: ["ci-output", id, selectedJobId, selectedJob?.attempt ?? 1],
@@ -170,6 +172,21 @@ export function CIRunPage() {
   });
 
   if (!data?.run) {
+    if (runQ.isError) {
+      return (
+        <div className="space-y-3">
+          <div className="rounded-xl border border-critical/40 bg-card px-4 py-3 font-mono text-[12px] text-critical">
+            Cannot load CI run {id}: {String(runQ.error)}
+          </div>
+          <Link
+            to="/ci"
+            className="inline-block rounded-lg border border-border px-3 py-1.5 font-mono text-[11.5px] text-muted-foreground hover:border-border-strong hover:text-foreground"
+          >
+            ← all CI runs
+          </Link>
+        </div>
+      );
+    }
     return (
       <Card>
         <Empty>Loading CI run {id}…</Empty>
@@ -220,14 +237,17 @@ export function CIRunPage() {
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => l.includes("="));
-    const memGb = Number(overrideMemGb) || 0;
+    const rawMemGb = Number(overrideMemGb);
+    const memGb = Number.isFinite(rawMemGb) && rawMemGb > 0 ? rawMemGb : 0;
+    const rawCpus = Number(overrideCpus);
+    const vmCpus = Number.isFinite(rawCpus) && rawCpus > 0 ? Math.trunc(rawCpus) : 0;
     rerunMut.mutate({
       mode: overrideMode,
       jobKey: overrideTarget.jobKey,
       jobId: overrideTarget.jobId,
       env: envLines,
       stepOverrides: stepLines,
-      vmCpus: Number(overrideCpus) || 0,
+      vmCpus,
       vmMemoryBytes: memGb > 0 ? BigInt(Math.round(memGb * 1024 * 1024 * 1024)) : 0n,
       arch: overrideArch.trim(),
       keepWorkspace: overrideKeepWs,
@@ -257,7 +277,7 @@ export function CIRunPage() {
             <RotateCcw className="h-3.5 w-3.5" />
             Rerun Failed Only
           </Button>
-          {run.status === "running" && (
+          {(run.status === "running" || run.status === "queued") && (
             <Button variant="destructive" size="sm" onClick={() => cancelMut.mutate()} disabled={cancelMut.isPending}>
               <Square className="h-3.5 w-3.5" />
               Cancel Run
@@ -265,6 +285,12 @@ export function CIRunPage() {
           )}
         </div>
       </div>
+
+      {(cancelMut.isError || (rerunMut.isError && overrideTarget === null)) && (
+        <div className="rounded-xl border border-critical/40 bg-card px-4 py-2.5 font-mono text-[11.5px] text-critical">
+          {cancelMut.isError ? `Cancel failed: ${String(cancelMut.error)}` : `Rerun failed: ${String(rerunMut.error)}`}
+        </div>
+      )}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
         <StatTile
@@ -610,6 +636,11 @@ export function CIRunPage() {
                 {selectedJob.skipId ? ` (${selectedJob.skipId})` : ""}: {selectedJob.skipReason}
               </div>
             )}
+            {logQ.isError && (
+              <div className="mb-3 rounded-md border border-critical/40 bg-critical/10 px-3 py-2 font-mono text-xs text-critical">
+                Could not load job log: {String(logQ.error)}
+              </div>
+            )}
             <pre className="max-h-[520px] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap break-words">
               {logData?.text || selectedJob?.summary || "(no log output yet)"}
             </pre>
@@ -853,9 +884,16 @@ export function CIRunPage() {
               <Checkbox checked={overrideKeepWs} onCheckedChange={(v) => setOverrideKeepWs(Boolean(v))} />
               Keep workspace alive after completion for live `hotbed shell` debugging
             </label>
+            {rerunMut.isError && <p className="font-mono text-xs text-destructive">{String(rerunMut.error)}</p>}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setOverrideTarget(null)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                rerunMut.reset();
+                setOverrideTarget(null);
+              }}
+            >
               Cancel
             </Button>
             <Button onClick={submitOverrides} disabled={rerunMut.isPending}>

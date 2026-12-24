@@ -69,7 +69,13 @@ export function BenchmarkDetailPage() {
     <div className="space-y-6">
       <PageTitle
         title={run ? run.title : `Benchmark #${id}`}
-        sub={run ? `${run.slug} · #${run.id} · recorded ${ago(run.recordedAt, now)}` : "Loading recorded benchmark run…"}
+        sub={
+          run
+            ? `${run.slug} · #${run.id} · recorded ${ago(run.recordedAt, now)}`
+            : detail.isError
+              ? "Failed to load benchmark run"
+              : "Loading recorded benchmark run…"
+        }
         right={
           <div className="flex flex-wrap items-center gap-2">
             {run && run.baselineId > 0 && (

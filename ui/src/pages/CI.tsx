@@ -59,18 +59,19 @@ export function CIPage() {
   const [keepOnFail, setKeepOnFail] = useState(true);
   const [gcMsg, setGcMsg] = useState("");
 
-  const { data: wfData } = useQuery({
+  const wfQ = useQuery({
     queryKey: ["ci-workflows", project ?? ""],
     queryFn: () =>
       clients.ci.listCIWorkflows({
         project: project ?? "",
         all: project === null,
       }),
-    refetchInterval: 30_000,
+    refetchInterval: (q) => (q.state.status === "error" ? false : 30_000),
     placeholderData: keepPreviousData,
   });
+  const wfData = wfQ.data;
 
-  const { data } = useQuery({
+  const runsQ = useQuery({
     queryKey: ["ci-runs", project ?? ""],
     queryFn: () =>
       clients.ci.listCIRuns({
@@ -78,9 +79,15 @@ export function CIPage() {
         all: project === null,
         limit: 50,
       }),
-    refetchInterval: (q) => (q.state.data?.runs.some((r) => r.status === "running" || r.status === "queued") ? 2500 : 15_000),
+    refetchInterval: (q) =>
+      q.state.status === "error"
+        ? false
+        : q.state.data?.runs.some((r) => r.status === "running" || r.status === "queued")
+          ? 2500
+          : 15_000,
     placeholderData: keepPreviousData,
   });
+  const data = runsQ.data;
 
   const registerMut = useMutation({
     mutationFn: () =>
@@ -304,6 +311,19 @@ export function CIPage() {
       </div>
 
       {gcMsg && <p className="font-mono text-xs text-muted-foreground">{gcMsg}</p>}
+      {(wfQ.isError || runsQ.isError || triggerMut.isError || unregisterMut.isError || gcMut.isError) && (
+        <div className="rounded-xl border border-critical/40 bg-card px-4 py-2.5 font-mono text-[11.5px] text-critical">
+          {wfQ.isError
+            ? `Could not load CI workflows: ${String(wfQ.error)}`
+            : runsQ.isError
+              ? `Could not load CI runs: ${String(runsQ.error)}`
+              : triggerMut.isError
+                ? `Could not trigger workflow: ${String(triggerMut.error)}`
+                : unregisterMut.isError
+                  ? `Could not unregister workflow: ${String(unregisterMut.error)}`
+                  : `Could not sweep expired R2 objects: ${String(gcMut.error)}`}
+        </div>
+      )}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <StatTile label="Registered Workflows" value={workflows.length} foot={`${workflows.reduce((s, w) => s + w.matrixJobCount, 0)} matrix jobs`} />
