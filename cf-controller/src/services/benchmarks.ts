@@ -186,6 +186,22 @@ function validateCases(cases: BenchmarkCase[]): void {
 					);
 				}
 			}
+			if (m.expected) {
+				for (const [k, v] of [
+					["min", m.expected.min],
+					["max", m.expected.max],
+					["target", m.expected.target],
+					["gate_abs", m.expected.gateAbs],
+					["gate_pct", m.expected.gatePct],
+				] as const) {
+					if (v !== undefined && !Number.isFinite(v)) {
+						throw hotbedError(
+							ErrorCode.InvalidArgs,
+							`${mctx}.expected.${k} must be a finite number`,
+						);
+					}
+				}
+			}
 			if (m.extraJson) {
 				m.extraJson = validateExtraJson(mctx, m.extraJson);
 			}
@@ -206,6 +222,27 @@ function validateCases(cases: BenchmarkCase[]): void {
 					`${cctx}.breakdown[${bi}].mean_us must be a non-negative finite number`,
 				);
 			}
+			for (const [k, v] of [
+				["p50_us", p.p50Us],
+				["p99_us", p.p99Us],
+				["max_us", p.maxUs],
+			] as const) {
+				if (v !== undefined && (!Number.isFinite(v) || v < 0)) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`${cctx}.breakdown[${bi}].${k} must be a non-negative finite number`,
+					);
+				}
+			}
+			if (
+				p.sharePct !== undefined &&
+				(!Number.isFinite(p.sharePct) || p.sharePct < 0 || p.sharePct > 100)
+			) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`${cctx}.breakdown[${bi}].share_pct must be in [0, 100]`,
+				);
+			}
 		}
 		for (let hi = 0; hi < c.hotspots.length; hi++) {
 			const h = c.hotspots[hi];
@@ -220,6 +257,69 @@ function validateCases(cases: BenchmarkCase[]): void {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
 					`${cctx}.hotspots[${hi}].self_pct must be in [0, 100]`,
+				);
+			}
+			if (
+				h.inclusivePct !== undefined &&
+				(!Number.isFinite(h.inclusivePct) || h.inclusivePct < 0 || h.inclusivePct > 100)
+			) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`${cctx}.hotspots[${hi}].inclusive_pct must be in [0, 100]`,
+				);
+			}
+		}
+		for (let gi = 0; gi < c.histograms.length; gi++) {
+			const hg = c.histograms[gi];
+			hg.name = hg.name.trim();
+			if (!hg.name) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`${cctx}.histograms[${gi}].name must be non-empty`,
+				);
+			}
+			for (let ki = 0; ki < hg.buckets.length; ki++) {
+				const bk = hg.buckets[ki];
+				if (bk.le !== undefined && !Number.isFinite(bk.le)) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`${cctx}.histograms[${gi}].buckets[${ki}].le must be a finite number`,
+					);
+				}
+				if (bk.count < 0n) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`${cctx}.histograms[${gi}].buckets[${ki}].count must be non-negative`,
+					);
+				}
+			}
+		}
+		for (let si = 0; si < c.series.length; si++) {
+			const ser = c.series[si];
+			ser.name = ser.name.trim();
+			if (!ser.name) {
+				throw hotbedError(ErrorCode.InvalidArgs, `${cctx}.series[${si}].name must be non-empty`);
+			}
+			for (let pi = 0; pi < ser.points.length; pi++) {
+				const pt = ser.points[pi];
+				if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`${cctx}.series[${si}].points[${pi}] coordinates must be finite numbers`,
+					);
+				}
+			}
+		}
+		for (let cti = 0; cti < c.counters.length; cti++) {
+			const ct = c.counters[cti];
+			ct.name = ct.name.trim();
+			if (!ct.name) {
+				throw hotbedError(ErrorCode.InvalidArgs, `${cctx}.counters[${cti}].name must be non-empty`);
+			}
+			if (!Number.isFinite(ct.value)) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`${cctx}.counters[${cti}].value must be a finite number`,
 				);
 			}
 		}
@@ -368,13 +468,24 @@ export function compareBenchmarkRuns(
 		const av = a.value;
 		const bv = b.value;
 		const delta = bv - av;
-		const deltaPct = av !== 0 ? ((bv - av) / av) * 100.0 : undefined;
+		const deltaPct = av !== 0 ? ((bv - av) / Math.abs(av)) * 100.0 : undefined;
+		if (
+			a.direction !== BenchmarkDirection.UNSPECIFIED &&
+			b.direction !== BenchmarkDirection.UNSPECIFIED &&
+			a.direction !== b.direction
+		) {
+			warnings.push(
+				`direction mismatch for ${left.suite}/${left.caseName}/${a.name}: baseline vs candidate disagree`,
+			);
+		}
 		const direction = a.direction !== BenchmarkDirection.UNSPECIFIED ? a.direction : b.direction;
 		let speedup: number | undefined;
-		if (direction === BenchmarkDirection.HIGHER_IS_BETTER && av !== 0) {
-			speedup = bv / av;
-		} else if (direction === BenchmarkDirection.LOWER_IS_BETTER && bv !== 0) {
-			speedup = av / bv;
+		if (av > 0 && bv > 0) {
+			if (direction === BenchmarkDirection.HIGHER_IS_BETTER) {
+				speedup = bv / av;
+			} else if (direction === BenchmarkDirection.LOWER_IS_BETTER) {
+				speedup = av / bv;
+			}
 		}
 		const baseSpread = spreadPct(a);
 		const candSpread = spreadPct(b);

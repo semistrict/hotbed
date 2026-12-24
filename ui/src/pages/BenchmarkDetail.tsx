@@ -199,8 +199,9 @@ function BenchmarkDetailBody({
             #{t}
           </span>
         ))}
-        <span className="ml-auto text-faint" title={new Date(Number(run.recordedAt)).toLocaleString()}>
-          {new Date(Number(run.recordedAt)).toISOString()} · {run.cases.length} {run.cases.length === 1 ? "case" : "cases"} · {totalMetrics}{" "}
+        <span className="ml-auto text-faint" title={run.recordedAt > 0n ? new Date(Number(run.recordedAt)).toLocaleString() : undefined}>
+          {run.recordedAt > 0n ? `${new Date(Number(run.recordedAt)).toISOString()} · ` : ""}
+          {run.cases.length} {run.cases.length === 1 ? "case" : "cases"} · {totalMetrics}{" "}
           {totalMetrics === 1 ? "metric" : "metrics"}
         </span>
       </div>
@@ -772,22 +773,26 @@ function SampleRangeSpark({
   min: number;
   max: number;
 }) {
-  const span = max - min;
-  const pct = (x: number) => (span > 0 ? ((x - min) / span) * 100 : 50);
+  const lo = Number.isFinite(value) ? Math.min(min, value) : min;
+  const hi = Number.isFinite(value) ? Math.max(max, value) : max;
+  const span = hi - lo;
+  const pct = (x: number) => (span > 0 ? ((x - lo) / span) * 100 : 50);
   return (
     <div className="relative h-3 w-16 shrink-0 rounded bg-muted/70" aria-hidden="true">
       <div className="absolute top-1/2 right-1 left-1 h-px bg-border-strong" />
-      {samples.map((s, i) => (
+      {samples.filter(Number.isFinite).map((s, i) => (
         <span
           key={i}
           className="absolute top-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-muted-foreground/70"
           style={{ left: `${8 + pct(s) * 0.84}%` }}
         />
       ))}
-      <span
-        className="absolute top-0.5 bottom-0.5 w-0.5 -translate-x-1/2 rounded bg-primary"
-        style={{ left: `${8 + pct(value) * 0.84}%` }}
-      />
+      {Number.isFinite(value) && (
+        <span
+          className="absolute top-0.5 bottom-0.5 w-0.5 -translate-x-1/2 rounded bg-primary"
+          style={{ left: `${8 + pct(value) * 0.84}%` }}
+        />
+      )}
     </div>
   );
 }
@@ -878,7 +883,7 @@ function HistogramView({ hist }: { hist: BenchmarkHistogram }) {
 }
 
 function SeriesView({ series }: { series: BenchmarkSeries }) {
-  const pts = series.points;
+  const pts = series.points.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
   if (pts.length === 0) return null;
   const xs = pts.map((p) => p.x);
   const ys = pts.map((p) => p.y);
@@ -886,20 +891,16 @@ function SeriesView({ series }: { series: BenchmarkSeries }) {
   const maxX = Math.max(...xs);
   const minY = Math.min(...ys);
   const maxY = Math.max(...ys);
-  const spanX = maxX - minX || 1;
-  const spanY = maxY - minY || 1;
 
   const w = 360;
   const h = 110;
   const padX = 8;
   const padY = 10;
-  const poly = pts
-    .map((p) => {
-      const px = padX + ((p.x - minX) / spanX) * (w - padX * 2);
-      const py = h - padY - ((p.y - minY) / spanY) * (h - padY * 2);
-      return `${px.toFixed(1)},${py.toFixed(1)}`;
-    })
-    .join(" ");
+  const coords = pts.map((p) => ({
+    x: maxX === minX ? w / 2 : padX + ((p.x - minX) / (maxX - minX)) * (w - padX * 2),
+    y: maxY === minY ? h / 2 : h - padY - ((p.y - minY) / (maxY - minY)) * (h - padY * 2),
+  }));
+  const poly = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
 
   return (
     <div className="rounded-lg border border-border/70 bg-card/50 p-3">
@@ -910,7 +911,13 @@ function SeriesView({ series }: { series: BenchmarkSeries }) {
         </span>
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} className="h-28 w-full overflow-visible">
-        <polyline fill="none" stroke="currentColor" strokeWidth="2" className="text-primary" points={poly} />
+        {coords.length >= 2 && (
+          <polyline fill="none" stroke="currentColor" strokeWidth="2" className="text-primary" points={poly} />
+        )}
+        {coords.length <= 32 &&
+          coords.map((c, i) => (
+            <circle key={i} cx={c.x.toFixed(1)} cy={c.y.toFixed(1)} r={coords.length === 1 ? 3.5 : 2.5} fill="currentColor" className="text-primary" />
+          ))}
       </svg>
       <div className="mt-1 flex justify-between font-mono text-[10px] text-faint">
         <span>

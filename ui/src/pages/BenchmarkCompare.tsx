@@ -57,30 +57,48 @@ export function BenchmarkComparePage() {
   const canCompare = Boolean(baseline && candidate);
 
   const cmp = useQuery({
-    queryKey: ["benchmark-compare", baseline, candidate, search.suite],
+    queryKey: ["benchmark-compare", baseline, candidate],
     enabled: canCompare,
     queryFn: () =>
       clients.benchmarks.compareBenchmarks({
         baseline,
         candidate,
-        suite: search.suite ?? "",
       }),
   });
 
   const runs = list.data?.benchmarks ?? [];
   const data = cmp.data;
 
+  // Derive suite list from all matched & unmatched entries so switching suites
+  // never hides the other suites from the dropdown or requires a re-fetch.
   const suites = useMemo(() => {
     if (!data) return [];
     const set = new Set<string>();
     for (const r of data.rows) if (r.suite) set.add(r.suite);
+    for (const u of data.baselineOnly) if (u.suite) set.add(u.suite);
+    for (const u of data.candidateOnly) if (u.suite) set.add(u.suite);
     return [...set].sort();
   }, [data]);
 
+  const suiteFilter = search.suite ?? "";
+  const suiteRows = useMemo(() => {
+    if (!data) return [];
+    return suiteFilter ? data.rows.filter((r) => r.suite === suiteFilter) : data.rows;
+  }, [data, suiteFilter]);
+
+  const suiteBaselineOnly = useMemo(() => {
+    if (!data) return [];
+    return suiteFilter ? data.baselineOnly.filter((u) => u.suite === suiteFilter) : data.baselineOnly;
+  }, [data, suiteFilter]);
+
+  const suiteCandidateOnly = useMemo(() => {
+    if (!data) return [];
+    return suiteFilter ? data.candidateOnly.filter((u) => u.suite === suiteFilter) : data.candidateOnly;
+  }, [data, suiteFilter]);
+
   const q = (search.q ?? "").trim().toLowerCase();
   const filteredRows = useMemo(() => {
-    if (!data) return [];
-    return data.rows.filter((r) => {
+    return suiteRows.filter((r) => {
       if (!q) return true;
       return (
         r.suite.toLowerCase().includes(q) ||
@@ -89,11 +107,11 @@ export function BenchmarkComparePage() {
         r.unit.toLowerCase().includes(q)
       );
     });
-  }, [data, q]);
+  }, [suiteRows, q]);
 
   const counts = useMemo(() => {
     const out = { improved: 0, regressed: 0, noisy: 0, unchanged: 0, info: 0 };
-    for (const r of data?.rows ?? []) {
+    for (const r of suiteRows) {
       switch (r.verdict) {
         case BenchmarkCompareVerdict.IMPROVED:
           out.improved++;
@@ -113,7 +131,7 @@ export function BenchmarkComparePage() {
       }
     }
     return out;
-  }, [data]);
+  }, [suiteRows]);
 
   if (!s) return null;
   const now = Number(s.now);
@@ -139,6 +157,7 @@ export function BenchmarkComparePage() {
           <RunPicker
             label="Baseline"
             value={baseline}
+            resolved={data?.baseline}
             runs={runs}
             onChange={(v) => setSearch({ baseline: v || undefined })}
           />
@@ -155,6 +174,7 @@ export function BenchmarkComparePage() {
           <RunPicker
             label="Candidate"
             value={candidate}
+            resolved={data?.candidate}
             runs={runs}
             onChange={(v) => setSearch({ candidate: v || undefined })}
           />
@@ -207,8 +227,8 @@ export function BenchmarkComparePage() {
             <StatTile label="Noisy / unchanged" value={counts.noisy + counts.unchanged} foot={`${counts.noisy} within spread · ${counts.unchanged} flat`} />
             <StatTile
               label="Unmatched"
-              value={data.baselineOnly.length + data.candidateOnly.length}
-              foot={`${data.baselineOnly.length} base-only · ${data.candidateOnly.length} cand-only`}
+              value={suiteBaselineOnly.length + suiteCandidateOnly.length}
+              foot={`${suiteBaselineOnly.length} base-only · ${suiteCandidateOnly.length} cand-only`}
             />
           </div>
 
@@ -272,12 +292,12 @@ export function BenchmarkComparePage() {
           </Card>
 
           {/* Unmatched metrics */}
-          {(data.baselineOnly.length > 0 || data.candidateOnly.length > 0) && (
+          {(suiteBaselineOnly.length > 0 || suiteCandidateOnly.length > 0) && (
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {data.baselineOnly.length > 0 && (
-                <Card title={`Baseline only (${data.baselineOnly.length})`} sub="Present in baseline, absent from candidate">
+              {suiteBaselineOnly.length > 0 && (
+                <Card title={`Baseline only (${suiteBaselineOnly.length})`} sub="Present in baseline, absent from candidate">
                   <div className="space-y-1 font-mono text-[11px]">
-                    {data.baselineOnly.map((u, i) => (
+                    {suiteBaselineOnly.map((u, i) => (
                       <div key={i} className="flex items-baseline justify-between gap-2 border-b border-border/40 py-1 last:border-0">
                         <span className="truncate text-muted-foreground">
                           {u.suite} / {u.caseName} / <span className="text-foreground">{u.metric}</span>
@@ -288,10 +308,10 @@ export function BenchmarkComparePage() {
                   </div>
                 </Card>
               )}
-              {data.candidateOnly.length > 0 && (
-                <Card title={`Candidate only (${data.candidateOnly.length})`} sub="Newly present in candidate">
+              {suiteCandidateOnly.length > 0 && (
+                <Card title={`Candidate only (${suiteCandidateOnly.length})`} sub="Newly present in candidate">
                   <div className="space-y-1 font-mono text-[11px]">
-                    {data.candidateOnly.map((u, i) => (
+                    {suiteCandidateOnly.map((u, i) => (
                       <div key={i} className="flex items-baseline justify-between gap-2 border-b border-border/40 py-1 last:border-0">
                         <span className="truncate text-muted-foreground">
                           {u.suite} / {u.caseName} / <span className="text-foreground">{u.metric}</span>
@@ -313,23 +333,32 @@ export function BenchmarkComparePage() {
 function RunPicker({
   label,
   value,
+  resolved,
   runs,
   onChange,
 }: {
   label: string;
   value: string;
+  resolved?: BenchmarkSummary;
   runs: readonly BenchmarkSummary[];
   onChange: (v: string) => void;
 }) {
+  // Support URLs referencing a slug or a run outside the current project's top 200.
+  const effectiveValue = resolved ? String(resolved.id) : value;
+  const options = useMemo(() => {
+    if (!resolved || runs.some((r) => r.id === resolved.id)) return runs;
+    return [resolved, ...runs];
+  }, [resolved, runs]);
+
   return (
     <div className="space-y-1.5">
       <div className="eyebrow">{label}</div>
-      <Select value={value} onValueChange={(v) => onChange(v ?? "")}>
+      <Select value={effectiveValue} onValueChange={(v) => onChange(v ?? "")}>
         <SelectTrigger className="w-full font-mono text-[12px]">
           <SelectValue placeholder={`Select ${label.toLowerCase()} run…`} />
         </SelectTrigger>
         <SelectContent>
-          {runs.map((r) => (
+          {options.map((r) => (
             <SelectItem key={r.id} value={String(r.id)} className="font-mono text-[11.5px]">
               #{r.id} · {r.slug} — {r.title}
             </SelectItem>

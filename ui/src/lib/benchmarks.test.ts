@@ -42,6 +42,11 @@ describe("benchmarks UI helpers", () => {
 
     expect(computeSampleStats([])).toBeNull();
     expect(computeSampleStats([42], 42)?.spreadPct).toBeNull();
+    expect(computeSampleStats([Number.NaN, Number.POSITIVE_INFINITY])).toBeNull();
+    const cleaned = computeSampleStats([Number.NaN, 10, 20, Number.POSITIVE_INFINITY], Number.NaN);
+    expect(cleaned?.count).toBe(2);
+    expect(cleaned?.median).toBe(15);
+    expect(cleaned?.spreadPct).toBeCloseTo((10 / 15) * 100);
   });
 
   it("maps directions and verdicts to human-readable labels", () => {

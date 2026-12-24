@@ -36,15 +36,16 @@ export interface SampleStats {
 }
 
 export function computeSampleStats(samples: readonly number[], summaryValue?: number): SampleStats | null {
-  if (samples.length === 0) return null;
-  const sorted = [...samples].sort((a, b) => a - b);
+  const finite = samples.filter(Number.isFinite);
+  if (finite.length === 0) return null;
+  const sorted = finite.sort((a, b) => a - b);
   const count = sorted.length;
   const min = sorted[0]!;
   const max = sorted[count - 1]!;
   const mid = Math.floor(count / 2);
   const median = count % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
   const mean = sorted.reduce((acc, x) => acc + x, 0) / count;
-  const denom = summaryValue !== undefined ? Math.abs(summaryValue) : Math.abs(median);
+  const denom = summaryValue !== undefined && Number.isFinite(summaryValue) ? Math.abs(summaryValue) : Math.abs(median);
   const spreadPct = count >= 2 && denom > 0 ? ((max - min) / denom) * 100 : null;
   return { count, min, max, median, mean, spreadPct };
 }

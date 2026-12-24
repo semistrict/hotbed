@@ -34,6 +34,7 @@ export function BenchmarksPage() {
   const [selected, setSelected] = useState<number[]>([]);
 
   const q = search.q ?? "";
+  const filtering = Boolean(q || search.kind || search.suite || search.host || search.branch || search.isolated);
   const setSearch = useCallback(
     (next: Partial<BenchmarksSearch>) =>
       void navigate({
@@ -60,9 +61,11 @@ export function BenchmarksPage() {
     refetchInterval: 15_000,
   });
 
-  // Unfiltered facet source for dropdowns so users can switch between kinds/suites/hosts/branches.
+  // Unfiltered facet source for dropdowns — only fetched when filters are active,
+  // avoiding a duplicate identical RPC on the default unfiltered page load.
   const allForFacets = useQuery({
     queryKey: ["benchmarks-facets", project],
+    enabled: filtering,
     queryFn: () =>
       clients.benchmarks.listBenchmarks({
         scope: projectScope(project),
@@ -72,7 +75,7 @@ export function BenchmarksPage() {
   });
 
   const runs = list.data?.benchmarks ?? [];
-  const facetSource = allForFacets.data?.benchmarks ?? runs;
+  const facetSource = filtering ? (allForFacets.data?.benchmarks ?? runs) : runs;
   const facets = useMemo(() => distinctFacets(facetSource), [facetSource]);
   const paged = usePaged(runs, PAGE, `${project}|${q}|${search.kind}|${search.suite}|${search.host}|${search.branch}|${search.isolated}`);
 
@@ -103,7 +106,6 @@ export function BenchmarksPage() {
 
   if (!s) return null;
   const now = Number(s.now);
-  const filtering = Boolean(q || search.kind || search.suite || search.host || search.branch || search.isolated);
 
   return (
     <div className="space-y-6">

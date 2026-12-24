@@ -192,7 +192,14 @@ func TestBenchmarkRoundTripCLIAndCladefsSchema(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("bench show plain: exit %d, stderr %q", code, stderr)
 	}
-	for _, want := range []string{"Description:", "Expectations:", "Interpretation:", "sqlite-xfs-dax-disk / direct-exclusive/commit", "throughput", "spread"} {
+	for _, want := range []string{
+		"Description:", "Expectations:", "Interpretation:",
+		"sqlite-xfs-dax-disk / direct-exclusive/commit",
+		"throughput", "spread", "pass", "target 20000.0",
+		"counters: l1d_cache_misses=123456.0 count",
+		"histograms: commit_us (3 buckets)",
+		"series: rss_over_time (2 pts)",
+	} {
 		if !strings.Contains(plainShow, want) {
 			t.Errorf("bench show plain missing %q:\n%s", want, plainShow)
 		}
@@ -246,5 +253,93 @@ func TestBenchmarkRoundTripCLIAndCladefsSchema(t *testing.T) {
 	// Fetching deleted benchmark returns NOT_FOUND.
 	if _, e := c.fails("bench", "show", "-s", "brave-otter", "1"); e.Code != api.CodeNotFound {
 		t.Errorf("show deleted = %v, want NOT_FOUND", e)
+	}
+}
+
+func TestBenchmarkImportPreservesForeignGitProvenanceAndNumericBaseline(t *testing.T) {
+	t.Parallel()
+	c, _, _ := reviewCluster(t)
+
+	// Record a run first so numeric baselineId=1 can be referenced.
+	first := &pb.BenchmarkRun{}
+	c.ok(first, "bench", "record",
+		"-s", "brave-otter",
+		"--title", "Local baseline",
+		"--metric", "ops=100 ops/s higher",
+	)
+
+	// Import JSON from a DIFFERENT repo (both explicit foreign repo and unknown
+	// commit not present in the local checkout) with numeric baselineId.
+	foreignJSON := `{
+  "title": "Imported from another repo",
+  "baselineId": 1,
+  "git": {
+    "repo": "github.com/other/foreign-repo",
+    "branch": "release-v2",
+    "commit": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+    "dirty": false
+  },
+  "cases": [
+    {"suite": "s", "name": "c", "metrics": [{"name": "m", "value": 42, "unit": "ms", "direction": "lower_is_better"}]}
+  ]
+}`
+	foreignFile := filepath.Join(t.TempDir(), "foreign.json")
+	write(t, foreignFile, foreignJSON)
+
+	got := &pb.BenchmarkRun{}
+	c.ok(got, "bench", "record", "-s", "brave-otter", "--file", foreignFile)
+	if got.BaselineId != 1 || got.BaselineRef != "1" {
+		t.Fatalf("numeric baselineId resolution = (%d, %q), want (1, \"1\")", got.BaselineId, got.BaselineRef)
+	}
+	if got.Git == nil {
+		t.Fatalf("expected git provenance to be preserved")
+	}
+	if got.Git.Repo != "github.com/other/foreign-repo" {
+		t.Errorf("foreign git.repo = %q, want github.com/other/foreign-repo", got.Git.Repo)
+	}
+	if got.Git.Dir != "" || got.Git.RemoteUrl != "" {
+		t.Errorf("foreign git provenance polluted with local checkout: dir=%q remote=%q", got.Git.Dir, got.Git.RemoteUrl)
+	}
+	if got.Git.Commit != "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" || got.Git.Branch != "release-v2" {
+		t.Errorf("foreign commit/branch overwritten: %+v", got.Git)
+	}
+
+	// Unknown commit without explicit repo should also not stamp local checkout's repo/dir.
+	unknownCommitJSON := `{
+  "title": "Imported commit not in cwd",
+  "source": {
+    "commit": "cafebabecafebabecafebabecafebabecafebabe",
+    "branch": "main",
+    "baseline_id": 1
+  },
+  "cases": [
+    {"suite": "s", "name": "c", "metrics": [{"name": "m", "value": 10, "unit": "ms"}]}
+  ]
+}`
+	unknownFile := filepath.Join(t.TempDir(), "unknown-commit.json")
+	write(t, unknownFile, unknownCommitJSON)
+
+	gotUnknown := &pb.BenchmarkRun{}
+	c.ok(gotUnknown, "bench", "record", "-s", "brave-otter", "--file", unknownFile)
+	if gotUnknown.BaselineId != 1 {
+		t.Errorf("source.baseline_id numeric resolution = %d, want 1", gotUnknown.BaselineId)
+	}
+	if gotUnknown.Git == nil || gotUnknown.Git.Dir != "" || gotUnknown.Git.RemoteUrl != "" || gotUnknown.Git.Commit != "cafebabecafebabecafebabecafebabecafebabe" {
+		t.Errorf("unknown-commit import polluted with local repo: %+v", gotUnknown.Git)
+	}
+}
+
+func TestTruncateUTF8PreservesValidRunes(t *testing.T) {
+	t.Parallel()
+	// "é" is 2 bytes, "🚀" is 4 bytes.
+	s := "abcé🚀z"
+	if got := truncateUTF8(s, 4); got != "abc" {
+		t.Fatalf("truncateUTF8(%q, 4) = %q, want %q", s, got, "abc")
+	}
+	if got := truncateUTF8(s, 7); got != "abcé" {
+		t.Fatalf("truncateUTF8(%q, 7) = %q, want %q", s, got, "abcé")
+	}
+	if got := truncateUTF8(s, len(s)); got != s {
+		t.Fatalf("truncateUTF8 full = %q, want %q", got, s)
 	}
 }

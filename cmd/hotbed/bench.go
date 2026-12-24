@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
 
@@ -123,31 +124,65 @@ func (h here) captureBenchmarkGit(ctx context.Context, existing *pb.BenchmarkGit
 		return out
 	}
 	g.Dir = root
-	if out.Dir == "" {
-		out.Dir = root
+	localRemote := ""
+	if remotes := gitRemoteURLs(ctx, root); len(remotes) > 0 {
+		localRemote = remotes[0]
+	} else if remote, rerr := g.Run(ctx, "remote", "get-url", "origin"); rerr == nil && remote != "" {
+		localRemote = remote
 	}
-	if out.RemoteUrl == "" {
-		if remotes := gitRemoteURLs(ctx, root); len(remotes) > 0 {
-			out.RemoteUrl = remotes[0]
-		} else if remote, rerr := g.Run(ctx, "remote", "get-url", "origin"); rerr == nil && remote != "" {
-			out.RemoteUrl = remote
+	localRepo := ""
+	if localRemote != "" {
+		localRepo = gitops.CanonicalRemote(localRemote)
+	}
+
+	// Never mix provenance from an unrelated local checkout when the imported
+	// JSON explicitly names a different repository.
+	existingRepo := out.Repo
+	if existingRepo == "" && out.RemoteUrl != "" {
+		existingRepo = gitops.CanonicalRemote(out.RemoteUrl)
+	} else if existingRepo != "" {
+		if c := gitops.CanonicalRemote(existingRepo); c != "" {
+			existingRepo = c
 		}
 	}
-	if out.Repo == "" && out.RemoteUrl != "" {
-		out.Repo = gitops.CanonicalRemote(out.RemoteUrl)
+	if existingRepo != "" && localRepo != "" && existingRepo != localRepo {
+		return out
 	}
 
 	head, _ := g.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
-	explicitOtherCommit := out.Commit != "" && head != "" && !strings.HasPrefix(head, strings.ToLower(out.Commit)) && !strings.HasPrefix(strings.ToLower(out.Commit), head)
+	headLower := strings.ToLower(strings.TrimSpace(head))
+	commitLower := strings.ToLower(strings.TrimSpace(out.Commit))
+	explicitOtherCommit := commitLower != "" && (headLower == "" || (!strings.HasPrefix(headLower, commitLower) && !strings.HasPrefix(commitLower, headLower)))
 
 	if explicitOtherCommit {
-		// Preserve historical commit/branch/dirty from imported JSON, while enriching
-		// commit metadata if that commit exists in this local repo.
-		if full, ferr := g.Run(ctx, "rev-parse", "--verify", "--quiet", out.Commit+"^{commit}"); ferr == nil && full != "" {
+		// Preserve historical commit/branch/dirty from imported JSON. Only enrich
+		// with local repo metadata if that commit actually exists in this checkout,
+		// so importing a JSON run from another repository never stamps this cwd's
+		// dir/remote/repo onto it.
+		if full, ferr := g.Run(ctx, "rev-parse", "--verify", "--quiet", commitLower+"^{commit}"); ferr == nil && full != "" {
+			if out.Dir == "" {
+				out.Dir = root
+			}
+			if out.RemoteUrl == "" && localRemote != "" {
+				out.RemoteUrl = localRemote
+			}
+			if out.Repo == "" && out.RemoteUrl != "" {
+				out.Repo = gitops.CanonicalRemote(out.RemoteUrl)
+			}
 			out.Commit = full
 			populateCommitMetadata(ctx, g, full, out)
 		}
 		return out
+	}
+
+	if out.Dir == "" {
+		out.Dir = root
+	}
+	if out.RemoteUrl == "" && localRemote != "" {
+		out.RemoteUrl = localRemote
+	}
+	if out.Repo == "" && out.RemoteUrl != "" {
+		out.Repo = gitops.CanonicalRemote(out.RemoteUrl)
 	}
 
 	if head != "" {
@@ -193,7 +228,7 @@ func (h here) captureBenchmarkGit(ctx context.Context, existing *pb.BenchmarkGit
 			if stat, serr := g.Raw(ctx, "diff", "--stat", "HEAD"); serr == nil {
 				stat = strings.TrimSpace(stat)
 				if len(stat) > benchDiffStatLimit {
-					stat = stat[:benchDiffStatLimit] + "\n... (truncated)"
+					stat = truncateUTF8(stat, benchDiffStatLimit) + "\n... (truncated)"
 				}
 				out.DiffStat = stat
 			}
@@ -201,6 +236,17 @@ func (h here) captureBenchmarkGit(ctx context.Context, existing *pb.BenchmarkGit
 	}
 
 	return out
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func populateCommitMetadata(ctx context.Context, g gitops.Git, sha string, out *pb.BenchmarkGit) {
@@ -348,8 +394,12 @@ func parseBenchmarkInput(input []byte) (*pb.BenchmarkData, error) {
 	if err := readStr(&out.CiRunId, "ci_run_id", "ciRunId"); err != nil {
 		return nil, api.Errorf(api.CodeInvalidArgs, "%v", err)
 	}
-	if err := readStr(&out.BaselineRef, "baseline_ref", "baselineRef", "baseline_id", "baselineId"); err != nil {
-		return nil, api.Errorf(api.CodeInvalidArgs, "%v", err)
+	if v, ok := take("baseline_ref", "baselineRef", "baseline_id", "baselineId"); ok && string(v) != "null" {
+		ref, err := parseBenchmarkRefField(v)
+		if err != nil {
+			return nil, api.Errorf(api.CodeInvalidArgs, "baseline_ref: %v", err)
+		}
+		out.BaselineRef = ref
 	}
 	if err := readStr(&out.ExtraJson, "extra_json", "extraJson"); err != nil {
 		return nil, api.Errorf(api.CodeInvalidArgs, "%v", err)
@@ -507,8 +557,30 @@ func parseGitObject(rawBytes json.RawMessage) (*pb.BenchmarkGit, string, error) 
 	readS(&g.DiffStat, "diff_stat", "diffStat")
 	readI32(&g.Pr, "pr")
 	readI32(&g.BoardTask, "board_task", "boardTask")
-	readS(&baselineRef, "baseline_id", "baselineId", "baseline_ref", "baselineRef")
+	for _, k := range []string{"baseline_id", "baselineId", "baseline_ref", "baselineRef"} {
+		if v, ok := raw[k]; ok && string(v) != "null" {
+			if ref, err := parseBenchmarkRefField(v); err == nil && ref != "" {
+				baselineRef = ref
+			}
+			break
+		}
+	}
 	return g, baselineRef, nil
+}
+
+func parseBenchmarkRefField(v json.RawMessage) (string, error) {
+	var s string
+	if err := json.Unmarshal(v, &s); err == nil {
+		return strings.TrimSpace(s), nil
+	}
+	var id int64
+	if err := json.Unmarshal(v, &id); err == nil {
+		if id > 0 {
+			return strconv.FormatInt(id, 10), nil
+		}
+		return "", nil
+	}
+	return "", fmt.Errorf("expected string or positive integer")
 }
 
 func parseEnvironmentObject(rawBytes json.RawMessage) (*pb.BenchmarkEnvironment, error) {

@@ -340,6 +340,18 @@ func formatBenchmarkShow(v any) string {
 				} else if n := len(sliceField(met, "samples")); n > 0 {
 					detail = append(detail, fmt.Sprintf("%d samples", n))
 				}
+				if exp := mapField(met, "expected"); len(exp) > 0 {
+					if passed, ok := exp["passed"].(bool); ok {
+						if passed {
+							detail = append(detail, "pass")
+						} else {
+							detail = append(detail, "FAIL")
+						}
+					}
+					if target, ok := numField(exp, "target"); ok {
+						detail = append(detail, "target "+fmtBenchNum(target))
+					}
+				}
 				suffix := ""
 				if len(detail) > 0 {
 					suffix = " (" + strings.Join(detail, ", ") + ")"
@@ -375,6 +387,46 @@ func formatBenchmarkShow(v any) string {
 				}
 				if len(parts) > 0 {
 					fmt.Fprintf(&b, "    hotspots: %s\n", strings.Join(parts, ", "))
+				}
+			}
+			if cts := sliceField(c, "counters"); len(cts) > 0 {
+				var parts []string
+				for _, rc := range cts {
+					if cm, ok := rc.(map[string]any); ok {
+						val, _ := numField(cm, "value")
+						s := fmt.Sprintf("%s=%s", strField(cm, "name"), fmtBenchNum(val))
+						if unit := strField(cm, "unit"); unit != "" {
+							s += " " + unit
+						}
+						parts = append(parts, s)
+					}
+				}
+				if len(parts) > 0 {
+					fmt.Fprintf(&b, "    counters: %s\n", strings.Join(parts, ", "))
+				}
+			}
+			if hists := sliceField(c, "histograms"); len(hists) > 0 {
+				var parts []string
+				for _, rh := range hists {
+					if hm, ok := rh.(map[string]any); ok {
+						s := fmt.Sprintf("%s (%d buckets)", strField(hm, "name"), len(sliceField(hm, "buckets")))
+						parts = append(parts, s)
+					}
+				}
+				if len(parts) > 0 {
+					fmt.Fprintf(&b, "    histograms: %s\n", strings.Join(parts, ", "))
+				}
+			}
+			if sers := sliceField(c, "series"); len(sers) > 0 {
+				var parts []string
+				for _, rs := range sers {
+					if sm, ok := rs.(map[string]any); ok {
+						s := fmt.Sprintf("%s (%d pts)", strField(sm, "name"), len(sliceField(sm, "points")))
+						parts = append(parts, s)
+					}
+				}
+				if len(parts) > 0 {
+					fmt.Fprintf(&b, "    series: %s\n", strings.Join(parts, ", "))
 				}
 			}
 		}
@@ -466,11 +518,13 @@ func formatBenchmarkCompare(v any) string {
 				cs = fmt.Sprintf("%.1f%%", x)
 			}
 			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s |\n",
-				strField(rm, "suite"), strField(rm, "caseName"), strField(rm, "metric"), strField(rm, "unit"),
+				escapeMDCell(strField(rm, "suite")), escapeMDCell(strField(rm, "caseName")),
+				escapeMDCell(strField(rm, "metric")), escapeMDCell(strField(rm, "unit")),
 				fmtBenchNum(bv), fmtBenchNum(cv), deltaStr, spdStr, bs, cs, verdict)
 		} else {
 			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-				strField(rm, "suite"), strField(rm, "caseName"), strField(rm, "metric"), strField(rm, "unit"),
+				escapeMDCell(strField(rm, "suite")), escapeMDCell(strField(rm, "caseName")),
+				escapeMDCell(strField(rm, "metric")), escapeMDCell(strField(rm, "unit")),
 				fmtBenchNum(bv), fmtBenchNum(cv), deltaStr, spdStr, verdict)
 		}
 	}
@@ -481,4 +535,11 @@ func formatBenchmarkCompare(v any) string {
 		fmt.Fprintf(&b, "\nCandidate only: %d metric(s)\n", len(co))
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func escapeMDCell(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	return s
 }

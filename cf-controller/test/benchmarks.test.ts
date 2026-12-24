@@ -293,4 +293,149 @@ describe("BenchmarkService", () => {
 		expect(byWildcard.status).toBe(200);
 		expect(byWildcard.data.benchmarks ?? []).toEqual([]);
 	});
+
+	it("handles negative/zero comparison math, direction mismatches, and validates non-scalar case fields", async () => {
+		const doName = `bench-math-${crypto.randomUUID()}`;
+		const admin = callerWithRole("admin");
+
+		expect(
+			(
+				await rpc(doName, "/hotbed.v1.ClusterService/AddProject", {
+					name: "proj",
+					repos: ["https://github.com/semistrict/proj.git"],
+				})
+			).status,
+		).toBe(200);
+
+		const recA = await rpc<{ id: number }>(
+			doName,
+			"/hotbed.v1.BenchmarkService/RecordBenchmark",
+			{
+				project: "proj",
+				title: "Base",
+				data: {
+					cases: [
+						{
+							suite: "math",
+							name: "edge",
+							metrics: [
+								{
+									name: "score",
+									value: -10,
+									unit: "pts",
+									direction: "BENCHMARK_DIRECTION_HIGHER_IS_BETTER",
+								},
+								{
+									name: "zero_lat",
+									value: 0,
+									unit: "ms",
+									direction: "BENCHMARK_DIRECTION_LOWER_IS_BETTER",
+								},
+								{
+									name: "mismatch_dir",
+									value: 10,
+									unit: "ms",
+									direction: "BENCHMARK_DIRECTION_LOWER_IS_BETTER",
+								},
+							],
+						},
+					],
+				},
+			},
+			admin,
+		);
+		expect(recA.status).toBe(200);
+
+		const recB = await rpc<{ id: number }>(
+			doName,
+			"/hotbed.v1.BenchmarkService/RecordBenchmark",
+			{
+				project: "proj",
+				title: "Cand",
+				data: {
+					cases: [
+						{
+							suite: "math",
+							name: "edge",
+							metrics: [
+								{
+									name: "score",
+									value: -5,
+									unit: "pts",
+									direction: "BENCHMARK_DIRECTION_HIGHER_IS_BETTER",
+								},
+								{
+									name: "zero_lat",
+									value: 5,
+									unit: "ms",
+									direction: "BENCHMARK_DIRECTION_LOWER_IS_BETTER",
+								},
+								{
+									name: "mismatch_dir",
+									value: 8,
+									unit: "ms",
+									direction: "BENCHMARK_DIRECTION_HIGHER_IS_BETTER",
+								},
+							],
+						},
+					],
+				},
+			},
+			admin,
+		);
+		expect(recB.status).toBe(200);
+
+		const cmp = await rpc<{
+			warnings?: string[];
+			rows: Array<{ metric: string; deltaPct?: number; speedup?: number; verdict: string }>;
+		}>(
+			doName,
+			"/hotbed.v1.BenchmarkService/CompareBenchmarks",
+			{ baseline: String(recA.data.id), candidate: String(recB.data.id), project: "proj" },
+			admin,
+		);
+		expect(cmp.status).toBe(200);
+		const byMetric = new Map(cmp.data.rows.map((r) => [r.metric, r]));
+		// -10 -> -5 is a +50% improvement, not -50%, and speedup is omitted for negative values.
+		expect(byMetric.get("score")?.deltaPct).toBeCloseTo(50);
+		expect(byMetric.get("score")?.speedup).toBeUndefined();
+		expect(byMetric.get("score")?.verdict).toBe("BENCHMARK_COMPARE_VERDICT_IMPROVED");
+		// 0 -> 5 has no meaningful speedup ratio.
+		expect(byMetric.get("zero_lat")?.speedup).toBeUndefined();
+		expect(byMetric.get("zero_lat")?.verdict).toBe("BENCHMARK_COMPARE_VERDICT_REGRESSED");
+		// Direction mismatch emits a warning.
+		expect((cmp.data.warnings ?? []).some((w) => w.includes("direction mismatch"))).toBe(true);
+
+		// Invalid non-scalar payloads are rejected cleanly with 400.
+		for (const badCase of [
+			{
+				suite: "s",
+				name: "bad-share",
+				breakdown: [{ phase: "p", meanUs: 1, sharePct: 120 }],
+			},
+			{
+				suite: "s",
+				name: "bad-incl",
+				hotspots: [{ symbol: "fn", selfPct: 10, inclusivePct: 150 }],
+			},
+			{
+				suite: "s",
+				name: "bad-hist",
+				histograms: [{ name: "h", buckets: [{ le: 10, count: -1 }] }],
+			},
+			{
+				suite: "s",
+				name: "bad-counter",
+				counters: [{ name: "  ", value: 1 }],
+			},
+		]) {
+			const res = await rpc(
+				doName,
+				"/hotbed.v1.BenchmarkService/RecordBenchmark",
+				{ project: "proj", title: "Invalid", data: { cases: [badCase] } },
+				admin,
+			);
+			expect(res.status).toBe(400);
+		}
+	});
 });
