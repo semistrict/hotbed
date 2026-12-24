@@ -1,8 +1,13 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vite-plus/test";
+import { BoardStore } from "../src/board/store.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import {
+	BoardActorKind,
+	BoardActorSchema,
+	BoardAuthorSchema,
+	BoardLabelFilterSchema,
 	CladefsCellSchema,
 	CloudNodeSchema,
 	CloudNodeState,
@@ -2051,5 +2056,244 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.alphaHolders).toEqual(["alpha"]);
 		expect(res.noneHolders).toEqual([]);
 		expect(res.currentDelta).toEqual([]);
+	});
+
+	it("uses board_actors_handle for resolveByTarget, skips full actor scans in settleTextMentions, and short-circuits inherited root labels", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("board-store-opt-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const board = new BoardStore(state.storage, store.projects);
+				const now = 1_700_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(now) });
+				store.projects.add("boardopt", [], stamp);
+				const projectId = store.projects.idByName("boardopt");
+
+				const resolvePlan = store.kernel
+					.rows(
+						`EXPLAIN QUERY PLAN
+						 SELECT id, handle_lower, doc FROM board_actors WHERE handle_lower = ?
+						 UNION ALL
+						 SELECT id, handle_lower, '' AS doc FROM board_actors WHERE handle_lower >= ? AND handle_lower < ?`,
+						"alice",
+						"alice/",
+						"alice0",
+					)
+					.map((r) => str(r.detail))
+					.join(" | ");
+
+				const mkIdentity = (
+					id: string,
+					principal: string,
+					handle: string,
+					kind: BoardActorKind,
+				) => ({
+					isAdmin: true,
+					author: create(BoardAuthorSchema, { actor: id, principal }),
+					actor: create(BoardActorSchema, { id, kind, handle, name: handle, verified: true }),
+				});
+
+				const alice = mkIdentity("user:alice", "user:alice", "alice", BoardActorKind.PERSON);
+				const aliceBot = mkIdentity(
+					"user:alice+bot",
+					"user:alice",
+					"alice/bot",
+					BoardActorKind.AGENT,
+				);
+				const bobBot = mkIdentity("user:bob+bot", "user:bob", "bob/bot", BoardActorKind.AGENT);
+				board.upsertActor(alice.actor, now);
+				board.upsertActor(aliceBot.actor, now);
+				board.upsertActor(bobBot.actor, now);
+				for (let i = 0; i < 60; i++) {
+					const h = `noise-${String(i).padStart(2, "0")}`;
+					board.upsertActor(
+						create(BoardActorSchema, {
+							id: `user:${h}`,
+							kind: BoardActorKind.PERSON,
+							handle: h,
+							name: h,
+							verified: true,
+						}),
+						now,
+					);
+				}
+
+				const measureActorReads = <T>(
+					fn: () => T,
+				): { value: T; actorSelects: number; actorRows: number; eventMaxReads: number } => {
+					let actorSelects = 0;
+					let actorRows = 0;
+					let eventMaxReads = 0;
+					const origExec = state.storage.sql.exec.bind(state.storage.sql);
+					state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+						const cur = origExec(query, ...bindings);
+						if (/SELECT\b[\s\S]*\bFROM\s+board_actors\b/i.test(query)) {
+							actorSelects++;
+							actorRows += cur.rowsRead;
+						}
+						if (/MAX\(seq\)/i.test(query)) {
+							eventMaxReads++;
+						}
+						return cur;
+					}) as typeof state.storage.sql.exec;
+					try {
+						return { value: fn(), actorSelects, actorRows, eventMaxReads };
+					} finally {
+						state.storage.sql.exec = origExec;
+					}
+				};
+
+				const emailPost = measureActorReads(() =>
+					board.postMessage({
+						project: "boardopt",
+						re: 0,
+						text: "contact alice@example.com or `@alice`",
+						labels: { kind: "bug" },
+						attachmentIds: [],
+						idempotencyKey: "",
+						afterId: 0,
+						identity: alice,
+						nowMs: now + 1,
+					}),
+				);
+
+				const exactMentionPost = measureActorReads(() =>
+					board.postMessage({
+						project: "boardopt",
+						re: 0,
+						text: "ping @alice and @alice/bot",
+						labels: {},
+						attachmentIds: [],
+						idempotencyKey: "",
+						afterId: 0,
+						identity: aliceBot,
+						nowMs: now + 2,
+					}),
+				);
+
+				const partialMentionPost = board.postMessage({
+					project: "boardopt",
+					re: 0,
+					text: "who is @bot ?",
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					afterId: 0,
+					identity: bobBot,
+					nowMs: now + 3,
+				});
+
+				// Replies under root with label kind=bug: one plain, one with sev=high.
+				const rootId = Number(emailPost.value.message.id);
+				board.postMessage({
+					project: "boardopt",
+					re: rootId,
+					text: "plain reply",
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					afterId: 0,
+					identity: aliceBot,
+					nowMs: now + 4,
+				});
+				board.postMessage({
+					project: "boardopt",
+					re: rootId,
+					text: "sev reply",
+					labels: { sev: "high" },
+					attachmentIds: [],
+					idempotencyKey: "",
+					afterId: 0,
+					identity: bobBot,
+					nowMs: now + 5,
+				});
+
+				const byAlice = measureActorReads(() =>
+					board.listThreads({
+						projectId,
+						labels: [],
+						by: "alice",
+						mentions: "",
+						callerActorId: "",
+						callerHandle: "",
+						text: "",
+						after: 0,
+						before: "",
+						limit: 20,
+					}),
+				);
+				const mentionsAlice = board.listThreads({
+					projectId,
+					labels: [],
+					by: "",
+					mentions: "alice",
+					callerActorId: "",
+					callerHandle: "",
+					text: "",
+					after: 0,
+					before: "",
+					limit: 20,
+				});
+
+				const inheritedThread = board.getThread({
+					id: rootId,
+					afterId: 0,
+					labels: [create(BoardLabelFilterSchema, { key: "kind", values: ["bug"] })],
+					limit: 20,
+				});
+				const replyOnlyThread = board.getThread({
+					id: rootId,
+					afterId: 0,
+					labels: [create(BoardLabelFilterSchema, { key: "sev", values: ["high"] })],
+					limit: 20,
+				});
+
+				const cursorBeforeInvalidate = byAlice.value.cursor;
+				board.invalidateCaches();
+				const cursorAfterInvalidate = board.listThreads({
+					projectId,
+					labels: [],
+					by: "",
+					mentions: "",
+					callerActorId: "",
+					callerHandle: "",
+					text: "",
+					after: 0,
+					before: "",
+					limit: 1,
+				}).cursor;
+
+				return {
+					resolvePlan,
+					emailActorSelects: emailPost.actorSelects,
+					exactMentionText: exactMentionPost.value.message.text,
+					exactMentionActorRows: exactMentionPost.actorRows,
+					partialCandidates: partialMentionPost.mentions[0]?.candidates.map((c) => c.handle) ?? [],
+					byAliceActorRows: byAlice.actorRows,
+					byAliceEventMaxReads: byAlice.eventMaxReads,
+					byAliceThreadCount: byAlice.value.threads.length,
+					mentionsAliceThreadIds: mentionsAlice.threads.map((t) => Number(t.message?.id)),
+					exactMentionThreadId: Number(exactMentionPost.value.message.id),
+					inheritedReplyCount: inheritedThread.replies.length,
+					replyOnlyReplyCount: replyOnlyThread.replies.length,
+					cursorMatches:
+						cursorBeforeInvalidate === cursorAfterInvalidate && cursorBeforeInvalidate > 0n,
+				};
+			},
+		);
+
+		expect(res.resolvePlan).toMatch(/USING INDEX board_actors_handle/);
+		expect(res.resolvePlan).not.toContain("SCAN board_actors");
+		expect(res.emailActorSelects).toBe(0);
+		expect(res.exactMentionText).toBe("ping @[user:alice] and @[user:alice+bot]");
+		expect(res.exactMentionActorRows).toBeLessThanOrEqual(4);
+		expect(res.partialCandidates).toEqual(["alice/bot", "bob/bot"]);
+		expect(res.byAliceActorRows).toBeLessThanOrEqual(4);
+		expect(res.byAliceEventMaxReads).toBe(0);
+		expect(res.byAliceThreadCount).toBe(2);
+		expect(res.mentionsAliceThreadIds).toContain(res.exactMentionThreadId);
+		expect(res.inheritedReplyCount).toBe(2);
+		expect(res.replyOnlyReplyCount).toBe(1);
+		expect(res.cursorMatches).toBe(true);
 	});
 });

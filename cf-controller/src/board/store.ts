@@ -40,11 +40,17 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { enumFromWord, enumWord } from "../enums.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
-import { idChunks } from "../store/kernel.ts";
+import { idChunks, prefixUpperBound } from "../store/kernel.ts";
 import type { ProjectStore } from "../store/projects.ts";
 import { blocksIn, findBlocks } from "./blocks.ts";
 import { canonicalEmoji, normalizeEmoji } from "./emoji.ts";
-import { mentionTerm, mentionTerms, settleMentions } from "./mentions.ts";
+import {
+	HOLDABLE,
+	extractMentions,
+	mentionTerm,
+	mentionTerms,
+	settleMentions,
+} from "./mentions.ts";
 import {
 	BUILT_IN_SCHEMAS,
 	SCHEMA_DESCRIPTION_MAX,
@@ -465,6 +471,7 @@ export class BoardStore {
 	} | null = null;
 	private earliestClaimLeaseMs: number | null = null;
 	private earliestScheduleNextAtMs: number | null = null;
+	private latestEventSeq: number | null = null;
 
 	constructor(storage: DurableObjectStorage, projects: ProjectStore) {
 		this.storage = storage;
@@ -476,6 +483,7 @@ export class BoardStore {
 	invalidateCaches(): void {
 		this.invalidateMessageCaches();
 		this.invalidateScheduleCache();
+		this.latestEventSeq = null;
 	}
 
 	private invalidateMessageCaches(): void {
@@ -519,18 +527,17 @@ export class BoardStore {
 		} catch (err) {
 			this.invalidateMessageCaches();
 			this.invalidateScheduleCache();
+			this.latestEventSeq = null;
 			throw err;
 		}
 	}
 
-	private projectNameById(id: number): string {
-		const rows = this.sql.exec("SELECT name FROM projects WHERE id = ?", id).toArray();
-		return rows.length > 0 ? str(rows[0].name) : "";
-	}
-
 	private latestEventCursor(): number {
-		const rows = this.sql.exec("SELECT COALESCE(MAX(seq), 0) AS c FROM board_events").toArray();
-		return rows.length > 0 ? num(rows[0].c) : 0;
+		if (this.latestEventSeq === null) {
+			const rows = this.sql.exec("SELECT COALESCE(MAX(seq), 0) AS c FROM board_events").toArray();
+			this.latestEventSeq = rows.length > 0 ? num(rows[0].c) : 0;
+		}
+		return this.latestEventSeq;
 	}
 
 	// ---- Actors ----
@@ -590,13 +597,6 @@ export class BoardStore {
 		return { actors: rows.map((r) => unmarshalActor(str(r.doc))), cursor };
 	}
 
-	private allActors(): BoardActor[] {
-		return this.sql
-			.exec("SELECT doc FROM board_actors ORDER BY handle_lower ASC")
-			.toArray()
-			.map((r) => unmarshalActor(str(r.doc)));
-	}
-
 	private resolveByTarget(raw: string): { actors: string[]; principals: string[] } {
 		const q = raw.trim().replace(/^@/, "");
 		if (!q) return { actors: [], principals: [] };
@@ -608,14 +608,28 @@ export class BoardStore {
 		}
 		const lower = q.toLowerCase();
 		const prefix = `${lower}/`;
-		const rows = this.sql
-			.exec(
-				"SELECT id, handle_lower, doc FROM board_actors WHERE handle_lower = ? OR substr(handle_lower, 1, length(?)) = ?",
-				lower,
-				prefix,
-				prefix,
-			)
-			.toArray();
+		const upper = prefixUpperBound(prefix);
+		// Exact handle match and prefix range seek are disjoint (prefix appends '/'),
+		// so UNION ALL uses board_actors_handle for both branches without full-table
+		// scans or loading doc blobs for prefix-matched agent profiles.
+		const rows = (
+			upper !== null
+				? this.sql.exec(
+						`SELECT id, handle_lower, doc FROM board_actors WHERE handle_lower = ?
+						 UNION ALL
+						 SELECT id, handle_lower, '' AS doc FROM board_actors WHERE handle_lower >= ? AND handle_lower < ?`,
+						lower,
+						prefix,
+						upper,
+					)
+				: this.sql.exec(
+						`SELECT id, handle_lower, doc FROM board_actors WHERE handle_lower = ?
+						 UNION ALL
+						 SELECT id, handle_lower, '' AS doc FROM board_actors WHERE handle_lower >= ?`,
+						lower,
+						prefix,
+					)
+		).toArray();
 		for (const r of rows) {
 			const id = str(r.id);
 			const hl = str(r.handle_lower);
@@ -625,7 +639,7 @@ export class BoardStore {
 				if (a.kind === BoardActorKind.PERSON && !id.includes("+")) {
 					principals.add(id);
 				}
-			} else if (hl.startsWith(`${lower}/`)) {
+			} else if (hl.startsWith(prefix)) {
 				actors.add(id);
 			}
 		}
@@ -665,7 +679,67 @@ export class BoardStore {
 		threadRootId: number | null,
 	): { text: string; mentions: BoardMention[] } {
 		if (!text.includes("@")) return { text, mentions: [] };
-		const actors = this.allActors();
+		const handleTokens = [
+			...new Set(
+				extractMentions(text)
+					.filter((t): t is { kind: "handle"; handle: string } => t.kind === "handle")
+					.map((t) => t.handle),
+			),
+		];
+		if (handleTokens.length === 0) return { text, mentions: [] };
+
+		// Look up exact handle_lower matches via board_actors_handle first so normal
+		// mentions never scan or unmarshal the entire board_actors table.
+		const collected = new Map<string, { handleLower: string; actor: BoardActor }>();
+		const matchedFull = new Set<string>();
+		for (let i = 0; i < handleTokens.length; i += 50) {
+			const batch = handleTokens.slice(i, i + 50);
+			const ph = batch.map(() => "?").join(", ");
+			const rows = this.sql
+				.exec(
+					`SELECT handle_lower, doc FROM board_actors WHERE handle_lower IN (${ph}) ORDER BY handle_lower ASC`,
+					...batch,
+				)
+				.toArray();
+			for (const r of rows) {
+				const actor = unmarshalActor(str(r.doc));
+				collected.set(actor.id, { handleLower: str(r.handle_lower), actor });
+				const h = actor.handle.toLowerCase();
+				if (h && HOLDABLE.test(actor.id)) {
+					matchedFull.add(h);
+				}
+			}
+		}
+
+		// Only when a slashless @handle had no exact match does settleMentions look
+		// for sub-profile candidates ("owner/<handle>") to report as suggestions.
+		const missingSlashless = handleTokens.filter((h) => !h.includes("/") && !matchedFull.has(h));
+		if (missingSlashless.length > 0) {
+			for (let i = 0; i < missingSlashless.length; i += 25) {
+				const batch = missingSlashless.slice(i, i + 25);
+				const clauses = batch.map(() => "substr(handle_lower, -length(?)) = ?").join(" OR ");
+				const vals = batch.flatMap((h) => {
+					const suffix = `/${h}`;
+					return [suffix, suffix];
+				});
+				const rows = this.sql
+					.exec(
+						`SELECT handle_lower, doc FROM board_actors WHERE ${clauses} ORDER BY handle_lower ASC`,
+						...vals,
+					)
+					.toArray();
+				for (const r of rows) {
+					const actor = unmarshalActor(str(r.doc));
+					if (!collected.has(actor.id)) {
+						collected.set(actor.id, { handleLower: str(r.handle_lower), actor });
+					}
+				}
+			}
+		}
+
+		const actors = [...collected.values()]
+			.sort((a, b) => (a.handleLower < b.handleLower ? -1 : a.handleLower > b.handleLower ? 1 : 0))
+			.map((e) => e.actor);
 		const byId = new Map(actors.map((a) => [a.id, a]));
 		let threadParticipants: Set<string> | null = null;
 		const prefer = (candidates: readonly { id: string; handle: string; name: string }[]) => {
@@ -1087,10 +1161,12 @@ export class BoardStore {
 			actor: opts.actor,
 			payloadJson: opts.payload ? JSON.stringify(opts.payload) : "{}",
 		});
+		// Insert empty placeholders for after_doc/doc to allocate AUTOINCREMENT seq
+		// inside the caller's transaction, then marshal once with seq stamped.
 		const ins = this.sql
 			.exec(
 				`INSERT INTO board_events (at, project_id, type, message_id, thread_id, actor_id, before_doc, after_doc, doc)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, '')
 				 RETURNING seq`,
 				opts.at,
 				opts.projectId,
@@ -1099,8 +1175,6 @@ export class BoardStore {
 				opts.threadId,
 				opts.actor?.id ?? "",
 				opts.beforeMsg ? marshalMsg(opts.beforeMsg) : null,
-				opts.afterMsg ? marshalMsg(opts.afterMsg) : null,
-				marshalEvent(ev),
 			)
 			.toArray();
 		const seq = num(ins[0].seq);
@@ -1117,6 +1191,7 @@ export class BoardStore {
 		} else {
 			this.sql.exec("UPDATE board_events SET doc = ? WHERE seq = ?", marshalEvent(ev), seq);
 		}
+		this.latestEventSeq = seq;
 		return seq;
 	}
 
@@ -1748,8 +1823,14 @@ export class BoardStore {
 				msgVals.push(...m.terms);
 			}
 			for (const p of m.prefixes) {
-				parts.push("substr(t.value, 1, length(?)) = ?");
-				msgVals.push(p, p);
+				const upper = prefixUpperBound(p);
+				if (upper !== null) {
+					parts.push("(t.value >= ? AND t.value < ?)");
+					msgVals.push(p, upper);
+				} else {
+					parts.push("t.value >= ?");
+					msgVals.push(p);
+				}
 			}
 			msgWhere.push(
 				parts.length > 0
@@ -1865,14 +1946,20 @@ export class BoardStore {
 			vals.push(opts.afterId);
 		}
 		for (const lf of opts.labels) {
+			// Replies inherit the root's labels. Since root is already loaded, skip
+			// the board_terms probe altogether when the root satisfies this filter,
+			// and otherwise probe only the reply's own message_id via PK seek.
+			const rootVal =
+				!root.deleted && Object.hasOwn(root.labels, lf.key) ? root.labels[lf.key] : undefined;
+			if (rootVal !== undefined && (lf.values.length === 0 || lf.values.includes(rootVal))) {
+				continue;
+			}
 			if (lf.values.length === 0) {
-				where.push(
-					"EXISTS (SELECT 1 FROM board_terms t WHERE (t.message_id = id OR t.message_id = re) AND t.term = ?)",
-				);
+				where.push("EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = id AND t.term = ?)");
 				vals.push(lf.key);
 			} else {
 				where.push(
-					`EXISTS (SELECT 1 FROM board_terms t WHERE (t.message_id = id OR t.message_id = re) AND t.term = ? AND t.value IN (${lf.values.map(() => "?").join(",")}))`,
+					`EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = id AND t.term = ? AND t.value IN (${lf.values.map(() => "?").join(",")}))`,
 				);
 				vals.push(lf.key, ...lf.values);
 			}

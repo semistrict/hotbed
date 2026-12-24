@@ -104,7 +104,7 @@ export interface SettledMention {
 	candidates: MentionCandidate[];
 }
 
-const HOLDABLE = /^[^\]\s]+$/;
+export const HOLDABLE = /^[^\]\s]+$/;
 
 export function settleMentions(
 	text: string,
