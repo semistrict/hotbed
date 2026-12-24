@@ -46,8 +46,14 @@ func (g *cpuGate) peak() float64 {
 // weigh takes a reading and says whether the gate now holds new work.
 func (g *cpuGate) weigh(now time.Time, v float64) bool {
 	g.recent = append(g.recent, pressureAt{now, v})
-	for len(g.recent) > 0 && now.Sub(g.recent[0].at) > cpuWindow {
-		g.recent = g.recent[1:]
+	drop := 0
+	for drop < len(g.recent) && now.Sub(g.recent[drop].at) > cpuWindow {
+		drop++
+	}
+	if drop > 0 {
+		n := copy(g.recent, g.recent[drop:])
+		clear(g.recent[n:])
+		g.recent = g.recent[:n]
 	}
 	switch {
 	case v >= cpuHoldAt:
@@ -78,17 +84,24 @@ func (e *Engine) weighMemPressure(p float64) bool {
 	return e.memPressureHolding
 }
 
-// cladefsMemoryStarved updates e.cladefsMemHolding with hysteresis and reports
-// whether cladefsd's memory governor should hold new work: engages when the
-// host is full (cache at floor) or actively evicting within 12.5% above floor
-// (limit <= 1.125*floor), and stays held while still pressured until the cache
-// allowance recovers to >= 25% above floor (limit >= 1.25*floor). This prevents
-// 5s hold/unhold flapping when the DAX cache allowance oscillates near floor.
+// weighCladefsMemory updates e.cladefsMemHolding with hysteresis: engages when
+// the host is full (cache at floor) or actively evicting within 12.5% above
+// floor (limit <= 1.125*floor), and stays held while still pressured until the
+// cache allowance recovers to >= 25% above floor (limit >= 1.25*floor). This
+// prevents 5s hold/unhold flapping when the DAX cache allowance oscillates
+// near floor. Call with e.mu held.
+func (e *Engine) weighCladefsMemory() bool {
+	held, _ := e.cladefsMemoryStarved()
+	e.cladefsMemHolding = held
+	return held
+}
+
+// cladefsMemoryStarved reports whether cladefsd's memory governor currently
+// holds new work (pure/read-only: does not mutate e.cladefsMemHolding).
 // Call with e.mu held.
 func (e *Engine) cladefsMemoryStarved() (bool, string) {
 	os := e.objectStore
 	if os == nil {
-		e.cladefsMemHolding = false
 		return false, ""
 	}
 	floor := os.GetExtentCacheFloorBytes()
@@ -98,18 +111,15 @@ func (e *Engine) cladefsMemoryStarved() (bool, string) {
 	resumeBand := floor + floor/4
 	switch {
 	case os.GetMemoryFull():
-		e.cladefsMemHolding = true
 		if floor > 0 {
 			return true, fmt.Sprintf("cladefsd host memory full (DAX cache %s at %s floor); new work waits for cache headroom", gib(int64(used)), gib(int64(floor)))
 		}
 		return true, "cladefsd host memory full (DAX cache at floor); new work waits for cache headroom"
 	case os.GetMemoryPressure() && floor > 0 && limit > 0 && limit <= holdBand:
-		e.cladefsMemHolding = true
 		return true, fmt.Sprintf("cladefsd memory pressure near floor (DAX cache limit %s, floor %s); new work waits for cache headroom", gib(int64(limit)), gib(int64(floor)))
 	case e.cladefsMemHolding && os.GetMemoryPressure() && floor > 0 && limit > 0 && limit < resumeBand:
 		return true, fmt.Sprintf("cladefsd memory pressure recovering (DAX cache limit %s, resumes at %s); new work waits for cache headroom", gib(int64(limit)), gib(int64(resumeBand)))
 	default:
-		e.cladefsMemHolding = false
 		return false, ""
 	}
 }
@@ -313,6 +323,7 @@ func (e *Engine) governedFull() bool {
 // weighHold notes whether the node holds new work after a sample, and says
 // so in the events when that changes. Call with e.mu held.
 func (e *Engine) weighHold(now time.Time) {
+	e.weighCladefsMemory()
 	kind, reason := e.nodeHold()
 	was := e.held
 	switch {

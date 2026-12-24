@@ -229,3 +229,70 @@ func TestFeedCommandLabel(t *testing.T) {
 		t.Fatalf("len(runes) = %d, want %d", len([]rune(got)), maxFeedCommandLabelRunes)
 	}
 }
+
+func TestAdmissionCladefsMemoryIsReadOnly(t *testing.T) {
+	t.Parallel()
+	const GiB = 1 << 30
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now)
+
+	// Setting objectStore without weighing must NOT let admission() mutate e.cladefsMemHolding.
+	e.mu.Lock()
+	e.objectStore = &pb.ObjectStoreStats{
+		ExtentCacheBytes:      4 * GiB,
+		ExtentCacheLimitBytes: 4 * GiB,
+		ExtentCacheFloorBytes: 4 * GiB,
+		MemoryPressure:        true,
+		MemoryFull:            true,
+	}
+	adm := e.admission()
+	mutated := e.cladefsMemHolding
+	e.mu.Unlock()
+	if mutated {
+		t.Fatal("admission() mutated e.cladefsMemHolding as a side effect")
+	}
+	if sig := signal(adm, "cladefs-memory"); sig == nil || !sig.Holding {
+		t.Fatalf("cladefs-memory signal while full = %+v, want Holding=true", sig)
+	}
+
+	// weighHold latches e.cladefsMemHolding; reading admission() after recovery
+	// before the next weighHold must not clear the latched hysteresis state.
+	e.mu.Lock()
+	e.weighHold(now)
+	if !e.cladefsMemHolding {
+		e.mu.Unlock()
+		t.Fatal("weighHold did not latch e.cladefsMemHolding")
+	}
+	e.objectStore = &pb.ObjectStoreStats{
+		ExtentCacheBytes:      5 * GiB,
+		ExtentCacheLimitBytes: 5 * GiB,
+		ExtentCacheFloorBytes: 4 * GiB,
+		MemoryPressure:        true,
+	}
+	_ = e.admission()
+	stillLatched := e.cladefsMemHolding
+	e.weighHold(now.Add(5 * time.Second))
+	clearedAfterWeigh := !e.cladefsMemHolding
+	e.mu.Unlock()
+	if !stillLatched {
+		t.Fatal("admission() cleared latched e.cladefsMemHolding before weighHold")
+	}
+	if !clearedAfterWeigh {
+		t.Fatal("weighHold did not clear e.cladefsMemHolding after recovery")
+	}
+}
+
+func TestCPUGateWeighCompactsBackingArray(t *testing.T) {
+	t.Parallel()
+	var g cpuGate
+	t0 := time.Unix(1795300000, 0)
+	for i := range 1000 {
+		g.weigh(t0.Add(time.Duration(i)*5*time.Second), 10)
+	}
+	if len(g.recent) > 8 {
+		t.Fatalf("len(g.recent) = %d, want <= 8 for 30s window at 5s interval", len(g.recent))
+	}
+	if cap(g.recent) > 32 {
+		t.Fatalf("cap(g.recent) = %d, want bounded backing array after 1000 samples", cap(g.recent))
+	}
+}
