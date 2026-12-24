@@ -2424,7 +2424,7 @@ func (x CommandUpdate_What) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CommandUpdate_What.Descriptor instead.
 func (CommandUpdate_What) EnumDescriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{172, 0}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{173, 0}
 }
 
 type WorkspaceUpdate_What int32
@@ -2474,7 +2474,7 @@ func (x WorkspaceUpdate_What) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WorkspaceUpdate_What.Descriptor instead.
 func (WorkspaceUpdate_What) EnumDescriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{173, 0}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{174, 0}
 }
 
 type QuestionUpdate_What int32
@@ -2524,7 +2524,7 @@ func (x QuestionUpdate_What) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QuestionUpdate_What.Descriptor instead.
 func (QuestionUpdate_What) EnumDescriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{174, 0}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{175, 0}
 }
 
 type ReviewUpdate_What int32
@@ -2579,7 +2579,7 @@ func (x ReviewUpdate_What) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ReviewUpdate_What.Descriptor instead.
 func (ReviewUpdate_What) EnumDescriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{175, 0}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{176, 0}
 }
 
 type MemoryUpdate_What int32
@@ -2631,7 +2631,7 @@ func (x MemoryUpdate_What) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MemoryUpdate_What.Descriptor instead.
 func (MemoryUpdate_What) EnumDescriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{176, 0}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{177, 0}
 }
 
 type RelayCloudRequestRequest struct {
@@ -6480,6 +6480,84 @@ func (x *UpgradeSystemResponse) GetNodes() []*NodeSystemUpgrade {
 
 // Where a project's code comes from: one git repo, checked out at
 // /work/<id> in the workspaces of each project that holds its remote.
+// Compact cached summary of the files a repo contains at `tree`, used by
+// controller-side memory `when_files` filtering without scanning checkouts
+// on every session start.
+type RepoFileFingerprint struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Git tree hash this fingerprint was computed from (empty if unknown).
+	Tree string `protobuf:"bytes,1,opt,name=tree,proto3" json:"tree,omitempty"`
+	// Lowercase file extensions present anywhere in the repo, including the
+	// leading dot (e.g. ".blood", ".rs", ".go", ".ts"). Sorted and deduplicated.
+	Extensions []string `protobuf:"bytes,2,rep,name=extensions,proto3" json:"extensions,omitempty"`
+	// Exact filenames/paths at depth <= 2 (repo root and one directory down),
+	// e.g. "Cargo.toml", "go.mod", "wrangler.jsonc", "cf-controller/package.json".
+	// Sorted and deduplicated (capped at 512 entries).
+	Files []string `protobuf:"bytes,3,rep,name=files,proto3" json:"files,omitempty"`
+	// Top-level directory names (e.g. "fuzz", "cf-controller", "ui").
+	Dirs          []string `protobuf:"bytes,4,rep,name=dirs,proto3" json:"dirs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RepoFileFingerprint) Reset() {
+	*x = RepoFileFingerprint{}
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RepoFileFingerprint) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RepoFileFingerprint) ProtoMessage() {}
+
+func (x *RepoFileFingerprint) ProtoReflect() protoreflect.Message {
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RepoFileFingerprint.ProtoReflect.Descriptor instead.
+func (*RepoFileFingerprint) Descriptor() ([]byte, []int) {
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *RepoFileFingerprint) GetTree() string {
+	if x != nil {
+		return x.Tree
+	}
+	return ""
+}
+
+func (x *RepoFileFingerprint) GetExtensions() []string {
+	if x != nil {
+		return x.Extensions
+	}
+	return nil
+}
+
+func (x *RepoFileFingerprint) GetFiles() []string {
+	if x != nil {
+		return x.Files
+	}
+	return nil
+}
+
+func (x *RepoFileFingerprint) GetDirs() []string {
+	if x != nil {
+		return x.Dirs
+	}
+	return nil
+}
+
 type Repo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Short name, such as ratel: the checkout's directory under /work.
@@ -6490,14 +6568,16 @@ type Repo struct {
 	CreatedAt int64  `protobuf:"varint,6,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	// Reminder for the agent (e.g. to configure setup steps on the repo's
 	// project); only set by PutRepo.
-	Reminder      *string `protobuf:"bytes,9,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Reminder *string `protobuf:"bytes,9,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
+	// Cached file fingerprint from the repo's most recently seen Git tree.
+	FileFingerprint *RepoFileFingerprint `protobuf:"bytes,10,opt,name=file_fingerprint,json=fileFingerprint,proto3" json:"file_fingerprint,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Repo) Reset() {
 	*x = Repo{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[37]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6509,7 +6589,7 @@ func (x *Repo) String() string {
 func (*Repo) ProtoMessage() {}
 
 func (x *Repo) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[37]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6522,7 +6602,7 @@ func (x *Repo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Repo.ProtoReflect.Descriptor instead.
 func (*Repo) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{37}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *Repo) GetId() string {
@@ -6560,6 +6640,13 @@ func (x *Repo) GetReminder() string {
 	return ""
 }
 
+func (x *Repo) GetFileFingerprint() *RepoFileFingerprint {
+	if x != nil {
+		return x.FileFingerprint
+	}
+	return nil
+}
+
 // A setup step: an idempotent bash script, run with -eo pipefail in /work,
 // where the project's repos are checked out side by side. Like a database
 // migration, a base runs it once and again only when its script changes;
@@ -6582,7 +6669,7 @@ type Step struct {
 
 func (x *Step) Reset() {
 	*x = Step{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[38]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6594,7 +6681,7 @@ func (x *Step) String() string {
 func (*Step) ProtoMessage() {}
 
 func (x *Step) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[38]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6607,7 +6694,7 @@ func (x *Step) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Step.ProtoReflect.Descriptor instead.
 func (*Step) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{38}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *Step) GetName() string {
@@ -6671,7 +6758,7 @@ type AppliedStep struct {
 
 func (x *AppliedStep) Reset() {
 	*x = AppliedStep{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[39]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6683,7 +6770,7 @@ func (x *AppliedStep) String() string {
 func (*AppliedStep) ProtoMessage() {}
 
 func (x *AppliedStep) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[39]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6696,7 +6783,7 @@ func (x *AppliedStep) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppliedStep.ProtoReflect.Descriptor instead.
 func (*AppliedStep) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{39}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *AppliedStep) GetName() string {
@@ -6754,7 +6841,7 @@ type PutStepRequest struct {
 
 func (x *PutStepRequest) Reset() {
 	*x = PutStepRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[40]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6766,7 +6853,7 @@ func (x *PutStepRequest) String() string {
 func (*PutStepRequest) ProtoMessage() {}
 
 func (x *PutStepRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[40]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6779,7 +6866,7 @@ func (x *PutStepRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutStepRequest.ProtoReflect.Descriptor instead.
 func (*PutStepRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{40}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *PutStepRequest) GetProject() string {
@@ -6829,7 +6916,7 @@ type DeleteStepRequest struct {
 
 func (x *DeleteStepRequest) Reset() {
 	*x = DeleteStepRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[41]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6841,7 +6928,7 @@ func (x *DeleteStepRequest) String() string {
 func (*DeleteStepRequest) ProtoMessage() {}
 
 func (x *DeleteStepRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[41]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6854,7 +6941,7 @@ func (x *DeleteStepRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteStepRequest.ProtoReflect.Descriptor instead.
 func (*DeleteStepRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{41}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *DeleteStepRequest) GetProject() string {
@@ -6895,7 +6982,7 @@ type ListStepsRequest struct {
 
 func (x *ListStepsRequest) Reset() {
 	*x = ListStepsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[42]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6907,7 +6994,7 @@ func (x *ListStepsRequest) String() string {
 func (*ListStepsRequest) ProtoMessage() {}
 
 func (x *ListStepsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[42]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6920,7 +7007,7 @@ func (x *ListStepsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListStepsRequest.ProtoReflect.Descriptor instead.
 func (*ListStepsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{42}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *ListStepsRequest) GetProject() string {
@@ -6953,7 +7040,7 @@ type ListStepsResponse struct {
 
 func (x *ListStepsResponse) Reset() {
 	*x = ListStepsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[43]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6965,7 +7052,7 @@ func (x *ListStepsResponse) String() string {
 func (*ListStepsResponse) ProtoMessage() {}
 
 func (x *ListStepsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[43]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6978,7 +7065,7 @@ func (x *ListStepsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListStepsResponse.ProtoReflect.Descriptor instead.
 func (*ListStepsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{43}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ListStepsResponse) GetSteps() []*StepStatus {
@@ -6998,7 +7085,7 @@ type StepStatus struct {
 
 func (x *StepStatus) Reset() {
 	*x = StepStatus{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[44]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7010,7 +7097,7 @@ func (x *StepStatus) String() string {
 func (*StepStatus) ProtoMessage() {}
 
 func (x *StepStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[44]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7023,7 +7110,7 @@ func (x *StepStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StepStatus.ProtoReflect.Descriptor instead.
 func (*StepStatus) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{44}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *StepStatus) GetStep() *Step {
@@ -7053,7 +7140,7 @@ type StepOnNode struct {
 
 func (x *StepOnNode) Reset() {
 	*x = StepOnNode{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[45]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7065,7 +7152,7 @@ func (x *StepOnNode) String() string {
 func (*StepOnNode) ProtoMessage() {}
 
 func (x *StepOnNode) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[45]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7078,7 +7165,7 @@ func (x *StepOnNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StepOnNode.ProtoReflect.Descriptor instead.
 func (*StepOnNode) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{45}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *StepOnNode) GetNode() string {
@@ -7119,7 +7206,7 @@ type ListReposRequest struct {
 
 func (x *ListReposRequest) Reset() {
 	*x = ListReposRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[46]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7131,7 +7218,7 @@ func (x *ListReposRequest) String() string {
 func (*ListReposRequest) ProtoMessage() {}
 
 func (x *ListReposRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[46]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7144,7 +7231,7 @@ func (x *ListReposRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReposRequest.ProtoReflect.Descriptor instead.
 func (*ListReposRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{46}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *ListReposRequest) GetProject() string {
@@ -7163,7 +7250,7 @@ type ListReposResponse struct {
 
 func (x *ListReposResponse) Reset() {
 	*x = ListReposResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[47]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7175,7 +7262,7 @@ func (x *ListReposResponse) String() string {
 func (*ListReposResponse) ProtoMessage() {}
 
 func (x *ListReposResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[47]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7188,7 +7275,7 @@ func (x *ListReposResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReposResponse.ProtoReflect.Descriptor instead.
 func (*ListReposResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{47}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *ListReposResponse) GetRepos() []*Repo {
@@ -7217,7 +7304,7 @@ type PutRepoRequest struct {
 
 func (x *PutRepoRequest) Reset() {
 	*x = PutRepoRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[48]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7229,7 +7316,7 @@ func (x *PutRepoRequest) String() string {
 func (*PutRepoRequest) ProtoMessage() {}
 
 func (x *PutRepoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[48]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7242,7 +7329,7 @@ func (x *PutRepoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutRepoRequest.ProtoReflect.Descriptor instead.
 func (*PutRepoRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{48}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *PutRepoRequest) GetRepo() *Repo {
@@ -7290,7 +7377,7 @@ type DeleteRepoRequest struct {
 
 func (x *DeleteRepoRequest) Reset() {
 	*x = DeleteRepoRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[49]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7302,7 +7389,7 @@ func (x *DeleteRepoRequest) String() string {
 func (*DeleteRepoRequest) ProtoMessage() {}
 
 func (x *DeleteRepoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[49]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7315,7 +7402,7 @@ func (x *DeleteRepoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRepoRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRepoRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{49}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *DeleteRepoRequest) GetId() string {
@@ -7333,7 +7420,7 @@ type DeleteRepoResponse struct {
 
 func (x *DeleteRepoResponse) Reset() {
 	*x = DeleteRepoResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[50]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7345,7 +7432,7 @@ func (x *DeleteRepoResponse) String() string {
 func (*DeleteRepoResponse) ProtoMessage() {}
 
 func (x *DeleteRepoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[50]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7358,7 +7445,7 @@ func (x *DeleteRepoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRepoResponse.ProtoReflect.Descriptor instead.
 func (*DeleteRepoResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{50}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{51}
 }
 
 type RebuildProjectRequest struct {
@@ -7371,7 +7458,7 @@ type RebuildProjectRequest struct {
 
 func (x *RebuildProjectRequest) Reset() {
 	*x = RebuildProjectRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[51]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7383,7 +7470,7 @@ func (x *RebuildProjectRequest) String() string {
 func (*RebuildProjectRequest) ProtoMessage() {}
 
 func (x *RebuildProjectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[51]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7396,7 +7483,7 @@ func (x *RebuildProjectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RebuildProjectRequest.ProtoReflect.Descriptor instead.
 func (*RebuildProjectRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{51}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *RebuildProjectRequest) GetName() string {
@@ -7418,7 +7505,7 @@ type SetProjectHostsRequest struct {
 
 func (x *SetProjectHostsRequest) Reset() {
 	*x = SetProjectHostsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[52]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7430,7 +7517,7 @@ func (x *SetProjectHostsRequest) String() string {
 func (*SetProjectHostsRequest) ProtoMessage() {}
 
 func (x *SetProjectHostsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[52]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7443,7 +7530,7 @@ func (x *SetProjectHostsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetProjectHostsRequest.ProtoReflect.Descriptor instead.
 func (*SetProjectHostsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{52}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *SetProjectHostsRequest) GetName() string {
@@ -7483,7 +7570,7 @@ type HostedProject struct {
 
 func (x *HostedProject) Reset() {
 	*x = HostedProject{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[53]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7495,7 +7582,7 @@ func (x *HostedProject) String() string {
 func (*HostedProject) ProtoMessage() {}
 
 func (x *HostedProject) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[53]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7508,7 +7595,7 @@ func (x *HostedProject) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostedProject.ProtoReflect.Descriptor instead.
 func (*HostedProject) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{53}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *HostedProject) GetName() string {
@@ -7627,7 +7714,7 @@ type Base struct {
 
 func (x *Base) Reset() {
 	*x = Base{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[54]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7639,7 +7726,7 @@ func (x *Base) String() string {
 func (*Base) ProtoMessage() {}
 
 func (x *Base) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[54]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7652,7 +7739,7 @@ func (x *Base) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Base.ProtoReflect.Descriptor instead.
 func (*Base) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{54}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *Base) GetId() string {
@@ -7901,7 +7988,7 @@ type FreshenPhase struct {
 
 func (x *FreshenPhase) Reset() {
 	*x = FreshenPhase{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[55]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7913,7 +8000,7 @@ func (x *FreshenPhase) String() string {
 func (*FreshenPhase) ProtoMessage() {}
 
 func (x *FreshenPhase) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[55]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7926,7 +8013,7 @@ func (x *FreshenPhase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreshenPhase.ProtoReflect.Descriptor instead.
 func (*FreshenPhase) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{55}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *FreshenPhase) GetName() string {
@@ -7979,7 +8066,7 @@ type BaseRepo struct {
 
 func (x *BaseRepo) Reset() {
 	*x = BaseRepo{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[56]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7991,7 +8078,7 @@ func (x *BaseRepo) String() string {
 func (*BaseRepo) ProtoMessage() {}
 
 func (x *BaseRepo) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[56]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8004,7 +8091,7 @@ func (x *BaseRepo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BaseRepo.ProtoReflect.Descriptor instead.
 func (*BaseRepo) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{56}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *BaseRepo) GetRepo() string {
@@ -8114,7 +8201,7 @@ type Workspace struct {
 
 func (x *Workspace) Reset() {
 	*x = Workspace{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[57]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8126,7 +8213,7 @@ func (x *Workspace) String() string {
 func (*Workspace) ProtoMessage() {}
 
 func (x *Workspace) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[57]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8139,7 +8226,7 @@ func (x *Workspace) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Workspace.ProtoReflect.Descriptor instead.
 func (*Workspace) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{57}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *Workspace) GetId() string {
@@ -8369,7 +8456,7 @@ type WorkspaceRepo struct {
 
 func (x *WorkspaceRepo) Reset() {
 	*x = WorkspaceRepo{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[58]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8381,7 +8468,7 @@ func (x *WorkspaceRepo) String() string {
 func (*WorkspaceRepo) ProtoMessage() {}
 
 func (x *WorkspaceRepo) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[58]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8394,7 +8481,7 @@ func (x *WorkspaceRepo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceRepo.ProtoReflect.Descriptor instead.
 func (*WorkspaceRepo) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{58}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *WorkspaceRepo) GetRepo() string {
@@ -8552,7 +8639,7 @@ type CreateWorkspaceRequest struct {
 
 func (x *CreateWorkspaceRequest) Reset() {
 	*x = CreateWorkspaceRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[59]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8564,7 +8651,7 @@ func (x *CreateWorkspaceRequest) String() string {
 func (*CreateWorkspaceRequest) ProtoMessage() {}
 
 func (x *CreateWorkspaceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[59]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8577,7 +8664,7 @@ func (x *CreateWorkspaceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateWorkspaceRequest.ProtoReflect.Descriptor instead.
 func (*CreateWorkspaceRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{59}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *CreateWorkspaceRequest) GetRepo() string {
@@ -8818,7 +8905,7 @@ type Placement struct {
 
 func (x *Placement) Reset() {
 	*x = Placement{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[60]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8830,7 +8917,7 @@ func (x *Placement) String() string {
 func (*Placement) ProtoMessage() {}
 
 func (x *Placement) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[60]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8843,7 +8930,7 @@ func (x *Placement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Placement.ProtoReflect.Descriptor instead.
 func (*Placement) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{60}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *Placement) GetNode() string {
@@ -8932,7 +9019,7 @@ type GetWorkspaceRequest struct {
 
 func (x *GetWorkspaceRequest) Reset() {
 	*x = GetWorkspaceRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[61]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8944,7 +9031,7 @@ func (x *GetWorkspaceRequest) String() string {
 func (*GetWorkspaceRequest) ProtoMessage() {}
 
 func (x *GetWorkspaceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[61]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8957,7 +9044,7 @@ func (x *GetWorkspaceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWorkspaceRequest.ProtoReflect.Descriptor instead.
 func (*GetWorkspaceRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{61}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *GetWorkspaceRequest) GetId() string {
@@ -8976,7 +9063,7 @@ type WatchWorkspaceRequest struct {
 
 func (x *WatchWorkspaceRequest) Reset() {
 	*x = WatchWorkspaceRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[62]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8988,7 +9075,7 @@ func (x *WatchWorkspaceRequest) String() string {
 func (*WatchWorkspaceRequest) ProtoMessage() {}
 
 func (x *WatchWorkspaceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[62]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9001,7 +9088,7 @@ func (x *WatchWorkspaceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchWorkspaceRequest.ProtoReflect.Descriptor instead.
 func (*WatchWorkspaceRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{62}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *WatchWorkspaceRequest) GetId() string {
@@ -9023,7 +9110,7 @@ type ListWorkspacesRequest struct {
 
 func (x *ListWorkspacesRequest) Reset() {
 	*x = ListWorkspacesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[63]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9035,7 +9122,7 @@ func (x *ListWorkspacesRequest) String() string {
 func (*ListWorkspacesRequest) ProtoMessage() {}
 
 func (x *ListWorkspacesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[63]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9048,7 +9135,7 @@ func (x *ListWorkspacesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkspacesRequest.ProtoReflect.Descriptor instead.
 func (*ListWorkspacesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{63}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *ListWorkspacesRequest) GetSessionId() string {
@@ -9074,7 +9161,7 @@ type ListWorkspacesResponse struct {
 
 func (x *ListWorkspacesResponse) Reset() {
 	*x = ListWorkspacesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[64]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9086,7 +9173,7 @@ func (x *ListWorkspacesResponse) String() string {
 func (*ListWorkspacesResponse) ProtoMessage() {}
 
 func (x *ListWorkspacesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[64]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9099,7 +9186,7 @@ func (x *ListWorkspacesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkspacesResponse.ProtoReflect.Descriptor instead.
 func (*ListWorkspacesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{64}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *ListWorkspacesResponse) GetWorkspaces() []*Workspace {
@@ -9118,7 +9205,7 @@ type ReleaseWorkspaceRequest struct {
 
 func (x *ReleaseWorkspaceRequest) Reset() {
 	*x = ReleaseWorkspaceRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[65]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9130,7 +9217,7 @@ func (x *ReleaseWorkspaceRequest) String() string {
 func (*ReleaseWorkspaceRequest) ProtoMessage() {}
 
 func (x *ReleaseWorkspaceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[65]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9143,7 +9230,7 @@ func (x *ReleaseWorkspaceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseWorkspaceRequest.ProtoReflect.Descriptor instead.
 func (*ReleaseWorkspaceRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{65}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *ReleaseWorkspaceRequest) GetId() string {
@@ -9161,7 +9248,7 @@ type ReleaseWorkspaceResponse struct {
 
 func (x *ReleaseWorkspaceResponse) Reset() {
 	*x = ReleaseWorkspaceResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[66]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9173,7 +9260,7 @@ func (x *ReleaseWorkspaceResponse) String() string {
 func (*ReleaseWorkspaceResponse) ProtoMessage() {}
 
 func (x *ReleaseWorkspaceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[66]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9186,7 +9273,7 @@ func (x *ReleaseWorkspaceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseWorkspaceResponse.ProtoReflect.Descriptor instead.
 func (*ReleaseWorkspaceResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{66}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{67}
 }
 
 type SyncRequest struct {
@@ -9202,7 +9289,7 @@ type SyncRequest struct {
 
 func (x *SyncRequest) Reset() {
 	*x = SyncRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[67]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9214,7 +9301,7 @@ func (x *SyncRequest) String() string {
 func (*SyncRequest) ProtoMessage() {}
 
 func (x *SyncRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[67]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9227,7 +9314,7 @@ func (x *SyncRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncRequest.ProtoReflect.Descriptor instead.
 func (*SyncRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{67}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *SyncRequest) GetMsg() isSyncRequest_Msg {
@@ -9308,6 +9395,9 @@ type SyncHeader struct {
 	R2BundleId string `protobuf:"bytes,12,opt,name=r2_bundle_id,json=r2BundleId,proto3" json:"r2_bundle_id,omitempty"`
 	// Only vm_cpus and vm_memory_bytes apply to setup steps this sync starts.
 	SetupPlacement *Placement `protobuf:"bytes,13,opt,name=setup_placement,json=setupPlacement,proto3" json:"setup_placement,omitempty"`
+	// Optional cached file fingerprint of the synced repo tree; updated on the
+	// controller only when `tree` changes.
+	RepoFiles *RepoFileFingerprint `protobuf:"bytes,15,opt,name=repo_files,json=repoFiles,proto3" json:"repo_files,omitempty"`
 	// True when the caller handles SyncResponse.missing_objects by resending a
 	// bundle hydrating those missing promisor objects without treating them as a
 	// terminal apply error (#19280).
@@ -9318,7 +9408,7 @@ type SyncHeader struct {
 
 func (x *SyncHeader) Reset() {
 	*x = SyncHeader{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[68]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9330,7 +9420,7 @@ func (x *SyncHeader) String() string {
 func (*SyncHeader) ProtoMessage() {}
 
 func (x *SyncHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[68]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9343,7 +9433,7 @@ func (x *SyncHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncHeader.ProtoReflect.Descriptor instead.
 func (*SyncHeader) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{68}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *SyncHeader) GetWorkspaceId() string {
@@ -9437,6 +9527,13 @@ func (x *SyncHeader) GetSetupPlacement() *Placement {
 	return nil
 }
 
+func (x *SyncHeader) GetRepoFiles() *RepoFileFingerprint {
+	if x != nil {
+		return x.RepoFiles
+	}
+	return nil
+}
+
 func (x *SyncHeader) GetHydrateMissingObjects() bool {
 	if x != nil {
 		return x.HydrateMissingObjects
@@ -9457,7 +9554,7 @@ type SyncSubmodule struct {
 
 func (x *SyncSubmodule) Reset() {
 	*x = SyncSubmodule{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[69]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9469,7 +9566,7 @@ func (x *SyncSubmodule) String() string {
 func (*SyncSubmodule) ProtoMessage() {}
 
 func (x *SyncSubmodule) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[69]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9482,7 +9579,7 @@ func (x *SyncSubmodule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncSubmodule.ProtoReflect.Descriptor instead.
 func (*SyncSubmodule) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{69}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *SyncSubmodule) GetPath() string {
@@ -9533,7 +9630,7 @@ type SyncResponse struct {
 
 func (x *SyncResponse) Reset() {
 	*x = SyncResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[70]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9545,7 +9642,7 @@ func (x *SyncResponse) String() string {
 func (*SyncResponse) ProtoMessage() {}
 
 func (x *SyncResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[70]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9558,7 +9655,7 @@ func (x *SyncResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncResponse.ProtoReflect.Descriptor instead.
 func (*SyncResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{70}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *SyncResponse) GetWorkspaceId() string {
@@ -9639,7 +9736,7 @@ type FileEntry struct {
 
 func (x *FileEntry) Reset() {
 	*x = FileEntry{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[71]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9651,7 +9748,7 @@ func (x *FileEntry) String() string {
 func (*FileEntry) ProtoMessage() {}
 
 func (x *FileEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[71]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9664,7 +9761,7 @@ func (x *FileEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileEntry.ProtoReflect.Descriptor instead.
 func (*FileEntry) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{71}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *FileEntry) GetPath() string {
@@ -9704,7 +9801,7 @@ type ListFilesRequest struct {
 
 func (x *ListFilesRequest) Reset() {
 	*x = ListFilesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[72]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9716,7 +9813,7 @@ func (x *ListFilesRequest) String() string {
 func (*ListFilesRequest) ProtoMessage() {}
 
 func (x *ListFilesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[72]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9729,7 +9826,7 @@ func (x *ListFilesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFilesRequest.ProtoReflect.Descriptor instead.
 func (*ListFilesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{72}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *ListFilesRequest) GetWorkspaceId() string {
@@ -9748,7 +9845,7 @@ type ListFilesResponse struct {
 
 func (x *ListFilesResponse) Reset() {
 	*x = ListFilesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[73]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9760,7 +9857,7 @@ func (x *ListFilesResponse) String() string {
 func (*ListFilesResponse) ProtoMessage() {}
 
 func (x *ListFilesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[73]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9773,7 +9870,7 @@ func (x *ListFilesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFilesResponse.ProtoReflect.Descriptor instead.
 func (*ListFilesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{73}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *ListFilesResponse) GetFiles() []*FileEntry {
@@ -9794,7 +9891,7 @@ type GetFileRequest struct {
 
 func (x *GetFileRequest) Reset() {
 	*x = GetFileRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[74]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9806,7 +9903,7 @@ func (x *GetFileRequest) String() string {
 func (*GetFileRequest) ProtoMessage() {}
 
 func (x *GetFileRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[74]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9819,7 +9916,7 @@ func (x *GetFileRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFileRequest.ProtoReflect.Descriptor instead.
 func (*GetFileRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{74}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *GetFileRequest) GetWorkspaceId() string {
@@ -9848,7 +9945,7 @@ type FileContent struct {
 
 func (x *FileContent) Reset() {
 	*x = FileContent{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[75]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9860,7 +9957,7 @@ func (x *FileContent) String() string {
 func (*FileContent) ProtoMessage() {}
 
 func (x *FileContent) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[75]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9873,7 +9970,7 @@ func (x *FileContent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileContent.ProtoReflect.Descriptor instead.
 func (*FileContent) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{75}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *FileContent) GetPath() string {
@@ -9911,7 +10008,7 @@ type DownloadFilesRequest struct {
 
 func (x *DownloadFilesRequest) Reset() {
 	*x = DownloadFilesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[76]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9923,7 +10020,7 @@ func (x *DownloadFilesRequest) String() string {
 func (*DownloadFilesRequest) ProtoMessage() {}
 
 func (x *DownloadFilesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[76]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9936,7 +10033,7 @@ func (x *DownloadFilesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DownloadFilesRequest.ProtoReflect.Descriptor instead.
 func (*DownloadFilesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{76}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *DownloadFilesRequest) GetWorkspaceId() string {
@@ -9969,7 +10066,7 @@ type FileArchiveChunk struct {
 
 func (x *FileArchiveChunk) Reset() {
 	*x = FileArchiveChunk{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[77]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9981,7 +10078,7 @@ func (x *FileArchiveChunk) String() string {
 func (*FileArchiveChunk) ProtoMessage() {}
 
 func (x *FileArchiveChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[77]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9994,7 +10091,7 @@ func (x *FileArchiveChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileArchiveChunk.ProtoReflect.Descriptor instead.
 func (*FileArchiveChunk) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{77}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *FileArchiveChunk) GetData() []byte {
@@ -10030,7 +10127,7 @@ type PutFileRequest struct {
 
 func (x *PutFileRequest) Reset() {
 	*x = PutFileRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[78]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10042,7 +10139,7 @@ func (x *PutFileRequest) String() string {
 func (*PutFileRequest) ProtoMessage() {}
 
 func (x *PutFileRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[78]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10055,7 +10152,7 @@ func (x *PutFileRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutFileRequest.ProtoReflect.Descriptor instead.
 func (*PutFileRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{78}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *PutFileRequest) GetWorkspaceId() string {
@@ -10110,7 +10207,7 @@ type PutFileResponse struct {
 
 func (x *PutFileResponse) Reset() {
 	*x = PutFileResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[79]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10122,7 +10219,7 @@ func (x *PutFileResponse) String() string {
 func (*PutFileResponse) ProtoMessage() {}
 
 func (x *PutFileResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[79]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10135,7 +10232,7 @@ func (x *PutFileResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutFileResponse.ProtoReflect.Descriptor instead.
 func (*PutFileResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{79}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *PutFileResponse) GetPath() string {
@@ -10167,7 +10264,7 @@ type DeleteFileRequest struct {
 
 func (x *DeleteFileRequest) Reset() {
 	*x = DeleteFileRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[80]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10179,7 +10276,7 @@ func (x *DeleteFileRequest) String() string {
 func (*DeleteFileRequest) ProtoMessage() {}
 
 func (x *DeleteFileRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[80]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10192,7 +10289,7 @@ func (x *DeleteFileRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteFileRequest.ProtoReflect.Descriptor instead.
 func (*DeleteFileRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{80}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *DeleteFileRequest) GetWorkspaceId() string {
@@ -10233,7 +10330,7 @@ type DeleteFileResponse struct {
 
 func (x *DeleteFileResponse) Reset() {
 	*x = DeleteFileResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[81]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10245,7 +10342,7 @@ func (x *DeleteFileResponse) String() string {
 func (*DeleteFileResponse) ProtoMessage() {}
 
 func (x *DeleteFileResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[81]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10258,7 +10355,7 @@ func (x *DeleteFileResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteFileResponse.ProtoReflect.Descriptor instead.
 func (*DeleteFileResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{81}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *DeleteFileResponse) GetPath() string {
@@ -10302,7 +10399,7 @@ type WorkspaceSnapshot struct {
 
 func (x *WorkspaceSnapshot) Reset() {
 	*x = WorkspaceSnapshot{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[82]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10314,7 +10411,7 @@ func (x *WorkspaceSnapshot) String() string {
 func (*WorkspaceSnapshot) ProtoMessage() {}
 
 func (x *WorkspaceSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[82]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10327,7 +10424,7 @@ func (x *WorkspaceSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceSnapshot.ProtoReflect.Descriptor instead.
 func (*WorkspaceSnapshot) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{82}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *WorkspaceSnapshot) GetId() string {
@@ -10433,7 +10530,7 @@ type PrepareSnapshotRequest struct {
 
 func (x *PrepareSnapshotRequest) Reset() {
 	*x = PrepareSnapshotRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[83]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10445,7 +10542,7 @@ func (x *PrepareSnapshotRequest) String() string {
 func (*PrepareSnapshotRequest) ProtoMessage() {}
 
 func (x *PrepareSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[83]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10458,7 +10555,7 @@ func (x *PrepareSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*PrepareSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{83}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *PrepareSnapshotRequest) GetWorkspaceId() string {
@@ -10486,7 +10583,7 @@ type PrepareSnapshotResponse struct {
 
 func (x *PrepareSnapshotResponse) Reset() {
 	*x = PrepareSnapshotResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[84]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10498,7 +10595,7 @@ func (x *PrepareSnapshotResponse) String() string {
 func (*PrepareSnapshotResponse) ProtoMessage() {}
 
 func (x *PrepareSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[84]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10511,7 +10608,7 @@ func (x *PrepareSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*PrepareSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{84}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *PrepareSnapshotResponse) GetWorkspaceId() string {
@@ -10557,7 +10654,7 @@ type SnapshotWorkspaceRequest struct {
 
 func (x *SnapshotWorkspaceRequest) Reset() {
 	*x = SnapshotWorkspaceRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[85]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10569,7 +10666,7 @@ func (x *SnapshotWorkspaceRequest) String() string {
 func (*SnapshotWorkspaceRequest) ProtoMessage() {}
 
 func (x *SnapshotWorkspaceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[85]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10582,7 +10679,7 @@ func (x *SnapshotWorkspaceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotWorkspaceRequest.ProtoReflect.Descriptor instead.
 func (*SnapshotWorkspaceRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{85}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *SnapshotWorkspaceRequest) GetWorkspaceId() string {
@@ -10636,7 +10733,7 @@ type GetWorkspaceSnapshotRequest struct {
 
 func (x *GetWorkspaceSnapshotRequest) Reset() {
 	*x = GetWorkspaceSnapshotRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[86]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10648,7 +10745,7 @@ func (x *GetWorkspaceSnapshotRequest) String() string {
 func (*GetWorkspaceSnapshotRequest) ProtoMessage() {}
 
 func (x *GetWorkspaceSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[86]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10661,7 +10758,7 @@ func (x *GetWorkspaceSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWorkspaceSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*GetWorkspaceSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{86}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *GetWorkspaceSnapshotRequest) GetId() string {
@@ -10682,7 +10779,7 @@ type ListWorkspaceSnapshotsRequest struct {
 
 func (x *ListWorkspaceSnapshotsRequest) Reset() {
 	*x = ListWorkspaceSnapshotsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[87]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10694,7 +10791,7 @@ func (x *ListWorkspaceSnapshotsRequest) String() string {
 func (*ListWorkspaceSnapshotsRequest) ProtoMessage() {}
 
 func (x *ListWorkspaceSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[87]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10707,7 +10804,7 @@ func (x *ListWorkspaceSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkspaceSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*ListWorkspaceSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{87}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *ListWorkspaceSnapshotsRequest) GetProject() string {
@@ -10740,7 +10837,7 @@ type ListWorkspaceSnapshotsResponse struct {
 
 func (x *ListWorkspaceSnapshotsResponse) Reset() {
 	*x = ListWorkspaceSnapshotsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[88]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10752,7 +10849,7 @@ func (x *ListWorkspaceSnapshotsResponse) String() string {
 func (*ListWorkspaceSnapshotsResponse) ProtoMessage() {}
 
 func (x *ListWorkspaceSnapshotsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[88]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10765,7 +10862,7 @@ func (x *ListWorkspaceSnapshotsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkspaceSnapshotsResponse.ProtoReflect.Descriptor instead.
 func (*ListWorkspaceSnapshotsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{88}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *ListWorkspaceSnapshotsResponse) GetSnapshots() []*WorkspaceSnapshot {
@@ -10787,7 +10884,7 @@ type DeleteWorkspaceSnapshotRequest struct {
 
 func (x *DeleteWorkspaceSnapshotRequest) Reset() {
 	*x = DeleteWorkspaceSnapshotRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[89]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10799,7 +10896,7 @@ func (x *DeleteWorkspaceSnapshotRequest) String() string {
 func (*DeleteWorkspaceSnapshotRequest) ProtoMessage() {}
 
 func (x *DeleteWorkspaceSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[89]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10812,7 +10909,7 @@ func (x *DeleteWorkspaceSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteWorkspaceSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*DeleteWorkspaceSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{89}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *DeleteWorkspaceSnapshotRequest) GetId() string {
@@ -10839,7 +10936,7 @@ type DeleteWorkspaceSnapshotResponse struct {
 
 func (x *DeleteWorkspaceSnapshotResponse) Reset() {
 	*x = DeleteWorkspaceSnapshotResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[90]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10851,7 +10948,7 @@ func (x *DeleteWorkspaceSnapshotResponse) String() string {
 func (*DeleteWorkspaceSnapshotResponse) ProtoMessage() {}
 
 func (x *DeleteWorkspaceSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[90]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10864,7 +10961,7 @@ func (x *DeleteWorkspaceSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteWorkspaceSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*DeleteWorkspaceSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{90}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *DeleteWorkspaceSnapshotResponse) GetId() string {
@@ -10896,7 +10993,7 @@ type CaptureWorkspaceBaseRequest struct {
 
 func (x *CaptureWorkspaceBaseRequest) Reset() {
 	*x = CaptureWorkspaceBaseRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[91]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10908,7 +11005,7 @@ func (x *CaptureWorkspaceBaseRequest) String() string {
 func (*CaptureWorkspaceBaseRequest) ProtoMessage() {}
 
 func (x *CaptureWorkspaceBaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[91]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10921,7 +11018,7 @@ func (x *CaptureWorkspaceBaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CaptureWorkspaceBaseRequest.ProtoReflect.Descriptor instead.
 func (*CaptureWorkspaceBaseRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{91}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *CaptureWorkspaceBaseRequest) GetWorkspaceId() string {
@@ -10963,7 +11060,7 @@ type WorkspaceCaptureMeta struct {
 
 func (x *WorkspaceCaptureMeta) Reset() {
 	*x = WorkspaceCaptureMeta{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[92]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10975,7 +11072,7 @@ func (x *WorkspaceCaptureMeta) String() string {
 func (*WorkspaceCaptureMeta) ProtoMessage() {}
 
 func (x *WorkspaceCaptureMeta) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[92]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10988,7 +11085,7 @@ func (x *WorkspaceCaptureMeta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceCaptureMeta.ProtoReflect.Descriptor instead.
 func (*WorkspaceCaptureMeta) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{92}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *WorkspaceCaptureMeta) GetBaseKey() string {
@@ -11064,7 +11161,7 @@ type WorkspaceCapture struct {
 
 func (x *WorkspaceCapture) Reset() {
 	*x = WorkspaceCapture{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[93]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11076,7 +11173,7 @@ func (x *WorkspaceCapture) String() string {
 func (*WorkspaceCapture) ProtoMessage() {}
 
 func (x *WorkspaceCapture) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[93]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11089,7 +11186,7 @@ func (x *WorkspaceCapture) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceCapture.ProtoReflect.Descriptor instead.
 func (*WorkspaceCapture) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{93}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *WorkspaceCapture) GetId() string {
@@ -11179,7 +11276,7 @@ type ListWorkspaceCapturesRequest struct {
 
 func (x *ListWorkspaceCapturesRequest) Reset() {
 	*x = ListWorkspaceCapturesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[94]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11191,7 +11288,7 @@ func (x *ListWorkspaceCapturesRequest) String() string {
 func (*ListWorkspaceCapturesRequest) ProtoMessage() {}
 
 func (x *ListWorkspaceCapturesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[94]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11204,7 +11301,7 @@ func (x *ListWorkspaceCapturesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkspaceCapturesRequest.ProtoReflect.Descriptor instead.
 func (*ListWorkspaceCapturesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{94}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *ListWorkspaceCapturesRequest) GetProject() string {
@@ -11230,7 +11327,7 @@ type ListWorkspaceCapturesResponse struct {
 
 func (x *ListWorkspaceCapturesResponse) Reset() {
 	*x = ListWorkspaceCapturesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[95]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11242,7 +11339,7 @@ func (x *ListWorkspaceCapturesResponse) String() string {
 func (*ListWorkspaceCapturesResponse) ProtoMessage() {}
 
 func (x *ListWorkspaceCapturesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[95]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11255,7 +11352,7 @@ func (x *ListWorkspaceCapturesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkspaceCapturesResponse.ProtoReflect.Descriptor instead.
 func (*ListWorkspaceCapturesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{95}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *ListWorkspaceCapturesResponse) GetCaptures() []*WorkspaceCapture {
@@ -11277,7 +11374,7 @@ type DeleteWorkspaceCaptureRequest struct {
 
 func (x *DeleteWorkspaceCaptureRequest) Reset() {
 	*x = DeleteWorkspaceCaptureRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[96]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11289,7 +11386,7 @@ func (x *DeleteWorkspaceCaptureRequest) String() string {
 func (*DeleteWorkspaceCaptureRequest) ProtoMessage() {}
 
 func (x *DeleteWorkspaceCaptureRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[96]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11302,7 +11399,7 @@ func (x *DeleteWorkspaceCaptureRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteWorkspaceCaptureRequest.ProtoReflect.Descriptor instead.
 func (*DeleteWorkspaceCaptureRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{96}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *DeleteWorkspaceCaptureRequest) GetId() string {
@@ -11329,7 +11426,7 @@ type DeleteWorkspaceCaptureResponse struct {
 
 func (x *DeleteWorkspaceCaptureResponse) Reset() {
 	*x = DeleteWorkspaceCaptureResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[97]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11341,7 +11438,7 @@ func (x *DeleteWorkspaceCaptureResponse) String() string {
 func (*DeleteWorkspaceCaptureResponse) ProtoMessage() {}
 
 func (x *DeleteWorkspaceCaptureResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[97]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11354,7 +11451,7 @@ func (x *DeleteWorkspaceCaptureResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteWorkspaceCaptureResponse.ProtoReflect.Descriptor instead.
 func (*DeleteWorkspaceCaptureResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{97}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *DeleteWorkspaceCaptureResponse) GetId() string {
@@ -11406,7 +11503,7 @@ type CommandLimits struct {
 
 func (x *CommandLimits) Reset() {
 	*x = CommandLimits{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[98]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11418,7 +11515,7 @@ func (x *CommandLimits) String() string {
 func (*CommandLimits) ProtoMessage() {}
 
 func (x *CommandLimits) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[98]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11431,7 +11528,7 @@ func (x *CommandLimits) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandLimits.ProtoReflect.Descriptor instead.
 func (*CommandLimits) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{98}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *CommandLimits) GetCpuWeight() int32 {
@@ -11500,7 +11597,7 @@ type Rebuilt struct {
 
 func (x *Rebuilt) Reset() {
 	*x = Rebuilt{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[99]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11512,7 +11609,7 @@ func (x *Rebuilt) String() string {
 func (*Rebuilt) ProtoMessage() {}
 
 func (x *Rebuilt) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[99]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11525,7 +11622,7 @@ func (x *Rebuilt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Rebuilt.ProtoReflect.Descriptor instead.
 func (*Rebuilt) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{99}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *Rebuilt) GetUnits() int32 {
@@ -11563,7 +11660,7 @@ type CommandIntervention struct {
 
 func (x *CommandIntervention) Reset() {
 	*x = CommandIntervention{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[100]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11575,7 +11672,7 @@ func (x *CommandIntervention) String() string {
 func (*CommandIntervention) ProtoMessage() {}
 
 func (x *CommandIntervention) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[100]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11588,7 +11685,7 @@ func (x *CommandIntervention) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandIntervention.ProtoReflect.Descriptor instead.
 func (*CommandIntervention) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{100}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{101}
 }
 
 func (x *CommandIntervention) GetSeq() int32 {
@@ -11649,7 +11746,7 @@ type CommandDiagnostics struct {
 
 func (x *CommandDiagnostics) Reset() {
 	*x = CommandDiagnostics{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[101]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11661,7 +11758,7 @@ func (x *CommandDiagnostics) String() string {
 func (*CommandDiagnostics) ProtoMessage() {}
 
 func (x *CommandDiagnostics) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[101]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11674,7 +11771,7 @@ func (x *CommandDiagnostics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandDiagnostics.ProtoReflect.Descriptor instead.
 func (*CommandDiagnostics) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{101}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *CommandDiagnostics) GetCommandId() string {
@@ -11719,7 +11816,7 @@ type GetCommandDiagnosticsRequest struct {
 
 func (x *GetCommandDiagnosticsRequest) Reset() {
 	*x = GetCommandDiagnosticsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[102]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11731,7 +11828,7 @@ func (x *GetCommandDiagnosticsRequest) String() string {
 func (*GetCommandDiagnosticsRequest) ProtoMessage() {}
 
 func (x *GetCommandDiagnosticsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[102]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11744,7 +11841,7 @@ func (x *GetCommandDiagnosticsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCommandDiagnosticsRequest.ProtoReflect.Descriptor instead.
 func (*GetCommandDiagnosticsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{102}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{103}
 }
 
 func (x *GetCommandDiagnosticsRequest) GetId() string {
@@ -11782,7 +11879,7 @@ type GetCommandDiagnosticsResponse struct {
 
 func (x *GetCommandDiagnosticsResponse) Reset() {
 	*x = GetCommandDiagnosticsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[103]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11794,7 +11891,7 @@ func (x *GetCommandDiagnosticsResponse) String() string {
 func (*GetCommandDiagnosticsResponse) ProtoMessage() {}
 
 func (x *GetCommandDiagnosticsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[103]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11807,7 +11904,7 @@ func (x *GetCommandDiagnosticsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCommandDiagnosticsResponse.ProtoReflect.Descriptor instead.
 func (*GetCommandDiagnosticsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{103}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *GetCommandDiagnosticsResponse) GetDiagnostics() []*CommandDiagnostics {
@@ -11840,7 +11937,7 @@ type SaveCommandDiagnosticsRequest struct {
 
 func (x *SaveCommandDiagnosticsRequest) Reset() {
 	*x = SaveCommandDiagnosticsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[104]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11852,7 +11949,7 @@ func (x *SaveCommandDiagnosticsRequest) String() string {
 func (*SaveCommandDiagnosticsRequest) ProtoMessage() {}
 
 func (x *SaveCommandDiagnosticsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[104]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11865,7 +11962,7 @@ func (x *SaveCommandDiagnosticsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SaveCommandDiagnosticsRequest.ProtoReflect.Descriptor instead.
 func (*SaveCommandDiagnosticsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{104}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *SaveCommandDiagnosticsRequest) GetDiagnostics() *CommandDiagnostics {
@@ -11883,7 +11980,7 @@ type SaveCommandDiagnosticsResponse struct {
 
 func (x *SaveCommandDiagnosticsResponse) Reset() {
 	*x = SaveCommandDiagnosticsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[105]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11895,7 +11992,7 @@ func (x *SaveCommandDiagnosticsResponse) String() string {
 func (*SaveCommandDiagnosticsResponse) ProtoMessage() {}
 
 func (x *SaveCommandDiagnosticsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[105]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11908,7 +12005,7 @@ func (x *SaveCommandDiagnosticsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SaveCommandDiagnosticsResponse.ProtoReflect.Descriptor instead.
 func (*SaveCommandDiagnosticsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{105}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{106}
 }
 
 // An activity sample someone took of a command (SampleCommand), kept with it.
@@ -11934,7 +12031,7 @@ type CommandSample struct {
 
 func (x *CommandSample) Reset() {
 	*x = CommandSample{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[106]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11946,7 +12043,7 @@ func (x *CommandSample) String() string {
 func (*CommandSample) ProtoMessage() {}
 
 func (x *CommandSample) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[106]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11959,7 +12056,7 @@ func (x *CommandSample) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandSample.ProtoReflect.Descriptor instead.
 func (*CommandSample) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{106}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *CommandSample) GetCommandId() string {
@@ -12021,7 +12118,7 @@ type ListCommandSamplesRequest struct {
 
 func (x *ListCommandSamplesRequest) Reset() {
 	*x = ListCommandSamplesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[107]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12033,7 +12130,7 @@ func (x *ListCommandSamplesRequest) String() string {
 func (*ListCommandSamplesRequest) ProtoMessage() {}
 
 func (x *ListCommandSamplesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[107]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12046,7 +12143,7 @@ func (x *ListCommandSamplesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCommandSamplesRequest.ProtoReflect.Descriptor instead.
 func (*ListCommandSamplesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{107}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *ListCommandSamplesRequest) GetId() string {
@@ -12066,7 +12163,7 @@ type ListCommandSamplesResponse struct {
 
 func (x *ListCommandSamplesResponse) Reset() {
 	*x = ListCommandSamplesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[108]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12078,7 +12175,7 @@ func (x *ListCommandSamplesResponse) String() string {
 func (*ListCommandSamplesResponse) ProtoMessage() {}
 
 func (x *ListCommandSamplesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[108]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12091,7 +12188,7 @@ func (x *ListCommandSamplesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCommandSamplesResponse.ProtoReflect.Descriptor instead.
 func (*ListCommandSamplesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{108}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *ListCommandSamplesResponse) GetSamples() []*CommandSample {
@@ -12113,7 +12210,7 @@ type GetCommandSampleRequest struct {
 
 func (x *GetCommandSampleRequest) Reset() {
 	*x = GetCommandSampleRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[109]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12125,7 +12222,7 @@ func (x *GetCommandSampleRequest) String() string {
 func (*GetCommandSampleRequest) ProtoMessage() {}
 
 func (x *GetCommandSampleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[109]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12138,7 +12235,7 @@ func (x *GetCommandSampleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCommandSampleRequest.ProtoReflect.Descriptor instead.
 func (*GetCommandSampleRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{109}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *GetCommandSampleRequest) GetId() string {
@@ -12164,7 +12261,7 @@ type SaveCommandSampleRequest struct {
 
 func (x *SaveCommandSampleRequest) Reset() {
 	*x = SaveCommandSampleRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[110]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12176,7 +12273,7 @@ func (x *SaveCommandSampleRequest) String() string {
 func (*SaveCommandSampleRequest) ProtoMessage() {}
 
 func (x *SaveCommandSampleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[110]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12189,7 +12286,7 @@ func (x *SaveCommandSampleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SaveCommandSampleRequest.ProtoReflect.Descriptor instead.
 func (*SaveCommandSampleRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{110}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *SaveCommandSampleRequest) GetSample() *CommandSample {
@@ -12207,7 +12304,7 @@ type SaveCommandSampleResponse struct {
 
 func (x *SaveCommandSampleResponse) Reset() {
 	*x = SaveCommandSampleResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[111]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12219,7 +12316,7 @@ func (x *SaveCommandSampleResponse) String() string {
 func (*SaveCommandSampleResponse) ProtoMessage() {}
 
 func (x *SaveCommandSampleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[111]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12232,7 +12329,7 @@ func (x *SaveCommandSampleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SaveCommandSampleResponse.ProtoReflect.Descriptor instead.
 func (*SaveCommandSampleResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{111}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{112}
 }
 
 type CommandOutputChunk struct {
@@ -12253,7 +12350,7 @@ type CommandOutputChunk struct {
 
 func (x *CommandOutputChunk) Reset() {
 	*x = CommandOutputChunk{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[112]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12265,7 +12362,7 @@ func (x *CommandOutputChunk) String() string {
 func (*CommandOutputChunk) ProtoMessage() {}
 
 func (x *CommandOutputChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[112]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12278,7 +12375,7 @@ func (x *CommandOutputChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandOutputChunk.ProtoReflect.Descriptor instead.
 func (*CommandOutputChunk) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{112}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *CommandOutputChunk) GetOffset() int64 {
@@ -12322,7 +12419,7 @@ type PushCommandOutputRequest struct {
 
 func (x *PushCommandOutputRequest) Reset() {
 	*x = PushCommandOutputRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[113]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12334,7 +12431,7 @@ func (x *PushCommandOutputRequest) String() string {
 func (*PushCommandOutputRequest) ProtoMessage() {}
 
 func (x *PushCommandOutputRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[113]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12347,7 +12444,7 @@ func (x *PushCommandOutputRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushCommandOutputRequest.ProtoReflect.Descriptor instead.
 func (*PushCommandOutputRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{113}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *PushCommandOutputRequest) GetCommandId() string {
@@ -12381,7 +12478,7 @@ type PushCommandOutputResponse struct {
 
 func (x *PushCommandOutputResponse) Reset() {
 	*x = PushCommandOutputResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[114]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12393,7 +12490,7 @@ func (x *PushCommandOutputResponse) String() string {
 func (*PushCommandOutputResponse) ProtoMessage() {}
 
 func (x *PushCommandOutputResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[114]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12406,7 +12503,7 @@ func (x *PushCommandOutputResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushCommandOutputResponse.ProtoReflect.Descriptor instead.
 func (*PushCommandOutputResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{114}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *PushCommandOutputResponse) GetAckedOffset() int64 {
@@ -12428,7 +12525,7 @@ type CommandEvent struct {
 
 func (x *CommandEvent) Reset() {
 	*x = CommandEvent{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[115]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12440,7 +12537,7 @@ func (x *CommandEvent) String() string {
 func (*CommandEvent) ProtoMessage() {}
 
 func (x *CommandEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[115]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12453,7 +12550,7 @@ func (x *CommandEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandEvent.ProtoReflect.Descriptor instead.
 func (*CommandEvent) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{115}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *CommandEvent) GetAt() int64 {
@@ -12500,7 +12597,7 @@ type CommandProgress struct {
 
 func (x *CommandProgress) Reset() {
 	*x = CommandProgress{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[116]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12512,7 +12609,7 @@ func (x *CommandProgress) String() string {
 func (*CommandProgress) ProtoMessage() {}
 
 func (x *CommandProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[116]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12525,7 +12622,7 @@ func (x *CommandProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandProgress.ProtoReflect.Descriptor instead.
 func (*CommandProgress) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{116}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *CommandProgress) GetStatus() string {
@@ -12650,7 +12747,7 @@ type Command struct {
 
 func (x *Command) Reset() {
 	*x = Command{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[117]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12662,7 +12759,7 @@ func (x *Command) String() string {
 func (*Command) ProtoMessage() {}
 
 func (x *Command) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[117]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12675,7 +12772,7 @@ func (x *Command) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Command.ProtoReflect.Descriptor instead.
 func (*Command) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{117}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *Command) GetId() string {
@@ -13009,7 +13106,7 @@ type FinishedCommand struct {
 
 func (x *FinishedCommand) Reset() {
 	*x = FinishedCommand{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[118]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13021,7 +13118,7 @@ func (x *FinishedCommand) String() string {
 func (*FinishedCommand) ProtoMessage() {}
 
 func (x *FinishedCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[118]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13034,7 +13131,7 @@ func (x *FinishedCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FinishedCommand.ProtoReflect.Descriptor instead.
 func (*FinishedCommand) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{118}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *FinishedCommand) GetId() string {
@@ -13306,7 +13403,7 @@ type RunCommandRequest struct {
 
 func (x *RunCommandRequest) Reset() {
 	*x = RunCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[119]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13318,7 +13415,7 @@ func (x *RunCommandRequest) String() string {
 func (*RunCommandRequest) ProtoMessage() {}
 
 func (x *RunCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[119]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13331,7 +13428,7 @@ func (x *RunCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunCommandRequest.ProtoReflect.Descriptor instead.
 func (*RunCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{119}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *RunCommandRequest) GetWorkspaceId() string {
@@ -13494,7 +13591,7 @@ type OutputFilter struct {
 
 func (x *OutputFilter) Reset() {
 	*x = OutputFilter{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[120]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13506,7 +13603,7 @@ func (x *OutputFilter) String() string {
 func (*OutputFilter) ProtoMessage() {}
 
 func (x *OutputFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[120]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13519,7 +13616,7 @@ func (x *OutputFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OutputFilter.ProtoReflect.Descriptor instead.
 func (*OutputFilter) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{120}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *OutputFilter) GetGrep() []string {
@@ -13580,7 +13677,7 @@ type CommandEstimate struct {
 
 func (x *CommandEstimate) Reset() {
 	*x = CommandEstimate{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[121]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13592,7 +13689,7 @@ func (x *CommandEstimate) String() string {
 func (*CommandEstimate) ProtoMessage() {}
 
 func (x *CommandEstimate) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[121]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13605,7 +13702,7 @@ func (x *CommandEstimate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandEstimate.ProtoReflect.Descriptor instead.
 func (*CommandEstimate) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{121}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *CommandEstimate) GetMemoryBytes() int64 {
@@ -13686,7 +13783,7 @@ type QueryOutputRequest struct {
 
 func (x *QueryOutputRequest) Reset() {
 	*x = QueryOutputRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[122]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13698,7 +13795,7 @@ func (x *QueryOutputRequest) String() string {
 func (*QueryOutputRequest) ProtoMessage() {}
 
 func (x *QueryOutputRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[122]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13711,7 +13808,7 @@ func (x *QueryOutputRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryOutputRequest.ProtoReflect.Descriptor instead.
 func (*QueryOutputRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{122}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *QueryOutputRequest) GetId() string {
@@ -13858,7 +13955,7 @@ type OutputLine struct {
 
 func (x *OutputLine) Reset() {
 	*x = OutputLine{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[123]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13870,7 +13967,7 @@ func (x *OutputLine) String() string {
 func (*OutputLine) ProtoMessage() {}
 
 func (x *OutputLine) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[123]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13883,7 +13980,7 @@ func (x *OutputLine) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OutputLine.ProtoReflect.Descriptor instead.
 func (*OutputLine) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{123}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *OutputLine) GetNumber() int64 {
@@ -13954,7 +14051,7 @@ type OutputQuery struct {
 
 func (x *OutputQuery) Reset() {
 	*x = OutputQuery{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[124]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[125]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13966,7 +14063,7 @@ func (x *OutputQuery) String() string {
 func (*OutputQuery) ProtoMessage() {}
 
 func (x *OutputQuery) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[124]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[125]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13979,7 +14076,7 @@ func (x *OutputQuery) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OutputQuery.ProtoReflect.Descriptor instead.
 func (*OutputQuery) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{124}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{125}
 }
 
 func (x *OutputQuery) GetCommandId() string {
@@ -14092,7 +14189,7 @@ type DetachCommandRequest struct {
 
 func (x *DetachCommandRequest) Reset() {
 	*x = DetachCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[125]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[126]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14104,7 +14201,7 @@ func (x *DetachCommandRequest) String() string {
 func (*DetachCommandRequest) ProtoMessage() {}
 
 func (x *DetachCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[125]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[126]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14117,7 +14214,7 @@ func (x *DetachCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DetachCommandRequest.ProtoReflect.Descriptor instead.
 func (*DetachCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{125}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{126}
 }
 
 func (x *DetachCommandRequest) GetId() string {
@@ -14150,7 +14247,7 @@ type SendInputRequest struct {
 
 func (x *SendInputRequest) Reset() {
 	*x = SendInputRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[126]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[127]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14162,7 +14259,7 @@ func (x *SendInputRequest) String() string {
 func (*SendInputRequest) ProtoMessage() {}
 
 func (x *SendInputRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[126]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[127]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14175,7 +14272,7 @@ func (x *SendInputRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendInputRequest.ProtoReflect.Descriptor instead.
 func (*SendInputRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{126}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{127}
 }
 
 func (x *SendInputRequest) GetId() string {
@@ -14216,7 +14313,7 @@ type SendInputResponse struct {
 
 func (x *SendInputResponse) Reset() {
 	*x = SendInputResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[127]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[128]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14228,7 +14325,7 @@ func (x *SendInputResponse) String() string {
 func (*SendInputResponse) ProtoMessage() {}
 
 func (x *SendInputResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[127]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[128]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14241,7 +14338,7 @@ func (x *SendInputResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendInputResponse.ProtoReflect.Descriptor instead.
 func (*SendInputResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{127}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{128}
 }
 
 func (x *SendInputResponse) GetBytes() int64 {
@@ -14268,7 +14365,7 @@ type OpenShellRequest struct {
 
 func (x *OpenShellRequest) Reset() {
 	*x = OpenShellRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[128]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[129]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14280,7 +14377,7 @@ func (x *OpenShellRequest) String() string {
 func (*OpenShellRequest) ProtoMessage() {}
 
 func (x *OpenShellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[128]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[129]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14293,7 +14390,7 @@ func (x *OpenShellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenShellRequest.ProtoReflect.Descriptor instead.
 func (*OpenShellRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{128}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{129}
 }
 
 func (x *OpenShellRequest) GetWorkspaceId() string {
@@ -14346,7 +14443,7 @@ type OpenShellResponse struct {
 
 func (x *OpenShellResponse) Reset() {
 	*x = OpenShellResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[129]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[130]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14358,7 +14455,7 @@ func (x *OpenShellResponse) String() string {
 func (*OpenShellResponse) ProtoMessage() {}
 
 func (x *OpenShellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[129]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[130]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14371,7 +14468,7 @@ func (x *OpenShellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenShellResponse.ProtoReflect.Descriptor instead.
 func (*OpenShellResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{129}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{130}
 }
 
 func (x *OpenShellResponse) GetUser() string {
@@ -14404,7 +14501,7 @@ type GetCommandRequest struct {
 
 func (x *GetCommandRequest) Reset() {
 	*x = GetCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[130]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14416,7 +14513,7 @@ func (x *GetCommandRequest) String() string {
 func (*GetCommandRequest) ProtoMessage() {}
 
 func (x *GetCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[130]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14429,7 +14526,7 @@ func (x *GetCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCommandRequest.ProtoReflect.Descriptor instead.
 func (*GetCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{130}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{131}
 }
 
 func (x *GetCommandRequest) GetId() string {
@@ -14462,7 +14559,7 @@ type ListCommandsRequest struct {
 
 func (x *ListCommandsRequest) Reset() {
 	*x = ListCommandsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[131]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14474,7 +14571,7 @@ func (x *ListCommandsRequest) String() string {
 func (*ListCommandsRequest) ProtoMessage() {}
 
 func (x *ListCommandsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[131]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14487,7 +14584,7 @@ func (x *ListCommandsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCommandsRequest.ProtoReflect.Descriptor instead.
 func (*ListCommandsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{131}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{132}
 }
 
 func (x *ListCommandsRequest) GetSessionId() string {
@@ -14544,7 +14641,7 @@ type ListCommandsResponse struct {
 
 func (x *ListCommandsResponse) Reset() {
 	*x = ListCommandsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[132]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14556,7 +14653,7 @@ func (x *ListCommandsResponse) String() string {
 func (*ListCommandsResponse) ProtoMessage() {}
 
 func (x *ListCommandsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[132]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14569,7 +14666,7 @@ func (x *ListCommandsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCommandsResponse.ProtoReflect.Descriptor instead.
 func (*ListCommandsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{132}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *ListCommandsResponse) GetCommands() []*Command {
@@ -14609,7 +14706,7 @@ type StopCommandRequest struct {
 
 func (x *StopCommandRequest) Reset() {
 	*x = StopCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[133]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[134]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14621,7 +14718,7 @@ func (x *StopCommandRequest) String() string {
 func (*StopCommandRequest) ProtoMessage() {}
 
 func (x *StopCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[133]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[134]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14634,7 +14731,7 @@ func (x *StopCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopCommandRequest.ProtoReflect.Descriptor instead.
 func (*StopCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{133}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{134}
 }
 
 func (x *StopCommandRequest) GetId() string {
@@ -14703,7 +14800,7 @@ type PauseCommandRequest struct {
 
 func (x *PauseCommandRequest) Reset() {
 	*x = PauseCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[134]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[135]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14715,7 +14812,7 @@ func (x *PauseCommandRequest) String() string {
 func (*PauseCommandRequest) ProtoMessage() {}
 
 func (x *PauseCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[134]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[135]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14728,7 +14825,7 @@ func (x *PauseCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseCommandRequest.ProtoReflect.Descriptor instead.
 func (*PauseCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{134}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{135}
 }
 
 func (x *PauseCommandRequest) GetId() string {
@@ -14780,7 +14877,7 @@ type ResumeCommandRequest struct {
 
 func (x *ResumeCommandRequest) Reset() {
 	*x = ResumeCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[135]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[136]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14792,7 +14889,7 @@ func (x *ResumeCommandRequest) String() string {
 func (*ResumeCommandRequest) ProtoMessage() {}
 
 func (x *ResumeCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[135]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[136]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14805,7 +14902,7 @@ func (x *ResumeCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeCommandRequest.ProtoReflect.Descriptor instead.
 func (*ResumeCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{135}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{136}
 }
 
 func (x *ResumeCommandRequest) GetId() string {
@@ -14851,7 +14948,7 @@ type StartCommandRequest struct {
 
 func (x *StartCommandRequest) Reset() {
 	*x = StartCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[136]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[137]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14863,7 +14960,7 @@ func (x *StartCommandRequest) String() string {
 func (*StartCommandRequest) ProtoMessage() {}
 
 func (x *StartCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[136]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[137]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14876,7 +14973,7 @@ func (x *StartCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartCommandRequest.ProtoReflect.Descriptor instead.
 func (*StartCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{136}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{137}
 }
 
 func (x *StartCommandRequest) GetId() string {
@@ -14924,7 +15021,7 @@ type FollowLogRequest struct {
 
 func (x *FollowLogRequest) Reset() {
 	*x = FollowLogRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[137]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[138]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14936,7 +15033,7 @@ func (x *FollowLogRequest) String() string {
 func (*FollowLogRequest) ProtoMessage() {}
 
 func (x *FollowLogRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[137]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[138]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14949,7 +15046,7 @@ func (x *FollowLogRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FollowLogRequest.ProtoReflect.Descriptor instead.
 func (*FollowLogRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{137}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{138}
 }
 
 func (x *FollowLogRequest) GetId() string {
@@ -15011,7 +15108,7 @@ type LogChunk struct {
 
 func (x *LogChunk) Reset() {
 	*x = LogChunk{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[138]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[139]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15023,7 +15120,7 @@ func (x *LogChunk) String() string {
 func (*LogChunk) ProtoMessage() {}
 
 func (x *LogChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[138]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[139]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15036,7 +15133,7 @@ func (x *LogChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogChunk.ProtoReflect.Descriptor instead.
 func (*LogChunk) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{138}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{139}
 }
 
 func (x *LogChunk) GetData() []byte {
@@ -15129,7 +15226,7 @@ type Session struct {
 
 func (x *Session) Reset() {
 	*x = Session{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[139]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[140]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15141,7 +15238,7 @@ func (x *Session) String() string {
 func (*Session) ProtoMessage() {}
 
 func (x *Session) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[139]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[140]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15154,7 +15251,7 @@ func (x *Session) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Session.ProtoReflect.Descriptor instead.
 func (*Session) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{139}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{140}
 }
 
 func (x *Session) GetId() string {
@@ -15305,7 +15402,7 @@ type SessionWorkspace struct {
 
 func (x *SessionWorkspace) Reset() {
 	*x = SessionWorkspace{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[140]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[141]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15317,7 +15414,7 @@ func (x *SessionWorkspace) String() string {
 func (*SessionWorkspace) ProtoMessage() {}
 
 func (x *SessionWorkspace) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[140]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[141]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15330,7 +15427,7 @@ func (x *SessionWorkspace) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionWorkspace.ProtoReflect.Descriptor instead.
 func (*SessionWorkspace) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{140}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{141}
 }
 
 func (x *SessionWorkspace) GetId() string {
@@ -15395,14 +15492,18 @@ type StartSessionRequest struct {
 	// When true, do not include the active skill descriptors briefing in the response.
 	OmitSkills bool `protobuf:"varint,10,opt,name=omit_skills,json=omitSkills,proto3" json:"omit_skills,omitempty"`
 	// When true, do not include the active persistent agents briefing in the response.
-	OmitAgents    bool `protobuf:"varint,11,opt,name=omit_agents,json=omitAgents,proto3" json:"omit_agents,omitempty"`
+	OmitAgents bool `protobuf:"varint,11,opt,name=omit_agents,json=omitAgents,proto3" json:"omit_agents,omitempty"`
+	// Optional cached file fingerprint of the local checkout's repo, used by the
+	// controller to seed/refresh the repo's cached fingerprint for `when_files`
+	// memory filtering when its Git tree changed.
+	RepoFiles     *RepoFileFingerprint `protobuf:"bytes,12,opt,name=repo_files,json=repoFiles,proto3" json:"repo_files,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StartSessionRequest) Reset() {
 	*x = StartSessionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[141]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[142]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15414,7 +15515,7 @@ func (x *StartSessionRequest) String() string {
 func (*StartSessionRequest) ProtoMessage() {}
 
 func (x *StartSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[141]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[142]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15427,7 +15528,7 @@ func (x *StartSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSessionRequest.ProtoReflect.Descriptor instead.
 func (*StartSessionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{141}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{142}
 }
 
 func (x *StartSessionRequest) GetId() string {
@@ -15507,6 +15608,13 @@ func (x *StartSessionRequest) GetOmitAgents() bool {
 	return false
 }
 
+func (x *StartSessionRequest) GetRepoFiles() *RepoFileFingerprint {
+	if x != nil {
+		return x.RepoFiles
+	}
+	return nil
+}
+
 type ListSessionsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Whose sessions: one project's or every project's; naming neither, the
@@ -15533,7 +15641,7 @@ type ListSessionsRequest struct {
 
 func (x *ListSessionsRequest) Reset() {
 	*x = ListSessionsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[142]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[143]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15545,7 +15653,7 @@ func (x *ListSessionsRequest) String() string {
 func (*ListSessionsRequest) ProtoMessage() {}
 
 func (x *ListSessionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[142]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[143]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15558,7 +15666,7 @@ func (x *ListSessionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSessionsRequest.ProtoReflect.Descriptor instead.
 func (*ListSessionsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{142}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{143}
 }
 
 func (x *ListSessionsRequest) GetScope() isListSessionsRequest_Scope {
@@ -15639,7 +15747,7 @@ type ListSessionsResponse struct {
 
 func (x *ListSessionsResponse) Reset() {
 	*x = ListSessionsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[143]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[144]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15651,7 +15759,7 @@ func (x *ListSessionsResponse) String() string {
 func (*ListSessionsResponse) ProtoMessage() {}
 
 func (x *ListSessionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[143]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[144]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15664,7 +15772,7 @@ func (x *ListSessionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSessionsResponse.ProtoReflect.Descriptor instead.
 func (*ListSessionsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{143}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{144}
 }
 
 func (x *ListSessionsResponse) GetSessions() []*Session {
@@ -15690,7 +15798,7 @@ type SearchSessionsRequest struct {
 
 func (x *SearchSessionsRequest) Reset() {
 	*x = SearchSessionsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[144]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[145]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15702,7 +15810,7 @@ func (x *SearchSessionsRequest) String() string {
 func (*SearchSessionsRequest) ProtoMessage() {}
 
 func (x *SearchSessionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[144]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[145]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15715,7 +15823,7 @@ func (x *SearchSessionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchSessionsRequest.ProtoReflect.Descriptor instead.
 func (*SearchSessionsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{144}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{145}
 }
 
 func (x *SearchSessionsRequest) GetT3CodeThreadId() string {
@@ -15758,7 +15866,7 @@ type SearchSessionsResponse struct {
 
 func (x *SearchSessionsResponse) Reset() {
 	*x = SearchSessionsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[145]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[146]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15770,7 +15878,7 @@ func (x *SearchSessionsResponse) String() string {
 func (*SearchSessionsResponse) ProtoMessage() {}
 
 func (x *SearchSessionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[145]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[146]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15783,7 +15891,7 @@ func (x *SearchSessionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchSessionsResponse.ProtoReflect.Descriptor instead.
 func (*SearchSessionsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{145}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{146}
 }
 
 func (x *SearchSessionsResponse) GetSessions() []*Session {
@@ -15851,7 +15959,7 @@ type Project struct {
 
 func (x *Project) Reset() {
 	*x = Project{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[146]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[147]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15863,7 +15971,7 @@ func (x *Project) String() string {
 func (*Project) ProtoMessage() {}
 
 func (x *Project) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[146]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[147]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15876,7 +15984,7 @@ func (x *Project) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Project.ProtoReflect.Descriptor instead.
 func (*Project) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{146}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{147}
 }
 
 func (x *Project) GetName() string {
@@ -16035,7 +16143,7 @@ type ProjectChange struct {
 
 func (x *ProjectChange) Reset() {
 	*x = ProjectChange{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[147]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[148]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16047,7 +16155,7 @@ func (x *ProjectChange) String() string {
 func (*ProjectChange) ProtoMessage() {}
 
 func (x *ProjectChange) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[147]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[148]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16060,7 +16168,7 @@ func (x *ProjectChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectChange.ProtoReflect.Descriptor instead.
 func (*ProjectChange) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{147}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{148}
 }
 
 func (x *ProjectChange) GetSeq() int64 {
@@ -16109,7 +16217,7 @@ type AddProjectRequest struct {
 
 func (x *AddProjectRequest) Reset() {
 	*x = AddProjectRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[148]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[149]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16121,7 +16229,7 @@ func (x *AddProjectRequest) String() string {
 func (*AddProjectRequest) ProtoMessage() {}
 
 func (x *AddProjectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[148]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[149]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16134,7 +16242,7 @@ func (x *AddProjectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddProjectRequest.ProtoReflect.Descriptor instead.
 func (*AddProjectRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{148}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{149}
 }
 
 func (x *AddProjectRequest) GetName() string {
@@ -16179,7 +16287,7 @@ type RemoveProjectReposRequest struct {
 
 func (x *RemoveProjectReposRequest) Reset() {
 	*x = RemoveProjectReposRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[149]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[150]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16191,7 +16299,7 @@ func (x *RemoveProjectReposRequest) String() string {
 func (*RemoveProjectReposRequest) ProtoMessage() {}
 
 func (x *RemoveProjectReposRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[149]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[150]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16204,7 +16312,7 @@ func (x *RemoveProjectReposRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveProjectReposRequest.ProtoReflect.Descriptor instead.
 func (*RemoveProjectReposRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{149}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{150}
 }
 
 func (x *RemoveProjectReposRequest) GetName() string {
@@ -16238,7 +16346,7 @@ type GetProjectRequest struct {
 
 func (x *GetProjectRequest) Reset() {
 	*x = GetProjectRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[150]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[151]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16250,7 +16358,7 @@ func (x *GetProjectRequest) String() string {
 func (*GetProjectRequest) ProtoMessage() {}
 
 func (x *GetProjectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[150]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[151]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16263,7 +16371,7 @@ func (x *GetProjectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetProjectRequest.ProtoReflect.Descriptor instead.
 func (*GetProjectRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{150}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{151}
 }
 
 func (x *GetProjectRequest) GetName() string {
@@ -16281,7 +16389,7 @@ type ListProjectsRequest struct {
 
 func (x *ListProjectsRequest) Reset() {
 	*x = ListProjectsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[151]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[152]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16293,7 +16401,7 @@ func (x *ListProjectsRequest) String() string {
 func (*ListProjectsRequest) ProtoMessage() {}
 
 func (x *ListProjectsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[151]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[152]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16306,7 +16414,7 @@ func (x *ListProjectsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListProjectsRequest.ProtoReflect.Descriptor instead.
 func (*ListProjectsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{151}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{152}
 }
 
 type ListProjectsResponse struct {
@@ -16318,7 +16426,7 @@ type ListProjectsResponse struct {
 
 func (x *ListProjectsResponse) Reset() {
 	*x = ListProjectsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[152]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[153]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16330,7 +16438,7 @@ func (x *ListProjectsResponse) String() string {
 func (*ListProjectsResponse) ProtoMessage() {}
 
 func (x *ListProjectsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[152]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[153]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16343,7 +16451,7 @@ func (x *ListProjectsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListProjectsResponse.ProtoReflect.Descriptor instead.
 func (*ListProjectsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{152}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{153}
 }
 
 func (x *ListProjectsResponse) GetProjects() []*Project {
@@ -16367,7 +16475,7 @@ type ListBasesRequest struct {
 
 func (x *ListBasesRequest) Reset() {
 	*x = ListBasesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[153]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[154]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16379,7 +16487,7 @@ func (x *ListBasesRequest) String() string {
 func (*ListBasesRequest) ProtoMessage() {}
 
 func (x *ListBasesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[153]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[154]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16392,7 +16500,7 @@ func (x *ListBasesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBasesRequest.ProtoReflect.Descriptor instead.
 func (*ListBasesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{153}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{154}
 }
 
 func (x *ListBasesRequest) GetProject() string {
@@ -16425,7 +16533,7 @@ type ListBasesResponse struct {
 
 func (x *ListBasesResponse) Reset() {
 	*x = ListBasesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[154]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[155]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16437,7 +16545,7 @@ func (x *ListBasesResponse) String() string {
 func (*ListBasesResponse) ProtoMessage() {}
 
 func (x *ListBasesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[154]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[155]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16450,7 +16558,7 @@ func (x *ListBasesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBasesResponse.ProtoReflect.Descriptor instead.
 func (*ListBasesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{154}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{155}
 }
 
 func (x *ListBasesResponse) GetBases() []*NodeBase {
@@ -16473,7 +16581,7 @@ type NodeBase struct {
 
 func (x *NodeBase) Reset() {
 	*x = NodeBase{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[155]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[156]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16485,7 +16593,7 @@ func (x *NodeBase) String() string {
 func (*NodeBase) ProtoMessage() {}
 
 func (x *NodeBase) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[155]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[156]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16498,7 +16606,7 @@ func (x *NodeBase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeBase.ProtoReflect.Descriptor instead.
 func (*NodeBase) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{155}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{156}
 }
 
 func (x *NodeBase) GetNode() string {
@@ -16546,7 +16654,7 @@ type ListFreshensRequest struct {
 
 func (x *ListFreshensRequest) Reset() {
 	*x = ListFreshensRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[156]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[157]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16558,7 +16666,7 @@ func (x *ListFreshensRequest) String() string {
 func (*ListFreshensRequest) ProtoMessage() {}
 
 func (x *ListFreshensRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[156]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[157]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16571,7 +16679,7 @@ func (x *ListFreshensRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFreshensRequest.ProtoReflect.Descriptor instead.
 func (*ListFreshensRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{156}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{157}
 }
 
 func (x *ListFreshensRequest) GetProject() string {
@@ -16645,7 +16753,7 @@ type ListFreshensResponse struct {
 
 func (x *ListFreshensResponse) Reset() {
 	*x = ListFreshensResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[157]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[158]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16657,7 +16765,7 @@ func (x *ListFreshensResponse) String() string {
 func (*ListFreshensResponse) ProtoMessage() {}
 
 func (x *ListFreshensResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[157]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[158]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16670,7 +16778,7 @@ func (x *ListFreshensResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFreshensResponse.ProtoReflect.Descriptor instead.
 func (*ListFreshensResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{157}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{158}
 }
 
 func (x *ListFreshensResponse) GetSummary() *FreshenSummary {
@@ -16713,7 +16821,7 @@ type GetFreshenRequest struct {
 
 func (x *GetFreshenRequest) Reset() {
 	*x = GetFreshenRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[158]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[159]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16725,7 +16833,7 @@ func (x *GetFreshenRequest) String() string {
 func (*GetFreshenRequest) ProtoMessage() {}
 
 func (x *GetFreshenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[158]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[159]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16738,7 +16846,7 @@ func (x *GetFreshenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFreshenRequest.ProtoReflect.Descriptor instead.
 func (*GetFreshenRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{158}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{159}
 }
 
 func (x *GetFreshenRequest) GetId() string {
@@ -16768,7 +16876,7 @@ type GetFreshenResponse struct {
 
 func (x *GetFreshenResponse) Reset() {
 	*x = GetFreshenResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[159]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[160]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16780,7 +16888,7 @@ func (x *GetFreshenResponse) String() string {
 func (*GetFreshenResponse) ProtoMessage() {}
 
 func (x *GetFreshenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[159]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[160]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16793,7 +16901,7 @@ func (x *GetFreshenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFreshenResponse.ProtoReflect.Descriptor instead.
 func (*GetFreshenResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{159}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{160}
 }
 
 func (x *GetFreshenResponse) GetFreshen() *BaseFreshen {
@@ -16873,7 +16981,7 @@ type BaseFreshen struct {
 
 func (x *BaseFreshen) Reset() {
 	*x = BaseFreshen{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[160]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[161]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16885,7 +16993,7 @@ func (x *BaseFreshen) String() string {
 func (*BaseFreshen) ProtoMessage() {}
 
 func (x *BaseFreshen) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[160]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[161]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16898,7 +17006,7 @@ func (x *BaseFreshen) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BaseFreshen.ProtoReflect.Descriptor instead.
 func (*BaseFreshen) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{160}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{161}
 }
 
 func (x *BaseFreshen) GetId() string {
@@ -17208,7 +17316,7 @@ type DurationStats struct {
 
 func (x *DurationStats) Reset() {
 	*x = DurationStats{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[161]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[162]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17220,7 +17328,7 @@ func (x *DurationStats) String() string {
 func (*DurationStats) ProtoMessage() {}
 
 func (x *DurationStats) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[161]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[162]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17233,7 +17341,7 @@ func (x *DurationStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DurationStats.ProtoReflect.Descriptor instead.
 func (*DurationStats) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{161}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{162}
 }
 
 func (x *DurationStats) GetCount() int32 {
@@ -17286,7 +17394,7 @@ type StepTimingSummary struct {
 
 func (x *StepTimingSummary) Reset() {
 	*x = StepTimingSummary{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[162]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[163]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17298,7 +17406,7 @@ func (x *StepTimingSummary) String() string {
 func (*StepTimingSummary) ProtoMessage() {}
 
 func (x *StepTimingSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[162]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[163]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17311,7 +17419,7 @@ func (x *StepTimingSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StepTimingSummary.ProtoReflect.Descriptor instead.
 func (*StepTimingSummary) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{162}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{163}
 }
 
 func (x *StepTimingSummary) GetProject() string {
@@ -17393,7 +17501,7 @@ type NodeProjectFreshenSummary struct {
 
 func (x *NodeProjectFreshenSummary) Reset() {
 	*x = NodeProjectFreshenSummary{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[163]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[164]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17405,7 +17513,7 @@ func (x *NodeProjectFreshenSummary) String() string {
 func (*NodeProjectFreshenSummary) ProtoMessage() {}
 
 func (x *NodeProjectFreshenSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[163]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[164]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17418,7 +17526,7 @@ func (x *NodeProjectFreshenSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeProjectFreshenSummary.ProtoReflect.Descriptor instead.
 func (*NodeProjectFreshenSummary) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{163}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{164}
 }
 
 func (x *NodeProjectFreshenSummary) GetNode() string {
@@ -17606,7 +17714,7 @@ type FreshenSummary struct {
 
 func (x *FreshenSummary) Reset() {
 	*x = FreshenSummary{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[164]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[165]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17618,7 +17726,7 @@ func (x *FreshenSummary) String() string {
 func (*FreshenSummary) ProtoMessage() {}
 
 func (x *FreshenSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[164]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[165]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17631,7 +17739,7 @@ func (x *FreshenSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreshenSummary.ProtoReflect.Descriptor instead.
 func (*FreshenSummary) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{164}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{165}
 }
 
 func (x *FreshenSummary) GetTotal() int32 {
@@ -17807,7 +17915,7 @@ type GetSessionRequest struct {
 
 func (x *GetSessionRequest) Reset() {
 	*x = GetSessionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[165]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[166]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17819,7 +17927,7 @@ func (x *GetSessionRequest) String() string {
 func (*GetSessionRequest) ProtoMessage() {}
 
 func (x *GetSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[165]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[166]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17832,7 +17940,7 @@ func (x *GetSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSessionRequest.ProtoReflect.Descriptor instead.
 func (*GetSessionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{165}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{166}
 }
 
 func (x *GetSessionRequest) GetId() string {
@@ -17868,7 +17976,7 @@ type GetSessionResponse struct {
 
 func (x *GetSessionResponse) Reset() {
 	*x = GetSessionResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[166]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[167]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17880,7 +17988,7 @@ func (x *GetSessionResponse) String() string {
 func (*GetSessionResponse) ProtoMessage() {}
 
 func (x *GetSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[166]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[167]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17893,7 +18001,7 @@ func (x *GetSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSessionResponse.ProtoReflect.Descriptor instead.
 func (*GetSessionResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{166}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{167}
 }
 
 func (x *GetSessionResponse) GetSession() *Session {
@@ -17947,7 +18055,7 @@ type EndSessionRequest struct {
 
 func (x *EndSessionRequest) Reset() {
 	*x = EndSessionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[167]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[168]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17959,7 +18067,7 @@ func (x *EndSessionRequest) String() string {
 func (*EndSessionRequest) ProtoMessage() {}
 
 func (x *EndSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[167]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[168]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17972,7 +18080,7 @@ func (x *EndSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndSessionRequest.ProtoReflect.Descriptor instead.
 func (*EndSessionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{167}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{168}
 }
 
 func (x *EndSessionRequest) GetId() string {
@@ -17995,7 +18103,7 @@ type WatchSessionRequest struct {
 
 func (x *WatchSessionRequest) Reset() {
 	*x = WatchSessionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[168]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[169]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18007,7 +18115,7 @@ func (x *WatchSessionRequest) String() string {
 func (*WatchSessionRequest) ProtoMessage() {}
 
 func (x *WatchSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[168]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[169]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18020,7 +18128,7 @@ func (x *WatchSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchSessionRequest.ProtoReflect.Descriptor instead.
 func (*WatchSessionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{168}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{169}
 }
 
 func (x *WatchSessionRequest) GetSessionId() string {
@@ -18058,7 +18166,7 @@ type PollRequest struct {
 
 func (x *PollRequest) Reset() {
 	*x = PollRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[169]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[170]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18070,7 +18178,7 @@ func (x *PollRequest) String() string {
 func (*PollRequest) ProtoMessage() {}
 
 func (x *PollRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[169]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[170]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18083,7 +18191,7 @@ func (x *PollRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PollRequest.ProtoReflect.Descriptor instead.
 func (*PollRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{169}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{170}
 }
 
 func (x *PollRequest) GetSessionId() string {
@@ -18127,7 +18235,7 @@ type SessionEvents struct {
 
 func (x *SessionEvents) Reset() {
 	*x = SessionEvents{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[170]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[171]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18139,7 +18247,7 @@ func (x *SessionEvents) String() string {
 func (*SessionEvents) ProtoMessage() {}
 
 func (x *SessionEvents) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[170]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[171]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18152,7 +18260,7 @@ func (x *SessionEvents) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionEvents.ProtoReflect.Descriptor instead.
 func (*SessionEvents) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{170}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{171}
 }
 
 func (x *SessionEvents) GetEvents() []*SessionEvent {
@@ -18223,7 +18331,7 @@ type SessionEvent struct {
 
 func (x *SessionEvent) Reset() {
 	*x = SessionEvent{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[171]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[172]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18235,7 +18343,7 @@ func (x *SessionEvent) String() string {
 func (*SessionEvent) ProtoMessage() {}
 
 func (x *SessionEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[171]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[172]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18248,7 +18356,7 @@ func (x *SessionEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionEvent.ProtoReflect.Descriptor instead.
 func (*SessionEvent) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{171}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{172}
 }
 
 func (x *SessionEvent) GetSeq() int64 {
@@ -18396,7 +18504,7 @@ type CommandUpdate struct {
 
 func (x *CommandUpdate) Reset() {
 	*x = CommandUpdate{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[172]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[173]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18408,7 +18516,7 @@ func (x *CommandUpdate) String() string {
 func (*CommandUpdate) ProtoMessage() {}
 
 func (x *CommandUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[172]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[173]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18421,7 +18529,7 @@ func (x *CommandUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandUpdate.ProtoReflect.Descriptor instead.
 func (*CommandUpdate) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{172}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{173}
 }
 
 func (x *CommandUpdate) GetWhat() CommandUpdate_What {
@@ -18484,7 +18592,7 @@ type WorkspaceUpdate struct {
 
 func (x *WorkspaceUpdate) Reset() {
 	*x = WorkspaceUpdate{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[173]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[174]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18496,7 +18604,7 @@ func (x *WorkspaceUpdate) String() string {
 func (*WorkspaceUpdate) ProtoMessage() {}
 
 func (x *WorkspaceUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[173]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[174]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18509,7 +18617,7 @@ func (x *WorkspaceUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceUpdate.ProtoReflect.Descriptor instead.
 func (*WorkspaceUpdate) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{173}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{174}
 }
 
 func (x *WorkspaceUpdate) GetWhat() WorkspaceUpdate_What {
@@ -18539,7 +18647,7 @@ type QuestionUpdate struct {
 
 func (x *QuestionUpdate) Reset() {
 	*x = QuestionUpdate{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[174]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[175]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18551,7 +18659,7 @@ func (x *QuestionUpdate) String() string {
 func (*QuestionUpdate) ProtoMessage() {}
 
 func (x *QuestionUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[174]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[175]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18564,7 +18672,7 @@ func (x *QuestionUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestionUpdate.ProtoReflect.Descriptor instead.
 func (*QuestionUpdate) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{174}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{175}
 }
 
 func (x *QuestionUpdate) GetWhat() QuestionUpdate_What {
@@ -18601,7 +18709,7 @@ type ReviewUpdate struct {
 
 func (x *ReviewUpdate) Reset() {
 	*x = ReviewUpdate{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[175]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[176]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18613,7 +18721,7 @@ func (x *ReviewUpdate) String() string {
 func (*ReviewUpdate) ProtoMessage() {}
 
 func (x *ReviewUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[175]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[176]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18626,7 +18734,7 @@ func (x *ReviewUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReviewUpdate.ProtoReflect.Descriptor instead.
 func (*ReviewUpdate) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{175}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{176}
 }
 
 func (x *ReviewUpdate) GetWhat() ReviewUpdate_What {
@@ -18669,7 +18777,7 @@ type MemoryUpdate struct {
 
 func (x *MemoryUpdate) Reset() {
 	*x = MemoryUpdate{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[176]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[177]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18681,7 +18789,7 @@ func (x *MemoryUpdate) String() string {
 func (*MemoryUpdate) ProtoMessage() {}
 
 func (x *MemoryUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[176]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[177]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18694,7 +18802,7 @@ func (x *MemoryUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryUpdate.ProtoReflect.Descriptor instead.
 func (*MemoryUpdate) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{176}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{177}
 }
 
 func (x *MemoryUpdate) GetWhat() MemoryUpdate_What {
@@ -18722,7 +18830,7 @@ type GetLogLinesRequest struct {
 
 func (x *GetLogLinesRequest) Reset() {
 	*x = GetLogLinesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[177]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[178]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18734,7 +18842,7 @@ func (x *GetLogLinesRequest) String() string {
 func (*GetLogLinesRequest) ProtoMessage() {}
 
 func (x *GetLogLinesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[177]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[178]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18747,7 +18855,7 @@ func (x *GetLogLinesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetLogLinesRequest.ProtoReflect.Descriptor instead.
 func (*GetLogLinesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{177}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{178}
 }
 
 func (x *GetLogLinesRequest) GetId() string {
@@ -18782,7 +18890,7 @@ type CommandLog struct {
 
 func (x *CommandLog) Reset() {
 	*x = CommandLog{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[178]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[179]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18794,7 +18902,7 @@ func (x *CommandLog) String() string {
 func (*CommandLog) ProtoMessage() {}
 
 func (x *CommandLog) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[178]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[179]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18807,7 +18915,7 @@ func (x *CommandLog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandLog.ProtoReflect.Descriptor instead.
 func (*CommandLog) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{178}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{179}
 }
 
 func (x *CommandLog) GetCommandId() string {
@@ -18852,7 +18960,7 @@ type WorkerEvent struct {
 
 func (x *WorkerEvent) Reset() {
 	*x = WorkerEvent{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[179]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[180]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18864,7 +18972,7 @@ func (x *WorkerEvent) String() string {
 func (*WorkerEvent) ProtoMessage() {}
 
 func (x *WorkerEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[179]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[180]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18877,7 +18985,7 @@ func (x *WorkerEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkerEvent.ProtoReflect.Descriptor instead.
 func (*WorkerEvent) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{179}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{180}
 }
 
 func (x *WorkerEvent) GetAt() int64 {
@@ -18919,7 +19027,7 @@ type EventRef struct {
 
 func (x *EventRef) Reset() {
 	*x = EventRef{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[180]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[181]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18931,7 +19039,7 @@ func (x *EventRef) String() string {
 func (*EventRef) ProtoMessage() {}
 
 func (x *EventRef) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[180]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[181]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18944,7 +19052,7 @@ func (x *EventRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventRef.ProtoReflect.Descriptor instead.
 func (*EventRef) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{180}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{181}
 }
 
 func (x *EventRef) GetType() string {
@@ -18986,7 +19094,7 @@ type Event struct {
 
 func (x *Event) Reset() {
 	*x = Event{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[181]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[182]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18998,7 +19106,7 @@ func (x *Event) String() string {
 func (*Event) ProtoMessage() {}
 
 func (x *Event) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[181]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[182]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19011,7 +19119,7 @@ func (x *Event) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Event.ProtoReflect.Descriptor instead.
 func (*Event) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{181}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{182}
 }
 
 func (x *Event) GetSeq() int64 {
@@ -19122,7 +19230,7 @@ type ProjectSteps struct {
 
 func (x *ProjectSteps) Reset() {
 	*x = ProjectSteps{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[182]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[183]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19134,7 +19242,7 @@ func (x *ProjectSteps) String() string {
 func (*ProjectSteps) ProtoMessage() {}
 
 func (x *ProjectSteps) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[182]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[183]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19147,7 +19255,7 @@ func (x *ProjectSteps) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectSteps.ProtoReflect.Descriptor instead.
 func (*ProjectSteps) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{182}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{183}
 }
 
 func (x *ProjectSteps) GetProject() string {
@@ -19184,7 +19292,7 @@ type BaseChange struct {
 
 func (x *BaseChange) Reset() {
 	*x = BaseChange{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[183]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[184]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19196,7 +19304,7 @@ func (x *BaseChange) String() string {
 func (*BaseChange) ProtoMessage() {}
 
 func (x *BaseChange) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[183]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[184]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19209,7 +19317,7 @@ func (x *BaseChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BaseChange.ProtoReflect.Descriptor instead.
 func (*BaseChange) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{183}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{184}
 }
 
 func (x *BaseChange) GetWhat() string {
@@ -19247,7 +19355,7 @@ type WorkspaceChange struct {
 
 func (x *WorkspaceChange) Reset() {
 	*x = WorkspaceChange{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[184]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[185]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19259,7 +19367,7 @@ func (x *WorkspaceChange) String() string {
 func (*WorkspaceChange) ProtoMessage() {}
 
 func (x *WorkspaceChange) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[184]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[185]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19272,7 +19380,7 @@ func (x *WorkspaceChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceChange.ProtoReflect.Descriptor instead.
 func (*WorkspaceChange) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{184}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{185}
 }
 
 func (x *WorkspaceChange) GetWhat() string {
@@ -19316,7 +19424,7 @@ type CommandChange struct {
 
 func (x *CommandChange) Reset() {
 	*x = CommandChange{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[185]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[186]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19328,7 +19436,7 @@ func (x *CommandChange) String() string {
 func (*CommandChange) ProtoMessage() {}
 
 func (x *CommandChange) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[185]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[186]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19341,7 +19449,7 @@ func (x *CommandChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandChange.ProtoReflect.Descriptor instead.
 func (*CommandChange) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{185}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{186}
 }
 
 func (x *CommandChange) GetWhat() string {
@@ -19403,7 +19511,7 @@ type Checkpoint struct {
 
 func (x *Checkpoint) Reset() {
 	*x = Checkpoint{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[186]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[187]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19415,7 +19523,7 @@ func (x *Checkpoint) String() string {
 func (*Checkpoint) ProtoMessage() {}
 
 func (x *Checkpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[186]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[187]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19428,7 +19536,7 @@ func (x *Checkpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Checkpoint.ProtoReflect.Descriptor instead.
 func (*Checkpoint) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{186}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{187}
 }
 
 func (x *Checkpoint) GetSeq() int64 {
@@ -19489,7 +19597,7 @@ type PushEventsRequest struct {
 
 func (x *PushEventsRequest) Reset() {
 	*x = PushEventsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[187]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[188]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19501,7 +19609,7 @@ func (x *PushEventsRequest) String() string {
 func (*PushEventsRequest) ProtoMessage() {}
 
 func (x *PushEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[187]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[188]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19514,7 +19622,7 @@ func (x *PushEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushEventsRequest.ProtoReflect.Descriptor instead.
 func (*PushEventsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{187}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{188}
 }
 
 func (x *PushEventsRequest) GetClusterId() string {
@@ -19565,7 +19673,7 @@ type PushEventsResponse struct {
 
 func (x *PushEventsResponse) Reset() {
 	*x = PushEventsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[188]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[189]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19577,7 +19685,7 @@ func (x *PushEventsResponse) String() string {
 func (*PushEventsResponse) ProtoMessage() {}
 
 func (x *PushEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[188]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[189]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19590,7 +19698,7 @@ func (x *PushEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushEventsResponse.ProtoReflect.Descriptor instead.
 func (*PushEventsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{188}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{189}
 }
 
 func (x *PushEventsResponse) GetApplied() int64 {
@@ -19627,7 +19735,7 @@ type CommandUsage struct {
 
 func (x *CommandUsage) Reset() {
 	*x = CommandUsage{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[189]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[190]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19639,7 +19747,7 @@ func (x *CommandUsage) String() string {
 func (*CommandUsage) ProtoMessage() {}
 
 func (x *CommandUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[189]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[190]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19652,7 +19760,7 @@ func (x *CommandUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandUsage.ProtoReflect.Descriptor instead.
 func (*CommandUsage) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{189}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{190}
 }
 
 func (x *CommandUsage) GetId() string {
@@ -19716,7 +19824,7 @@ type BaseUsage struct {
 
 func (x *BaseUsage) Reset() {
 	*x = BaseUsage{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[190]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[191]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19728,7 +19836,7 @@ func (x *BaseUsage) String() string {
 func (*BaseUsage) ProtoMessage() {}
 
 func (x *BaseUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[190]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[191]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19741,7 +19849,7 @@ func (x *BaseUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BaseUsage.ProtoReflect.Descriptor instead.
 func (*BaseUsage) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{190}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{191}
 }
 
 func (x *BaseUsage) GetId() string {
@@ -19776,7 +19884,7 @@ type WorkspaceUsage struct {
 
 func (x *WorkspaceUsage) Reset() {
 	*x = WorkspaceUsage{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[191]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[192]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19788,7 +19896,7 @@ func (x *WorkspaceUsage) String() string {
 func (*WorkspaceUsage) ProtoMessage() {}
 
 func (x *WorkspaceUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[191]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[192]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19801,7 +19909,7 @@ func (x *WorkspaceUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceUsage.ProtoReflect.Descriptor instead.
 func (*WorkspaceUsage) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{191}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{192}
 }
 
 func (x *WorkspaceUsage) GetId() string {
@@ -19881,7 +19989,7 @@ type HeartbeatRequest struct {
 
 func (x *HeartbeatRequest) Reset() {
 	*x = HeartbeatRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[192]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[193]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19893,7 +20001,7 @@ func (x *HeartbeatRequest) String() string {
 func (*HeartbeatRequest) ProtoMessage() {}
 
 func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[192]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[193]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19906,7 +20014,7 @@ func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*HeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{192}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{193}
 }
 
 func (x *HeartbeatRequest) GetClusterId() string {
@@ -20100,7 +20208,7 @@ type NodeActivity struct {
 
 func (x *NodeActivity) Reset() {
 	*x = NodeActivity{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[193]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[194]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20112,7 +20220,7 @@ func (x *NodeActivity) String() string {
 func (*NodeActivity) ProtoMessage() {}
 
 func (x *NodeActivity) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[193]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[194]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20125,7 +20233,7 @@ func (x *NodeActivity) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeActivity.ProtoReflect.Descriptor instead.
 func (*NodeActivity) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{193}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{194}
 }
 
 func (x *NodeActivity) GetCommands() int32 {
@@ -20181,7 +20289,7 @@ type CladefsPeerEndpoint struct {
 
 func (x *CladefsPeerEndpoint) Reset() {
 	*x = CladefsPeerEndpoint{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[194]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[195]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20193,7 +20301,7 @@ func (x *CladefsPeerEndpoint) String() string {
 func (*CladefsPeerEndpoint) ProtoMessage() {}
 
 func (x *CladefsPeerEndpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[194]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[195]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20206,7 +20314,7 @@ func (x *CladefsPeerEndpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CladefsPeerEndpoint.ProtoReflect.Descriptor instead.
 func (*CladefsPeerEndpoint) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{194}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{195}
 }
 
 func (x *CladefsPeerEndpoint) GetAddress() string {
@@ -20269,7 +20377,7 @@ type HeartbeatResponse struct {
 
 func (x *HeartbeatResponse) Reset() {
 	*x = HeartbeatResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[195]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[196]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20281,7 +20389,7 @@ func (x *HeartbeatResponse) String() string {
 func (*HeartbeatResponse) ProtoMessage() {}
 
 func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[195]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[196]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20294,7 +20402,7 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{195}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{196}
 }
 
 func (x *HeartbeatResponse) GetProjects() []*HostedProject {
@@ -20388,7 +20496,7 @@ type CloudflareAuthStatus struct {
 
 func (x *CloudflareAuthStatus) Reset() {
 	*x = CloudflareAuthStatus{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[196]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[197]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20400,7 +20508,7 @@ func (x *CloudflareAuthStatus) String() string {
 func (*CloudflareAuthStatus) ProtoMessage() {}
 
 func (x *CloudflareAuthStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[196]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[197]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20413,7 +20521,7 @@ func (x *CloudflareAuthStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloudflareAuthStatus.ProtoReflect.Descriptor instead.
 func (*CloudflareAuthStatus) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{196}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{197}
 }
 
 func (x *CloudflareAuthStatus) GetConfigured() bool {
@@ -20461,7 +20569,7 @@ type RepoSummary struct {
 
 func (x *RepoSummary) Reset() {
 	*x = RepoSummary{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[197]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[198]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20473,7 +20581,7 @@ func (x *RepoSummary) String() string {
 func (*RepoSummary) ProtoMessage() {}
 
 func (x *RepoSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[197]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[198]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20486,7 +20594,7 @@ func (x *RepoSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RepoSummary.ProtoReflect.Descriptor instead.
 func (*RepoSummary) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{197}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{198}
 }
 
 func (x *RepoSummary) GetId() string {
@@ -20547,7 +20655,7 @@ type ClusterEvent struct {
 
 func (x *ClusterEvent) Reset() {
 	*x = ClusterEvent{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[198]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[199]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20559,7 +20667,7 @@ func (x *ClusterEvent) String() string {
 func (*ClusterEvent) ProtoMessage() {}
 
 func (x *ClusterEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[198]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[199]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20572,7 +20680,7 @@ func (x *ClusterEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClusterEvent.ProtoReflect.Descriptor instead.
 func (*ClusterEvent) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{198}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{199}
 }
 
 func (x *ClusterEvent) GetId() int64 {
@@ -20651,7 +20759,7 @@ type Totals struct {
 
 func (x *Totals) Reset() {
 	*x = Totals{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[199]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[200]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20663,7 +20771,7 @@ func (x *Totals) String() string {
 func (*Totals) ProtoMessage() {}
 
 func (x *Totals) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[199]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[200]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20676,7 +20784,7 @@ func (x *Totals) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Totals.ProtoReflect.Descriptor instead.
 func (*Totals) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{199}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{200}
 }
 
 func (x *Totals) GetSavedSeconds() float64 {
@@ -20818,7 +20926,7 @@ type Sample struct {
 
 func (x *Sample) Reset() {
 	*x = Sample{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[200]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[201]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20830,7 +20938,7 @@ func (x *Sample) String() string {
 func (*Sample) ProtoMessage() {}
 
 func (x *Sample) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[200]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[201]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20843,7 +20951,7 @@ func (x *Sample) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Sample.ProtoReflect.Descriptor instead.
 func (*Sample) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{200}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{201}
 }
 
 func (x *Sample) GetT() int64 {
@@ -20953,7 +21061,7 @@ type Samples struct {
 
 func (x *Samples) Reset() {
 	*x = Samples{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[201]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[202]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20965,7 +21073,7 @@ func (x *Samples) String() string {
 func (*Samples) ProtoMessage() {}
 
 func (x *Samples) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[201]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[202]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20978,7 +21086,7 @@ func (x *Samples) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Samples.ProtoReflect.Descriptor instead.
 func (*Samples) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{201}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{202}
 }
 
 func (x *Samples) GetSamples() []*Sample {
@@ -21001,7 +21109,7 @@ type LoadSample struct {
 
 func (x *LoadSample) Reset() {
 	*x = LoadSample{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[202]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[203]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21013,7 +21121,7 @@ func (x *LoadSample) String() string {
 func (*LoadSample) ProtoMessage() {}
 
 func (x *LoadSample) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[202]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[203]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21026,7 +21134,7 @@ func (x *LoadSample) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LoadSample.ProtoReflect.Descriptor instead.
 func (*LoadSample) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{202}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{203}
 }
 
 func (x *LoadSample) GetT() int64 {
@@ -21075,7 +21183,7 @@ type HourBucket struct {
 
 func (x *HourBucket) Reset() {
 	*x = HourBucket{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[203]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[204]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21087,7 +21195,7 @@ func (x *HourBucket) String() string {
 func (*HourBucket) ProtoMessage() {}
 
 func (x *HourBucket) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[203]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[204]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21100,7 +21208,7 @@ func (x *HourBucket) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HourBucket.ProtoReflect.Descriptor instead.
 func (*HourBucket) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{203}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{204}
 }
 
 func (x *HourBucket) GetHour() int64 {
@@ -21181,7 +21289,7 @@ type NodeHour struct {
 
 func (x *NodeHour) Reset() {
 	*x = NodeHour{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[204]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[205]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21193,7 +21301,7 @@ func (x *NodeHour) String() string {
 func (*NodeHour) ProtoMessage() {}
 
 func (x *NodeHour) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[204]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[205]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21206,7 +21314,7 @@ func (x *NodeHour) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeHour.ProtoReflect.Descriptor instead.
 func (*NodeHour) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{204}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{205}
 }
 
 func (x *NodeHour) GetHour() int64 {
@@ -21260,7 +21368,7 @@ type NodeHours struct {
 
 func (x *NodeHours) Reset() {
 	*x = NodeHours{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[205]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[206]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21272,7 +21380,7 @@ func (x *NodeHours) String() string {
 func (*NodeHours) ProtoMessage() {}
 
 func (x *NodeHours) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[205]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[206]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21285,7 +21393,7 @@ func (x *NodeHours) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeHours.ProtoReflect.Descriptor instead.
 func (*NodeHours) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{205}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{206}
 }
 
 func (x *NodeHours) GetHours() []*NodeHour {
@@ -21303,7 +21411,7 @@ type GetSnapshotRequest struct {
 
 func (x *GetSnapshotRequest) Reset() {
 	*x = GetSnapshotRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[206]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[207]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21315,7 +21423,7 @@ func (x *GetSnapshotRequest) String() string {
 func (*GetSnapshotRequest) ProtoMessage() {}
 
 func (x *GetSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[206]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[207]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21328,7 +21436,7 @@ func (x *GetSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*GetSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{206}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{207}
 }
 
 type Snapshot struct {
@@ -21378,7 +21486,7 @@ type Snapshot struct {
 
 func (x *Snapshot) Reset() {
 	*x = Snapshot{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[207]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[208]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21390,7 +21498,7 @@ func (x *Snapshot) String() string {
 func (*Snapshot) ProtoMessage() {}
 
 func (x *Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[207]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[208]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21403,7 +21511,7 @@ func (x *Snapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
 func (*Snapshot) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{207}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{208}
 }
 
 func (x *Snapshot) GetClusterId() string {
@@ -21623,7 +21731,7 @@ type PlacementDecision struct {
 
 func (x *PlacementDecision) Reset() {
 	*x = PlacementDecision{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[208]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[209]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21635,7 +21743,7 @@ func (x *PlacementDecision) String() string {
 func (*PlacementDecision) ProtoMessage() {}
 
 func (x *PlacementDecision) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[208]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[209]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21648,7 +21756,7 @@ func (x *PlacementDecision) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlacementDecision.ProtoReflect.Descriptor instead.
 func (*PlacementDecision) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{208}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{209}
 }
 
 func (x *PlacementDecision) GetId() int64 {
@@ -21753,7 +21861,7 @@ type PlacementCandidate struct {
 
 func (x *PlacementCandidate) Reset() {
 	*x = PlacementCandidate{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[209]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[210]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21765,7 +21873,7 @@ func (x *PlacementCandidate) String() string {
 func (*PlacementCandidate) ProtoMessage() {}
 
 func (x *PlacementCandidate) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[209]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[210]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21778,7 +21886,7 @@ func (x *PlacementCandidate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlacementCandidate.ProtoReflect.Descriptor instead.
 func (*PlacementCandidate) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{209}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{210}
 }
 
 func (x *PlacementCandidate) GetNodeId() string {
@@ -21843,7 +21951,7 @@ type CostPart struct {
 
 func (x *CostPart) Reset() {
 	*x = CostPart{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[210]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[211]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21855,7 +21963,7 @@ func (x *CostPart) String() string {
 func (*CostPart) ProtoMessage() {}
 
 func (x *CostPart) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[210]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[211]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21868,7 +21976,7 @@ func (x *CostPart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CostPart.ProtoReflect.Descriptor instead.
 func (*CostPart) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{210}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{211}
 }
 
 func (x *CostPart) GetName() string {
@@ -21902,7 +22010,7 @@ type RetireNodeRequest struct {
 
 func (x *RetireNodeRequest) Reset() {
 	*x = RetireNodeRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[211]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[212]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21914,7 +22022,7 @@ func (x *RetireNodeRequest) String() string {
 func (*RetireNodeRequest) ProtoMessage() {}
 
 func (x *RetireNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[211]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[212]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21927,7 +22035,7 @@ func (x *RetireNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RetireNodeRequest.ProtoReflect.Descriptor instead.
 func (*RetireNodeRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{211}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{212}
 }
 
 func (x *RetireNodeRequest) GetNode() string {
@@ -21954,7 +22062,7 @@ type DrainNodeRequest struct {
 
 func (x *DrainNodeRequest) Reset() {
 	*x = DrainNodeRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[212]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[213]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21966,7 +22074,7 @@ func (x *DrainNodeRequest) String() string {
 func (*DrainNodeRequest) ProtoMessage() {}
 
 func (x *DrainNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[212]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[213]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21979,7 +22087,7 @@ func (x *DrainNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DrainNodeRequest.ProtoReflect.Descriptor instead.
 func (*DrainNodeRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{212}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{213}
 }
 
 func (x *DrainNodeRequest) GetNode() string {
@@ -22025,7 +22133,7 @@ type DrainNodeResponse struct {
 
 func (x *DrainNodeResponse) Reset() {
 	*x = DrainNodeResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[213]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[214]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22037,7 +22145,7 @@ func (x *DrainNodeResponse) String() string {
 func (*DrainNodeResponse) ProtoMessage() {}
 
 func (x *DrainNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[213]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[214]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22050,7 +22158,7 @@ func (x *DrainNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DrainNodeResponse.ProtoReflect.Descriptor instead.
 func (*DrainNodeResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{213}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{214}
 }
 
 func (x *DrainNodeResponse) GetNode() string {
@@ -22098,7 +22206,7 @@ type UncordonNodeRequest struct {
 
 func (x *UncordonNodeRequest) Reset() {
 	*x = UncordonNodeRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[214]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[215]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22110,7 +22218,7 @@ func (x *UncordonNodeRequest) String() string {
 func (*UncordonNodeRequest) ProtoMessage() {}
 
 func (x *UncordonNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[214]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[215]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22123,7 +22231,7 @@ func (x *UncordonNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UncordonNodeRequest.ProtoReflect.Descriptor instead.
 func (*UncordonNodeRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{214}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{215}
 }
 
 func (x *UncordonNodeRequest) GetNode() string {
@@ -22145,7 +22253,7 @@ type MigrateWorkspaceRequest struct {
 
 func (x *MigrateWorkspaceRequest) Reset() {
 	*x = MigrateWorkspaceRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[215]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[216]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22157,7 +22265,7 @@ func (x *MigrateWorkspaceRequest) String() string {
 func (*MigrateWorkspaceRequest) ProtoMessage() {}
 
 func (x *MigrateWorkspaceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[215]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[216]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22170,7 +22278,7 @@ func (x *MigrateWorkspaceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MigrateWorkspaceRequest.ProtoReflect.Descriptor instead.
 func (*MigrateWorkspaceRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{215}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{216}
 }
 
 func (x *MigrateWorkspaceRequest) GetWorkspaceId() string {
@@ -22210,7 +22318,7 @@ type MigratedWorkspace struct {
 
 func (x *MigratedWorkspace) Reset() {
 	*x = MigratedWorkspace{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[216]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[217]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22222,7 +22330,7 @@ func (x *MigratedWorkspace) String() string {
 func (*MigratedWorkspace) ProtoMessage() {}
 
 func (x *MigratedWorkspace) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[216]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[217]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22235,7 +22343,7 @@ func (x *MigratedWorkspace) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MigratedWorkspace.ProtoReflect.Descriptor instead.
 func (*MigratedWorkspace) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{216}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{217}
 }
 
 func (x *MigratedWorkspace) GetWorkspaceId() string {
@@ -22315,7 +22423,7 @@ type MigratedNet struct {
 
 func (x *MigratedNet) Reset() {
 	*x = MigratedNet{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[217]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[218]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22327,7 +22435,7 @@ func (x *MigratedNet) String() string {
 func (*MigratedNet) ProtoMessage() {}
 
 func (x *MigratedNet) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[217]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[218]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22340,7 +22448,7 @@ func (x *MigratedNet) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MigratedNet.ProtoReflect.Descriptor instead.
 func (*MigratedNet) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{217}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{218}
 }
 
 func (x *MigratedNet) GetGuestIp() string {
@@ -22392,7 +22500,7 @@ type MigratedVM struct {
 
 func (x *MigratedVM) Reset() {
 	*x = MigratedVM{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[218]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[219]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22404,7 +22512,7 @@ func (x *MigratedVM) String() string {
 func (*MigratedVM) ProtoMessage() {}
 
 func (x *MigratedVM) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[218]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[219]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22417,7 +22525,7 @@ func (x *MigratedVM) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MigratedVM.ProtoReflect.Descriptor instead.
 func (*MigratedVM) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{218}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{219}
 }
 
 func (x *MigratedVM) GetVmState() []byte {
@@ -22510,7 +22618,7 @@ type MigratedCommand struct {
 
 func (x *MigratedCommand) Reset() {
 	*x = MigratedCommand{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[219]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[220]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22522,7 +22630,7 @@ func (x *MigratedCommand) String() string {
 func (*MigratedCommand) ProtoMessage() {}
 
 func (x *MigratedCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[219]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[220]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22535,7 +22643,7 @@ func (x *MigratedCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MigratedCommand.ProtoReflect.Descriptor instead.
 func (*MigratedCommand) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{219}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{220}
 }
 
 func (x *MigratedCommand) GetCommand() *Command {
@@ -22674,7 +22782,7 @@ type MigrationPayload struct {
 
 func (x *MigrationPayload) Reset() {
 	*x = MigrationPayload{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[220]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[221]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22686,7 +22794,7 @@ func (x *MigrationPayload) String() string {
 func (*MigrationPayload) ProtoMessage() {}
 
 func (x *MigrationPayload) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[220]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[221]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22699,7 +22807,7 @@ func (x *MigrationPayload) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MigrationPayload.ProtoReflect.Descriptor instead.
 func (*MigrationPayload) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{220}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{221}
 }
 
 func (x *MigrationPayload) GetWorkspace() *Workspace {
@@ -22811,7 +22919,7 @@ type PrepareWorkspaceMigrationRequest struct {
 
 func (x *PrepareWorkspaceMigrationRequest) Reset() {
 	*x = PrepareWorkspaceMigrationRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[221]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[222]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22823,7 +22931,7 @@ func (x *PrepareWorkspaceMigrationRequest) String() string {
 func (*PrepareWorkspaceMigrationRequest) ProtoMessage() {}
 
 func (x *PrepareWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[221]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[222]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22836,7 +22944,7 @@ func (x *PrepareWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareWorkspaceMigrationRequest.ProtoReflect.Descriptor instead.
 func (*PrepareWorkspaceMigrationRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{221}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{222}
 }
 
 func (x *PrepareWorkspaceMigrationRequest) GetWorkspaceId() string {
@@ -22873,7 +22981,7 @@ type PrepareWorkspaceMigrationResponse struct {
 
 func (x *PrepareWorkspaceMigrationResponse) Reset() {
 	*x = PrepareWorkspaceMigrationResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[222]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[223]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22885,7 +22993,7 @@ func (x *PrepareWorkspaceMigrationResponse) String() string {
 func (*PrepareWorkspaceMigrationResponse) ProtoMessage() {}
 
 func (x *PrepareWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[222]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[223]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22898,7 +23006,7 @@ func (x *PrepareWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use PrepareWorkspaceMigrationResponse.ProtoReflect.Descriptor instead.
 func (*PrepareWorkspaceMigrationResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{222}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{223}
 }
 
 func (x *PrepareWorkspaceMigrationResponse) GetWorkspaceId() string {
@@ -22988,7 +23096,7 @@ type FreezeWorkspaceMigrationRequest struct {
 
 func (x *FreezeWorkspaceMigrationRequest) Reset() {
 	*x = FreezeWorkspaceMigrationRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[223]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[224]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23000,7 +23108,7 @@ func (x *FreezeWorkspaceMigrationRequest) String() string {
 func (*FreezeWorkspaceMigrationRequest) ProtoMessage() {}
 
 func (x *FreezeWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[223]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[224]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23013,7 +23121,7 @@ func (x *FreezeWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreezeWorkspaceMigrationRequest.ProtoReflect.Descriptor instead.
 func (*FreezeWorkspaceMigrationRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{223}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{224}
 }
 
 func (x *FreezeWorkspaceMigrationRequest) GetWorkspaceId() string {
@@ -23040,7 +23148,7 @@ type FreezeWorkspaceMigrationResponse struct {
 
 func (x *FreezeWorkspaceMigrationResponse) Reset() {
 	*x = FreezeWorkspaceMigrationResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[224]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[225]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23052,7 +23160,7 @@ func (x *FreezeWorkspaceMigrationResponse) String() string {
 func (*FreezeWorkspaceMigrationResponse) ProtoMessage() {}
 
 func (x *FreezeWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[224]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[225]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23065,7 +23173,7 @@ func (x *FreezeWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreezeWorkspaceMigrationResponse.ProtoReflect.Descriptor instead.
 func (*FreezeWorkspaceMigrationResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{224}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{225}
 }
 
 func (x *FreezeWorkspaceMigrationResponse) GetPayload() *MigrationPayload {
@@ -23093,7 +23201,7 @@ type ImportWorkspaceMigrationRequest struct {
 
 func (x *ImportWorkspaceMigrationRequest) Reset() {
 	*x = ImportWorkspaceMigrationRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[225]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[226]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23105,7 +23213,7 @@ func (x *ImportWorkspaceMigrationRequest) String() string {
 func (*ImportWorkspaceMigrationRequest) ProtoMessage() {}
 
 func (x *ImportWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[225]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[226]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23118,7 +23226,7 @@ func (x *ImportWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportWorkspaceMigrationRequest.ProtoReflect.Descriptor instead.
 func (*ImportWorkspaceMigrationRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{225}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{226}
 }
 
 func (x *ImportWorkspaceMigrationRequest) GetPayload() *MigrationPayload {
@@ -23146,7 +23254,7 @@ type ImportWorkspaceMigrationResponse struct {
 
 func (x *ImportWorkspaceMigrationResponse) Reset() {
 	*x = ImportWorkspaceMigrationResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[226]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[227]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23158,7 +23266,7 @@ func (x *ImportWorkspaceMigrationResponse) String() string {
 func (*ImportWorkspaceMigrationResponse) ProtoMessage() {}
 
 func (x *ImportWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[226]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[227]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23171,7 +23279,7 @@ func (x *ImportWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportWorkspaceMigrationResponse.ProtoReflect.Descriptor instead.
 func (*ImportWorkspaceMigrationResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{226}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{227}
 }
 
 func (x *ImportWorkspaceMigrationResponse) GetWorkspace() *Workspace {
@@ -23204,7 +23312,7 @@ type FinalizeWorkspaceMigrationRequest struct {
 
 func (x *FinalizeWorkspaceMigrationRequest) Reset() {
 	*x = FinalizeWorkspaceMigrationRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[227]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[228]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23216,7 +23324,7 @@ func (x *FinalizeWorkspaceMigrationRequest) String() string {
 func (*FinalizeWorkspaceMigrationRequest) ProtoMessage() {}
 
 func (x *FinalizeWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[227]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[228]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23229,7 +23337,7 @@ func (x *FinalizeWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use FinalizeWorkspaceMigrationRequest.ProtoReflect.Descriptor instead.
 func (*FinalizeWorkspaceMigrationRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{227}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{228}
 }
 
 func (x *FinalizeWorkspaceMigrationRequest) GetWorkspaceId() string {
@@ -23247,7 +23355,7 @@ type FinalizeWorkspaceMigrationResponse struct {
 
 func (x *FinalizeWorkspaceMigrationResponse) Reset() {
 	*x = FinalizeWorkspaceMigrationResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[228]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[229]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23259,7 +23367,7 @@ func (x *FinalizeWorkspaceMigrationResponse) String() string {
 func (*FinalizeWorkspaceMigrationResponse) ProtoMessage() {}
 
 func (x *FinalizeWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[228]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[229]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23272,7 +23380,7 @@ func (x *FinalizeWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message
 
 // Deprecated: Use FinalizeWorkspaceMigrationResponse.ProtoReflect.Descriptor instead.
 func (*FinalizeWorkspaceMigrationResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{228}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{229}
 }
 
 type AbortWorkspaceMigrationRequest struct {
@@ -23286,7 +23394,7 @@ type AbortWorkspaceMigrationRequest struct {
 
 func (x *AbortWorkspaceMigrationRequest) Reset() {
 	*x = AbortWorkspaceMigrationRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[229]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[230]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23298,7 +23406,7 @@ func (x *AbortWorkspaceMigrationRequest) String() string {
 func (*AbortWorkspaceMigrationRequest) ProtoMessage() {}
 
 func (x *AbortWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[229]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[230]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23311,7 +23419,7 @@ func (x *AbortWorkspaceMigrationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortWorkspaceMigrationRequest.ProtoReflect.Descriptor instead.
 func (*AbortWorkspaceMigrationRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{229}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{230}
 }
 
 func (x *AbortWorkspaceMigrationRequest) GetWorkspaceId() string {
@@ -23336,7 +23444,7 @@ type AbortWorkspaceMigrationResponse struct {
 
 func (x *AbortWorkspaceMigrationResponse) Reset() {
 	*x = AbortWorkspaceMigrationResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[230]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[231]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23348,7 +23456,7 @@ func (x *AbortWorkspaceMigrationResponse) String() string {
 func (*AbortWorkspaceMigrationResponse) ProtoMessage() {}
 
 func (x *AbortWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[230]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[231]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23361,7 +23469,7 @@ func (x *AbortWorkspaceMigrationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortWorkspaceMigrationResponse.ProtoReflect.Descriptor instead.
 func (*AbortWorkspaceMigrationResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{230}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{231}
 }
 
 type GetNodeRequest struct {
@@ -23376,7 +23484,7 @@ type GetNodeRequest struct {
 
 func (x *GetNodeRequest) Reset() {
 	*x = GetNodeRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[231]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[232]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23388,7 +23496,7 @@ func (x *GetNodeRequest) String() string {
 func (*GetNodeRequest) ProtoMessage() {}
 
 func (x *GetNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[231]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[232]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23401,7 +23509,7 @@ func (x *GetNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNodeRequest.ProtoReflect.Descriptor instead.
 func (*GetNodeRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{231}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{232}
 }
 
 func (x *GetNodeRequest) GetNode() string {
@@ -23432,7 +23540,7 @@ type NodeDetail struct {
 
 func (x *NodeDetail) Reset() {
 	*x = NodeDetail{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[232]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[233]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23444,7 +23552,7 @@ func (x *NodeDetail) String() string {
 func (*NodeDetail) ProtoMessage() {}
 
 func (x *NodeDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[232]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[233]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23457,7 +23565,7 @@ func (x *NodeDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeDetail.ProtoReflect.Descriptor instead.
 func (*NodeDetail) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{232}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{233}
 }
 
 func (x *NodeDetail) GetNode() *Node {
@@ -23495,7 +23603,7 @@ type ListPlacementsRequest struct {
 
 func (x *ListPlacementsRequest) Reset() {
 	*x = ListPlacementsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[233]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[234]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23507,7 +23615,7 @@ func (x *ListPlacementsRequest) String() string {
 func (*ListPlacementsRequest) ProtoMessage() {}
 
 func (x *ListPlacementsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[233]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[234]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23520,7 +23628,7 @@ func (x *ListPlacementsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPlacementsRequest.ProtoReflect.Descriptor instead.
 func (*ListPlacementsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{233}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{234}
 }
 
 func (x *ListPlacementsRequest) GetNode() string {
@@ -23553,7 +23661,7 @@ type ListPlacementsResponse struct {
 
 func (x *ListPlacementsResponse) Reset() {
 	*x = ListPlacementsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[234]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[235]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23565,7 +23673,7 @@ func (x *ListPlacementsResponse) String() string {
 func (*ListPlacementsResponse) ProtoMessage() {}
 
 func (x *ListPlacementsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[234]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[235]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23578,7 +23686,7 @@ func (x *ListPlacementsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPlacementsResponse.ProtoReflect.Descriptor instead.
 func (*ListPlacementsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{234}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{235}
 }
 
 func (x *ListPlacementsResponse) GetPlacements() []*PlacementDecision {
@@ -23603,7 +23711,7 @@ type ListEventsRequest struct {
 
 func (x *ListEventsRequest) Reset() {
 	*x = ListEventsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[235]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[236]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23615,7 +23723,7 @@ func (x *ListEventsRequest) String() string {
 func (*ListEventsRequest) ProtoMessage() {}
 
 func (x *ListEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[235]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[236]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23628,7 +23736,7 @@ func (x *ListEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEventsRequest.ProtoReflect.Descriptor instead.
 func (*ListEventsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{235}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{236}
 }
 
 func (x *ListEventsRequest) GetNode() string {
@@ -23661,7 +23769,7 @@ type ListEventsResponse struct {
 
 func (x *ListEventsResponse) Reset() {
 	*x = ListEventsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[236]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[237]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23673,7 +23781,7 @@ func (x *ListEventsResponse) String() string {
 func (*ListEventsResponse) ProtoMessage() {}
 
 func (x *ListEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[236]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[237]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23686,7 +23794,7 @@ func (x *ListEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEventsResponse.ProtoReflect.Descriptor instead.
 func (*ListEventsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{236}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{237}
 }
 
 func (x *ListEventsResponse) GetEvents() []*ClusterEvent {
@@ -23723,7 +23831,7 @@ type GetDaemonLogsRequest struct {
 
 func (x *GetDaemonLogsRequest) Reset() {
 	*x = GetDaemonLogsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[237]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[238]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23735,7 +23843,7 @@ func (x *GetDaemonLogsRequest) String() string {
 func (*GetDaemonLogsRequest) ProtoMessage() {}
 
 func (x *GetDaemonLogsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[237]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[238]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23748,7 +23856,7 @@ func (x *GetDaemonLogsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDaemonLogsRequest.ProtoReflect.Descriptor instead.
 func (*GetDaemonLogsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{237}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{238}
 }
 
 func (x *GetDaemonLogsRequest) GetSource() string {
@@ -23833,7 +23941,7 @@ type DaemonLogEntry struct {
 
 func (x *DaemonLogEntry) Reset() {
 	*x = DaemonLogEntry{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[238]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[239]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23845,7 +23953,7 @@ func (x *DaemonLogEntry) String() string {
 func (*DaemonLogEntry) ProtoMessage() {}
 
 func (x *DaemonLogEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[238]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[239]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23858,7 +23966,7 @@ func (x *DaemonLogEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DaemonLogEntry.ProtoReflect.Descriptor instead.
 func (*DaemonLogEntry) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{238}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{239}
 }
 
 func (x *DaemonLogEntry) GetAt() int64 {
@@ -23936,7 +24044,7 @@ type PushDaemonLogsRequest struct {
 
 func (x *PushDaemonLogsRequest) Reset() {
 	*x = PushDaemonLogsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[239]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[240]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23948,7 +24056,7 @@ func (x *PushDaemonLogsRequest) String() string {
 func (*PushDaemonLogsRequest) ProtoMessage() {}
 
 func (x *PushDaemonLogsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[239]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[240]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23961,7 +24069,7 @@ func (x *PushDaemonLogsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushDaemonLogsRequest.ProtoReflect.Descriptor instead.
 func (*PushDaemonLogsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{239}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{240}
 }
 
 func (x *PushDaemonLogsRequest) GetClusterId() string {
@@ -23995,7 +24103,7 @@ type PushDaemonLogsResponse struct {
 
 func (x *PushDaemonLogsResponse) Reset() {
 	*x = PushDaemonLogsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[240]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[241]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24007,7 +24115,7 @@ func (x *PushDaemonLogsResponse) String() string {
 func (*PushDaemonLogsResponse) ProtoMessage() {}
 
 func (x *PushDaemonLogsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[240]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[241]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24020,7 +24128,7 @@ func (x *PushDaemonLogsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushDaemonLogsResponse.ProtoReflect.Descriptor instead.
 func (*PushDaemonLogsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{240}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{241}
 }
 
 func (x *PushDaemonLogsResponse) GetAckedSeq() int64 {
@@ -24064,7 +24172,7 @@ type DaemonLogSource struct {
 
 func (x *DaemonLogSource) Reset() {
 	*x = DaemonLogSource{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[241]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[242]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24076,7 +24184,7 @@ func (x *DaemonLogSource) String() string {
 func (*DaemonLogSource) ProtoMessage() {}
 
 func (x *DaemonLogSource) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[241]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[242]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24089,7 +24197,7 @@ func (x *DaemonLogSource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DaemonLogSource.ProtoReflect.Descriptor instead.
 func (*DaemonLogSource) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{241}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{242}
 }
 
 func (x *DaemonLogSource) GetSource() string {
@@ -24197,7 +24305,7 @@ type GetDaemonLogsResponse struct {
 
 func (x *GetDaemonLogsResponse) Reset() {
 	*x = GetDaemonLogsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[242]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[243]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24209,7 +24317,7 @@ func (x *GetDaemonLogsResponse) String() string {
 func (*GetDaemonLogsResponse) ProtoMessage() {}
 
 func (x *GetDaemonLogsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[242]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[243]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24222,7 +24330,7 @@ func (x *GetDaemonLogsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDaemonLogsResponse.ProtoReflect.Descriptor instead.
 func (*GetDaemonLogsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{242}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{243}
 }
 
 func (x *GetDaemonLogsResponse) GetEntries() []*DaemonLogEntry {
@@ -24287,7 +24395,7 @@ type ScheduledCommand struct {
 
 func (x *ScheduledCommand) Reset() {
 	*x = ScheduledCommand{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[243]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[244]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24299,7 +24407,7 @@ func (x *ScheduledCommand) String() string {
 func (*ScheduledCommand) ProtoMessage() {}
 
 func (x *ScheduledCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[243]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[244]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24312,7 +24420,7 @@ func (x *ScheduledCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduledCommand.ProtoReflect.Descriptor instead.
 func (*ScheduledCommand) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{243}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{244}
 }
 
 func (x *ScheduledCommand) GetName() string {
@@ -24428,7 +24536,7 @@ type ScheduledRun struct {
 
 func (x *ScheduledRun) Reset() {
 	*x = ScheduledRun{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[244]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[245]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24440,7 +24548,7 @@ func (x *ScheduledRun) String() string {
 func (*ScheduledRun) ProtoMessage() {}
 
 func (x *ScheduledRun) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[244]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[245]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24453,7 +24561,7 @@ func (x *ScheduledRun) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduledRun.ProtoReflect.Descriptor instead.
 func (*ScheduledRun) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{244}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{245}
 }
 
 func (x *ScheduledRun) GetId() int64 {
@@ -24549,7 +24657,7 @@ type PutScheduleRequest struct {
 
 func (x *PutScheduleRequest) Reset() {
 	*x = PutScheduleRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[245]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[246]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24561,7 +24669,7 @@ func (x *PutScheduleRequest) String() string {
 func (*PutScheduleRequest) ProtoMessage() {}
 
 func (x *PutScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[245]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[246]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24574,7 +24682,7 @@ func (x *PutScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutScheduleRequest.ProtoReflect.Descriptor instead.
 func (*PutScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{245}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{246}
 }
 
 func (x *PutScheduleRequest) GetSchedule() *ScheduledCommand {
@@ -24607,7 +24715,7 @@ type ListSchedulesRequest struct {
 
 func (x *ListSchedulesRequest) Reset() {
 	*x = ListSchedulesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[246]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[247]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24619,7 +24727,7 @@ func (x *ListSchedulesRequest) String() string {
 func (*ListSchedulesRequest) ProtoMessage() {}
 
 func (x *ListSchedulesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[246]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[247]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24632,7 +24740,7 @@ func (x *ListSchedulesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSchedulesRequest.ProtoReflect.Descriptor instead.
 func (*ListSchedulesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{246}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{247}
 }
 
 func (x *ListSchedulesRequest) GetScope() isListSchedulesRequest_Scope {
@@ -24702,7 +24810,7 @@ type ListSchedulesResponse struct {
 
 func (x *ListSchedulesResponse) Reset() {
 	*x = ListSchedulesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[247]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[248]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24714,7 +24822,7 @@ func (x *ListSchedulesResponse) String() string {
 func (*ListSchedulesResponse) ProtoMessage() {}
 
 func (x *ListSchedulesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[247]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[248]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24727,7 +24835,7 @@ func (x *ListSchedulesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSchedulesResponse.ProtoReflect.Descriptor instead.
 func (*ListSchedulesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{247}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{248}
 }
 
 func (x *ListSchedulesResponse) GetSchedules() []*ScheduledCommand {
@@ -24747,7 +24855,7 @@ type GetScheduleRequest struct {
 
 func (x *GetScheduleRequest) Reset() {
 	*x = GetScheduleRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[248]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[249]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24759,7 +24867,7 @@ func (x *GetScheduleRequest) String() string {
 func (*GetScheduleRequest) ProtoMessage() {}
 
 func (x *GetScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[248]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[249]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24772,7 +24880,7 @@ func (x *GetScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetScheduleRequest.ProtoReflect.Descriptor instead.
 func (*GetScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{248}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{249}
 }
 
 func (x *GetScheduleRequest) GetName() string {
@@ -24792,7 +24900,7 @@ type DeleteScheduleRequest struct {
 
 func (x *DeleteScheduleRequest) Reset() {
 	*x = DeleteScheduleRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[249]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[250]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24804,7 +24912,7 @@ func (x *DeleteScheduleRequest) String() string {
 func (*DeleteScheduleRequest) ProtoMessage() {}
 
 func (x *DeleteScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[249]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[250]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24817,7 +24925,7 @@ func (x *DeleteScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteScheduleRequest.ProtoReflect.Descriptor instead.
 func (*DeleteScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{249}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{250}
 }
 
 func (x *DeleteScheduleRequest) GetName() string {
@@ -24835,7 +24943,7 @@ type DeleteScheduleResponse struct {
 
 func (x *DeleteScheduleResponse) Reset() {
 	*x = DeleteScheduleResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[250]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[251]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24847,7 +24955,7 @@ func (x *DeleteScheduleResponse) String() string {
 func (*DeleteScheduleResponse) ProtoMessage() {}
 
 func (x *DeleteScheduleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[250]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[251]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24860,7 +24968,7 @@ func (x *DeleteScheduleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteScheduleResponse.ProtoReflect.Descriptor instead.
 func (*DeleteScheduleResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{250}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{251}
 }
 
 type RunScheduleRequest struct {
@@ -24873,7 +24981,7 @@ type RunScheduleRequest struct {
 
 func (x *RunScheduleRequest) Reset() {
 	*x = RunScheduleRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[251]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[252]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24885,7 +24993,7 @@ func (x *RunScheduleRequest) String() string {
 func (*RunScheduleRequest) ProtoMessage() {}
 
 func (x *RunScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[251]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[252]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24898,7 +25006,7 @@ func (x *RunScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunScheduleRequest.ProtoReflect.Descriptor instead.
 func (*RunScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{251}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{252}
 }
 
 func (x *RunScheduleRequest) GetName() string {
@@ -24919,7 +25027,7 @@ type PauseScheduleRequest struct {
 
 func (x *PauseScheduleRequest) Reset() {
 	*x = PauseScheduleRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[252]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[253]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24931,7 +25039,7 @@ func (x *PauseScheduleRequest) String() string {
 func (*PauseScheduleRequest) ProtoMessage() {}
 
 func (x *PauseScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[252]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[253]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24944,7 +25052,7 @@ func (x *PauseScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseScheduleRequest.ProtoReflect.Descriptor instead.
 func (*PauseScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{252}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{253}
 }
 
 func (x *PauseScheduleRequest) GetName() string {
@@ -24974,7 +25082,7 @@ type InspectCommandRequest struct {
 
 func (x *InspectCommandRequest) Reset() {
 	*x = InspectCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[253]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[254]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -24986,7 +25094,7 @@ func (x *InspectCommandRequest) String() string {
 func (*InspectCommandRequest) ProtoMessage() {}
 
 func (x *InspectCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[253]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[254]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -24999,7 +25107,7 @@ func (x *InspectCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InspectCommandRequest.ProtoReflect.Descriptor instead.
 func (*InspectCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{253}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{254}
 }
 
 func (x *InspectCommandRequest) GetId() string {
@@ -25037,7 +25145,7 @@ type ThreadInfo struct {
 
 func (x *ThreadInfo) Reset() {
 	*x = ThreadInfo{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[254]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[255]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -25049,7 +25157,7 @@ func (x *ThreadInfo) String() string {
 func (*ThreadInfo) ProtoMessage() {}
 
 func (x *ThreadInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[254]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[255]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -25062,7 +25170,7 @@ func (x *ThreadInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ThreadInfo.ProtoReflect.Descriptor instead.
 func (*ThreadInfo) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{254}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{255}
 }
 
 func (x *ThreadInfo) GetTid() int32 {
@@ -25132,7 +25240,7 @@ type ProcessInfo struct {
 
 func (x *ProcessInfo) Reset() {
 	*x = ProcessInfo{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[255]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[256]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -25144,7 +25252,7 @@ func (x *ProcessInfo) String() string {
 func (*ProcessInfo) ProtoMessage() {}
 
 func (x *ProcessInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[255]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[256]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -25157,7 +25265,7 @@ func (x *ProcessInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessInfo.ProtoReflect.Descriptor instead.
 func (*ProcessInfo) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{255}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{256}
 }
 
 func (x *ProcessInfo) GetPid() int32 {
@@ -25301,7 +25409,7 @@ type OpenFile struct {
 
 func (x *OpenFile) Reset() {
 	*x = OpenFile{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[256]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[257]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -25313,7 +25421,7 @@ func (x *OpenFile) String() string {
 func (*OpenFile) ProtoMessage() {}
 
 func (x *OpenFile) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[256]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[257]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -25326,7 +25434,7 @@ func (x *OpenFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenFile.ProtoReflect.Descriptor instead.
 func (*OpenFile) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{256}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{257}
 }
 
 func (x *OpenFile) GetPid() int32 {
@@ -25426,7 +25534,7 @@ type CgroupIO struct {
 
 func (x *CgroupIO) Reset() {
 	*x = CgroupIO{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[257]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[258]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -25438,7 +25546,7 @@ func (x *CgroupIO) String() string {
 func (*CgroupIO) ProtoMessage() {}
 
 func (x *CgroupIO) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[257]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[258]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -25451,7 +25559,7 @@ func (x *CgroupIO) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CgroupIO.ProtoReflect.Descriptor instead.
 func (*CgroupIO) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{257}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{258}
 }
 
 func (x *CgroupIO) GetDevice() string {
@@ -25522,7 +25630,7 @@ type CgroupStats struct {
 
 func (x *CgroupStats) Reset() {
 	*x = CgroupStats{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[258]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[259]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -25534,7 +25642,7 @@ func (x *CgroupStats) String() string {
 func (*CgroupStats) ProtoMessage() {}
 
 func (x *CgroupStats) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[258]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[259]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -25547,7 +25655,7 @@ func (x *CgroupStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CgroupStats.ProtoReflect.Descriptor instead.
 func (*CgroupStats) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{258}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{259}
 }
 
 func (x *CgroupStats) GetCpuUsageUsec() int64 {
@@ -25740,7 +25848,7 @@ type ThreadKernelStack struct {
 
 func (x *ThreadKernelStack) Reset() {
 	*x = ThreadKernelStack{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[259]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[260]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -25752,7 +25860,7 @@ func (x *ThreadKernelStack) String() string {
 func (*ThreadKernelStack) ProtoMessage() {}
 
 func (x *ThreadKernelStack) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[259]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[260]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -25765,7 +25873,7 @@ func (x *ThreadKernelStack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ThreadKernelStack.ProtoReflect.Descriptor instead.
 func (*ThreadKernelStack) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{259}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{260}
 }
 
 func (x *ThreadKernelStack) GetPid() int32 {
@@ -25830,7 +25938,7 @@ type MemoryRegion struct {
 
 func (x *MemoryRegion) Reset() {
 	*x = MemoryRegion{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[260]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[261]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -25842,7 +25950,7 @@ func (x *MemoryRegion) String() string {
 func (*MemoryRegion) ProtoMessage() {}
 
 func (x *MemoryRegion) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[260]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[261]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -25855,7 +25963,7 @@ func (x *MemoryRegion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryRegion.ProtoReflect.Descriptor instead.
 func (*MemoryRegion) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{260}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{261}
 }
 
 func (x *MemoryRegion) GetPerms() string {
@@ -25911,7 +26019,7 @@ type ProcessMemoryMap struct {
 
 func (x *ProcessMemoryMap) Reset() {
 	*x = ProcessMemoryMap{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[261]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[262]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -25923,7 +26031,7 @@ func (x *ProcessMemoryMap) String() string {
 func (*ProcessMemoryMap) ProtoMessage() {}
 
 func (x *ProcessMemoryMap) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[261]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[262]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -25936,7 +26044,7 @@ func (x *ProcessMemoryMap) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessMemoryMap.ProtoReflect.Descriptor instead.
 func (*ProcessMemoryMap) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{261}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{262}
 }
 
 func (x *ProcessMemoryMap) GetPid() int32 {
@@ -26021,7 +26129,7 @@ type ResourceLimit struct {
 
 func (x *ResourceLimit) Reset() {
 	*x = ResourceLimit{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[262]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[263]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26033,7 +26141,7 @@ func (x *ResourceLimit) String() string {
 func (*ResourceLimit) ProtoMessage() {}
 
 func (x *ResourceLimit) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[262]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[263]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26046,7 +26154,7 @@ func (x *ResourceLimit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResourceLimit.ProtoReflect.Descriptor instead.
 func (*ResourceLimit) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{262}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{263}
 }
 
 func (x *ResourceLimit) GetName() string {
@@ -26091,7 +26199,7 @@ type ProcessLimits struct {
 
 func (x *ProcessLimits) Reset() {
 	*x = ProcessLimits{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[263]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[264]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26103,7 +26211,7 @@ func (x *ProcessLimits) String() string {
 func (*ProcessLimits) ProtoMessage() {}
 
 func (x *ProcessLimits) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[263]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[264]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26116,7 +26224,7 @@ func (x *ProcessLimits) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessLimits.ProtoReflect.Descriptor instead.
 func (*ProcessLimits) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{263}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{264}
 }
 
 func (x *ProcessLimits) GetPid() int32 {
@@ -26172,7 +26280,7 @@ type ToolCapability struct {
 
 func (x *ToolCapability) Reset() {
 	*x = ToolCapability{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[264]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[265]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26184,7 +26292,7 @@ func (x *ToolCapability) String() string {
 func (*ToolCapability) ProtoMessage() {}
 
 func (x *ToolCapability) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[264]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[265]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26197,7 +26305,7 @@ func (x *ToolCapability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolCapability.ProtoReflect.Descriptor instead.
 func (*ToolCapability) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{264}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{265}
 }
 
 func (x *ToolCapability) GetName() string {
@@ -26240,7 +26348,7 @@ type InspectCommandResponse struct {
 
 func (x *InspectCommandResponse) Reset() {
 	*x = InspectCommandResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[265]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[266]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26252,7 +26360,7 @@ func (x *InspectCommandResponse) String() string {
 func (*InspectCommandResponse) ProtoMessage() {}
 
 func (x *InspectCommandResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[265]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[266]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26265,7 +26373,7 @@ func (x *InspectCommandResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InspectCommandResponse.ProtoReflect.Descriptor instead.
 func (*InspectCommandResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{265}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{266}
 }
 
 func (x *InspectCommandResponse) GetCommandId() string {
@@ -26363,7 +26471,7 @@ type TraceCommandRequest struct {
 
 func (x *TraceCommandRequest) Reset() {
 	*x = TraceCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[266]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[267]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26375,7 +26483,7 @@ func (x *TraceCommandRequest) String() string {
 func (*TraceCommandRequest) ProtoMessage() {}
 
 func (x *TraceCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[266]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[267]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26388,7 +26496,7 @@ func (x *TraceCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TraceCommandRequest.ProtoReflect.Descriptor instead.
 func (*TraceCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{266}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{267}
 }
 
 func (x *TraceCommandRequest) GetId() string {
@@ -26445,7 +26553,7 @@ type PerfCounter struct {
 
 func (x *PerfCounter) Reset() {
 	*x = PerfCounter{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[267]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[268]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26457,7 +26565,7 @@ func (x *PerfCounter) String() string {
 func (*PerfCounter) ProtoMessage() {}
 
 func (x *PerfCounter) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[267]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[268]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26470,7 +26578,7 @@ func (x *PerfCounter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PerfCounter.ProtoReflect.Descriptor instead.
 func (*PerfCounter) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{267}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{268}
 }
 
 func (x *PerfCounter) GetName() string {
@@ -26515,7 +26623,7 @@ type SyscallStat struct {
 
 func (x *SyscallStat) Reset() {
 	*x = SyscallStat{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[268]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[269]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26527,7 +26635,7 @@ func (x *SyscallStat) String() string {
 func (*SyscallStat) ProtoMessage() {}
 
 func (x *SyscallStat) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[268]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[269]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26540,7 +26648,7 @@ func (x *SyscallStat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyscallStat.ProtoReflect.Descriptor instead.
 func (*SyscallStat) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{268}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{269}
 }
 
 func (x *SyscallStat) GetName() string {
@@ -26606,7 +26714,7 @@ type TraceSummary struct {
 
 func (x *TraceSummary) Reset() {
 	*x = TraceSummary{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[269]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[270]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26618,7 +26726,7 @@ func (x *TraceSummary) String() string {
 func (*TraceSummary) ProtoMessage() {}
 
 func (x *TraceSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[269]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[270]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26631,7 +26739,7 @@ func (x *TraceSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TraceSummary.ProtoReflect.Descriptor instead.
 func (*TraceSummary) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{269}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{270}
 }
 
 func (x *TraceSummary) GetKind() TraceKind {
@@ -26730,7 +26838,7 @@ type TraceCommandChunk struct {
 
 func (x *TraceCommandChunk) Reset() {
 	*x = TraceCommandChunk{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[270]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[271]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26742,7 +26850,7 @@ func (x *TraceCommandChunk) String() string {
 func (*TraceCommandChunk) ProtoMessage() {}
 
 func (x *TraceCommandChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[270]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[271]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26755,7 +26863,7 @@ func (x *TraceCommandChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TraceCommandChunk.ProtoReflect.Descriptor instead.
 func (*TraceCommandChunk) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{270}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{271}
 }
 
 func (x *TraceCommandChunk) GetStatus() string {
@@ -26801,7 +26909,7 @@ type SampleCommandRequest struct {
 
 func (x *SampleCommandRequest) Reset() {
 	*x = SampleCommandRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[271]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[272]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26813,7 +26921,7 @@ func (x *SampleCommandRequest) String() string {
 func (*SampleCommandRequest) ProtoMessage() {}
 
 func (x *SampleCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[271]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[272]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26826,7 +26934,7 @@ func (x *SampleCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SampleCommandRequest.ProtoReflect.Descriptor instead.
 func (*SampleCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{271}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{272}
 }
 
 func (x *SampleCommandRequest) GetId() string {
@@ -26879,7 +26987,7 @@ type SampleCommandChunk struct {
 
 func (x *SampleCommandChunk) Reset() {
 	*x = SampleCommandChunk{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[272]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[273]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26891,7 +26999,7 @@ func (x *SampleCommandChunk) String() string {
 func (*SampleCommandChunk) ProtoMessage() {}
 
 func (x *SampleCommandChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[272]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[273]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26904,7 +27012,7 @@ func (x *SampleCommandChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SampleCommandChunk.ProtoReflect.Descriptor instead.
 func (*SampleCommandChunk) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{272}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{273}
 }
 
 func (x *SampleCommandChunk) GetStatus() string {
@@ -26962,7 +27070,7 @@ type SampleCollector struct {
 
 func (x *SampleCollector) Reset() {
 	*x = SampleCollector{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[273]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[274]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -26974,7 +27082,7 @@ func (x *SampleCollector) String() string {
 func (*SampleCollector) ProtoMessage() {}
 
 func (x *SampleCollector) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[273]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[274]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -26987,7 +27095,7 @@ func (x *SampleCollector) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SampleCollector.ProtoReflect.Descriptor instead.
 func (*SampleCollector) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{273}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{274}
 }
 
 func (x *SampleCollector) GetName() string {
@@ -27036,7 +27144,7 @@ type ThreadSyscall struct {
 
 func (x *ThreadSyscall) Reset() {
 	*x = ThreadSyscall{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[274]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[275]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -27048,7 +27156,7 @@ func (x *ThreadSyscall) String() string {
 func (*ThreadSyscall) ProtoMessage() {}
 
 func (x *ThreadSyscall) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[274]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[275]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -27061,7 +27169,7 @@ func (x *ThreadSyscall) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ThreadSyscall.ProtoReflect.Descriptor instead.
 func (*ThreadSyscall) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{274}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{275}
 }
 
 func (x *ThreadSyscall) GetNumber() int64 {
@@ -27120,7 +27228,7 @@ type StackFrame struct {
 
 func (x *StackFrame) Reset() {
 	*x = StackFrame{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[275]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[276]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -27132,7 +27240,7 @@ func (x *StackFrame) String() string {
 func (*StackFrame) ProtoMessage() {}
 
 func (x *StackFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[275]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[276]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -27145,7 +27253,7 @@ func (x *StackFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StackFrame.ProtoReflect.Descriptor instead.
 func (*StackFrame) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{275}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{276}
 }
 
 func (x *StackFrame) GetSymbol() string {
@@ -27215,7 +27323,7 @@ type SampledThread struct {
 
 func (x *SampledThread) Reset() {
 	*x = SampledThread{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[276]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[277]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -27227,7 +27335,7 @@ func (x *SampledThread) String() string {
 func (*SampledThread) ProtoMessage() {}
 
 func (x *SampledThread) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[276]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[277]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -27240,7 +27348,7 @@ func (x *SampledThread) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SampledThread.ProtoReflect.Descriptor instead.
 func (*SampledThread) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{276}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{277}
 }
 
 func (x *SampledThread) GetTid() int32 {
@@ -27431,7 +27539,7 @@ type SampledOpenFile struct {
 
 func (x *SampledOpenFile) Reset() {
 	*x = SampledOpenFile{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[277]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[278]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -27443,7 +27551,7 @@ func (x *SampledOpenFile) String() string {
 func (*SampledOpenFile) ProtoMessage() {}
 
 func (x *SampledOpenFile) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[277]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[278]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -27456,7 +27564,7 @@ func (x *SampledOpenFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SampledOpenFile.ProtoReflect.Descriptor instead.
 func (*SampledOpenFile) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{277}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{278}
 }
 
 func (x *SampledOpenFile) GetPid() int32 {
@@ -27603,7 +27711,7 @@ type FileLock struct {
 
 func (x *FileLock) Reset() {
 	*x = FileLock{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[278]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[279]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -27615,7 +27723,7 @@ func (x *FileLock) String() string {
 func (*FileLock) ProtoMessage() {}
 
 func (x *FileLock) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[278]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[279]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -27628,7 +27736,7 @@ func (x *FileLock) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileLock.ProtoReflect.Descriptor instead.
 func (*FileLock) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{278}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{279}
 }
 
 func (x *FileLock) GetKind() string {
@@ -27735,7 +27843,7 @@ type SampledProcess struct {
 
 func (x *SampledProcess) Reset() {
 	*x = SampledProcess{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[279]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[280]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -27747,7 +27855,7 @@ func (x *SampledProcess) String() string {
 func (*SampledProcess) ProtoMessage() {}
 
 func (x *SampledProcess) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[279]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[280]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -27760,7 +27868,7 @@ func (x *SampledProcess) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SampledProcess.ProtoReflect.Descriptor instead.
 func (*SampledProcess) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{279}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{280}
 }
 
 func (x *SampledProcess) GetPid() int32 {
@@ -28015,7 +28123,7 @@ type SampledCgroup struct {
 
 func (x *SampledCgroup) Reset() {
 	*x = SampledCgroup{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[280]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[281]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -28027,7 +28135,7 @@ func (x *SampledCgroup) String() string {
 func (*SampledCgroup) ProtoMessage() {}
 
 func (x *SampledCgroup) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[280]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[281]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -28040,7 +28148,7 @@ func (x *SampledCgroup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SampledCgroup.ProtoReflect.Descriptor instead.
 func (*SampledCgroup) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{280}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{281}
 }
 
 func (x *SampledCgroup) GetEnd() *CgroupStats {
@@ -28208,7 +28316,7 @@ type ProcessSample struct {
 
 func (x *ProcessSample) Reset() {
 	*x = ProcessSample{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[281]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[282]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -28220,7 +28328,7 @@ func (x *ProcessSample) String() string {
 func (*ProcessSample) ProtoMessage() {}
 
 func (x *ProcessSample) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[281]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[282]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -28233,7 +28341,7 @@ func (x *ProcessSample) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessSample.ProtoReflect.Descriptor instead.
 func (*ProcessSample) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{281}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{282}
 }
 
 func (x *ProcessSample) GetCommandId() string {
@@ -28409,7 +28517,7 @@ type GetProfileRequest struct {
 
 func (x *GetProfileRequest) Reset() {
 	*x = GetProfileRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[282]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[283]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -28421,7 +28529,7 @@ func (x *GetProfileRequest) String() string {
 func (*GetProfileRequest) ProtoMessage() {}
 
 func (x *GetProfileRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[282]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[283]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -28434,7 +28542,7 @@ func (x *GetProfileRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetProfileRequest.ProtoReflect.Descriptor instead.
 func (*GetProfileRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{282}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{283}
 }
 
 func (x *GetProfileRequest) GetTarget() isGetProfileRequest_Target {
@@ -28541,7 +28649,7 @@ type ProfileFrame struct {
 
 func (x *ProfileFrame) Reset() {
 	*x = ProfileFrame{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[283]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[284]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -28553,7 +28661,7 @@ func (x *ProfileFrame) String() string {
 func (*ProfileFrame) ProtoMessage() {}
 
 func (x *ProfileFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[283]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[284]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -28566,7 +28674,7 @@ func (x *ProfileFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProfileFrame.ProtoReflect.Descriptor instead.
 func (*ProfileFrame) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{283}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{284}
 }
 
 func (x *ProfileFrame) GetName() string {
@@ -28618,7 +28726,7 @@ type FoldedStack struct {
 
 func (x *FoldedStack) Reset() {
 	*x = FoldedStack{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[284]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[285]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -28630,7 +28738,7 @@ func (x *FoldedStack) String() string {
 func (*FoldedStack) ProtoMessage() {}
 
 func (x *FoldedStack) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[284]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[285]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -28643,7 +28751,7 @@ func (x *FoldedStack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FoldedStack.ProtoReflect.Descriptor instead.
 func (*FoldedStack) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{284}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{285}
 }
 
 func (x *FoldedStack) GetFrames() []uint32 {
@@ -28688,7 +28796,7 @@ type ProfileFunction struct {
 
 func (x *ProfileFunction) Reset() {
 	*x = ProfileFunction{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[285]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[286]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -28700,7 +28808,7 @@ func (x *ProfileFunction) String() string {
 func (*ProfileFunction) ProtoMessage() {}
 
 func (x *ProfileFunction) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[285]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[286]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -28713,7 +28821,7 @@ func (x *ProfileFunction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProfileFunction.ProtoReflect.Descriptor instead.
 func (*ProfileFunction) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{285}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{286}
 }
 
 func (x *ProfileFunction) GetFrame() uint32 {
@@ -28775,7 +28883,7 @@ type ProfileBucket struct {
 
 func (x *ProfileBucket) Reset() {
 	*x = ProfileBucket{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[286]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[287]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -28787,7 +28895,7 @@ func (x *ProfileBucket) String() string {
 func (*ProfileBucket) ProtoMessage() {}
 
 func (x *ProfileBucket) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[286]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[287]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -28800,7 +28908,7 @@ func (x *ProfileBucket) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProfileBucket.ProtoReflect.Descriptor instead.
 func (*ProfileBucket) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{286}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{287}
 }
 
 func (x *ProfileBucket) GetT() int64 {
@@ -28888,7 +28996,7 @@ type CommandProfile struct {
 
 func (x *CommandProfile) Reset() {
 	*x = CommandProfile{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[287]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[288]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -28900,7 +29008,7 @@ func (x *CommandProfile) String() string {
 func (*CommandProfile) ProtoMessage() {}
 
 func (x *CommandProfile) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[287]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[288]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -28913,7 +29021,7 @@ func (x *CommandProfile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandProfile.ProtoReflect.Descriptor instead.
 func (*CommandProfile) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{287}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{288}
 }
 
 func (x *CommandProfile) GetCommandId() string {
@@ -29071,7 +29179,7 @@ type Prompt struct {
 
 func (x *Prompt) Reset() {
 	*x = Prompt{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[288]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[289]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29083,7 +29191,7 @@ func (x *Prompt) String() string {
 func (*Prompt) ProtoMessage() {}
 
 func (x *Prompt) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[288]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[289]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29096,7 +29204,7 @@ func (x *Prompt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Prompt.ProtoReflect.Descriptor instead.
 func (*Prompt) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{288}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{289}
 }
 
 func (x *Prompt) GetQuestion() string {
@@ -29159,7 +29267,7 @@ type PromptOption struct {
 
 func (x *PromptOption) Reset() {
 	*x = PromptOption{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[289]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[290]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29171,7 +29279,7 @@ func (x *PromptOption) String() string {
 func (*PromptOption) ProtoMessage() {}
 
 func (x *PromptOption) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[289]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[290]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29184,7 +29292,7 @@ func (x *PromptOption) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PromptOption.ProtoReflect.Descriptor instead.
 func (*PromptOption) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{289}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{290}
 }
 
 func (x *PromptOption) GetLabel() string {
@@ -29239,7 +29347,7 @@ type Answer struct {
 
 func (x *Answer) Reset() {
 	*x = Answer{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[290]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[291]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29251,7 +29359,7 @@ func (x *Answer) String() string {
 func (*Answer) ProtoMessage() {}
 
 func (x *Answer) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[290]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[291]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29264,7 +29372,7 @@ func (x *Answer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Answer.ProtoReflect.Descriptor instead.
 func (*Answer) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{290}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{291}
 }
 
 func (x *Answer) GetPicked() []string {
@@ -29316,7 +29424,7 @@ type Stamp struct {
 
 func (x *Stamp) Reset() {
 	*x = Stamp{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[291]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[292]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29328,7 +29436,7 @@ func (x *Stamp) String() string {
 func (*Stamp) ProtoMessage() {}
 
 func (x *Stamp) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[291]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[292]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29341,7 +29449,7 @@ func (x *Stamp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Stamp.ProtoReflect.Descriptor instead.
 func (*Stamp) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{291}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{292}
 }
 
 func (x *Stamp) GetAt() int64 {
@@ -29428,7 +29536,7 @@ type AskedFrom struct {
 
 func (x *AskedFrom) Reset() {
 	*x = AskedFrom{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[292]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[293]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29440,7 +29548,7 @@ func (x *AskedFrom) String() string {
 func (*AskedFrom) ProtoMessage() {}
 
 func (x *AskedFrom) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[292]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[293]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29453,7 +29561,7 @@ func (x *AskedFrom) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AskedFrom.ProtoReflect.Descriptor instead.
 func (*AskedFrom) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{292}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{293}
 }
 
 func (x *AskedFrom) GetDir() string {
@@ -29548,7 +29656,7 @@ type Question struct {
 
 func (x *Question) Reset() {
 	*x = Question{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[293]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[294]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29560,7 +29668,7 @@ func (x *Question) String() string {
 func (*Question) ProtoMessage() {}
 
 func (x *Question) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[293]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[294]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29573,7 +29681,7 @@ func (x *Question) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Question.ProtoReflect.Descriptor instead.
 func (*Question) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{293}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{294}
 }
 
 func (x *Question) GetId() int32 {
@@ -29738,7 +29846,7 @@ type QuestionChange struct {
 
 func (x *QuestionChange) Reset() {
 	*x = QuestionChange{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[294]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[295]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29750,7 +29858,7 @@ func (x *QuestionChange) String() string {
 func (*QuestionChange) ProtoMessage() {}
 
 func (x *QuestionChange) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[294]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[295]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29763,7 +29871,7 @@ func (x *QuestionChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestionChange.ProtoReflect.Descriptor instead.
 func (*QuestionChange) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{294}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{295}
 }
 
 func (x *QuestionChange) GetSeq() int64 {
@@ -29823,7 +29931,7 @@ type AddQuestionsRequest struct {
 
 func (x *AddQuestionsRequest) Reset() {
 	*x = AddQuestionsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[295]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[296]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29835,7 +29943,7 @@ func (x *AddQuestionsRequest) String() string {
 func (*AddQuestionsRequest) ProtoMessage() {}
 
 func (x *AddQuestionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[295]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[296]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29848,7 +29956,7 @@ func (x *AddQuestionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddQuestionsRequest.ProtoReflect.Descriptor instead.
 func (*AddQuestionsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{295}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{296}
 }
 
 func (x *AddQuestionsRequest) GetQuestions() []*Prompt {
@@ -29913,7 +30021,7 @@ type AddQuestionsResponse struct {
 
 func (x *AddQuestionsResponse) Reset() {
 	*x = AddQuestionsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[296]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[297]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29925,7 +30033,7 @@ func (x *AddQuestionsResponse) String() string {
 func (*AddQuestionsResponse) ProtoMessage() {}
 
 func (x *AddQuestionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[296]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[297]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29938,7 +30046,7 @@ func (x *AddQuestionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddQuestionsResponse.ProtoReflect.Descriptor instead.
 func (*AddQuestionsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{296}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{297}
 }
 
 func (x *AddQuestionsResponse) GetQuestions() []*Question {
@@ -29969,7 +30077,7 @@ type EditQuestionRequest struct {
 
 func (x *EditQuestionRequest) Reset() {
 	*x = EditQuestionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[297]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[298]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -29981,7 +30089,7 @@ func (x *EditQuestionRequest) String() string {
 func (*EditQuestionRequest) ProtoMessage() {}
 
 func (x *EditQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[297]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[298]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -29994,7 +30102,7 @@ func (x *EditQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EditQuestionRequest.ProtoReflect.Descriptor instead.
 func (*EditQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{297}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{298}
 }
 
 func (x *EditQuestionRequest) GetId() int32 {
@@ -30040,7 +30148,7 @@ type DeleteQuestionRequest struct {
 
 func (x *DeleteQuestionRequest) Reset() {
 	*x = DeleteQuestionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[298]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[299]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30052,7 +30160,7 @@ func (x *DeleteQuestionRequest) String() string {
 func (*DeleteQuestionRequest) ProtoMessage() {}
 
 func (x *DeleteQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[298]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[299]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30065,7 +30173,7 @@ func (x *DeleteQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteQuestionRequest.ProtoReflect.Descriptor instead.
 func (*DeleteQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{298}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{299}
 }
 
 func (x *DeleteQuestionRequest) GetId() int32 {
@@ -30132,7 +30240,7 @@ type ListQuestionsRequest struct {
 
 func (x *ListQuestionsRequest) Reset() {
 	*x = ListQuestionsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[299]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[300]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30144,7 +30252,7 @@ func (x *ListQuestionsRequest) String() string {
 func (*ListQuestionsRequest) ProtoMessage() {}
 
 func (x *ListQuestionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[299]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[300]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30157,7 +30265,7 @@ func (x *ListQuestionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListQuestionsRequest.ProtoReflect.Descriptor instead.
 func (*ListQuestionsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{299}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{300}
 }
 
 func (x *ListQuestionsRequest) GetStates() []QuestionState {
@@ -30279,7 +30387,7 @@ type QuestionSession struct {
 
 func (x *QuestionSession) Reset() {
 	*x = QuestionSession{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[300]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[301]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30291,7 +30399,7 @@ func (x *QuestionSession) String() string {
 func (*QuestionSession) ProtoMessage() {}
 
 func (x *QuestionSession) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[300]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[301]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30304,7 +30412,7 @@ func (x *QuestionSession) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestionSession.ProtoReflect.Descriptor instead.
 func (*QuestionSession) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{300}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{301}
 }
 
 func (x *QuestionSession) GetSessionId() string {
@@ -30381,7 +30489,7 @@ type ListQuestionsResponse struct {
 
 func (x *ListQuestionsResponse) Reset() {
 	*x = ListQuestionsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[301]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[302]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30393,7 +30501,7 @@ func (x *ListQuestionsResponse) String() string {
 func (*ListQuestionsResponse) ProtoMessage() {}
 
 func (x *ListQuestionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[301]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[302]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30406,7 +30514,7 @@ func (x *ListQuestionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListQuestionsResponse.ProtoReflect.Descriptor instead.
 func (*ListQuestionsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{301}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{302}
 }
 
 func (x *ListQuestionsResponse) GetQuestions() []*Question {
@@ -30445,7 +30553,7 @@ type ListQuestionProjectsRequest struct {
 
 func (x *ListQuestionProjectsRequest) Reset() {
 	*x = ListQuestionProjectsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[302]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[303]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30457,7 +30565,7 @@ func (x *ListQuestionProjectsRequest) String() string {
 func (*ListQuestionProjectsRequest) ProtoMessage() {}
 
 func (x *ListQuestionProjectsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[302]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[303]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30470,7 +30578,7 @@ func (x *ListQuestionProjectsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListQuestionProjectsRequest.ProtoReflect.Descriptor instead.
 func (*ListQuestionProjectsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{302}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{303}
 }
 
 type ListQuestionProjectsResponse struct {
@@ -30486,7 +30594,7 @@ type ListQuestionProjectsResponse struct {
 
 func (x *ListQuestionProjectsResponse) Reset() {
 	*x = ListQuestionProjectsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[303]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[304]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30498,7 +30606,7 @@ func (x *ListQuestionProjectsResponse) String() string {
 func (*ListQuestionProjectsResponse) ProtoMessage() {}
 
 func (x *ListQuestionProjectsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[303]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[304]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30511,7 +30619,7 @@ func (x *ListQuestionProjectsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListQuestionProjectsResponse.ProtoReflect.Descriptor instead.
 func (*ListQuestionProjectsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{303}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{304}
 }
 
 func (x *ListQuestionProjectsResponse) GetProjects() []*QuestionProject {
@@ -30544,7 +30652,7 @@ type QuestionProject struct {
 
 func (x *QuestionProject) Reset() {
 	*x = QuestionProject{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[304]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[305]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30556,7 +30664,7 @@ func (x *QuestionProject) String() string {
 func (*QuestionProject) ProtoMessage() {}
 
 func (x *QuestionProject) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[304]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[305]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30569,7 +30677,7 @@ func (x *QuestionProject) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestionProject.ProtoReflect.Descriptor instead.
 func (*QuestionProject) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{304}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{305}
 }
 
 func (x *QuestionProject) GetName() string {
@@ -30610,7 +30718,7 @@ type GetQuestionRequest struct {
 
 func (x *GetQuestionRequest) Reset() {
 	*x = GetQuestionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[305]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[306]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30622,7 +30730,7 @@ func (x *GetQuestionRequest) String() string {
 func (*GetQuestionRequest) ProtoMessage() {}
 
 func (x *GetQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[305]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[306]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30635,7 +30743,7 @@ func (x *GetQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetQuestionRequest.ProtoReflect.Descriptor instead.
 func (*GetQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{305}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{306}
 }
 
 func (x *GetQuestionRequest) GetId() int32 {
@@ -30660,7 +30768,7 @@ type AnswerQuestionRequest struct {
 
 func (x *AnswerQuestionRequest) Reset() {
 	*x = AnswerQuestionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[306]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[307]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30672,7 +30780,7 @@ func (x *AnswerQuestionRequest) String() string {
 func (*AnswerQuestionRequest) ProtoMessage() {}
 
 func (x *AnswerQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[306]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[307]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30685,7 +30793,7 @@ func (x *AnswerQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AnswerQuestionRequest.ProtoReflect.Descriptor instead.
 func (*AnswerQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{306}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{307}
 }
 
 func (x *AnswerQuestionRequest) GetId() int32 {
@@ -30731,7 +30839,7 @@ type DismissQuestionRequest struct {
 
 func (x *DismissQuestionRequest) Reset() {
 	*x = DismissQuestionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[307]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[308]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30743,7 +30851,7 @@ func (x *DismissQuestionRequest) String() string {
 func (*DismissQuestionRequest) ProtoMessage() {}
 
 func (x *DismissQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[307]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[308]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30756,7 +30864,7 @@ func (x *DismissQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DismissQuestionRequest.ProtoReflect.Descriptor instead.
 func (*DismissQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{307}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{308}
 }
 
 func (x *DismissQuestionRequest) GetId() int32 {
@@ -30802,7 +30910,7 @@ type ReviseQuestionRequest struct {
 
 func (x *ReviseQuestionRequest) Reset() {
 	*x = ReviseQuestionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[308]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[309]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30814,7 +30922,7 @@ func (x *ReviseQuestionRequest) String() string {
 func (*ReviseQuestionRequest) ProtoMessage() {}
 
 func (x *ReviseQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[308]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[309]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30827,7 +30935,7 @@ func (x *ReviseQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReviseQuestionRequest.ProtoReflect.Descriptor instead.
 func (*ReviseQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{308}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{309}
 }
 
 func (x *ReviseQuestionRequest) GetId() int32 {
@@ -30870,7 +30978,7 @@ type ReopenQuestionRequest struct {
 
 func (x *ReopenQuestionRequest) Reset() {
 	*x = ReopenQuestionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[309]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[310]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30882,7 +30990,7 @@ func (x *ReopenQuestionRequest) String() string {
 func (*ReopenQuestionRequest) ProtoMessage() {}
 
 func (x *ReopenQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[309]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[310]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30895,7 +31003,7 @@ func (x *ReopenQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReopenQuestionRequest.ProtoReflect.Descriptor instead.
 func (*ReopenQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{309}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{310}
 }
 
 func (x *ReopenQuestionRequest) GetId() int32 {
@@ -30931,7 +31039,7 @@ type MoveQuestionRequest struct {
 
 func (x *MoveQuestionRequest) Reset() {
 	*x = MoveQuestionRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[310]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[311]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -30943,7 +31051,7 @@ func (x *MoveQuestionRequest) String() string {
 func (*MoveQuestionRequest) ProtoMessage() {}
 
 func (x *MoveQuestionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[310]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[311]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -30956,7 +31064,7 @@ func (x *MoveQuestionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MoveQuestionRequest.ProtoReflect.Descriptor instead.
 func (*MoveQuestionRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{310}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{311}
 }
 
 func (x *MoveQuestionRequest) GetId() int32 {
@@ -31043,7 +31151,7 @@ type AckQuestionsRequest struct {
 
 func (x *AckQuestionsRequest) Reset() {
 	*x = AckQuestionsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[311]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[312]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -31055,7 +31163,7 @@ func (x *AckQuestionsRequest) String() string {
 func (*AckQuestionsRequest) ProtoMessage() {}
 
 func (x *AckQuestionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[311]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[312]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -31068,7 +31176,7 @@ func (x *AckQuestionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AckQuestionsRequest.ProtoReflect.Descriptor instead.
 func (*AckQuestionsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{311}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{312}
 }
 
 func (x *AckQuestionsRequest) GetIds() []int32 {
@@ -31098,7 +31206,7 @@ type AckQuestionsResponse struct {
 
 func (x *AckQuestionsResponse) Reset() {
 	*x = AckQuestionsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[312]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[313]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -31110,7 +31218,7 @@ func (x *AckQuestionsResponse) String() string {
 func (*AckQuestionsResponse) ProtoMessage() {}
 
 func (x *AckQuestionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[312]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[313]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -31123,7 +31231,7 @@ func (x *AckQuestionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AckQuestionsResponse.ProtoReflect.Descriptor instead.
 func (*AckQuestionsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{312}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{313}
 }
 
 func (x *AckQuestionsResponse) GetQuestions() []*Question {
@@ -31172,7 +31280,7 @@ type Reviewer struct {
 
 func (x *Reviewer) Reset() {
 	*x = Reviewer{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[313]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[314]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -31184,7 +31292,7 @@ func (x *Reviewer) String() string {
 func (*Reviewer) ProtoMessage() {}
 
 func (x *Reviewer) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[313]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[314]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -31197,7 +31305,7 @@ func (x *Reviewer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Reviewer.ProtoReflect.Descriptor instead.
 func (*Reviewer) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{313}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{314}
 }
 
 func (x *Reviewer) GetId() int32 {
@@ -31302,7 +31410,7 @@ type Location struct {
 
 func (x *Location) Reset() {
 	*x = Location{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[314]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[315]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -31314,7 +31422,7 @@ func (x *Location) String() string {
 func (*Location) ProtoMessage() {}
 
 func (x *Location) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[314]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[315]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -31327,7 +31435,7 @@ func (x *Location) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Location.ProtoReflect.Descriptor instead.
 func (*Location) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{314}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{315}
 }
 
 func (x *Location) GetPath() string {
@@ -31384,7 +31492,7 @@ type ReportedFinding struct {
 
 func (x *ReportedFinding) Reset() {
 	*x = ReportedFinding{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[315]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[316]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -31396,7 +31504,7 @@ func (x *ReportedFinding) String() string {
 func (*ReportedFinding) ProtoMessage() {}
 
 func (x *ReportedFinding) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[315]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[316]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -31409,7 +31517,7 @@ func (x *ReportedFinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportedFinding.ProtoReflect.Descriptor instead.
 func (*ReportedFinding) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{315}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{316}
 }
 
 func (x *ReportedFinding) GetFile() string {
@@ -31513,7 +31621,7 @@ type Finding struct {
 
 func (x *Finding) Reset() {
 	*x = Finding{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[316]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[317]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -31525,7 +31633,7 @@ func (x *Finding) String() string {
 func (*Finding) ProtoMessage() {}
 
 func (x *Finding) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[316]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[317]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -31538,7 +31646,7 @@ func (x *Finding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Finding.ProtoReflect.Descriptor instead.
 func (*Finding) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{316}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{317}
 }
 
 func (x *Finding) GetId() int32 {
@@ -31692,7 +31800,7 @@ type Fix struct {
 
 func (x *Fix) Reset() {
 	*x = Fix{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[317]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[318]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -31704,7 +31812,7 @@ func (x *Fix) String() string {
 func (*Fix) ProtoMessage() {}
 
 func (x *Fix) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[317]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[318]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -31717,7 +31825,7 @@ func (x *Fix) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Fix.ProtoReflect.Descriptor instead.
 func (*Fix) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{317}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{318}
 }
 
 func (x *Fix) GetCommit() string {
@@ -31817,7 +31925,7 @@ type Review struct {
 
 func (x *Review) Reset() {
 	*x = Review{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[318]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[319]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -31829,7 +31937,7 @@ func (x *Review) String() string {
 func (*Review) ProtoMessage() {}
 
 func (x *Review) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[318]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[319]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -31842,7 +31950,7 @@ func (x *Review) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Review.ProtoReflect.Descriptor instead.
 func (*Review) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{318}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{319}
 }
 
 func (x *Review) GetId() int32 {
@@ -32116,7 +32224,7 @@ type ReviewEvent struct {
 
 func (x *ReviewEvent) Reset() {
 	*x = ReviewEvent{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[319]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[320]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -32128,7 +32236,7 @@ func (x *ReviewEvent) String() string {
 func (*ReviewEvent) ProtoMessage() {}
 
 func (x *ReviewEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[319]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[320]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -32141,7 +32249,7 @@ func (x *ReviewEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReviewEvent.ProtoReflect.Descriptor instead.
 func (*ReviewEvent) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{319}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{320}
 }
 
 func (x *ReviewEvent) GetSeq() int64 {
@@ -32279,7 +32387,7 @@ type RequestReviewRequest struct {
 
 func (x *RequestReviewRequest) Reset() {
 	*x = RequestReviewRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[320]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[321]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -32291,7 +32399,7 @@ func (x *RequestReviewRequest) String() string {
 func (*RequestReviewRequest) ProtoMessage() {}
 
 func (x *RequestReviewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[320]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[321]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -32304,7 +32412,7 @@ func (x *RequestReviewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestReviewRequest.ProtoReflect.Descriptor instead.
 func (*RequestReviewRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{320}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{321}
 }
 
 func (x *RequestReviewRequest) GetSessionId() string {
@@ -32425,7 +32533,7 @@ type ListReviewsRequest struct {
 
 func (x *ListReviewsRequest) Reset() {
 	*x = ListReviewsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[321]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[322]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -32437,7 +32545,7 @@ func (x *ListReviewsRequest) String() string {
 func (*ListReviewsRequest) ProtoMessage() {}
 
 func (x *ListReviewsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[321]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[322]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -32450,7 +32558,7 @@ func (x *ListReviewsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReviewsRequest.ProtoReflect.Descriptor instead.
 func (*ListReviewsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{321}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{322}
 }
 
 func (x *ListReviewsRequest) GetScope() isListReviewsRequest_Scope {
@@ -32534,7 +32642,7 @@ type ListReviewsResponse struct {
 
 func (x *ListReviewsResponse) Reset() {
 	*x = ListReviewsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[322]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[323]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -32546,7 +32654,7 @@ func (x *ListReviewsResponse) String() string {
 func (*ListReviewsResponse) ProtoMessage() {}
 
 func (x *ListReviewsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[322]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[323]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -32559,7 +32667,7 @@ func (x *ListReviewsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReviewsResponse.ProtoReflect.Descriptor instead.
 func (*ListReviewsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{322}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{323}
 }
 
 func (x *ListReviewsResponse) GetReviews() []*Review {
@@ -32579,7 +32687,7 @@ type GetReviewRequest struct {
 
 func (x *GetReviewRequest) Reset() {
 	*x = GetReviewRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[323]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[324]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -32591,7 +32699,7 @@ func (x *GetReviewRequest) String() string {
 func (*GetReviewRequest) ProtoMessage() {}
 
 func (x *GetReviewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[323]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[324]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -32604,7 +32712,7 @@ func (x *GetReviewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetReviewRequest.ProtoReflect.Descriptor instead.
 func (*GetReviewRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{323}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{324}
 }
 
 func (x *GetReviewRequest) GetId() int32 {
@@ -32636,7 +32744,7 @@ type StartReviewRequest struct {
 
 func (x *StartReviewRequest) Reset() {
 	*x = StartReviewRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[324]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[325]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -32648,7 +32756,7 @@ func (x *StartReviewRequest) String() string {
 func (*StartReviewRequest) ProtoMessage() {}
 
 func (x *StartReviewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[324]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[325]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -32661,7 +32769,7 @@ func (x *StartReviewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartReviewRequest.ProtoReflect.Descriptor instead.
 func (*StartReviewRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{324}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{325}
 }
 
 func (x *StartReviewRequest) GetId() int32 {
@@ -32734,7 +32842,7 @@ type AddFindingsRequest struct {
 
 func (x *AddFindingsRequest) Reset() {
 	*x = AddFindingsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[325]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[326]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -32746,7 +32854,7 @@ func (x *AddFindingsRequest) String() string {
 func (*AddFindingsRequest) ProtoMessage() {}
 
 func (x *AddFindingsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[325]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[326]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -32759,7 +32867,7 @@ func (x *AddFindingsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddFindingsRequest.ProtoReflect.Descriptor instead.
 func (*AddFindingsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{325}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{326}
 }
 
 func (x *AddFindingsRequest) GetReviewId() int32 {
@@ -32827,7 +32935,7 @@ type AddFindingsResponse struct {
 
 func (x *AddFindingsResponse) Reset() {
 	*x = AddFindingsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[326]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[327]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -32839,7 +32947,7 @@ func (x *AddFindingsResponse) String() string {
 func (*AddFindingsResponse) ProtoMessage() {}
 
 func (x *AddFindingsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[326]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[327]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -32852,7 +32960,7 @@ func (x *AddFindingsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddFindingsResponse.ProtoReflect.Descriptor instead.
 func (*AddFindingsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{326}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{327}
 }
 
 func (x *AddFindingsResponse) GetFindings() []*Finding {
@@ -32885,7 +32993,7 @@ type FinishReviewRequest struct {
 
 func (x *FinishReviewRequest) Reset() {
 	*x = FinishReviewRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[327]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[328]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -32897,7 +33005,7 @@ func (x *FinishReviewRequest) String() string {
 func (*FinishReviewRequest) ProtoMessage() {}
 
 func (x *FinishReviewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[327]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[328]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -32910,7 +33018,7 @@ func (x *FinishReviewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FinishReviewRequest.ProtoReflect.Descriptor instead.
 func (*FinishReviewRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{327}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{328}
 }
 
 func (x *FinishReviewRequest) GetId() int32 {
@@ -32988,7 +33096,7 @@ type CancelReviewRequest struct {
 
 func (x *CancelReviewRequest) Reset() {
 	*x = CancelReviewRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[328]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[329]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33000,7 +33108,7 @@ func (x *CancelReviewRequest) String() string {
 func (*CancelReviewRequest) ProtoMessage() {}
 
 func (x *CancelReviewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[328]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[329]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33013,7 +33121,7 @@ func (x *CancelReviewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelReviewRequest.ProtoReflect.Descriptor instead.
 func (*CancelReviewRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{328}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{329}
 }
 
 func (x *CancelReviewRequest) GetId() int32 {
@@ -33082,7 +33190,7 @@ type CloseReviewRequest struct {
 
 func (x *CloseReviewRequest) Reset() {
 	*x = CloseReviewRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[329]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[330]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33094,7 +33202,7 @@ func (x *CloseReviewRequest) String() string {
 func (*CloseReviewRequest) ProtoMessage() {}
 
 func (x *CloseReviewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[329]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[330]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33107,7 +33215,7 @@ func (x *CloseReviewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseReviewRequest.ProtoReflect.Descriptor instead.
 func (*CloseReviewRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{329}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{330}
 }
 
 func (x *CloseReviewRequest) GetId() int32 {
@@ -33191,7 +33299,7 @@ type DecideFindingsRequest struct {
 
 func (x *DecideFindingsRequest) Reset() {
 	*x = DecideFindingsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[330]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[331]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33203,7 +33311,7 @@ func (x *DecideFindingsRequest) String() string {
 func (*DecideFindingsRequest) ProtoMessage() {}
 
 func (x *DecideFindingsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[330]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[331]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33216,7 +33324,7 @@ func (x *DecideFindingsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecideFindingsRequest.ProtoReflect.Descriptor instead.
 func (*DecideFindingsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{330}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{331}
 }
 
 func (x *DecideFindingsRequest) GetReviewId() int32 {
@@ -33311,7 +33419,7 @@ type DecideFindingsResponse struct {
 
 func (x *DecideFindingsResponse) Reset() {
 	*x = DecideFindingsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[331]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[332]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33323,7 +33431,7 @@ func (x *DecideFindingsResponse) String() string {
 func (*DecideFindingsResponse) ProtoMessage() {}
 
 func (x *DecideFindingsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[331]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[332]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33336,7 +33444,7 @@ func (x *DecideFindingsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecideFindingsResponse.ProtoReflect.Descriptor instead.
 func (*DecideFindingsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{331}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{332}
 }
 
 func (x *DecideFindingsResponse) GetFindings() []*Finding {
@@ -33402,7 +33510,7 @@ type RespondRequest struct {
 
 func (x *RespondRequest) Reset() {
 	*x = RespondRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[332]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[333]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33414,7 +33522,7 @@ func (x *RespondRequest) String() string {
 func (*RespondRequest) ProtoMessage() {}
 
 func (x *RespondRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[332]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[333]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33427,7 +33535,7 @@ func (x *RespondRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RespondRequest.ProtoReflect.Descriptor instead.
 func (*RespondRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{332}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{333}
 }
 
 func (x *RespondRequest) GetReviewId() int32 {
@@ -33557,7 +33665,7 @@ type ListResponsesRequest struct {
 
 func (x *ListResponsesRequest) Reset() {
 	*x = ListResponsesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[333]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[334]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33569,7 +33677,7 @@ func (x *ListResponsesRequest) String() string {
 func (*ListResponsesRequest) ProtoMessage() {}
 
 func (x *ListResponsesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[333]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[334]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33582,7 +33690,7 @@ func (x *ListResponsesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListResponsesRequest.ProtoReflect.Descriptor instead.
 func (*ListResponsesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{333}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{334}
 }
 
 func (x *ListResponsesRequest) GetReviewId() int32 {
@@ -33619,7 +33727,7 @@ type ListResponsesResponse struct {
 
 func (x *ListResponsesResponse) Reset() {
 	*x = ListResponsesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[334]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[335]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33631,7 +33739,7 @@ func (x *ListResponsesResponse) String() string {
 func (*ListResponsesResponse) ProtoMessage() {}
 
 func (x *ListResponsesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[334]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[335]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33644,7 +33752,7 @@ func (x *ListResponsesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListResponsesResponse.ProtoReflect.Descriptor instead.
 func (*ListResponsesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{334}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{335}
 }
 
 func (x *ListResponsesResponse) GetResponses() []*ReviewEvent {
@@ -33689,7 +33797,7 @@ type DiffFile struct {
 
 func (x *DiffFile) Reset() {
 	*x = DiffFile{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[335]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[336]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33701,7 +33809,7 @@ func (x *DiffFile) String() string {
 func (*DiffFile) ProtoMessage() {}
 
 func (x *DiffFile) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[335]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[336]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33714,7 +33822,7 @@ func (x *DiffFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiffFile.ProtoReflect.Descriptor instead.
 func (*DiffFile) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{335}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{336}
 }
 
 func (x *DiffFile) GetPath() string {
@@ -33789,7 +33897,7 @@ type HunkFold struct {
 
 func (x *HunkFold) Reset() {
 	*x = HunkFold{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[336]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[337]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33801,7 +33909,7 @@ func (x *HunkFold) String() string {
 func (*HunkFold) ProtoMessage() {}
 
 func (x *HunkFold) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[336]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[337]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33814,7 +33922,7 @@ func (x *HunkFold) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HunkFold.ProtoReflect.Descriptor instead.
 func (*HunkFold) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{336}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{337}
 }
 
 func (x *HunkFold) GetStartLine() int32 {
@@ -33853,7 +33961,7 @@ type MoveRef struct {
 
 func (x *MoveRef) Reset() {
 	*x = MoveRef{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[337]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[338]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33865,7 +33973,7 @@ func (x *MoveRef) String() string {
 func (*MoveRef) ProtoMessage() {}
 
 func (x *MoveRef) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[337]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[338]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33878,7 +33986,7 @@ func (x *MoveRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MoveRef.ProtoReflect.Descriptor instead.
 func (*MoveRef) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{337}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{338}
 }
 
 func (x *MoveRef) GetPeerHunkId() string {
@@ -33947,7 +34055,7 @@ type DiffHunk struct {
 
 func (x *DiffHunk) Reset() {
 	*x = DiffHunk{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[338]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[339]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -33959,7 +34067,7 @@ func (x *DiffHunk) String() string {
 func (*DiffHunk) ProtoMessage() {}
 
 func (x *DiffHunk) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[338]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[339]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -33972,7 +34080,7 @@ func (x *DiffHunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiffHunk.ProtoReflect.Descriptor instead.
 func (*DiffHunk) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{338}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{339}
 }
 
 func (x *DiffHunk) GetId() string {
@@ -34095,7 +34203,7 @@ type StepHunk struct {
 
 func (x *StepHunk) Reset() {
 	*x = StepHunk{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[339]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[340]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -34107,7 +34215,7 @@ func (x *StepHunk) String() string {
 func (*StepHunk) ProtoMessage() {}
 
 func (x *StepHunk) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[339]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[340]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -34120,7 +34228,7 @@ func (x *StepHunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StepHunk.ProtoReflect.Descriptor instead.
 func (*StepHunk) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{339}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{340}
 }
 
 func (x *StepHunk) GetHunkId() string {
@@ -34193,7 +34301,7 @@ type WalkthroughStep struct {
 
 func (x *WalkthroughStep) Reset() {
 	*x = WalkthroughStep{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[340]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[341]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -34205,7 +34313,7 @@ func (x *WalkthroughStep) String() string {
 func (*WalkthroughStep) ProtoMessage() {}
 
 func (x *WalkthroughStep) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[340]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[341]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -34218,7 +34326,7 @@ func (x *WalkthroughStep) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WalkthroughStep.ProtoReflect.Descriptor instead.
 func (*WalkthroughStep) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{340}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{341}
 }
 
 func (x *WalkthroughStep) GetIndex() int32 {
@@ -34284,7 +34392,7 @@ type WalkthroughStats struct {
 
 func (x *WalkthroughStats) Reset() {
 	*x = WalkthroughStats{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[341]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[342]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -34296,7 +34404,7 @@ func (x *WalkthroughStats) String() string {
 func (*WalkthroughStats) ProtoMessage() {}
 
 func (x *WalkthroughStats) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[341]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[342]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -34309,7 +34417,7 @@ func (x *WalkthroughStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WalkthroughStats.ProtoReflect.Descriptor instead.
 func (*WalkthroughStats) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{341}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{342}
 }
 
 func (x *WalkthroughStats) GetTotalFiles() int32 {
@@ -34426,7 +34534,7 @@ type ReviewWalkthrough struct {
 
 func (x *ReviewWalkthrough) Reset() {
 	*x = ReviewWalkthrough{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[342]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[343]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -34438,7 +34546,7 @@ func (x *ReviewWalkthrough) String() string {
 func (*ReviewWalkthrough) ProtoMessage() {}
 
 func (x *ReviewWalkthrough) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[342]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[343]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -34451,7 +34559,7 @@ func (x *ReviewWalkthrough) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReviewWalkthrough.ProtoReflect.Descriptor instead.
 func (*ReviewWalkthrough) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{342}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{343}
 }
 
 func (x *ReviewWalkthrough) GetReviewId() int32 {
@@ -34559,7 +34667,7 @@ type SetWalkthroughRequest struct {
 
 func (x *SetWalkthroughRequest) Reset() {
 	*x = SetWalkthroughRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[343]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[344]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -34571,7 +34679,7 @@ func (x *SetWalkthroughRequest) String() string {
 func (*SetWalkthroughRequest) ProtoMessage() {}
 
 func (x *SetWalkthroughRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[343]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[344]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -34584,7 +34692,7 @@ func (x *SetWalkthroughRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetWalkthroughRequest.ProtoReflect.Descriptor instead.
 func (*SetWalkthroughRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{343}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{344}
 }
 
 func (x *SetWalkthroughRequest) GetReviewId() int32 {
@@ -34660,7 +34768,7 @@ type GetWalkthroughRequest struct {
 
 func (x *GetWalkthroughRequest) Reset() {
 	*x = GetWalkthroughRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[344]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[345]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -34672,7 +34780,7 @@ func (x *GetWalkthroughRequest) String() string {
 func (*GetWalkthroughRequest) ProtoMessage() {}
 
 func (x *GetWalkthroughRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[344]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[345]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -34685,7 +34793,7 @@ func (x *GetWalkthroughRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWalkthroughRequest.ProtoReflect.Descriptor instead.
 func (*GetWalkthroughRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{344}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{345}
 }
 
 func (x *GetWalkthroughRequest) GetReviewId() int32 {
@@ -34713,7 +34821,7 @@ type ReviewCommentInput struct {
 
 func (x *ReviewCommentInput) Reset() {
 	*x = ReviewCommentInput{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[345]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[346]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -34725,7 +34833,7 @@ func (x *ReviewCommentInput) String() string {
 func (*ReviewCommentInput) ProtoMessage() {}
 
 func (x *ReviewCommentInput) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[345]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[346]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -34738,7 +34846,7 @@ func (x *ReviewCommentInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReviewCommentInput.ProtoReflect.Descriptor instead.
 func (*ReviewCommentInput) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{345}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{346}
 }
 
 func (x *ReviewCommentInput) GetFindingId() int32 {
@@ -34827,7 +34935,7 @@ type ReviewBatch struct {
 
 func (x *ReviewBatch) Reset() {
 	*x = ReviewBatch{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[346]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[347]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -34839,7 +34947,7 @@ func (x *ReviewBatch) String() string {
 func (*ReviewBatch) ProtoMessage() {}
 
 func (x *ReviewBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[346]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[347]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -34852,7 +34960,7 @@ func (x *ReviewBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReviewBatch.ProtoReflect.Descriptor instead.
 func (*ReviewBatch) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{346}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{347}
 }
 
 func (x *ReviewBatch) GetId() int64 {
@@ -34939,7 +35047,7 @@ type ReviewBridgeNotice struct {
 
 func (x *ReviewBridgeNotice) Reset() {
 	*x = ReviewBridgeNotice{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[347]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[348]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -34951,7 +35059,7 @@ func (x *ReviewBridgeNotice) String() string {
 func (*ReviewBridgeNotice) ProtoMessage() {}
 
 func (x *ReviewBridgeNotice) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[347]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[348]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -34964,7 +35072,7 @@ func (x *ReviewBridgeNotice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReviewBridgeNotice.ProtoReflect.Descriptor instead.
 func (*ReviewBridgeNotice) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{347}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{348}
 }
 
 func (x *ReviewBridgeNotice) GetBatch() *ReviewBatch {
@@ -35006,7 +35114,7 @@ type SubmitReviewCommentsRequest struct {
 
 func (x *SubmitReviewCommentsRequest) Reset() {
 	*x = SubmitReviewCommentsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[348]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[349]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35018,7 +35126,7 @@ func (x *SubmitReviewCommentsRequest) String() string {
 func (*SubmitReviewCommentsRequest) ProtoMessage() {}
 
 func (x *SubmitReviewCommentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[348]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[349]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35031,7 +35139,7 @@ func (x *SubmitReviewCommentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitReviewCommentsRequest.ProtoReflect.Descriptor instead.
 func (*SubmitReviewCommentsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{348}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{349}
 }
 
 func (x *SubmitReviewCommentsRequest) GetReviewId() int32 {
@@ -35134,7 +35242,7 @@ type GitCredential struct {
 
 func (x *GitCredential) Reset() {
 	*x = GitCredential{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[349]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[350]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35146,7 +35254,7 @@ func (x *GitCredential) String() string {
 func (*GitCredential) ProtoMessage() {}
 
 func (x *GitCredential) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[349]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[350]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35159,7 +35267,7 @@ func (x *GitCredential) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitCredential.ProtoReflect.Descriptor instead.
 func (*GitCredential) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{349}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{350}
 }
 
 func (x *GitCredential) GetName() string {
@@ -35254,7 +35362,7 @@ type StartGitHubLoginRequest struct {
 
 func (x *StartGitHubLoginRequest) Reset() {
 	*x = StartGitHubLoginRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[350]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[351]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35266,7 +35374,7 @@ func (x *StartGitHubLoginRequest) String() string {
 func (*StartGitHubLoginRequest) ProtoMessage() {}
 
 func (x *StartGitHubLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[350]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[351]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35279,7 +35387,7 @@ func (x *StartGitHubLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartGitHubLoginRequest.ProtoReflect.Descriptor instead.
 func (*StartGitHubLoginRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{350}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{351}
 }
 
 func (x *StartGitHubLoginRequest) GetName() string {
@@ -35349,7 +35457,7 @@ type GitHubLoginChallenge struct {
 
 func (x *GitHubLoginChallenge) Reset() {
 	*x = GitHubLoginChallenge{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[351]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[352]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35361,7 +35469,7 @@ func (x *GitHubLoginChallenge) String() string {
 func (*GitHubLoginChallenge) ProtoMessage() {}
 
 func (x *GitHubLoginChallenge) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[351]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[352]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35374,7 +35482,7 @@ func (x *GitHubLoginChallenge) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitHubLoginChallenge.ProtoReflect.Descriptor instead.
 func (*GitHubLoginChallenge) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{351}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{352}
 }
 
 func (x *GitHubLoginChallenge) GetLoginId() string {
@@ -35438,7 +35546,7 @@ type CompleteGitHubLoginRequest struct {
 
 func (x *CompleteGitHubLoginRequest) Reset() {
 	*x = CompleteGitHubLoginRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[352]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[353]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35450,7 +35558,7 @@ func (x *CompleteGitHubLoginRequest) String() string {
 func (*CompleteGitHubLoginRequest) ProtoMessage() {}
 
 func (x *CompleteGitHubLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[352]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[353]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35463,7 +35571,7 @@ func (x *CompleteGitHubLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteGitHubLoginRequest.ProtoReflect.Descriptor instead.
 func (*CompleteGitHubLoginRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{352}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{353}
 }
 
 func (x *CompleteGitHubLoginRequest) GetLoginId() string {
@@ -35551,7 +35659,7 @@ type PutGitCredentialRequest struct {
 
 func (x *PutGitCredentialRequest) Reset() {
 	*x = PutGitCredentialRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[353]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[354]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35563,7 +35671,7 @@ func (x *PutGitCredentialRequest) String() string {
 func (*PutGitCredentialRequest) ProtoMessage() {}
 
 func (x *PutGitCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[353]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[354]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35576,7 +35684,7 @@ func (x *PutGitCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutGitCredentialRequest.ProtoReflect.Descriptor instead.
 func (*PutGitCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{353}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{354}
 }
 
 func (x *PutGitCredentialRequest) GetName() string {
@@ -35631,7 +35739,7 @@ type ListGitCredentialsRequest struct {
 
 func (x *ListGitCredentialsRequest) Reset() {
 	*x = ListGitCredentialsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[354]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[355]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35643,7 +35751,7 @@ func (x *ListGitCredentialsRequest) String() string {
 func (*ListGitCredentialsRequest) ProtoMessage() {}
 
 func (x *ListGitCredentialsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[354]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[355]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35656,7 +35764,7 @@ func (x *ListGitCredentialsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListGitCredentialsRequest.ProtoReflect.Descriptor instead.
 func (*ListGitCredentialsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{354}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{355}
 }
 
 func (x *ListGitCredentialsRequest) GetHost() string {
@@ -35675,7 +35783,7 @@ type ListGitCredentialsResponse struct {
 
 func (x *ListGitCredentialsResponse) Reset() {
 	*x = ListGitCredentialsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[355]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[356]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35687,7 +35795,7 @@ func (x *ListGitCredentialsResponse) String() string {
 func (*ListGitCredentialsResponse) ProtoMessage() {}
 
 func (x *ListGitCredentialsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[355]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[356]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35700,7 +35808,7 @@ func (x *ListGitCredentialsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListGitCredentialsResponse.ProtoReflect.Descriptor instead.
 func (*ListGitCredentialsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{355}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{356}
 }
 
 func (x *ListGitCredentialsResponse) GetCredentials() []*GitCredential {
@@ -35720,7 +35828,7 @@ type DeleteGitCredentialRequest struct {
 
 func (x *DeleteGitCredentialRequest) Reset() {
 	*x = DeleteGitCredentialRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[356]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[357]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35732,7 +35840,7 @@ func (x *DeleteGitCredentialRequest) String() string {
 func (*DeleteGitCredentialRequest) ProtoMessage() {}
 
 func (x *DeleteGitCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[356]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[357]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35745,7 +35853,7 @@ func (x *DeleteGitCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteGitCredentialRequest.ProtoReflect.Descriptor instead.
 func (*DeleteGitCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{356}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{357}
 }
 
 func (x *DeleteGitCredentialRequest) GetName() string {
@@ -35764,7 +35872,7 @@ type DeleteGitCredentialResponse struct {
 
 func (x *DeleteGitCredentialResponse) Reset() {
 	*x = DeleteGitCredentialResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[357]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[358]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35776,7 +35884,7 @@ func (x *DeleteGitCredentialResponse) String() string {
 func (*DeleteGitCredentialResponse) ProtoMessage() {}
 
 func (x *DeleteGitCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[357]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[358]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35789,7 +35897,7 @@ func (x *DeleteGitCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteGitCredentialResponse.ProtoReflect.Descriptor instead.
 func (*DeleteGitCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{357}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{358}
 }
 
 func (x *DeleteGitCredentialResponse) GetName() string {
@@ -35810,7 +35918,7 @@ type MintGitTokenRequest struct {
 
 func (x *MintGitTokenRequest) Reset() {
 	*x = MintGitTokenRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[358]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[359]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35822,7 +35930,7 @@ func (x *MintGitTokenRequest) String() string {
 func (*MintGitTokenRequest) ProtoMessage() {}
 
 func (x *MintGitTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[358]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[359]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35835,7 +35943,7 @@ func (x *MintGitTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MintGitTokenRequest.ProtoReflect.Descriptor instead.
 func (*MintGitTokenRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{358}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{359}
 }
 
 func (x *MintGitTokenRequest) GetRepo() string {
@@ -35864,7 +35972,7 @@ type GitToken struct {
 
 func (x *GitToken) Reset() {
 	*x = GitToken{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[359]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[360]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35876,7 +35984,7 @@ func (x *GitToken) String() string {
 func (*GitToken) ProtoMessage() {}
 
 func (x *GitToken) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[359]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[360]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35889,7 +35997,7 @@ func (x *GitToken) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitToken.ProtoReflect.Descriptor instead.
 func (*GitToken) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{359}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{360}
 }
 
 func (x *GitToken) GetHost() string {
@@ -35954,7 +36062,7 @@ type ProxyGitHubAPIRequest struct {
 
 func (x *ProxyGitHubAPIRequest) Reset() {
 	*x = ProxyGitHubAPIRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[360]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[361]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -35966,7 +36074,7 @@ func (x *ProxyGitHubAPIRequest) String() string {
 func (*ProxyGitHubAPIRequest) ProtoMessage() {}
 
 func (x *ProxyGitHubAPIRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[360]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[361]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -35979,7 +36087,7 @@ func (x *ProxyGitHubAPIRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyGitHubAPIRequest.ProtoReflect.Descriptor instead.
 func (*ProxyGitHubAPIRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{360}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{361}
 }
 
 func (x *ProxyGitHubAPIRequest) GetPath() string {
@@ -36036,7 +36144,7 @@ type ProxyGitHubAPIResponse struct {
 
 func (x *ProxyGitHubAPIResponse) Reset() {
 	*x = ProxyGitHubAPIResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[361]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[362]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36048,7 +36156,7 @@ func (x *ProxyGitHubAPIResponse) String() string {
 func (*ProxyGitHubAPIResponse) ProtoMessage() {}
 
 func (x *ProxyGitHubAPIResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[361]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[362]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36061,7 +36169,7 @@ func (x *ProxyGitHubAPIResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyGitHubAPIResponse.ProtoReflect.Descriptor instead.
 func (*ProxyGitHubAPIResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{361}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{362}
 }
 
 func (x *ProxyGitHubAPIResponse) GetStatusCode() int32 {
@@ -36113,7 +36221,7 @@ type CloudflareCredential struct {
 
 func (x *CloudflareCredential) Reset() {
 	*x = CloudflareCredential{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[362]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[363]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36125,7 +36233,7 @@ func (x *CloudflareCredential) String() string {
 func (*CloudflareCredential) ProtoMessage() {}
 
 func (x *CloudflareCredential) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[362]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[363]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36138,7 +36246,7 @@ func (x *CloudflareCredential) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloudflareCredential.ProtoReflect.Descriptor instead.
 func (*CloudflareCredential) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{362}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{363}
 }
 
 func (x *CloudflareCredential) GetName() string {
@@ -36231,7 +36339,7 @@ type StartCloudflareLoginRequest struct {
 
 func (x *StartCloudflareLoginRequest) Reset() {
 	*x = StartCloudflareLoginRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[363]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[364]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36243,7 +36351,7 @@ func (x *StartCloudflareLoginRequest) String() string {
 func (*StartCloudflareLoginRequest) ProtoMessage() {}
 
 func (x *StartCloudflareLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[363]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[364]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36256,7 +36364,7 @@ func (x *StartCloudflareLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartCloudflareLoginRequest.ProtoReflect.Descriptor instead.
 func (*StartCloudflareLoginRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{363}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{364}
 }
 
 func (x *StartCloudflareLoginRequest) GetName() string {
@@ -36321,7 +36429,7 @@ type CloudflareLoginChallenge struct {
 
 func (x *CloudflareLoginChallenge) Reset() {
 	*x = CloudflareLoginChallenge{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[364]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[365]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36333,7 +36441,7 @@ func (x *CloudflareLoginChallenge) String() string {
 func (*CloudflareLoginChallenge) ProtoMessage() {}
 
 func (x *CloudflareLoginChallenge) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[364]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[365]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36346,7 +36454,7 @@ func (x *CloudflareLoginChallenge) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloudflareLoginChallenge.ProtoReflect.Descriptor instead.
 func (*CloudflareLoginChallenge) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{364}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{365}
 }
 
 func (x *CloudflareLoginChallenge) GetLoginId() string {
@@ -36415,7 +36523,7 @@ type CompleteCloudflareLoginRequest struct {
 
 func (x *CompleteCloudflareLoginRequest) Reset() {
 	*x = CompleteCloudflareLoginRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[365]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[366]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36427,7 +36535,7 @@ func (x *CompleteCloudflareLoginRequest) String() string {
 func (*CompleteCloudflareLoginRequest) ProtoMessage() {}
 
 func (x *CompleteCloudflareLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[365]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[366]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36440,7 +36548,7 @@ func (x *CompleteCloudflareLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteCloudflareLoginRequest.ProtoReflect.Descriptor instead.
 func (*CompleteCloudflareLoginRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{365}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{366}
 }
 
 func (x *CompleteCloudflareLoginRequest) GetLoginId() string {
@@ -36519,7 +36627,7 @@ type PutCloudflareCredentialRequest struct {
 
 func (x *PutCloudflareCredentialRequest) Reset() {
 	*x = PutCloudflareCredentialRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[366]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[367]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36531,7 +36639,7 @@ func (x *PutCloudflareCredentialRequest) String() string {
 func (*PutCloudflareCredentialRequest) ProtoMessage() {}
 
 func (x *PutCloudflareCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[366]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[367]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36544,7 +36652,7 @@ func (x *PutCloudflareCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutCloudflareCredentialRequest.ProtoReflect.Descriptor instead.
 func (*PutCloudflareCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{366}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{367}
 }
 
 func (x *PutCloudflareCredentialRequest) GetName() string {
@@ -36597,7 +36705,7 @@ type ListCloudflareCredentialsRequest struct {
 
 func (x *ListCloudflareCredentialsRequest) Reset() {
 	*x = ListCloudflareCredentialsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[367]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[368]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36609,7 +36717,7 @@ func (x *ListCloudflareCredentialsRequest) String() string {
 func (*ListCloudflareCredentialsRequest) ProtoMessage() {}
 
 func (x *ListCloudflareCredentialsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[367]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[368]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36622,7 +36730,7 @@ func (x *ListCloudflareCredentialsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCloudflareCredentialsRequest.ProtoReflect.Descriptor instead.
 func (*ListCloudflareCredentialsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{367}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{368}
 }
 
 type ListCloudflareCredentialsResponse struct {
@@ -36634,7 +36742,7 @@ type ListCloudflareCredentialsResponse struct {
 
 func (x *ListCloudflareCredentialsResponse) Reset() {
 	*x = ListCloudflareCredentialsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[368]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[369]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36646,7 +36754,7 @@ func (x *ListCloudflareCredentialsResponse) String() string {
 func (*ListCloudflareCredentialsResponse) ProtoMessage() {}
 
 func (x *ListCloudflareCredentialsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[368]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[369]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36659,7 +36767,7 @@ func (x *ListCloudflareCredentialsResponse) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use ListCloudflareCredentialsResponse.ProtoReflect.Descriptor instead.
 func (*ListCloudflareCredentialsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{368}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{369}
 }
 
 func (x *ListCloudflareCredentialsResponse) GetCredentials() []*CloudflareCredential {
@@ -36679,7 +36787,7 @@ type DeleteCloudflareCredentialRequest struct {
 
 func (x *DeleteCloudflareCredentialRequest) Reset() {
 	*x = DeleteCloudflareCredentialRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[369]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[370]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36691,7 +36799,7 @@ func (x *DeleteCloudflareCredentialRequest) String() string {
 func (*DeleteCloudflareCredentialRequest) ProtoMessage() {}
 
 func (x *DeleteCloudflareCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[369]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[370]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36704,7 +36812,7 @@ func (x *DeleteCloudflareCredentialRequest) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use DeleteCloudflareCredentialRequest.ProtoReflect.Descriptor instead.
 func (*DeleteCloudflareCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{369}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{370}
 }
 
 func (x *DeleteCloudflareCredentialRequest) GetName() string {
@@ -36723,7 +36831,7 @@ type DeleteCloudflareCredentialResponse struct {
 
 func (x *DeleteCloudflareCredentialResponse) Reset() {
 	*x = DeleteCloudflareCredentialResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[370]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[371]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36735,7 +36843,7 @@ func (x *DeleteCloudflareCredentialResponse) String() string {
 func (*DeleteCloudflareCredentialResponse) ProtoMessage() {}
 
 func (x *DeleteCloudflareCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[370]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[371]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36748,7 +36856,7 @@ func (x *DeleteCloudflareCredentialResponse) ProtoReflect() protoreflect.Message
 
 // Deprecated: Use DeleteCloudflareCredentialResponse.ProtoReflect.Descriptor instead.
 func (*DeleteCloudflareCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{370}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{371}
 }
 
 func (x *DeleteCloudflareCredentialResponse) GetName() string {
@@ -36776,7 +36884,7 @@ type ProxyCloudflareAPIRequest struct {
 
 func (x *ProxyCloudflareAPIRequest) Reset() {
 	*x = ProxyCloudflareAPIRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[371]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[372]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36788,7 +36896,7 @@ func (x *ProxyCloudflareAPIRequest) String() string {
 func (*ProxyCloudflareAPIRequest) ProtoMessage() {}
 
 func (x *ProxyCloudflareAPIRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[371]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[372]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36801,7 +36909,7 @@ func (x *ProxyCloudflareAPIRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyCloudflareAPIRequest.ProtoReflect.Descriptor instead.
 func (*ProxyCloudflareAPIRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{371}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{372}
 }
 
 func (x *ProxyCloudflareAPIRequest) GetPath() string {
@@ -36851,7 +36959,7 @@ type ProxyCloudflareAPIResponse struct {
 
 func (x *ProxyCloudflareAPIResponse) Reset() {
 	*x = ProxyCloudflareAPIResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[372]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[373]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36863,7 +36971,7 @@ func (x *ProxyCloudflareAPIResponse) String() string {
 func (*ProxyCloudflareAPIResponse) ProtoMessage() {}
 
 func (x *ProxyCloudflareAPIResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[372]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[373]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36876,7 +36984,7 @@ func (x *ProxyCloudflareAPIResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyCloudflareAPIResponse.ProtoReflect.Descriptor instead.
 func (*ProxyCloudflareAPIResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{372}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{373}
 }
 
 func (x *ProxyCloudflareAPIResponse) GetStatusCode() int32 {
@@ -36917,7 +37025,7 @@ type ReportIssueRequest struct {
 
 func (x *ReportIssueRequest) Reset() {
 	*x = ReportIssueRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[373]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[374]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -36929,7 +37037,7 @@ func (x *ReportIssueRequest) String() string {
 func (*ReportIssueRequest) ProtoMessage() {}
 
 func (x *ReportIssueRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[373]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[374]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -36942,7 +37050,7 @@ func (x *ReportIssueRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportIssueRequest.ProtoReflect.Descriptor instead.
 func (*ReportIssueRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{373}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{374}
 }
 
 func (x *ReportIssueRequest) GetTitle() string {
@@ -36986,14 +37094,20 @@ type MemoryContent struct {
 	// summary applies (required; max 64 KiB).
 	Body string `protobuf:"bytes,4,opt,name=body,proto3" json:"body,omitempty"`
 	// Short lowercase tags for filtering and search (repeatable).
-	Tags          []string `protobuf:"bytes,6,rep,name=tags,proto3" json:"tags,omitempty"`
+	Tags []string `protobuf:"bytes,6,rep,name=tags,proto3" json:"tags,omitempty"`
+	// Optional file/glob patterns that restrict delivery of this memory to
+	// projects whose repos match at least one pattern (repeatable, logical OR),
+	// e.g. "*.blood", "Cargo.toml", "wrangler.*", "fuzz/". Strongly recommended
+	// for cross-project language/toolchain --global memories so unrelated repos
+	// never receive or get woken by them.
+	WhenFiles     []string `protobuf:"bytes,7,rep,name=when_files,json=whenFiles,proto3" json:"when_files,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MemoryContent) Reset() {
 	*x = MemoryContent{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[374]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[375]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37005,7 +37119,7 @@ func (x *MemoryContent) String() string {
 func (*MemoryContent) ProtoMessage() {}
 
 func (x *MemoryContent) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[374]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[375]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37018,7 +37132,7 @@ func (x *MemoryContent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryContent.ProtoReflect.Descriptor instead.
 func (*MemoryContent) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{374}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{375}
 }
 
 func (x *MemoryContent) GetSlug() string {
@@ -37056,6 +37170,13 @@ func (x *MemoryContent) GetTags() []string {
 	return nil
 }
 
+func (x *MemoryContent) GetWhenFiles() []string {
+	if x != nil {
+		return x.WhenFiles
+	}
+	return nil
+}
+
 type MemoryProvenance struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The checkout the memory was proposed from, if any.
@@ -37072,7 +37193,7 @@ type MemoryProvenance struct {
 
 func (x *MemoryProvenance) Reset() {
 	*x = MemoryProvenance{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[375]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[376]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37084,7 +37205,7 @@ func (x *MemoryProvenance) String() string {
 func (*MemoryProvenance) ProtoMessage() {}
 
 func (x *MemoryProvenance) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[375]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[376]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37097,7 +37218,7 @@ func (x *MemoryProvenance) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryProvenance.ProtoReflect.Descriptor instead.
 func (*MemoryProvenance) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{375}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{376}
 }
 
 func (x *MemoryProvenance) GetFrom() *AskedFrom {
@@ -37168,7 +37289,7 @@ type Memory struct {
 
 func (x *Memory) Reset() {
 	*x = Memory{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[376]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[377]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37180,7 +37301,7 @@ func (x *Memory) String() string {
 func (*Memory) ProtoMessage() {}
 
 func (x *Memory) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[376]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[377]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37193,7 +37314,7 @@ func (x *Memory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Memory.ProtoReflect.Descriptor instead.
 func (*Memory) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{376}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{377}
 }
 
 func (x *Memory) GetId() int32 {
@@ -37357,7 +37478,7 @@ type MemoryChange struct {
 
 func (x *MemoryChange) Reset() {
 	*x = MemoryChange{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[377]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[378]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37369,7 +37490,7 @@ func (x *MemoryChange) String() string {
 func (*MemoryChange) ProtoMessage() {}
 
 func (x *MemoryChange) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[377]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[378]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37382,7 +37503,7 @@ func (x *MemoryChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryChange.ProtoReflect.Descriptor instead.
 func (*MemoryChange) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{377}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{378}
 }
 
 func (x *MemoryChange) GetSeq() int64 {
@@ -37434,7 +37555,7 @@ type MemoryIndexEntry struct {
 
 func (x *MemoryIndexEntry) Reset() {
 	*x = MemoryIndexEntry{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[378]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[379]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37446,7 +37567,7 @@ func (x *MemoryIndexEntry) String() string {
 func (*MemoryIndexEntry) ProtoMessage() {}
 
 func (x *MemoryIndexEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[378]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[379]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37459,7 +37580,7 @@ func (x *MemoryIndexEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryIndexEntry.ProtoReflect.Descriptor instead.
 func (*MemoryIndexEntry) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{378}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{379}
 }
 
 func (x *MemoryIndexEntry) GetId() int32 {
@@ -37554,7 +37675,7 @@ type MemoryBriefing struct {
 
 func (x *MemoryBriefing) Reset() {
 	*x = MemoryBriefing{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[379]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[380]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37566,7 +37687,7 @@ func (x *MemoryBriefing) String() string {
 func (*MemoryBriefing) ProtoMessage() {}
 
 func (x *MemoryBriefing) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[379]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[380]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37579,7 +37700,7 @@ func (x *MemoryBriefing) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryBriefing.ProtoReflect.Descriptor instead.
 func (*MemoryBriefing) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{379}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{380}
 }
 
 func (x *MemoryBriefing) GetEntries() []*MemoryIndexEntry {
@@ -37644,7 +37765,7 @@ type MemoryBridgeTarget struct {
 
 func (x *MemoryBridgeTarget) Reset() {
 	*x = MemoryBridgeTarget{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[380]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[381]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37656,7 +37777,7 @@ func (x *MemoryBridgeTarget) String() string {
 func (*MemoryBridgeTarget) ProtoMessage() {}
 
 func (x *MemoryBridgeTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[380]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[381]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37669,7 +37790,7 @@ func (x *MemoryBridgeTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryBridgeTarget.ProtoReflect.Descriptor instead.
 func (*MemoryBridgeTarget) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{380}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{381}
 }
 
 func (x *MemoryBridgeTarget) GetT3CodeThreadId() string {
@@ -37707,7 +37828,7 @@ type MemoryBridgeNotice struct {
 
 func (x *MemoryBridgeNotice) Reset() {
 	*x = MemoryBridgeNotice{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[381]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[382]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37719,7 +37840,7 @@ func (x *MemoryBridgeNotice) String() string {
 func (*MemoryBridgeNotice) ProtoMessage() {}
 
 func (x *MemoryBridgeNotice) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[381]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[382]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37732,7 +37853,7 @@ func (x *MemoryBridgeNotice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryBridgeNotice.ProtoReflect.Descriptor instead.
 func (*MemoryBridgeNotice) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{381}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{382}
 }
 
 func (x *MemoryBridgeNotice) GetMemory() *MemoryIndexEntry {
@@ -37773,7 +37894,9 @@ func (x *MemoryBridgeNotice) GetReason() string {
 type ProposeMemoryRequest struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Content *MemoryContent         `protobuf:"bytes,1,opt,name=content,proto3" json:"content,omitempty"`
-	// Propose as a global memory (applies across all projects and machines).
+	// Propose as a global memory across all projects (default is project-local;
+	// avoid --global unless universal, and pair language/toolchain learnings with
+	// --when-file so unrelated repos are not notified).
 	Global bool `protobuf:"varint,2,opt,name=global,proto3" json:"global,omitempty"`
 	// Project to scope this memory to (default: the active session's project).
 	Project string `protobuf:"bytes,3,opt,name=project,proto3" json:"project,omitempty"`
@@ -37797,7 +37920,7 @@ type ProposeMemoryRequest struct {
 
 func (x *ProposeMemoryRequest) Reset() {
 	*x = ProposeMemoryRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[382]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[383]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37809,7 +37932,7 @@ func (x *ProposeMemoryRequest) String() string {
 func (*ProposeMemoryRequest) ProtoMessage() {}
 
 func (x *ProposeMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[382]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[383]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37822,7 +37945,7 @@ func (x *ProposeMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProposeMemoryRequest.ProtoReflect.Descriptor instead.
 func (*ProposeMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{382}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{383}
 }
 
 func (x *ProposeMemoryRequest) GetContent() *MemoryContent {
@@ -37935,7 +38058,7 @@ type ListMemoriesRequest struct {
 
 func (x *ListMemoriesRequest) Reset() {
 	*x = ListMemoriesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[383]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[384]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -37947,7 +38070,7 @@ func (x *ListMemoriesRequest) String() string {
 func (*ListMemoriesRequest) ProtoMessage() {}
 
 func (x *ListMemoriesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[383]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[384]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -37960,7 +38083,7 @@ func (x *ListMemoriesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListMemoriesRequest.ProtoReflect.Descriptor instead.
 func (*ListMemoriesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{383}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{384}
 }
 
 func (x *ListMemoriesRequest) GetStates() []MemoryState {
@@ -38094,7 +38217,7 @@ type MemoryBudget struct {
 
 func (x *MemoryBudget) Reset() {
 	*x = MemoryBudget{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[384]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[385]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38106,7 +38229,7 @@ func (x *MemoryBudget) String() string {
 func (*MemoryBudget) ProtoMessage() {}
 
 func (x *MemoryBudget) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[384]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[385]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38119,7 +38242,7 @@ func (x *MemoryBudget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryBudget.ProtoReflect.Descriptor instead.
 func (*MemoryBudget) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{384}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{385}
 }
 
 func (x *MemoryBudget) GetCount() int32 {
@@ -38172,7 +38295,7 @@ type ListMemoriesResponse struct {
 
 func (x *ListMemoriesResponse) Reset() {
 	*x = ListMemoriesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[385]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[386]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38184,7 +38307,7 @@ func (x *ListMemoriesResponse) String() string {
 func (*ListMemoriesResponse) ProtoMessage() {}
 
 func (x *ListMemoriesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[385]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[386]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38197,7 +38320,7 @@ func (x *ListMemoriesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListMemoriesResponse.ProtoReflect.Descriptor instead.
 func (*ListMemoriesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{385}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{386}
 }
 
 func (x *ListMemoriesResponse) GetMemories() []*Memory {
@@ -38243,7 +38366,7 @@ type GetMemoriesRequest struct {
 
 func (x *GetMemoriesRequest) Reset() {
 	*x = GetMemoriesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[386]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[387]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38255,7 +38378,7 @@ func (x *GetMemoriesRequest) String() string {
 func (*GetMemoriesRequest) ProtoMessage() {}
 
 func (x *GetMemoriesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[386]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[387]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38268,7 +38391,7 @@ func (x *GetMemoriesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetMemoriesRequest.ProtoReflect.Descriptor instead.
 func (*GetMemoriesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{386}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{387}
 }
 
 func (x *GetMemoriesRequest) GetRefs() []string {
@@ -38315,7 +38438,7 @@ type GetMemoriesResponse struct {
 
 func (x *GetMemoriesResponse) Reset() {
 	*x = GetMemoriesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[387]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[388]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38327,7 +38450,7 @@ func (x *GetMemoriesResponse) String() string {
 func (*GetMemoriesResponse) ProtoMessage() {}
 
 func (x *GetMemoriesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[387]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[388]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38340,7 +38463,7 @@ func (x *GetMemoriesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetMemoriesResponse.ProtoReflect.Descriptor instead.
 func (*GetMemoriesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{387}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{388}
 }
 
 func (x *GetMemoriesResponse) GetMemories() []*Memory {
@@ -38365,7 +38488,7 @@ type ShowMemoryRequest struct {
 
 func (x *ShowMemoryRequest) Reset() {
 	*x = ShowMemoryRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[388]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[389]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38377,7 +38500,7 @@ func (x *ShowMemoryRequest) String() string {
 func (*ShowMemoryRequest) ProtoMessage() {}
 
 func (x *ShowMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[388]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[389]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38390,7 +38513,7 @@ func (x *ShowMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShowMemoryRequest.ProtoReflect.Descriptor instead.
 func (*ShowMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{388}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{389}
 }
 
 func (x *ShowMemoryRequest) GetRef() string {
@@ -38454,13 +38577,15 @@ type ReviseMemoryRequest struct {
 	// Change scope to this persistent agent (ID, slug, T3 thread ID, or `self`).
 	Agent          string `protobuf:"bytes,14,opt,name=agent,proto3" json:"agent,omitempty"`
 	T3CodeThreadId string `protobuf:"bytes,15,opt,name=t3code_thread_id,json=t3codeThreadId,proto3" json:"t3code_thread_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Replace when_files with the provided --when-file list (omit --when-file to clear all filters).
+	ReplaceWhenFiles bool `protobuf:"varint,16,opt,name=replace_when_files,json=replaceWhenFiles,proto3" json:"replace_when_files,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ReviseMemoryRequest) Reset() {
 	*x = ReviseMemoryRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[389]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[390]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38472,7 +38597,7 @@ func (x *ReviseMemoryRequest) String() string {
 func (*ReviseMemoryRequest) ProtoMessage() {}
 
 func (x *ReviseMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[389]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[390]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38485,7 +38610,7 @@ func (x *ReviseMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReviseMemoryRequest.ProtoReflect.Descriptor instead.
 func (*ReviseMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{389}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{390}
 }
 
 func (x *ReviseMemoryRequest) GetId() int32 {
@@ -38579,6 +38704,13 @@ func (x *ReviseMemoryRequest) GetT3CodeThreadId() string {
 	return ""
 }
 
+func (x *ReviseMemoryRequest) GetReplaceWhenFiles() bool {
+	if x != nil {
+		return x.ReplaceWhenFiles
+	}
+	return false
+}
+
 type ArchiveMemoryRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Active memory ID to archive.
@@ -38594,7 +38726,7 @@ type ArchiveMemoryRequest struct {
 
 func (x *ArchiveMemoryRequest) Reset() {
 	*x = ArchiveMemoryRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[390]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[391]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38606,7 +38738,7 @@ func (x *ArchiveMemoryRequest) String() string {
 func (*ArchiveMemoryRequest) ProtoMessage() {}
 
 func (x *ArchiveMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[390]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[391]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38619,7 +38751,7 @@ func (x *ArchiveMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArchiveMemoryRequest.ProtoReflect.Descriptor instead.
 func (*ArchiveMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{390}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{391}
 }
 
 func (x *ArchiveMemoryRequest) GetId() int32 {
@@ -38670,7 +38802,7 @@ type RestoreMemoryRequest struct {
 
 func (x *RestoreMemoryRequest) Reset() {
 	*x = RestoreMemoryRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[391]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[392]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38682,7 +38814,7 @@ func (x *RestoreMemoryRequest) String() string {
 func (*RestoreMemoryRequest) ProtoMessage() {}
 
 func (x *RestoreMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[391]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[392]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38695,7 +38827,7 @@ func (x *RestoreMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreMemoryRequest.ProtoReflect.Descriptor instead.
 func (*RestoreMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{391}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{392}
 }
 
 func (x *RestoreMemoryRequest) GetId() int32 {
@@ -38740,7 +38872,7 @@ type DeleteMemoryRequest struct {
 
 func (x *DeleteMemoryRequest) Reset() {
 	*x = DeleteMemoryRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[392]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[393]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38752,7 +38884,7 @@ func (x *DeleteMemoryRequest) String() string {
 func (*DeleteMemoryRequest) ProtoMessage() {}
 
 func (x *DeleteMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[392]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[393]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38765,7 +38897,7 @@ func (x *DeleteMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteMemoryRequest.ProtoReflect.Descriptor instead.
 func (*DeleteMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{392}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{393}
 }
 
 func (x *DeleteMemoryRequest) GetId() int32 {
@@ -38814,7 +38946,7 @@ type MoveMemoryRequest struct {
 
 func (x *MoveMemoryRequest) Reset() {
 	*x = MoveMemoryRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[393]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[394]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38826,7 +38958,7 @@ func (x *MoveMemoryRequest) String() string {
 func (*MoveMemoryRequest) ProtoMessage() {}
 
 func (x *MoveMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[393]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[394]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38839,7 +38971,7 @@ func (x *MoveMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MoveMemoryRequest.ProtoReflect.Descriptor instead.
 func (*MoveMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{393}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{394}
 }
 
 func (x *MoveMemoryRequest) GetId() int32 {
@@ -38941,7 +39073,7 @@ type SkillFileMeta struct {
 
 func (x *SkillFileMeta) Reset() {
 	*x = SkillFileMeta{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[394]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[395]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -38953,7 +39085,7 @@ func (x *SkillFileMeta) String() string {
 func (*SkillFileMeta) ProtoMessage() {}
 
 func (x *SkillFileMeta) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[394]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[395]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -38966,7 +39098,7 @@ func (x *SkillFileMeta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillFileMeta.ProtoReflect.Descriptor instead.
 func (*SkillFileMeta) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{394}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{395}
 }
 
 func (x *SkillFileMeta) GetPath() string {
@@ -39016,7 +39148,7 @@ type SkillFile struct {
 
 func (x *SkillFile) Reset() {
 	*x = SkillFile{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[395]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[396]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -39028,7 +39160,7 @@ func (x *SkillFile) String() string {
 func (*SkillFile) ProtoMessage() {}
 
 func (x *SkillFile) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[395]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[396]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -39041,7 +39173,7 @@ func (x *SkillFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillFile.ProtoReflect.Descriptor instead.
 func (*SkillFile) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{395}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{396}
 }
 
 func (x *SkillFile) GetPath() string {
@@ -39093,7 +39225,7 @@ type SkillSource struct {
 
 func (x *SkillSource) Reset() {
 	*x = SkillSource{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[396]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[397]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -39105,7 +39237,7 @@ func (x *SkillSource) String() string {
 func (*SkillSource) ProtoMessage() {}
 
 func (x *SkillSource) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[396]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[397]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -39118,7 +39250,7 @@ func (x *SkillSource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillSource.ProtoReflect.Descriptor instead.
 func (*SkillSource) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{396}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{397}
 }
 
 func (x *SkillSource) GetSourceType() string {
@@ -39196,7 +39328,7 @@ type SkillProvenance struct {
 
 func (x *SkillProvenance) Reset() {
 	*x = SkillProvenance{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[397]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[398]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -39208,7 +39340,7 @@ func (x *SkillProvenance) String() string {
 func (*SkillProvenance) ProtoMessage() {}
 
 func (x *SkillProvenance) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[397]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[398]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -39221,7 +39353,7 @@ func (x *SkillProvenance) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillProvenance.ProtoReflect.Descriptor instead.
 func (*SkillProvenance) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{397}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{398}
 }
 
 func (x *SkillProvenance) GetFrom() *AskedFrom {
@@ -39296,7 +39428,7 @@ type Skill struct {
 
 func (x *Skill) Reset() {
 	*x = Skill{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[398]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[399]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -39308,7 +39440,7 @@ func (x *Skill) String() string {
 func (*Skill) ProtoMessage() {}
 
 func (x *Skill) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[398]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[399]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -39321,7 +39453,7 @@ func (x *Skill) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Skill.ProtoReflect.Descriptor instead.
 func (*Skill) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{398}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{399}
 }
 
 func (x *Skill) GetId() int32 {
@@ -39499,7 +39631,7 @@ type SkillChange struct {
 
 func (x *SkillChange) Reset() {
 	*x = SkillChange{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[399]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[400]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -39511,7 +39643,7 @@ func (x *SkillChange) String() string {
 func (*SkillChange) ProtoMessage() {}
 
 func (x *SkillChange) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[399]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[400]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -39524,7 +39656,7 @@ func (x *SkillChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillChange.ProtoReflect.Descriptor instead.
 func (*SkillChange) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{399}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{400}
 }
 
 func (x *SkillChange) GetSeq() int64 {
@@ -39579,7 +39711,7 @@ type SkillDescriptor struct {
 
 func (x *SkillDescriptor) Reset() {
 	*x = SkillDescriptor{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[400]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[401]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -39591,7 +39723,7 @@ func (x *SkillDescriptor) String() string {
 func (*SkillDescriptor) ProtoMessage() {}
 
 func (x *SkillDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[400]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[401]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -39604,7 +39736,7 @@ func (x *SkillDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillDescriptor.ProtoReflect.Descriptor instead.
 func (*SkillDescriptor) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{400}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{401}
 }
 
 func (x *SkillDescriptor) GetId() int32 {
@@ -39711,7 +39843,7 @@ type SkillBriefing struct {
 
 func (x *SkillBriefing) Reset() {
 	*x = SkillBriefing{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[401]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[402]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -39723,7 +39855,7 @@ func (x *SkillBriefing) String() string {
 func (*SkillBriefing) ProtoMessage() {}
 
 func (x *SkillBriefing) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[401]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[402]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -39736,7 +39868,7 @@ func (x *SkillBriefing) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillBriefing.ProtoReflect.Descriptor instead.
 func (*SkillBriefing) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{401}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{402}
 }
 
 func (x *SkillBriefing) GetSkills() []*SkillDescriptor {
@@ -39785,7 +39917,7 @@ type PutSkillRequest struct {
 
 func (x *PutSkillRequest) Reset() {
 	*x = PutSkillRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[402]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[403]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -39797,7 +39929,7 @@ func (x *PutSkillRequest) String() string {
 func (*PutSkillRequest) ProtoMessage() {}
 
 func (x *PutSkillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[402]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[403]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -39810,7 +39942,7 @@ func (x *PutSkillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutSkillRequest.ProtoReflect.Descriptor instead.
 func (*PutSkillRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{402}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{403}
 }
 
 func (x *PutSkillRequest) GetFiles() []*SkillFile {
@@ -39936,7 +40068,7 @@ type ListSkillsRequest struct {
 
 func (x *ListSkillsRequest) Reset() {
 	*x = ListSkillsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[403]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[404]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -39948,7 +40080,7 @@ func (x *ListSkillsRequest) String() string {
 func (*ListSkillsRequest) ProtoMessage() {}
 
 func (x *ListSkillsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[403]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[404]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -39961,7 +40093,7 @@ func (x *ListSkillsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSkillsRequest.ProtoReflect.Descriptor instead.
 func (*ListSkillsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{403}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{404}
 }
 
 func (x *ListSkillsRequest) GetStates() []SkillState {
@@ -40071,7 +40203,7 @@ type ListSkillsResponse struct {
 
 func (x *ListSkillsResponse) Reset() {
 	*x = ListSkillsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[404]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[405]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40083,7 +40215,7 @@ func (x *ListSkillsResponse) String() string {
 func (*ListSkillsResponse) ProtoMessage() {}
 
 func (x *ListSkillsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[404]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[405]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40096,7 +40228,7 @@ func (x *ListSkillsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSkillsResponse.ProtoReflect.Descriptor instead.
 func (*ListSkillsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{404}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{405}
 }
 
 func (x *ListSkillsResponse) GetSkills() []*Skill {
@@ -40133,7 +40265,7 @@ type GetSkillRequest struct {
 
 func (x *GetSkillRequest) Reset() {
 	*x = GetSkillRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[405]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[406]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40145,7 +40277,7 @@ func (x *GetSkillRequest) String() string {
 func (*GetSkillRequest) ProtoMessage() {}
 
 func (x *GetSkillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[405]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[406]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40158,7 +40290,7 @@ func (x *GetSkillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSkillRequest.ProtoReflect.Descriptor instead.
 func (*GetSkillRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{405}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{406}
 }
 
 func (x *GetSkillRequest) GetRef() string {
@@ -40213,7 +40345,7 @@ type GetSkillResponse struct {
 
 func (x *GetSkillResponse) Reset() {
 	*x = GetSkillResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[406]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[407]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40225,7 +40357,7 @@ func (x *GetSkillResponse) String() string {
 func (*GetSkillResponse) ProtoMessage() {}
 
 func (x *GetSkillResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[406]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[407]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40238,7 +40370,7 @@ func (x *GetSkillResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSkillResponse.ProtoReflect.Descriptor instead.
 func (*GetSkillResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{406}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{407}
 }
 
 func (x *GetSkillResponse) GetSkill() *Skill {
@@ -40267,7 +40399,7 @@ type ShowSkillRequest struct {
 
 func (x *ShowSkillRequest) Reset() {
 	*x = ShowSkillRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[407]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[408]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40279,7 +40411,7 @@ func (x *ShowSkillRequest) String() string {
 func (*ShowSkillRequest) ProtoMessage() {}
 
 func (x *ShowSkillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[407]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[408]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40292,7 +40424,7 @@ func (x *ShowSkillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShowSkillRequest.ProtoReflect.Descriptor instead.
 func (*ShowSkillRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{407}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{408}
 }
 
 func (x *ShowSkillRequest) GetRef() string {
@@ -40340,7 +40472,7 @@ type ReviseSkillRequest struct {
 
 func (x *ReviseSkillRequest) Reset() {
 	*x = ReviseSkillRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[408]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[409]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40352,7 +40484,7 @@ func (x *ReviseSkillRequest) String() string {
 func (*ReviseSkillRequest) ProtoMessage() {}
 
 func (x *ReviseSkillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[408]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[409]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40365,7 +40497,7 @@ func (x *ReviseSkillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReviseSkillRequest.ProtoReflect.Descriptor instead.
 func (*ReviseSkillRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{408}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{409}
 }
 
 func (x *ReviseSkillRequest) GetId() int32 {
@@ -40443,7 +40575,7 @@ type ArchiveSkillRequest struct {
 
 func (x *ArchiveSkillRequest) Reset() {
 	*x = ArchiveSkillRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[409]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[410]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40455,7 +40587,7 @@ func (x *ArchiveSkillRequest) String() string {
 func (*ArchiveSkillRequest) ProtoMessage() {}
 
 func (x *ArchiveSkillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[409]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[410]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40468,7 +40600,7 @@ func (x *ArchiveSkillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArchiveSkillRequest.ProtoReflect.Descriptor instead.
 func (*ArchiveSkillRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{409}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{410}
 }
 
 func (x *ArchiveSkillRequest) GetId() int32 {
@@ -40510,7 +40642,7 @@ type RestoreSkillRequest struct {
 
 func (x *RestoreSkillRequest) Reset() {
 	*x = RestoreSkillRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[410]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[411]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40522,7 +40654,7 @@ func (x *RestoreSkillRequest) String() string {
 func (*RestoreSkillRequest) ProtoMessage() {}
 
 func (x *RestoreSkillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[410]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[411]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40535,7 +40667,7 @@ func (x *RestoreSkillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreSkillRequest.ProtoReflect.Descriptor instead.
 func (*RestoreSkillRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{410}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{411}
 }
 
 func (x *RestoreSkillRequest) GetId() int32 {
@@ -40570,7 +40702,7 @@ type DeleteSkillRequest struct {
 
 func (x *DeleteSkillRequest) Reset() {
 	*x = DeleteSkillRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[411]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[412]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40582,7 +40714,7 @@ func (x *DeleteSkillRequest) String() string {
 func (*DeleteSkillRequest) ProtoMessage() {}
 
 func (x *DeleteSkillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[411]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[412]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40595,7 +40727,7 @@ func (x *DeleteSkillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSkillRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSkillRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{411}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{412}
 }
 
 func (x *DeleteSkillRequest) GetId() int32 {
@@ -40635,7 +40767,7 @@ type MoveSkillRequest struct {
 
 func (x *MoveSkillRequest) Reset() {
 	*x = MoveSkillRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[412]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[413]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40647,7 +40779,7 @@ func (x *MoveSkillRequest) String() string {
 func (*MoveSkillRequest) ProtoMessage() {}
 
 func (x *MoveSkillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[412]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[413]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40660,7 +40792,7 @@ func (x *MoveSkillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MoveSkillRequest.ProtoReflect.Descriptor instead.
 func (*MoveSkillRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{412}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{413}
 }
 
 func (x *MoveSkillRequest) GetId() int32 {
@@ -40754,7 +40886,7 @@ type BoardAuthor struct {
 
 func (x *BoardAuthor) Reset() {
 	*x = BoardAuthor{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[413]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[414]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40766,7 +40898,7 @@ func (x *BoardAuthor) String() string {
 func (*BoardAuthor) ProtoMessage() {}
 
 func (x *BoardAuthor) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[413]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[414]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40779,7 +40911,7 @@ func (x *BoardAuthor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardAuthor.ProtoReflect.Descriptor instead.
 func (*BoardAuthor) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{413}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{414}
 }
 
 func (x *BoardAuthor) GetActor() string {
@@ -40840,7 +40972,7 @@ type BoardActor struct {
 
 func (x *BoardActor) Reset() {
 	*x = BoardActor{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[414]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[415]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40852,7 +40984,7 @@ func (x *BoardActor) String() string {
 func (*BoardActor) ProtoMessage() {}
 
 func (x *BoardActor) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[414]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[415]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40865,7 +40997,7 @@ func (x *BoardActor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardActor.ProtoReflect.Descriptor instead.
 func (*BoardActor) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{414}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{415}
 }
 
 func (x *BoardActor) GetId() string {
@@ -40936,7 +41068,7 @@ type BoardAttachment struct {
 
 func (x *BoardAttachment) Reset() {
 	*x = BoardAttachment{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[415]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[416]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -40948,7 +41080,7 @@ func (x *BoardAttachment) String() string {
 func (*BoardAttachment) ProtoMessage() {}
 
 func (x *BoardAttachment) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[415]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[416]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -40961,7 +41093,7 @@ func (x *BoardAttachment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardAttachment.ProtoReflect.Descriptor instead.
 func (*BoardAttachment) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{415}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{416}
 }
 
 func (x *BoardAttachment) GetId() string {
@@ -41002,7 +41134,7 @@ type BoardReaction struct {
 
 func (x *BoardReaction) Reset() {
 	*x = BoardReaction{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[416]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[417]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41014,7 +41146,7 @@ func (x *BoardReaction) String() string {
 func (*BoardReaction) ProtoMessage() {}
 
 func (x *BoardReaction) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[416]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[417]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41027,7 +41159,7 @@ func (x *BoardReaction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardReaction.ProtoReflect.Descriptor instead.
 func (*BoardReaction) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{416}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{417}
 }
 
 func (x *BoardReaction) GetEmoji() string {
@@ -41055,7 +41187,7 @@ type BoardBlock struct {
 
 func (x *BoardBlock) Reset() {
 	*x = BoardBlock{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[417]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[418]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41067,7 +41199,7 @@ func (x *BoardBlock) String() string {
 func (*BoardBlock) ProtoMessage() {}
 
 func (x *BoardBlock) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[417]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[418]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41080,7 +41212,7 @@ func (x *BoardBlock) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardBlock.ProtoReflect.Descriptor instead.
 func (*BoardBlock) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{417}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{418}
 }
 
 func (x *BoardBlock) GetSchema() string {
@@ -41115,7 +41247,7 @@ type BoardMention struct {
 
 func (x *BoardMention) Reset() {
 	*x = BoardMention{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[418]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[419]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41127,7 +41259,7 @@ func (x *BoardMention) String() string {
 func (*BoardMention) ProtoMessage() {}
 
 func (x *BoardMention) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[418]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[419]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41140,7 +41272,7 @@ func (x *BoardMention) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardMention.ProtoReflect.Descriptor instead.
 func (*BoardMention) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{418}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{419}
 }
 
 func (x *BoardMention) GetWritten() string {
@@ -41180,7 +41312,7 @@ type BoardTaskClaimView struct {
 
 func (x *BoardTaskClaimView) Reset() {
 	*x = BoardTaskClaimView{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[419]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[420]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41192,7 +41324,7 @@ func (x *BoardTaskClaimView) String() string {
 func (*BoardTaskClaimView) ProtoMessage() {}
 
 func (x *BoardTaskClaimView) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[419]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[420]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41205,7 +41337,7 @@ func (x *BoardTaskClaimView) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardTaskClaimView.ProtoReflect.Descriptor instead.
 func (*BoardTaskClaimView) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{419}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{420}
 }
 
 func (x *BoardTaskClaimView) GetActor() string {
@@ -41246,7 +41378,7 @@ type BoardTaskBlocked struct {
 
 func (x *BoardTaskBlocked) Reset() {
 	*x = BoardTaskBlocked{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[420]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[421]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41258,7 +41390,7 @@ func (x *BoardTaskBlocked) String() string {
 func (*BoardTaskBlocked) ProtoMessage() {}
 
 func (x *BoardTaskBlocked) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[420]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[421]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41271,7 +41403,7 @@ func (x *BoardTaskBlocked) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardTaskBlocked.ProtoReflect.Descriptor instead.
 func (*BoardTaskBlocked) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{420}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{421}
 }
 
 func (x *BoardTaskBlocked) GetKind() string {
@@ -41307,7 +41439,7 @@ type BoardTask struct {
 
 func (x *BoardTask) Reset() {
 	*x = BoardTask{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[421]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[422]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41319,7 +41451,7 @@ func (x *BoardTask) String() string {
 func (*BoardTask) ProtoMessage() {}
 
 func (x *BoardTask) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[421]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[422]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41332,7 +41464,7 @@ func (x *BoardTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardTask.ProtoReflect.Descriptor instead.
 func (*BoardTask) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{421}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{422}
 }
 
 func (x *BoardTask) GetState() BoardTaskState {
@@ -41416,7 +41548,7 @@ type BoardTaskClaim struct {
 
 func (x *BoardTaskClaim) Reset() {
 	*x = BoardTaskClaim{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[422]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[423]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41428,7 +41560,7 @@ func (x *BoardTaskClaim) String() string {
 func (*BoardTaskClaim) ProtoMessage() {}
 
 func (x *BoardTaskClaim) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[422]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[423]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41441,7 +41573,7 @@ func (x *BoardTaskClaim) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardTaskClaim.ProtoReflect.Descriptor instead.
 func (*BoardTaskClaim) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{422}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{423}
 }
 
 func (x *BoardTaskClaim) GetEpoch() int32 {
@@ -41493,7 +41625,7 @@ type BoardMessage struct {
 
 func (x *BoardMessage) Reset() {
 	*x = BoardMessage{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[423]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[424]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41505,7 +41637,7 @@ func (x *BoardMessage) String() string {
 func (*BoardMessage) ProtoMessage() {}
 
 func (x *BoardMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[423]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[424]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41518,7 +41650,7 @@ func (x *BoardMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardMessage.ProtoReflect.Descriptor instead.
 func (*BoardMessage) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{423}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{424}
 }
 
 func (x *BoardMessage) GetId() int64 {
@@ -41679,7 +41811,7 @@ type BoardThreadSummary struct {
 
 func (x *BoardThreadSummary) Reset() {
 	*x = BoardThreadSummary{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[424]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[425]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41691,7 +41823,7 @@ func (x *BoardThreadSummary) String() string {
 func (*BoardThreadSummary) ProtoMessage() {}
 
 func (x *BoardThreadSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[424]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[425]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41704,7 +41836,7 @@ func (x *BoardThreadSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardThreadSummary.ProtoReflect.Descriptor instead.
 func (*BoardThreadSummary) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{424}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{425}
 }
 
 func (x *BoardThreadSummary) GetMessage() *BoardMessage {
@@ -41753,7 +41885,7 @@ type BoardSchedule struct {
 
 func (x *BoardSchedule) Reset() {
 	*x = BoardSchedule{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[425]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[426]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41765,7 +41897,7 @@ func (x *BoardSchedule) String() string {
 func (*BoardSchedule) ProtoMessage() {}
 
 func (x *BoardSchedule) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[425]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[426]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41778,7 +41910,7 @@ func (x *BoardSchedule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardSchedule.ProtoReflect.Descriptor instead.
 func (*BoardSchedule) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{425}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{426}
 }
 
 func (x *BoardSchedule) GetId() int64 {
@@ -41916,7 +42048,7 @@ type BoardSchema struct {
 
 func (x *BoardSchema) Reset() {
 	*x = BoardSchema{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[426]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[427]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41928,7 +42060,7 @@ func (x *BoardSchema) String() string {
 func (*BoardSchema) ProtoMessage() {}
 
 func (x *BoardSchema) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[426]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[427]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -41941,7 +42073,7 @@ func (x *BoardSchema) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardSchema.ProtoReflect.Descriptor instead.
 func (*BoardSchema) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{426}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{427}
 }
 
 func (x *BoardSchema) GetId() string {
@@ -42017,7 +42149,7 @@ type BoardEvent struct {
 
 func (x *BoardEvent) Reset() {
 	*x = BoardEvent{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[427]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[428]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42029,7 +42161,7 @@ func (x *BoardEvent) String() string {
 func (*BoardEvent) ProtoMessage() {}
 
 func (x *BoardEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[427]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[428]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42042,7 +42174,7 @@ func (x *BoardEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardEvent.ProtoReflect.Descriptor instead.
 func (*BoardEvent) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{427}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{428}
 }
 
 func (x *BoardEvent) GetCursor() int64 {
@@ -42119,7 +42251,7 @@ type BoardLabelFilter struct {
 
 func (x *BoardLabelFilter) Reset() {
 	*x = BoardLabelFilter{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[428]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[429]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42131,7 +42263,7 @@ func (x *BoardLabelFilter) String() string {
 func (*BoardLabelFilter) ProtoMessage() {}
 
 func (x *BoardLabelFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[428]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[429]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42144,7 +42276,7 @@ func (x *BoardLabelFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardLabelFilter.ProtoReflect.Descriptor instead.
 func (*BoardLabelFilter) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{428}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{429}
 }
 
 func (x *BoardLabelFilter) GetKey() string {
@@ -42172,7 +42304,7 @@ type BoardMessageResult struct {
 
 func (x *BoardMessageResult) Reset() {
 	*x = BoardMessageResult{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[429]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[430]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42184,7 +42316,7 @@ func (x *BoardMessageResult) String() string {
 func (*BoardMessageResult) ProtoMessage() {}
 
 func (x *BoardMessageResult) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[429]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[430]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42197,7 +42329,7 @@ func (x *BoardMessageResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardMessageResult.ProtoReflect.Descriptor instead.
 func (*BoardMessageResult) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{429}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{430}
 }
 
 func (x *BoardMessageResult) GetMessage() *BoardMessage {
@@ -42233,7 +42365,7 @@ type BoardTaskResult struct {
 
 func (x *BoardTaskResult) Reset() {
 	*x = BoardTaskResult{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[430]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[431]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42245,7 +42377,7 @@ func (x *BoardTaskResult) String() string {
 func (*BoardTaskResult) ProtoMessage() {}
 
 func (x *BoardTaskResult) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[430]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[431]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42258,7 +42390,7 @@ func (x *BoardTaskResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardTaskResult.ProtoReflect.Descriptor instead.
 func (*BoardTaskResult) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{430}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{431}
 }
 
 func (x *BoardTaskResult) GetTask() *BoardMessage {
@@ -42300,7 +42432,7 @@ type BoardScheduleResult struct {
 
 func (x *BoardScheduleResult) Reset() {
 	*x = BoardScheduleResult{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[431]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[432]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42312,7 +42444,7 @@ func (x *BoardScheduleResult) String() string {
 func (*BoardScheduleResult) ProtoMessage() {}
 
 func (x *BoardScheduleResult) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[431]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[432]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42325,7 +42457,7 @@ func (x *BoardScheduleResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BoardScheduleResult.ProtoReflect.Descriptor instead.
 func (*BoardScheduleResult) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{431}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{432}
 }
 
 func (x *BoardScheduleResult) GetSchedule() *BoardSchedule {
@@ -42370,7 +42502,7 @@ type PostBoardMessageRequest struct {
 
 func (x *PostBoardMessageRequest) Reset() {
 	*x = PostBoardMessageRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[432]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[433]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42382,7 +42514,7 @@ func (x *PostBoardMessageRequest) String() string {
 func (*PostBoardMessageRequest) ProtoMessage() {}
 
 func (x *PostBoardMessageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[432]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[433]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42395,7 +42527,7 @@ func (x *PostBoardMessageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PostBoardMessageRequest.ProtoReflect.Descriptor instead.
 func (*PostBoardMessageRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{432}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{433}
 }
 
 func (x *PostBoardMessageRequest) GetProject() string {
@@ -42495,7 +42627,7 @@ type EditBoardMessageRequest struct {
 
 func (x *EditBoardMessageRequest) Reset() {
 	*x = EditBoardMessageRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[433]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[434]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42507,7 +42639,7 @@ func (x *EditBoardMessageRequest) String() string {
 func (*EditBoardMessageRequest) ProtoMessage() {}
 
 func (x *EditBoardMessageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[433]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[434]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42520,7 +42652,7 @@ func (x *EditBoardMessageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EditBoardMessageRequest.ProtoReflect.Descriptor instead.
 func (*EditBoardMessageRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{433}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{434}
 }
 
 func (x *EditBoardMessageRequest) GetId() int64 {
@@ -42570,7 +42702,7 @@ type DeleteBoardMessageRequest struct {
 
 func (x *DeleteBoardMessageRequest) Reset() {
 	*x = DeleteBoardMessageRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[434]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[435]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42582,7 +42714,7 @@ func (x *DeleteBoardMessageRequest) String() string {
 func (*DeleteBoardMessageRequest) ProtoMessage() {}
 
 func (x *DeleteBoardMessageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[434]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[435]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42595,7 +42727,7 @@ func (x *DeleteBoardMessageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteBoardMessageRequest.ProtoReflect.Descriptor instead.
 func (*DeleteBoardMessageRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{434}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{435}
 }
 
 func (x *DeleteBoardMessageRequest) GetId() int64 {
@@ -42639,7 +42771,7 @@ type ReactBoardMessageRequest struct {
 
 func (x *ReactBoardMessageRequest) Reset() {
 	*x = ReactBoardMessageRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[435]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[436]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42651,7 +42783,7 @@ func (x *ReactBoardMessageRequest) String() string {
 func (*ReactBoardMessageRequest) ProtoMessage() {}
 
 func (x *ReactBoardMessageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[435]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[436]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42664,7 +42796,7 @@ func (x *ReactBoardMessageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReactBoardMessageRequest.ProtoReflect.Descriptor instead.
 func (*ReactBoardMessageRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{435}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{436}
 }
 
 func (x *ReactBoardMessageRequest) GetId() int64 {
@@ -42719,7 +42851,7 @@ type LabelBoardMessageRequest struct {
 
 func (x *LabelBoardMessageRequest) Reset() {
 	*x = LabelBoardMessageRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[436]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[437]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42731,7 +42863,7 @@ func (x *LabelBoardMessageRequest) String() string {
 func (*LabelBoardMessageRequest) ProtoMessage() {}
 
 func (x *LabelBoardMessageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[436]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[437]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42744,7 +42876,7 @@ func (x *LabelBoardMessageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LabelBoardMessageRequest.ProtoReflect.Descriptor instead.
 func (*LabelBoardMessageRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{436}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{437}
 }
 
 func (x *LabelBoardMessageRequest) GetId() int64 {
@@ -42821,7 +42953,7 @@ type ListBoardThreadsRequest struct {
 
 func (x *ListBoardThreadsRequest) Reset() {
 	*x = ListBoardThreadsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[437]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[438]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42833,7 +42965,7 @@ func (x *ListBoardThreadsRequest) String() string {
 func (*ListBoardThreadsRequest) ProtoMessage() {}
 
 func (x *ListBoardThreadsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[437]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[438]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42846,7 +42978,7 @@ func (x *ListBoardThreadsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardThreadsRequest.ProtoReflect.Descriptor instead.
 func (*ListBoardThreadsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{437}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{438}
 }
 
 func (x *ListBoardThreadsRequest) GetScope() isListBoardThreadsRequest_Scope {
@@ -42971,7 +43103,7 @@ type ListBoardThreadsResponse struct {
 
 func (x *ListBoardThreadsResponse) Reset() {
 	*x = ListBoardThreadsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[438]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[439]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -42983,7 +43115,7 @@ func (x *ListBoardThreadsResponse) String() string {
 func (*ListBoardThreadsResponse) ProtoMessage() {}
 
 func (x *ListBoardThreadsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[438]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[439]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -42996,7 +43128,7 @@ func (x *ListBoardThreadsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardThreadsResponse.ProtoReflect.Descriptor instead.
 func (*ListBoardThreadsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{438}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{439}
 }
 
 func (x *ListBoardThreadsResponse) GetThreads() []*BoardThreadSummary {
@@ -43032,7 +43164,7 @@ type GetBoardThreadRequest struct {
 
 func (x *GetBoardThreadRequest) Reset() {
 	*x = GetBoardThreadRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[439]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[440]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43044,7 +43176,7 @@ func (x *GetBoardThreadRequest) String() string {
 func (*GetBoardThreadRequest) ProtoMessage() {}
 
 func (x *GetBoardThreadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[439]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[440]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43057,7 +43189,7 @@ func (x *GetBoardThreadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBoardThreadRequest.ProtoReflect.Descriptor instead.
 func (*GetBoardThreadRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{439}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{440}
 }
 
 func (x *GetBoardThreadRequest) GetId() int64 {
@@ -43100,7 +43232,7 @@ type GetBoardThreadResponse struct {
 
 func (x *GetBoardThreadResponse) Reset() {
 	*x = GetBoardThreadResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[440]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[441]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43112,7 +43244,7 @@ func (x *GetBoardThreadResponse) String() string {
 func (*GetBoardThreadResponse) ProtoMessage() {}
 
 func (x *GetBoardThreadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[440]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[441]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43125,7 +43257,7 @@ func (x *GetBoardThreadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBoardThreadResponse.ProtoReflect.Descriptor instead.
 func (*GetBoardThreadResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{440}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{441}
 }
 
 func (x *GetBoardThreadResponse) GetMessage() *BoardMessage {
@@ -43184,7 +43316,7 @@ type ListBoardEventsRequest struct {
 
 func (x *ListBoardEventsRequest) Reset() {
 	*x = ListBoardEventsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[441]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[442]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43196,7 +43328,7 @@ func (x *ListBoardEventsRequest) String() string {
 func (*ListBoardEventsRequest) ProtoMessage() {}
 
 func (x *ListBoardEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[441]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[442]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43209,7 +43341,7 @@ func (x *ListBoardEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardEventsRequest.ProtoReflect.Descriptor instead.
 func (*ListBoardEventsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{441}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{442}
 }
 
 func (x *ListBoardEventsRequest) GetScope() isListBoardEventsRequest_Scope {
@@ -43354,7 +43486,7 @@ type ListBoardEventsResponse struct {
 
 func (x *ListBoardEventsResponse) Reset() {
 	*x = ListBoardEventsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[442]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[443]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43366,7 +43498,7 @@ func (x *ListBoardEventsResponse) String() string {
 func (*ListBoardEventsResponse) ProtoMessage() {}
 
 func (x *ListBoardEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[442]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[443]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43379,7 +43511,7 @@ func (x *ListBoardEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardEventsResponse.ProtoReflect.Descriptor instead.
 func (*ListBoardEventsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{442}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{443}
 }
 
 func (x *ListBoardEventsResponse) GetEvents() []*BoardEvent {
@@ -43412,7 +43544,7 @@ type ListBoardActorsRequest struct {
 
 func (x *ListBoardActorsRequest) Reset() {
 	*x = ListBoardActorsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[443]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[444]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43424,7 +43556,7 @@ func (x *ListBoardActorsRequest) String() string {
 func (*ListBoardActorsRequest) ProtoMessage() {}
 
 func (x *ListBoardActorsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[443]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[444]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43437,7 +43569,7 @@ func (x *ListBoardActorsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardActorsRequest.ProtoReflect.Descriptor instead.
 func (*ListBoardActorsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{443}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{444}
 }
 
 func (x *ListBoardActorsRequest) GetScope() isListBoardActorsRequest_Scope {
@@ -43512,7 +43644,7 @@ type ListBoardActorsResponse struct {
 
 func (x *ListBoardActorsResponse) Reset() {
 	*x = ListBoardActorsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[444]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[445]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43524,7 +43656,7 @@ func (x *ListBoardActorsResponse) String() string {
 func (*ListBoardActorsResponse) ProtoMessage() {}
 
 func (x *ListBoardActorsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[444]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[445]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43537,7 +43669,7 @@ func (x *ListBoardActorsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardActorsResponse.ProtoReflect.Descriptor instead.
 func (*ListBoardActorsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{444}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{445}
 }
 
 func (x *ListBoardActorsResponse) GetActors() []*BoardActor {
@@ -43567,7 +43699,7 @@ type UploadBoardAttachmentRequest struct {
 
 func (x *UploadBoardAttachmentRequest) Reset() {
 	*x = UploadBoardAttachmentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[445]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[446]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43579,7 +43711,7 @@ func (x *UploadBoardAttachmentRequest) String() string {
 func (*UploadBoardAttachmentRequest) ProtoMessage() {}
 
 func (x *UploadBoardAttachmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[445]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[446]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43592,7 +43724,7 @@ func (x *UploadBoardAttachmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UploadBoardAttachmentRequest.ProtoReflect.Descriptor instead.
 func (*UploadBoardAttachmentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{445}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{446}
 }
 
 func (x *UploadBoardAttachmentRequest) GetName() string {
@@ -43639,7 +43771,7 @@ type DownloadBoardAttachmentRequest struct {
 
 func (x *DownloadBoardAttachmentRequest) Reset() {
 	*x = DownloadBoardAttachmentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[446]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[447]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43651,7 +43783,7 @@ func (x *DownloadBoardAttachmentRequest) String() string {
 func (*DownloadBoardAttachmentRequest) ProtoMessage() {}
 
 func (x *DownloadBoardAttachmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[446]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[447]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43664,7 +43796,7 @@ func (x *DownloadBoardAttachmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DownloadBoardAttachmentRequest.ProtoReflect.Descriptor instead.
 func (*DownloadBoardAttachmentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{446}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{447}
 }
 
 func (x *DownloadBoardAttachmentRequest) GetId() string {
@@ -43684,7 +43816,7 @@ type DownloadBoardAttachmentResponse struct {
 
 func (x *DownloadBoardAttachmentResponse) Reset() {
 	*x = DownloadBoardAttachmentResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[447]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[448]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43696,7 +43828,7 @@ func (x *DownloadBoardAttachmentResponse) String() string {
 func (*DownloadBoardAttachmentResponse) ProtoMessage() {}
 
 func (x *DownloadBoardAttachmentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[447]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[448]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43709,7 +43841,7 @@ func (x *DownloadBoardAttachmentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DownloadBoardAttachmentResponse.ProtoReflect.Descriptor instead.
 func (*DownloadBoardAttachmentResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{447}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{448}
 }
 
 func (x *DownloadBoardAttachmentResponse) GetAttachment() *BoardAttachment {
@@ -43734,7 +43866,7 @@ type ListBoardSchemasRequest struct {
 
 func (x *ListBoardSchemasRequest) Reset() {
 	*x = ListBoardSchemasRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[448]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[449]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43746,7 +43878,7 @@ func (x *ListBoardSchemasRequest) String() string {
 func (*ListBoardSchemasRequest) ProtoMessage() {}
 
 func (x *ListBoardSchemasRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[448]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[449]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43759,7 +43891,7 @@ func (x *ListBoardSchemasRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardSchemasRequest.ProtoReflect.Descriptor instead.
 func (*ListBoardSchemasRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{448}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{449}
 }
 
 type ListBoardSchemasResponse struct {
@@ -43771,7 +43903,7 @@ type ListBoardSchemasResponse struct {
 
 func (x *ListBoardSchemasResponse) Reset() {
 	*x = ListBoardSchemasResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[449]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[450]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43783,7 +43915,7 @@ func (x *ListBoardSchemasResponse) String() string {
 func (*ListBoardSchemasResponse) ProtoMessage() {}
 
 func (x *ListBoardSchemasResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[449]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[450]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43796,7 +43928,7 @@ func (x *ListBoardSchemasResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardSchemasResponse.ProtoReflect.Descriptor instead.
 func (*ListBoardSchemasResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{449}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{450}
 }
 
 func (x *ListBoardSchemasResponse) GetSchemas() []*BoardSchema {
@@ -43815,7 +43947,7 @@ type GetBoardSchemaRequest struct {
 
 func (x *GetBoardSchemaRequest) Reset() {
 	*x = GetBoardSchemaRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[450]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[451]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43827,7 +43959,7 @@ func (x *GetBoardSchemaRequest) String() string {
 func (*GetBoardSchemaRequest) ProtoMessage() {}
 
 func (x *GetBoardSchemaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[450]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[451]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43840,7 +43972,7 @@ func (x *GetBoardSchemaRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBoardSchemaRequest.ProtoReflect.Descriptor instead.
 func (*GetBoardSchemaRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{450}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{451}
 }
 
 func (x *GetBoardSchemaRequest) GetId() string {
@@ -43864,7 +43996,7 @@ type CreateBoardSchemaRequest struct {
 
 func (x *CreateBoardSchemaRequest) Reset() {
 	*x = CreateBoardSchemaRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[451]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[452]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43876,7 +44008,7 @@ func (x *CreateBoardSchemaRequest) String() string {
 func (*CreateBoardSchemaRequest) ProtoMessage() {}
 
 func (x *CreateBoardSchemaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[451]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[452]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43889,7 +44021,7 @@ func (x *CreateBoardSchemaRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateBoardSchemaRequest.ProtoReflect.Descriptor instead.
 func (*CreateBoardSchemaRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{451}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{452}
 }
 
 func (x *CreateBoardSchemaRequest) GetName() string {
@@ -43944,7 +44076,7 @@ type CreateBoardSchemaResponse struct {
 
 func (x *CreateBoardSchemaResponse) Reset() {
 	*x = CreateBoardSchemaResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[452]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[453]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43956,7 +44088,7 @@ func (x *CreateBoardSchemaResponse) String() string {
 func (*CreateBoardSchemaResponse) ProtoMessage() {}
 
 func (x *CreateBoardSchemaResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[452]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[453]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -43969,7 +44101,7 @@ func (x *CreateBoardSchemaResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateBoardSchemaResponse.ProtoReflect.Descriptor instead.
 func (*CreateBoardSchemaResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{452}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{453}
 }
 
 func (x *CreateBoardSchemaResponse) GetSchema() *BoardSchema {
@@ -44010,7 +44142,7 @@ type ScheduleBoardMessageRequest struct {
 
 func (x *ScheduleBoardMessageRequest) Reset() {
 	*x = ScheduleBoardMessageRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[453]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[454]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44022,7 +44154,7 @@ func (x *ScheduleBoardMessageRequest) String() string {
 func (*ScheduleBoardMessageRequest) ProtoMessage() {}
 
 func (x *ScheduleBoardMessageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[453]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[454]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44035,7 +44167,7 @@ func (x *ScheduleBoardMessageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduleBoardMessageRequest.ProtoReflect.Descriptor instead.
 func (*ScheduleBoardMessageRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{453}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{454}
 }
 
 func (x *ScheduleBoardMessageRequest) GetProject() string {
@@ -44168,7 +44300,7 @@ type ListBoardSchedulesRequest struct {
 
 func (x *ListBoardSchedulesRequest) Reset() {
 	*x = ListBoardSchedulesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[454]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[455]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44180,7 +44312,7 @@ func (x *ListBoardSchedulesRequest) String() string {
 func (*ListBoardSchedulesRequest) ProtoMessage() {}
 
 func (x *ListBoardSchedulesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[454]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[455]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44193,7 +44325,7 @@ func (x *ListBoardSchedulesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardSchedulesRequest.ProtoReflect.Descriptor instead.
 func (*ListBoardSchedulesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{454}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{455}
 }
 
 func (x *ListBoardSchedulesRequest) GetScope() isListBoardSchedulesRequest_Scope {
@@ -44281,7 +44413,7 @@ type ListBoardSchedulesResponse struct {
 
 func (x *ListBoardSchedulesResponse) Reset() {
 	*x = ListBoardSchedulesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[455]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[456]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44293,7 +44425,7 @@ func (x *ListBoardSchedulesResponse) String() string {
 func (*ListBoardSchedulesResponse) ProtoMessage() {}
 
 func (x *ListBoardSchedulesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[455]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[456]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44306,7 +44438,7 @@ func (x *ListBoardSchedulesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardSchedulesResponse.ProtoReflect.Descriptor instead.
 func (*ListBoardSchedulesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{455}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{456}
 }
 
 func (x *ListBoardSchedulesResponse) GetSchedules() []*BoardSchedule {
@@ -44327,7 +44459,7 @@ type CancelBoardScheduleRequest struct {
 
 func (x *CancelBoardScheduleRequest) Reset() {
 	*x = CancelBoardScheduleRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[456]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[457]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44339,7 +44471,7 @@ func (x *CancelBoardScheduleRequest) String() string {
 func (*CancelBoardScheduleRequest) ProtoMessage() {}
 
 func (x *CancelBoardScheduleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[456]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[457]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44352,7 +44484,7 @@ func (x *CancelBoardScheduleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelBoardScheduleRequest.ProtoReflect.Descriptor instead.
 func (*CancelBoardScheduleRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{456}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{457}
 }
 
 func (x *CancelBoardScheduleRequest) GetId() int64 {
@@ -44386,7 +44518,7 @@ type CancelBoardScheduleResponse struct {
 
 func (x *CancelBoardScheduleResponse) Reset() {
 	*x = CancelBoardScheduleResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[457]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[458]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44398,7 +44530,7 @@ func (x *CancelBoardScheduleResponse) String() string {
 func (*CancelBoardScheduleResponse) ProtoMessage() {}
 
 func (x *CancelBoardScheduleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[457]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[458]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44411,7 +44543,7 @@ func (x *CancelBoardScheduleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelBoardScheduleResponse.ProtoReflect.Descriptor instead.
 func (*CancelBoardScheduleResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{457}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{458}
 }
 
 func (x *CancelBoardScheduleResponse) GetSchedule() *BoardSchedule {
@@ -44452,7 +44584,7 @@ type CreateBoardTaskRequest struct {
 
 func (x *CreateBoardTaskRequest) Reset() {
 	*x = CreateBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[458]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[459]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44464,7 +44596,7 @@ func (x *CreateBoardTaskRequest) String() string {
 func (*CreateBoardTaskRequest) ProtoMessage() {}
 
 func (x *CreateBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[458]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[459]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44477,7 +44609,7 @@ func (x *CreateBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*CreateBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{458}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{459}
 }
 
 func (x *CreateBoardTaskRequest) GetProject() string {
@@ -44598,7 +44730,7 @@ type BatchBoardTaskNeed struct {
 
 func (x *BatchBoardTaskNeed) Reset() {
 	*x = BatchBoardTaskNeed{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[459]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[460]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44610,7 +44742,7 @@ func (x *BatchBoardTaskNeed) String() string {
 func (*BatchBoardTaskNeed) ProtoMessage() {}
 
 func (x *BatchBoardTaskNeed) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[459]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[460]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44623,7 +44755,7 @@ func (x *BatchBoardTaskNeed) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchBoardTaskNeed.ProtoReflect.Descriptor instead.
 func (*BatchBoardTaskNeed) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{459}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{460}
 }
 
 func (x *BatchBoardTaskNeed) GetRef() isBatchBoardTaskNeed_Ref {
@@ -44681,7 +44813,7 @@ type BatchBoardTaskSpec struct {
 
 func (x *BatchBoardTaskSpec) Reset() {
 	*x = BatchBoardTaskSpec{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[460]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[461]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44693,7 +44825,7 @@ func (x *BatchBoardTaskSpec) String() string {
 func (*BatchBoardTaskSpec) ProtoMessage() {}
 
 func (x *BatchBoardTaskSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[460]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[461]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44706,7 +44838,7 @@ func (x *BatchBoardTaskSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchBoardTaskSpec.ProtoReflect.Descriptor instead.
 func (*BatchBoardTaskSpec) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{460}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{461}
 }
 
 func (x *BatchBoardTaskSpec) GetKey() string {
@@ -44767,7 +44899,7 @@ type BatchCreateBoardTasksRequest struct {
 
 func (x *BatchCreateBoardTasksRequest) Reset() {
 	*x = BatchCreateBoardTasksRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[461]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[462]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44779,7 +44911,7 @@ func (x *BatchCreateBoardTasksRequest) String() string {
 func (*BatchCreateBoardTasksRequest) ProtoMessage() {}
 
 func (x *BatchCreateBoardTasksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[461]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[462]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44792,7 +44924,7 @@ func (x *BatchCreateBoardTasksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchCreateBoardTasksRequest.ProtoReflect.Descriptor instead.
 func (*BatchCreateBoardTasksRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{461}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{462}
 }
 
 func (x *BatchCreateBoardTasksRequest) GetProject() string {
@@ -44860,7 +44992,7 @@ type BatchCreateBoardTasksResponse struct {
 
 func (x *BatchCreateBoardTasksResponse) Reset() {
 	*x = BatchCreateBoardTasksResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[462]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[463]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44872,7 +45004,7 @@ func (x *BatchCreateBoardTasksResponse) String() string {
 func (*BatchCreateBoardTasksResponse) ProtoMessage() {}
 
 func (x *BatchCreateBoardTasksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[462]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[463]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44885,7 +45017,7 @@ func (x *BatchCreateBoardTasksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchCreateBoardTasksResponse.ProtoReflect.Descriptor instead.
 func (*BatchCreateBoardTasksResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{462}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{463}
 }
 
 func (x *BatchCreateBoardTasksResponse) GetTasks() []*BoardMessage {
@@ -44921,7 +45053,7 @@ type ListBoardTasksRequest struct {
 
 func (x *ListBoardTasksRequest) Reset() {
 	*x = ListBoardTasksRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[463]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[464]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44933,7 +45065,7 @@ func (x *ListBoardTasksRequest) String() string {
 func (*ListBoardTasksRequest) ProtoMessage() {}
 
 func (x *ListBoardTasksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[463]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[464]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -44946,7 +45078,7 @@ func (x *ListBoardTasksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardTasksRequest.ProtoReflect.Descriptor instead.
 func (*ListBoardTasksRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{463}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{464}
 }
 
 func (x *ListBoardTasksRequest) GetScope() isListBoardTasksRequest_Scope {
@@ -45084,7 +45216,7 @@ type ListBoardTasksResponse struct {
 
 func (x *ListBoardTasksResponse) Reset() {
 	*x = ListBoardTasksResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[464]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[465]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45096,7 +45228,7 @@ func (x *ListBoardTasksResponse) String() string {
 func (*ListBoardTasksResponse) ProtoMessage() {}
 
 func (x *ListBoardTasksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[464]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[465]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45109,7 +45241,7 @@ func (x *ListBoardTasksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBoardTasksResponse.ProtoReflect.Descriptor instead.
 func (*ListBoardTasksResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{464}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{465}
 }
 
 func (x *ListBoardTasksResponse) GetTasks() []*BoardThreadSummary {
@@ -45149,7 +45281,7 @@ type ClaimBoardTaskRequest struct {
 
 func (x *ClaimBoardTaskRequest) Reset() {
 	*x = ClaimBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[465]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[466]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45161,7 +45293,7 @@ func (x *ClaimBoardTaskRequest) String() string {
 func (*ClaimBoardTaskRequest) ProtoMessage() {}
 
 func (x *ClaimBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[465]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[466]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45174,7 +45306,7 @@ func (x *ClaimBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClaimBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*ClaimBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{465}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{466}
 }
 
 func (x *ClaimBoardTaskRequest) GetId() int64 {
@@ -45298,7 +45430,7 @@ type RenewBoardTaskRequest struct {
 
 func (x *RenewBoardTaskRequest) Reset() {
 	*x = RenewBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[466]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[467]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45310,7 +45442,7 @@ func (x *RenewBoardTaskRequest) String() string {
 func (*RenewBoardTaskRequest) ProtoMessage() {}
 
 func (x *RenewBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[466]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[467]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45323,7 +45455,7 @@ func (x *RenewBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RenewBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*RenewBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{466}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{467}
 }
 
 func (x *RenewBoardTaskRequest) GetId() int64 {
@@ -45376,7 +45508,7 @@ type ReleaseBoardTaskRequest struct {
 
 func (x *ReleaseBoardTaskRequest) Reset() {
 	*x = ReleaseBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[467]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[468]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45388,7 +45520,7 @@ func (x *ReleaseBoardTaskRequest) String() string {
 func (*ReleaseBoardTaskRequest) ProtoMessage() {}
 
 func (x *ReleaseBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[467]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[468]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45401,7 +45533,7 @@ func (x *ReleaseBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*ReleaseBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{467}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{468}
 }
 
 func (x *ReleaseBoardTaskRequest) GetId() int64 {
@@ -45448,7 +45580,7 @@ type CompleteBoardTaskRequest struct {
 
 func (x *CompleteBoardTaskRequest) Reset() {
 	*x = CompleteBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[468]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[469]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45460,7 +45592,7 @@ func (x *CompleteBoardTaskRequest) String() string {
 func (*CompleteBoardTaskRequest) ProtoMessage() {}
 
 func (x *CompleteBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[468]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[469]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45473,7 +45605,7 @@ func (x *CompleteBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*CompleteBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{468}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{469}
 }
 
 func (x *CompleteBoardTaskRequest) GetId() int64 {
@@ -45527,7 +45659,7 @@ type FailBoardTaskRequest struct {
 
 func (x *FailBoardTaskRequest) Reset() {
 	*x = FailBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[469]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[470]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45539,7 +45671,7 @@ func (x *FailBoardTaskRequest) String() string {
 func (*FailBoardTaskRequest) ProtoMessage() {}
 
 func (x *FailBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[469]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[470]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45552,7 +45684,7 @@ func (x *FailBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*FailBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{469}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{470}
 }
 
 func (x *FailBoardTaskRequest) GetId() int64 {
@@ -45607,7 +45739,7 @@ type BlockBoardTaskRequest struct {
 
 func (x *BlockBoardTaskRequest) Reset() {
 	*x = BlockBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[470]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[471]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45619,7 +45751,7 @@ func (x *BlockBoardTaskRequest) String() string {
 func (*BlockBoardTaskRequest) ProtoMessage() {}
 
 func (x *BlockBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[470]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[471]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45632,7 +45764,7 @@ func (x *BlockBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlockBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*BlockBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{470}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{471}
 }
 
 func (x *BlockBoardTaskRequest) GetId() int64 {
@@ -45688,7 +45820,7 @@ type UnblockBoardTaskRequest struct {
 
 func (x *UnblockBoardTaskRequest) Reset() {
 	*x = UnblockBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[471]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[472]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45700,7 +45832,7 @@ func (x *UnblockBoardTaskRequest) String() string {
 func (*UnblockBoardTaskRequest) ProtoMessage() {}
 
 func (x *UnblockBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[471]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[472]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45713,7 +45845,7 @@ func (x *UnblockBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnblockBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*UnblockBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{471}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{472}
 }
 
 func (x *UnblockBoardTaskRequest) GetId() int64 {
@@ -45748,7 +45880,7 @@ type ReopenBoardTaskRequest struct {
 
 func (x *ReopenBoardTaskRequest) Reset() {
 	*x = ReopenBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[472]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[473]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45760,7 +45892,7 @@ func (x *ReopenBoardTaskRequest) String() string {
 func (*ReopenBoardTaskRequest) ProtoMessage() {}
 
 func (x *ReopenBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[472]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[473]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45773,7 +45905,7 @@ func (x *ReopenBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReopenBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*ReopenBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{472}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{473}
 }
 
 func (x *ReopenBoardTaskRequest) GetId() int64 {
@@ -45810,7 +45942,7 @@ type AssignBoardTaskRequest struct {
 
 func (x *AssignBoardTaskRequest) Reset() {
 	*x = AssignBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[473]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[474]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45822,7 +45954,7 @@ func (x *AssignBoardTaskRequest) String() string {
 func (*AssignBoardTaskRequest) ProtoMessage() {}
 
 func (x *AssignBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[473]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[474]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45835,7 +45967,7 @@ func (x *AssignBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssignBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*AssignBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{473}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{474}
 }
 
 func (x *AssignBoardTaskRequest) GetId() int64 {
@@ -45885,7 +46017,7 @@ type SetBoardTaskNeedsRequest struct {
 
 func (x *SetBoardTaskNeedsRequest) Reset() {
 	*x = SetBoardTaskNeedsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[474]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[475]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45897,7 +46029,7 @@ func (x *SetBoardTaskNeedsRequest) String() string {
 func (*SetBoardTaskNeedsRequest) ProtoMessage() {}
 
 func (x *SetBoardTaskNeedsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[474]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[475]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45910,7 +46042,7 @@ func (x *SetBoardTaskNeedsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetBoardTaskNeedsRequest.ProtoReflect.Descriptor instead.
 func (*SetBoardTaskNeedsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{474}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{475}
 }
 
 func (x *SetBoardTaskNeedsRequest) GetId() int64 {
@@ -45953,7 +46085,7 @@ type CancelBoardTaskRequest struct {
 
 func (x *CancelBoardTaskRequest) Reset() {
 	*x = CancelBoardTaskRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[475]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[476]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45965,7 +46097,7 @@ func (x *CancelBoardTaskRequest) String() string {
 func (*CancelBoardTaskRequest) ProtoMessage() {}
 
 func (x *CancelBoardTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[475]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[476]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -45978,7 +46110,7 @@ func (x *CancelBoardTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelBoardTaskRequest.ProtoReflect.Descriptor instead.
 func (*CancelBoardTaskRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{475}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{476}
 }
 
 func (x *CancelBoardTaskRequest) GetId() int64 {
@@ -46029,7 +46161,7 @@ type ImportedBoardTask struct {
 
 func (x *ImportedBoardTask) Reset() {
 	*x = ImportedBoardTask{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[476]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[477]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46041,7 +46173,7 @@ func (x *ImportedBoardTask) String() string {
 func (*ImportedBoardTask) ProtoMessage() {}
 
 func (x *ImportedBoardTask) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[476]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[477]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46054,7 +46186,7 @@ func (x *ImportedBoardTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportedBoardTask.ProtoReflect.Descriptor instead.
 func (*ImportedBoardTask) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{476}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{477}
 }
 
 func (x *ImportedBoardTask) GetState() BoardTaskState {
@@ -46165,7 +46297,7 @@ type ImportedBoardMessage struct {
 
 func (x *ImportedBoardMessage) Reset() {
 	*x = ImportedBoardMessage{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[477]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[478]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46177,7 +46309,7 @@ func (x *ImportedBoardMessage) String() string {
 func (*ImportedBoardMessage) ProtoMessage() {}
 
 func (x *ImportedBoardMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[477]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[478]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46190,7 +46322,7 @@ func (x *ImportedBoardMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportedBoardMessage.ProtoReflect.Descriptor instead.
 func (*ImportedBoardMessage) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{477}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{478}
 }
 
 func (x *ImportedBoardMessage) GetExternalId() string {
@@ -46313,7 +46445,7 @@ type ImportBoardRequest struct {
 
 func (x *ImportBoardRequest) Reset() {
 	*x = ImportBoardRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[478]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[479]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46325,7 +46457,7 @@ func (x *ImportBoardRequest) String() string {
 func (*ImportBoardRequest) ProtoMessage() {}
 
 func (x *ImportBoardRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[478]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[479]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46338,7 +46470,7 @@ func (x *ImportBoardRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportBoardRequest.ProtoReflect.Descriptor instead.
 func (*ImportBoardRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{478}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{479}
 }
 
 func (x *ImportBoardRequest) GetCreateProjects() bool {
@@ -46391,7 +46523,7 @@ type ImportBoardResponse struct {
 
 func (x *ImportBoardResponse) Reset() {
 	*x = ImportBoardResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[479]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[480]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46403,7 +46535,7 @@ func (x *ImportBoardResponse) String() string {
 func (*ImportBoardResponse) ProtoMessage() {}
 
 func (x *ImportBoardResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[479]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[480]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46416,7 +46548,7 @@ func (x *ImportBoardResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportBoardResponse.ProtoReflect.Descriptor instead.
 func (*ImportBoardResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{479}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{480}
 }
 
 func (x *ImportBoardResponse) GetActorsImported() int32 {
@@ -46504,7 +46636,7 @@ type CloudNode struct {
 
 func (x *CloudNode) Reset() {
 	*x = CloudNode{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[480]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[481]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46516,7 +46648,7 @@ func (x *CloudNode) String() string {
 func (*CloudNode) ProtoMessage() {}
 
 func (x *CloudNode) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[480]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[481]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46529,7 +46661,7 @@ func (x *CloudNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloudNode.ProtoReflect.Descriptor instead.
 func (*CloudNode) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{480}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{481}
 }
 
 func (x *CloudNode) GetHostname() string {
@@ -46665,7 +46797,7 @@ type CloudOffer struct {
 
 func (x *CloudOffer) Reset() {
 	*x = CloudOffer{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[481]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[482]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46677,7 +46809,7 @@ func (x *CloudOffer) String() string {
 func (*CloudOffer) ProtoMessage() {}
 
 func (x *CloudOffer) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[481]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[482]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46690,7 +46822,7 @@ func (x *CloudOffer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloudOffer.ProtoReflect.Descriptor instead.
 func (*CloudOffer) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{481}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{482}
 }
 
 func (x *CloudOffer) GetPlan() string {
@@ -46767,7 +46899,7 @@ type ListCloudOffersRequest struct {
 
 func (x *ListCloudOffersRequest) Reset() {
 	*x = ListCloudOffersRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[482]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[483]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46779,7 +46911,7 @@ func (x *ListCloudOffersRequest) String() string {
 func (*ListCloudOffersRequest) ProtoMessage() {}
 
 func (x *ListCloudOffersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[482]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[483]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46792,7 +46924,7 @@ func (x *ListCloudOffersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCloudOffersRequest.ProtoReflect.Descriptor instead.
 func (*ListCloudOffersRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{482}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{483}
 }
 
 func (x *ListCloudOffersRequest) GetRegion() string {
@@ -46819,7 +46951,7 @@ type ListCloudOffersResponse struct {
 
 func (x *ListCloudOffersResponse) Reset() {
 	*x = ListCloudOffersResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[483]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[484]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46831,7 +46963,7 @@ func (x *ListCloudOffersResponse) String() string {
 func (*ListCloudOffersResponse) ProtoMessage() {}
 
 func (x *ListCloudOffersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[483]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[484]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46844,7 +46976,7 @@ func (x *ListCloudOffersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCloudOffersResponse.ProtoReflect.Descriptor instead.
 func (*ListCloudOffersResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{483}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{484}
 }
 
 func (x *ListCloudOffersResponse) GetOffers() []*CloudOffer {
@@ -46895,7 +47027,7 @@ type CreateCloudNodeRequest struct {
 
 func (x *CreateCloudNodeRequest) Reset() {
 	*x = CreateCloudNodeRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[484]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[485]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46907,7 +47039,7 @@ func (x *CreateCloudNodeRequest) String() string {
 func (*CreateCloudNodeRequest) ProtoMessage() {}
 
 func (x *CreateCloudNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[484]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[485]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46920,7 +47052,7 @@ func (x *CreateCloudNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateCloudNodeRequest.ProtoReflect.Descriptor instead.
 func (*CreateCloudNodeRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{484}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{485}
 }
 
 func (x *CreateCloudNodeRequest) GetPlan() string {
@@ -46961,7 +47093,7 @@ type ListCloudNodesRequest struct {
 
 func (x *ListCloudNodesRequest) Reset() {
 	*x = ListCloudNodesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[485]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[486]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46973,7 +47105,7 @@ func (x *ListCloudNodesRequest) String() string {
 func (*ListCloudNodesRequest) ProtoMessage() {}
 
 func (x *ListCloudNodesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[485]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[486]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -46986,7 +47118,7 @@ func (x *ListCloudNodesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCloudNodesRequest.ProtoReflect.Descriptor instead.
 func (*ListCloudNodesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{485}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{486}
 }
 
 func (x *ListCloudNodesRequest) GetAll() bool {
@@ -47006,7 +47138,7 @@ type ListCloudNodesResponse struct {
 
 func (x *ListCloudNodesResponse) Reset() {
 	*x = ListCloudNodesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[486]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[487]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47018,7 +47150,7 @@ func (x *ListCloudNodesResponse) String() string {
 func (*ListCloudNodesResponse) ProtoMessage() {}
 
 func (x *ListCloudNodesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[486]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[487]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47031,7 +47163,7 @@ func (x *ListCloudNodesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCloudNodesResponse.ProtoReflect.Descriptor instead.
 func (*ListCloudNodesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{486}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{487}
 }
 
 func (x *ListCloudNodesResponse) GetNodes() []*CloudNode {
@@ -47056,7 +47188,7 @@ type UpdateCloudNodeRequest struct {
 
 func (x *UpdateCloudNodeRequest) Reset() {
 	*x = UpdateCloudNodeRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[487]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[488]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47068,7 +47200,7 @@ func (x *UpdateCloudNodeRequest) String() string {
 func (*UpdateCloudNodeRequest) ProtoMessage() {}
 
 func (x *UpdateCloudNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[487]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[488]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47081,7 +47213,7 @@ func (x *UpdateCloudNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateCloudNodeRequest.ProtoReflect.Descriptor instead.
 func (*UpdateCloudNodeRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{487}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{488}
 }
 
 func (x *UpdateCloudNodeRequest) GetHostname() string {
@@ -47112,7 +47244,7 @@ type DestroyCloudNodeRequest struct {
 
 func (x *DestroyCloudNodeRequest) Reset() {
 	*x = DestroyCloudNodeRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[488]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[489]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47124,7 +47256,7 @@ func (x *DestroyCloudNodeRequest) String() string {
 func (*DestroyCloudNodeRequest) ProtoMessage() {}
 
 func (x *DestroyCloudNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[488]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[489]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47137,7 +47269,7 @@ func (x *DestroyCloudNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DestroyCloudNodeRequest.ProtoReflect.Descriptor instead.
 func (*DestroyCloudNodeRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{488}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{489}
 }
 
 func (x *DestroyCloudNodeRequest) GetHostname() string {
@@ -47176,7 +47308,7 @@ type CloudSecret struct {
 
 func (x *CloudSecret) Reset() {
 	*x = CloudSecret{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[489]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[490]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47188,7 +47320,7 @@ func (x *CloudSecret) String() string {
 func (*CloudSecret) ProtoMessage() {}
 
 func (x *CloudSecret) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[489]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[490]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47201,7 +47333,7 @@ func (x *CloudSecret) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloudSecret.ProtoReflect.Descriptor instead.
 func (*CloudSecret) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{489}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{490}
 }
 
 func (x *CloudSecret) GetName() string {
@@ -47252,7 +47384,7 @@ type PutCloudSecretRequest struct {
 
 func (x *PutCloudSecretRequest) Reset() {
 	*x = PutCloudSecretRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[490]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[491]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47264,7 +47396,7 @@ func (x *PutCloudSecretRequest) String() string {
 func (*PutCloudSecretRequest) ProtoMessage() {}
 
 func (x *PutCloudSecretRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[490]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[491]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47277,7 +47409,7 @@ func (x *PutCloudSecretRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutCloudSecretRequest.ProtoReflect.Descriptor instead.
 func (*PutCloudSecretRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{490}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{491}
 }
 
 func (x *PutCloudSecretRequest) GetName() string {
@@ -47302,7 +47434,7 @@ type ListCloudSecretsRequest struct {
 
 func (x *ListCloudSecretsRequest) Reset() {
 	*x = ListCloudSecretsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[491]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[492]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47314,7 +47446,7 @@ func (x *ListCloudSecretsRequest) String() string {
 func (*ListCloudSecretsRequest) ProtoMessage() {}
 
 func (x *ListCloudSecretsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[491]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[492]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47327,7 +47459,7 @@ func (x *ListCloudSecretsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCloudSecretsRequest.ProtoReflect.Descriptor instead.
 func (*ListCloudSecretsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{491}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{492}
 }
 
 type ListCloudSecretsResponse struct {
@@ -47339,7 +47471,7 @@ type ListCloudSecretsResponse struct {
 
 func (x *ListCloudSecretsResponse) Reset() {
 	*x = ListCloudSecretsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[492]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[493]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47351,7 +47483,7 @@ func (x *ListCloudSecretsResponse) String() string {
 func (*ListCloudSecretsResponse) ProtoMessage() {}
 
 func (x *ListCloudSecretsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[492]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[493]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47364,7 +47496,7 @@ func (x *ListCloudSecretsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCloudSecretsResponse.ProtoReflect.Descriptor instead.
 func (*ListCloudSecretsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{492}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{493}
 }
 
 func (x *ListCloudSecretsResponse) GetSecrets() []*CloudSecret {
@@ -47383,7 +47515,7 @@ type DeleteCloudSecretRequest struct {
 
 func (x *DeleteCloudSecretRequest) Reset() {
 	*x = DeleteCloudSecretRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[493]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[494]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47395,7 +47527,7 @@ func (x *DeleteCloudSecretRequest) String() string {
 func (*DeleteCloudSecretRequest) ProtoMessage() {}
 
 func (x *DeleteCloudSecretRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[493]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[494]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47408,7 +47540,7 @@ func (x *DeleteCloudSecretRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteCloudSecretRequest.ProtoReflect.Descriptor instead.
 func (*DeleteCloudSecretRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{493}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{494}
 }
 
 func (x *DeleteCloudSecretRequest) GetName() string {
@@ -47444,7 +47576,7 @@ type ReportCloudBootRequest struct {
 
 func (x *ReportCloudBootRequest) Reset() {
 	*x = ReportCloudBootRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[494]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[495]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47456,7 +47588,7 @@ func (x *ReportCloudBootRequest) String() string {
 func (*ReportCloudBootRequest) ProtoMessage() {}
 
 func (x *ReportCloudBootRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[494]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[495]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47469,7 +47601,7 @@ func (x *ReportCloudBootRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCloudBootRequest.ProtoReflect.Descriptor instead.
 func (*ReportCloudBootRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{494}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{495}
 }
 
 func (x *ReportCloudBootRequest) GetHostname() string {
@@ -47522,7 +47654,7 @@ type ReportCloudBootResponse struct {
 
 func (x *ReportCloudBootResponse) Reset() {
 	*x = ReportCloudBootResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[495]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[496]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47534,7 +47666,7 @@ func (x *ReportCloudBootResponse) String() string {
 func (*ReportCloudBootResponse) ProtoMessage() {}
 
 func (x *ReportCloudBootResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[495]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[496]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47547,7 +47679,7 @@ func (x *ReportCloudBootResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCloudBootResponse.ProtoReflect.Descriptor instead.
 func (*ReportCloudBootResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{495}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{496}
 }
 
 type TakeCloudBootSecretsRequest struct {
@@ -47560,7 +47692,7 @@ type TakeCloudBootSecretsRequest struct {
 
 func (x *TakeCloudBootSecretsRequest) Reset() {
 	*x = TakeCloudBootSecretsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[496]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[497]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47572,7 +47704,7 @@ func (x *TakeCloudBootSecretsRequest) String() string {
 func (*TakeCloudBootSecretsRequest) ProtoMessage() {}
 
 func (x *TakeCloudBootSecretsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[496]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[497]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47585,7 +47717,7 @@ func (x *TakeCloudBootSecretsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TakeCloudBootSecretsRequest.ProtoReflect.Descriptor instead.
 func (*TakeCloudBootSecretsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{496}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{497}
 }
 
 func (x *TakeCloudBootSecretsRequest) GetHostname() string {
@@ -47615,7 +47747,7 @@ type CladefsSecrets struct {
 
 func (x *CladefsSecrets) Reset() {
 	*x = CladefsSecrets{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[497]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[498]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47627,7 +47759,7 @@ func (x *CladefsSecrets) String() string {
 func (*CladefsSecrets) ProtoMessage() {}
 
 func (x *CladefsSecrets) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[497]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[498]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47640,7 +47772,7 @@ func (x *CladefsSecrets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CladefsSecrets.ProtoReflect.Descriptor instead.
 func (*CladefsSecrets) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{497}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{498}
 }
 
 func (x *CladefsSecrets) GetCladefsdEnv() string {
@@ -47681,7 +47813,7 @@ type CladefsPeerTLS struct {
 
 func (x *CladefsPeerTLS) Reset() {
 	*x = CladefsPeerTLS{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[498]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[499]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47693,7 +47825,7 @@ func (x *CladefsPeerTLS) String() string {
 func (*CladefsPeerTLS) ProtoMessage() {}
 
 func (x *CladefsPeerTLS) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[498]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[499]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47706,7 +47838,7 @@ func (x *CladefsPeerTLS) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CladefsPeerTLS.ProtoReflect.Descriptor instead.
 func (*CladefsPeerTLS) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{498}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{499}
 }
 
 func (x *CladefsPeerTLS) GetCaCrt() string {
@@ -47740,7 +47872,7 @@ type GetCladefsSecretsRequest struct {
 
 func (x *GetCladefsSecretsRequest) Reset() {
 	*x = GetCladefsSecretsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[499]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[500]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47752,7 +47884,7 @@ func (x *GetCladefsSecretsRequest) String() string {
 func (*GetCladefsSecretsRequest) ProtoMessage() {}
 
 func (x *GetCladefsSecretsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[499]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[500]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47765,7 +47897,7 @@ func (x *GetCladefsSecretsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCladefsSecretsRequest.ProtoReflect.Descriptor instead.
 func (*GetCladefsSecretsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{499}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{500}
 }
 
 func (x *GetCladefsSecretsRequest) GetClusterId() string {
@@ -47810,7 +47942,7 @@ type EnsureOSBaseImageRequest struct {
 
 func (x *EnsureOSBaseImageRequest) Reset() {
 	*x = EnsureOSBaseImageRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[500]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[501]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47822,7 +47954,7 @@ func (x *EnsureOSBaseImageRequest) String() string {
 func (*EnsureOSBaseImageRequest) ProtoMessage() {}
 
 func (x *EnsureOSBaseImageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[500]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[501]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47835,7 +47967,7 @@ func (x *EnsureOSBaseImageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnsureOSBaseImageRequest.ProtoReflect.Descriptor instead.
 func (*EnsureOSBaseImageRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{500}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{501}
 }
 
 func (x *EnsureOSBaseImageRequest) GetClusterId() string {
@@ -47917,7 +48049,7 @@ type EnsureOSBaseImageResponse struct {
 
 func (x *EnsureOSBaseImageResponse) Reset() {
 	*x = EnsureOSBaseImageResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[501]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[502]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47929,7 +48061,7 @@ func (x *EnsureOSBaseImageResponse) String() string {
 func (*EnsureOSBaseImageResponse) ProtoMessage() {}
 
 func (x *EnsureOSBaseImageResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[501]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[502]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47942,7 +48074,7 @@ func (x *EnsureOSBaseImageResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnsureOSBaseImageResponse.ProtoReflect.Descriptor instead.
 func (*EnsureOSBaseImageResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{501}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{502}
 }
 
 func (x *EnsureOSBaseImageResponse) GetCell() *CladefsCell {
@@ -47966,7 +48098,7 @@ type ImportOSBaseImageRequest struct {
 
 func (x *ImportOSBaseImageRequest) Reset() {
 	*x = ImportOSBaseImageRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[502]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[503]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47978,7 +48110,7 @@ func (x *ImportOSBaseImageRequest) String() string {
 func (*ImportOSBaseImageRequest) ProtoMessage() {}
 
 func (x *ImportOSBaseImageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[502]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[503]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -47991,7 +48123,7 @@ func (x *ImportOSBaseImageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportOSBaseImageRequest.ProtoReflect.Descriptor instead.
 func (*ImportOSBaseImageRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{502}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{503}
 }
 
 func (x *ImportOSBaseImageRequest) GetKey() string {
@@ -48045,7 +48177,7 @@ type ImportOSBaseImageResponse struct {
 
 func (x *ImportOSBaseImageResponse) Reset() {
 	*x = ImportOSBaseImageResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[503]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[504]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -48057,7 +48189,7 @@ func (x *ImportOSBaseImageResponse) String() string {
 func (*ImportOSBaseImageResponse) ProtoMessage() {}
 
 func (x *ImportOSBaseImageResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[503]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[504]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -48070,7 +48202,7 @@ func (x *ImportOSBaseImageResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportOSBaseImageResponse.ProtoReflect.Descriptor instead.
 func (*ImportOSBaseImageResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{503}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{504}
 }
 
 func (x *ImportOSBaseImageResponse) GetCell() *CladefsCell {
@@ -48126,7 +48258,7 @@ type CIRun struct {
 
 func (x *CIRun) Reset() {
 	*x = CIRun{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[504]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[505]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -48138,7 +48270,7 @@ func (x *CIRun) String() string {
 func (*CIRun) ProtoMessage() {}
 
 func (x *CIRun) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[504]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[505]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -48151,7 +48283,7 @@ func (x *CIRun) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIRun.ProtoReflect.Descriptor instead.
 func (*CIRun) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{504}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{505}
 }
 
 func (x *CIRun) GetId() string {
@@ -48375,7 +48507,7 @@ type CIStep struct {
 
 func (x *CIStep) Reset() {
 	*x = CIStep{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[505]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[506]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -48387,7 +48519,7 @@ func (x *CIStep) String() string {
 func (*CIStep) ProtoMessage() {}
 
 func (x *CIStep) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[505]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[506]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -48400,7 +48532,7 @@ func (x *CIStep) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIStep.ProtoReflect.Descriptor instead.
 func (*CIStep) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{505}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{506}
 }
 
 func (x *CIStep) GetIndex() int32 {
@@ -48488,7 +48620,7 @@ type CIAnnotation struct {
 
 func (x *CIAnnotation) Reset() {
 	*x = CIAnnotation{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[506]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[507]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -48500,7 +48632,7 @@ func (x *CIAnnotation) String() string {
 func (*CIAnnotation) ProtoMessage() {}
 
 func (x *CIAnnotation) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[506]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[507]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -48513,7 +48645,7 @@ func (x *CIAnnotation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIAnnotation.ProtoReflect.Descriptor instead.
 func (*CIAnnotation) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{506}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{507}
 }
 
 func (x *CIAnnotation) GetJobId() string {
@@ -48618,7 +48750,7 @@ type CIJob struct {
 
 func (x *CIJob) Reset() {
 	*x = CIJob{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[507]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[508]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -48630,7 +48762,7 @@ func (x *CIJob) String() string {
 func (*CIJob) ProtoMessage() {}
 
 func (x *CIJob) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[507]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[508]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -48643,7 +48775,7 @@ func (x *CIJob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIJob.ProtoReflect.Descriptor instead.
 func (*CIJob) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{507}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{508}
 }
 
 func (x *CIJob) GetId() string {
@@ -48910,7 +49042,7 @@ type CIBlob struct {
 
 func (x *CIBlob) Reset() {
 	*x = CIBlob{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[508]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[509]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -48922,7 +49054,7 @@ func (x *CIBlob) String() string {
 func (*CIBlob) ProtoMessage() {}
 
 func (x *CIBlob) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[508]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[509]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -48935,7 +49067,7 @@ func (x *CIBlob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIBlob.ProtoReflect.Descriptor instead.
 func (*CIBlob) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{508}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{509}
 }
 
 func (x *CIBlob) GetKind() string {
@@ -49034,7 +49166,7 @@ type CIPerfSummary struct {
 
 func (x *CIPerfSummary) Reset() {
 	*x = CIPerfSummary{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[509]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[510]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49046,7 +49178,7 @@ func (x *CIPerfSummary) String() string {
 func (*CIPerfSummary) ProtoMessage() {}
 
 func (x *CIPerfSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[509]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[510]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49059,7 +49191,7 @@ func (x *CIPerfSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIPerfSummary.ProtoReflect.Descriptor instead.
 func (*CIPerfSummary) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{509}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{510}
 }
 
 func (x *CIPerfSummary) GetWallClockMs() int64 {
@@ -49133,7 +49265,7 @@ type CIRunDetail struct {
 
 func (x *CIRunDetail) Reset() {
 	*x = CIRunDetail{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[510]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[511]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49145,7 +49277,7 @@ func (x *CIRunDetail) String() string {
 func (*CIRunDetail) ProtoMessage() {}
 
 func (x *CIRunDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[510]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[511]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49158,7 +49290,7 @@ func (x *CIRunDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIRunDetail.ProtoReflect.Descriptor instead.
 func (*CIRunDetail) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{510}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{511}
 }
 
 func (x *CIRunDetail) GetRun() *CIRun {
@@ -49247,7 +49379,7 @@ type StartCIRunRequest struct {
 
 func (x *StartCIRunRequest) Reset() {
 	*x = StartCIRunRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[511]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[512]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49259,7 +49391,7 @@ func (x *StartCIRunRequest) String() string {
 func (*StartCIRunRequest) ProtoMessage() {}
 
 func (x *StartCIRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[511]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[512]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49272,7 +49404,7 @@ func (x *StartCIRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartCIRunRequest.ProtoReflect.Descriptor instead.
 func (*StartCIRunRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{511}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{512}
 }
 
 func (x *StartCIRunRequest) GetProject() string {
@@ -49426,7 +49558,7 @@ type ListCIRunsRequest struct {
 
 func (x *ListCIRunsRequest) Reset() {
 	*x = ListCIRunsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[512]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[513]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49438,7 +49570,7 @@ func (x *ListCIRunsRequest) String() string {
 func (*ListCIRunsRequest) ProtoMessage() {}
 
 func (x *ListCIRunsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[512]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[513]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49451,7 +49583,7 @@ func (x *ListCIRunsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCIRunsRequest.ProtoReflect.Descriptor instead.
 func (*ListCIRunsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{512}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{513}
 }
 
 func (x *ListCIRunsRequest) GetProject() string {
@@ -49505,7 +49637,7 @@ type ListCIRunsResponse struct {
 
 func (x *ListCIRunsResponse) Reset() {
 	*x = ListCIRunsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[513]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[514]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49517,7 +49649,7 @@ func (x *ListCIRunsResponse) String() string {
 func (*ListCIRunsResponse) ProtoMessage() {}
 
 func (x *ListCIRunsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[513]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[514]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49530,7 +49662,7 @@ func (x *ListCIRunsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCIRunsResponse.ProtoReflect.Descriptor instead.
 func (*ListCIRunsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{513}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{514}
 }
 
 func (x *ListCIRunsResponse) GetRuns() []*CIRun {
@@ -49550,7 +49682,7 @@ type GetCIRunRequest struct {
 
 func (x *GetCIRunRequest) Reset() {
 	*x = GetCIRunRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[514]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[515]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49562,7 +49694,7 @@ func (x *GetCIRunRequest) String() string {
 func (*GetCIRunRequest) ProtoMessage() {}
 
 func (x *GetCIRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[514]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[515]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49575,7 +49707,7 @@ func (x *GetCIRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCIRunRequest.ProtoReflect.Descriptor instead.
 func (*GetCIRunRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{514}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{515}
 }
 
 func (x *GetCIRunRequest) GetRunId() string {
@@ -49615,7 +49747,7 @@ type RerunCINodesRequest struct {
 
 func (x *RerunCINodesRequest) Reset() {
 	*x = RerunCINodesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[515]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[516]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49627,7 +49759,7 @@ func (x *RerunCINodesRequest) String() string {
 func (*RerunCINodesRequest) ProtoMessage() {}
 
 func (x *RerunCINodesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[515]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[516]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49640,7 +49772,7 @@ func (x *RerunCINodesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RerunCINodesRequest.ProtoReflect.Descriptor instead.
 func (*RerunCINodesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{515}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{516}
 }
 
 func (x *RerunCINodesRequest) GetRunId() string {
@@ -49730,7 +49862,7 @@ type CancelCIRunRequest struct {
 
 func (x *CancelCIRunRequest) Reset() {
 	*x = CancelCIRunRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[516]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[517]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49742,7 +49874,7 @@ func (x *CancelCIRunRequest) String() string {
 func (*CancelCIRunRequest) ProtoMessage() {}
 
 func (x *CancelCIRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[516]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[517]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49755,7 +49887,7 @@ func (x *CancelCIRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelCIRunRequest.ProtoReflect.Descriptor instead.
 func (*CancelCIRunRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{516}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{517}
 }
 
 func (x *CancelCIRunRequest) GetRunId() string {
@@ -49788,7 +49920,7 @@ type GetCILogRequest struct {
 
 func (x *GetCILogRequest) Reset() {
 	*x = GetCILogRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[517]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[518]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49800,7 +49932,7 @@ func (x *GetCILogRequest) String() string {
 func (*GetCILogRequest) ProtoMessage() {}
 
 func (x *GetCILogRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[517]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[518]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49813,7 +49945,7 @@ func (x *GetCILogRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCILogRequest.ProtoReflect.Descriptor instead.
 func (*GetCILogRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{517}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{518}
 }
 
 func (x *GetCILogRequest) GetRunId() string {
@@ -49874,7 +50006,7 @@ type GetCILogResponse struct {
 
 func (x *GetCILogResponse) Reset() {
 	*x = GetCILogResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[518]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[519]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49886,7 +50018,7 @@ func (x *GetCILogResponse) String() string {
 func (*GetCILogResponse) ProtoMessage() {}
 
 func (x *GetCILogResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[518]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[519]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49899,7 +50031,7 @@ func (x *GetCILogResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCILogResponse.ProtoReflect.Descriptor instead.
 func (*GetCILogResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{518}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{519}
 }
 
 func (x *GetCILogResponse) GetRunId() string {
@@ -49972,7 +50104,7 @@ type GetCIOutputRequest struct {
 
 func (x *GetCIOutputRequest) Reset() {
 	*x = GetCIOutputRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[519]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[520]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -49984,7 +50116,7 @@ func (x *GetCIOutputRequest) String() string {
 func (*GetCIOutputRequest) ProtoMessage() {}
 
 func (x *GetCIOutputRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[519]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[520]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -49997,7 +50129,7 @@ func (x *GetCIOutputRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCIOutputRequest.ProtoReflect.Descriptor instead.
 func (*GetCIOutputRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{519}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{520}
 }
 
 func (x *GetCIOutputRequest) GetRunId() string {
@@ -50032,7 +50164,7 @@ type GetCIOutputResponse struct {
 
 func (x *GetCIOutputResponse) Reset() {
 	*x = GetCIOutputResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[520]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[521]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50044,7 +50176,7 @@ func (x *GetCIOutputResponse) String() string {
 func (*GetCIOutputResponse) ProtoMessage() {}
 
 func (x *GetCIOutputResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[520]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[521]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50057,7 +50189,7 @@ func (x *GetCIOutputResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCIOutputResponse.ProtoReflect.Descriptor instead.
 func (*GetCIOutputResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{520}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{521}
 }
 
 func (x *GetCIOutputResponse) GetRunId() string {
@@ -50100,7 +50232,7 @@ type CIArtifact struct {
 
 func (x *CIArtifact) Reset() {
 	*x = CIArtifact{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[521]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[522]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50112,7 +50244,7 @@ func (x *CIArtifact) String() string {
 func (*CIArtifact) ProtoMessage() {}
 
 func (x *CIArtifact) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[521]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[522]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50125,7 +50257,7 @@ func (x *CIArtifact) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIArtifact.ProtoReflect.Descriptor instead.
 func (*CIArtifact) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{521}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{522}
 }
 
 func (x *CIArtifact) GetRunId() string {
@@ -50187,7 +50319,7 @@ type ListCIArtifactsRequest struct {
 
 func (x *ListCIArtifactsRequest) Reset() {
 	*x = ListCIArtifactsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[522]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[523]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50199,7 +50331,7 @@ func (x *ListCIArtifactsRequest) String() string {
 func (*ListCIArtifactsRequest) ProtoMessage() {}
 
 func (x *ListCIArtifactsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[522]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[523]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50212,7 +50344,7 @@ func (x *ListCIArtifactsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCIArtifactsRequest.ProtoReflect.Descriptor instead.
 func (*ListCIArtifactsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{522}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{523}
 }
 
 func (x *ListCIArtifactsRequest) GetRunId() string {
@@ -50232,7 +50364,7 @@ type ListCIArtifactsResponse struct {
 
 func (x *ListCIArtifactsResponse) Reset() {
 	*x = ListCIArtifactsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[523]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[524]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50244,7 +50376,7 @@ func (x *ListCIArtifactsResponse) String() string {
 func (*ListCIArtifactsResponse) ProtoMessage() {}
 
 func (x *ListCIArtifactsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[523]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[524]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50257,7 +50389,7 @@ func (x *ListCIArtifactsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCIArtifactsResponse.ProtoReflect.Descriptor instead.
 func (*ListCIArtifactsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{523}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{524}
 }
 
 func (x *ListCIArtifactsResponse) GetRunId() string {
@@ -50294,7 +50426,7 @@ type GetCIArtifactRequest struct {
 
 func (x *GetCIArtifactRequest) Reset() {
 	*x = GetCIArtifactRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[524]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[525]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50306,7 +50438,7 @@ func (x *GetCIArtifactRequest) String() string {
 func (*GetCIArtifactRequest) ProtoMessage() {}
 
 func (x *GetCIArtifactRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[524]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[525]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50319,7 +50451,7 @@ func (x *GetCIArtifactRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCIArtifactRequest.ProtoReflect.Descriptor instead.
 func (*GetCIArtifactRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{524}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{525}
 }
 
 func (x *GetCIArtifactRequest) GetRunId() string {
@@ -50375,7 +50507,7 @@ type CIArtifactEntry struct {
 
 func (x *CIArtifactEntry) Reset() {
 	*x = CIArtifactEntry{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[525]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[526]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50387,7 +50519,7 @@ func (x *CIArtifactEntry) String() string {
 func (*CIArtifactEntry) ProtoMessage() {}
 
 func (x *CIArtifactEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[525]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[526]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50400,7 +50532,7 @@ func (x *CIArtifactEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIArtifactEntry.ProtoReflect.Descriptor instead.
 func (*CIArtifactEntry) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{525}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{526}
 }
 
 func (x *CIArtifactEntry) GetPath() string {
@@ -50439,7 +50571,7 @@ type GetCIArtifactResponse struct {
 
 func (x *GetCIArtifactResponse) Reset() {
 	*x = GetCIArtifactResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[526]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[527]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50451,7 +50583,7 @@ func (x *GetCIArtifactResponse) String() string {
 func (*GetCIArtifactResponse) ProtoMessage() {}
 
 func (x *GetCIArtifactResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[526]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[527]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50464,7 +50596,7 @@ func (x *GetCIArtifactResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCIArtifactResponse.ProtoReflect.Descriptor instead.
 func (*GetCIArtifactResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{526}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{527}
 }
 
 func (x *GetCIArtifactResponse) GetArtifact() *CIArtifact {
@@ -50509,7 +50641,7 @@ type SweepCIObjectsRequest struct {
 
 func (x *SweepCIObjectsRequest) Reset() {
 	*x = SweepCIObjectsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[527]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[528]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50521,7 +50653,7 @@ func (x *SweepCIObjectsRequest) String() string {
 func (*SweepCIObjectsRequest) ProtoMessage() {}
 
 func (x *SweepCIObjectsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[527]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[528]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50534,7 +50666,7 @@ func (x *SweepCIObjectsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SweepCIObjectsRequest.ProtoReflect.Descriptor instead.
 func (*SweepCIObjectsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{527}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{528}
 }
 
 func (x *SweepCIObjectsRequest) GetDryRun() bool {
@@ -50575,7 +50707,7 @@ type SweepCIObjectsResponse struct {
 
 func (x *SweepCIObjectsResponse) Reset() {
 	*x = SweepCIObjectsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[528]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[529]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50587,7 +50719,7 @@ func (x *SweepCIObjectsResponse) String() string {
 func (*SweepCIObjectsResponse) ProtoMessage() {}
 
 func (x *SweepCIObjectsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[528]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[529]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50600,7 +50732,7 @@ func (x *SweepCIObjectsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SweepCIObjectsResponse.ProtoReflect.Descriptor instead.
 func (*SweepCIObjectsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{528}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{529}
 }
 
 func (x *SweepCIObjectsResponse) GetDryRun() bool {
@@ -50683,7 +50815,7 @@ type ReportCIJobResultRequest struct {
 
 func (x *ReportCIJobResultRequest) Reset() {
 	*x = ReportCIJobResultRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[529]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[530]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50695,7 +50827,7 @@ func (x *ReportCIJobResultRequest) String() string {
 func (*ReportCIJobResultRequest) ProtoMessage() {}
 
 func (x *ReportCIJobResultRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[529]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[530]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50708,7 +50840,7 @@ func (x *ReportCIJobResultRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCIJobResultRequest.ProtoReflect.Descriptor instead.
 func (*ReportCIJobResultRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{529}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{530}
 }
 
 func (x *ReportCIJobResultRequest) GetRunId() string {
@@ -50782,7 +50914,7 @@ type ReportCIJobResultResponse struct {
 
 func (x *ReportCIJobResultResponse) Reset() {
 	*x = ReportCIJobResultResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[530]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[531]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50794,7 +50926,7 @@ func (x *ReportCIJobResultResponse) String() string {
 func (*ReportCIJobResultResponse) ProtoMessage() {}
 
 func (x *ReportCIJobResultResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[530]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[531]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50807,7 +50939,7 @@ func (x *ReportCIJobResultResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCIJobResultResponse.ProtoReflect.Descriptor instead.
 func (*ReportCIJobResultResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{530}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{531}
 }
 
 type PutCIBlobRequest struct {
@@ -50825,7 +50957,7 @@ type PutCIBlobRequest struct {
 
 func (x *PutCIBlobRequest) Reset() {
 	*x = PutCIBlobRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[531]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[532]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50837,7 +50969,7 @@ func (x *PutCIBlobRequest) String() string {
 func (*PutCIBlobRequest) ProtoMessage() {}
 
 func (x *PutCIBlobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[531]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[532]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50850,7 +50982,7 @@ func (x *PutCIBlobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutCIBlobRequest.ProtoReflect.Descriptor instead.
 func (*PutCIBlobRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{531}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{532}
 }
 
 func (x *PutCIBlobRequest) GetKind() string {
@@ -50911,7 +51043,7 @@ type PutCIBlobResponse struct {
 
 func (x *PutCIBlobResponse) Reset() {
 	*x = PutCIBlobResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[532]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[533]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50923,7 +51055,7 @@ func (x *PutCIBlobResponse) String() string {
 func (*PutCIBlobResponse) ProtoMessage() {}
 
 func (x *PutCIBlobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[532]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[533]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50936,7 +51068,7 @@ func (x *PutCIBlobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutCIBlobResponse.ProtoReflect.Descriptor instead.
 func (*PutCIBlobResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{532}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{533}
 }
 
 func (x *PutCIBlobResponse) GetBlob() *CIBlob {
@@ -50958,7 +51090,7 @@ type GetCIBlobRequest struct {
 
 func (x *GetCIBlobRequest) Reset() {
 	*x = GetCIBlobRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[533]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[534]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50970,7 +51102,7 @@ func (x *GetCIBlobRequest) String() string {
 func (*GetCIBlobRequest) ProtoMessage() {}
 
 func (x *GetCIBlobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[533]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[534]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -50983,7 +51115,7 @@ func (x *GetCIBlobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCIBlobRequest.ProtoReflect.Descriptor instead.
 func (*GetCIBlobRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{533}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{534}
 }
 
 func (x *GetCIBlobRequest) GetKind() string {
@@ -51024,7 +51156,7 @@ type GetCIBlobResponse struct {
 
 func (x *GetCIBlobResponse) Reset() {
 	*x = GetCIBlobResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[534]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[535]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51036,7 +51168,7 @@ func (x *GetCIBlobResponse) String() string {
 func (*GetCIBlobResponse) ProtoMessage() {}
 
 func (x *GetCIBlobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[534]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[535]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -51049,7 +51181,7 @@ func (x *GetCIBlobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCIBlobResponse.ProtoReflect.Descriptor instead.
 func (*GetCIBlobResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{534}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{535}
 }
 
 func (x *GetCIBlobResponse) GetBlob() *CIBlob {
@@ -51099,7 +51231,7 @@ type CIWorkflow struct {
 
 func (x *CIWorkflow) Reset() {
 	*x = CIWorkflow{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[535]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[536]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51111,7 +51243,7 @@ func (x *CIWorkflow) String() string {
 func (*CIWorkflow) ProtoMessage() {}
 
 func (x *CIWorkflow) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[535]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[536]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -51124,7 +51256,7 @@ func (x *CIWorkflow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIWorkflow.ProtoReflect.Descriptor instead.
 func (*CIWorkflow) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{535}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{536}
 }
 
 func (x *CIWorkflow) GetName() string {
@@ -51323,7 +51455,7 @@ type RegisterCIWorkflowRequest struct {
 
 func (x *RegisterCIWorkflowRequest) Reset() {
 	*x = RegisterCIWorkflowRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[536]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[537]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51335,7 +51467,7 @@ func (x *RegisterCIWorkflowRequest) String() string {
 func (*RegisterCIWorkflowRequest) ProtoMessage() {}
 
 func (x *RegisterCIWorkflowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[536]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[537]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -51348,7 +51480,7 @@ func (x *RegisterCIWorkflowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterCIWorkflowRequest.ProtoReflect.Descriptor instead.
 func (*RegisterCIWorkflowRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{536}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{537}
 }
 
 func (x *RegisterCIWorkflowRequest) GetName() string {
@@ -51442,7 +51574,7 @@ type ListCIWorkflowsRequest struct {
 
 func (x *ListCIWorkflowsRequest) Reset() {
 	*x = ListCIWorkflowsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[537]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[538]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51454,7 +51586,7 @@ func (x *ListCIWorkflowsRequest) String() string {
 func (*ListCIWorkflowsRequest) ProtoMessage() {}
 
 func (x *ListCIWorkflowsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[537]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[538]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -51467,7 +51599,7 @@ func (x *ListCIWorkflowsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCIWorkflowsRequest.ProtoReflect.Descriptor instead.
 func (*ListCIWorkflowsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{537}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{538}
 }
 
 func (x *ListCIWorkflowsRequest) GetProject() string {
@@ -51507,7 +51639,7 @@ type ListCIWorkflowsResponse struct {
 
 func (x *ListCIWorkflowsResponse) Reset() {
 	*x = ListCIWorkflowsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[538]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[539]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51519,7 +51651,7 @@ func (x *ListCIWorkflowsResponse) String() string {
 func (*ListCIWorkflowsResponse) ProtoMessage() {}
 
 func (x *ListCIWorkflowsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[538]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[539]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -51532,7 +51664,7 @@ func (x *ListCIWorkflowsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCIWorkflowsResponse.ProtoReflect.Descriptor instead.
 func (*ListCIWorkflowsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{538}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{539}
 }
 
 func (x *ListCIWorkflowsResponse) GetWorkflows() []*CIWorkflow {
@@ -51580,7 +51712,7 @@ type TriggerCIWorkflowRequest struct {
 
 func (x *TriggerCIWorkflowRequest) Reset() {
 	*x = TriggerCIWorkflowRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[539]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[540]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51592,7 +51724,7 @@ func (x *TriggerCIWorkflowRequest) String() string {
 func (*TriggerCIWorkflowRequest) ProtoMessage() {}
 
 func (x *TriggerCIWorkflowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[539]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[540]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -51605,7 +51737,7 @@ func (x *TriggerCIWorkflowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TriggerCIWorkflowRequest.ProtoReflect.Descriptor instead.
 func (*TriggerCIWorkflowRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{539}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{540}
 }
 
 func (x *TriggerCIWorkflowRequest) GetName() string {
@@ -51734,7 +51866,7 @@ type UnregisterCIWorkflowRequest struct {
 
 func (x *UnregisterCIWorkflowRequest) Reset() {
 	*x = UnregisterCIWorkflowRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[540]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[541]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51746,7 +51878,7 @@ func (x *UnregisterCIWorkflowRequest) String() string {
 func (*UnregisterCIWorkflowRequest) ProtoMessage() {}
 
 func (x *UnregisterCIWorkflowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[540]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[541]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -51759,7 +51891,7 @@ func (x *UnregisterCIWorkflowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnregisterCIWorkflowRequest.ProtoReflect.Descriptor instead.
 func (*UnregisterCIWorkflowRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{540}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{541}
 }
 
 func (x *UnregisterCIWorkflowRequest) GetName() string {
@@ -51800,7 +51932,7 @@ type UnregisterCIWorkflowResponse struct {
 
 func (x *UnregisterCIWorkflowResponse) Reset() {
 	*x = UnregisterCIWorkflowResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[541]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[542]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51812,7 +51944,7 @@ func (x *UnregisterCIWorkflowResponse) String() string {
 func (*UnregisterCIWorkflowResponse) ProtoMessage() {}
 
 func (x *UnregisterCIWorkflowResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[541]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[542]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -51825,7 +51957,7 @@ func (x *UnregisterCIWorkflowResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnregisterCIWorkflowResponse.ProtoReflect.Descriptor instead.
 func (*UnregisterCIWorkflowResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{541}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{542}
 }
 
 func (x *UnregisterCIWorkflowResponse) GetProject() string {
@@ -51870,7 +52002,7 @@ type CIWebhook struct {
 
 func (x *CIWebhook) Reset() {
 	*x = CIWebhook{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[542]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[543]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51882,7 +52014,7 @@ func (x *CIWebhook) String() string {
 func (*CIWebhook) ProtoMessage() {}
 
 func (x *CIWebhook) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[542]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[543]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -51895,7 +52027,7 @@ func (x *CIWebhook) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIWebhook.ProtoReflect.Descriptor instead.
 func (*CIWebhook) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{542}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{543}
 }
 
 func (x *CIWebhook) GetId() string {
@@ -52064,7 +52196,7 @@ type CreateCIWebhookRequest struct {
 
 func (x *CreateCIWebhookRequest) Reset() {
 	*x = CreateCIWebhookRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[543]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[544]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52076,7 +52208,7 @@ func (x *CreateCIWebhookRequest) String() string {
 func (*CreateCIWebhookRequest) ProtoMessage() {}
 
 func (x *CreateCIWebhookRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[543]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[544]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52089,7 +52221,7 @@ func (x *CreateCIWebhookRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateCIWebhookRequest.ProtoReflect.Descriptor instead.
 func (*CreateCIWebhookRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{543}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{544}
 }
 
 func (x *CreateCIWebhookRequest) GetProject() string {
@@ -52194,7 +52326,7 @@ type CreateCIWebhookResponse struct {
 
 func (x *CreateCIWebhookResponse) Reset() {
 	*x = CreateCIWebhookResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[544]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[545]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52206,7 +52338,7 @@ func (x *CreateCIWebhookResponse) String() string {
 func (*CreateCIWebhookResponse) ProtoMessage() {}
 
 func (x *CreateCIWebhookResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[544]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[545]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52219,7 +52351,7 @@ func (x *CreateCIWebhookResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateCIWebhookResponse.ProtoReflect.Descriptor instead.
 func (*CreateCIWebhookResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{544}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{545}
 }
 
 func (x *CreateCIWebhookResponse) GetWebhook() *CIWebhook {
@@ -52250,7 +52382,7 @@ type ListCIWebhooksRequest struct {
 
 func (x *ListCIWebhooksRequest) Reset() {
 	*x = ListCIWebhooksRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[545]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[546]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52262,7 +52394,7 @@ func (x *ListCIWebhooksRequest) String() string {
 func (*ListCIWebhooksRequest) ProtoMessage() {}
 
 func (x *ListCIWebhooksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[545]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[546]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52275,7 +52407,7 @@ func (x *ListCIWebhooksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCIWebhooksRequest.ProtoReflect.Descriptor instead.
 func (*ListCIWebhooksRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{545}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{546}
 }
 
 func (x *ListCIWebhooksRequest) GetProject() string {
@@ -52315,7 +52447,7 @@ type ListCIWebhooksResponse struct {
 
 func (x *ListCIWebhooksResponse) Reset() {
 	*x = ListCIWebhooksResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[546]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[547]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52327,7 +52459,7 @@ func (x *ListCIWebhooksResponse) String() string {
 func (*ListCIWebhooksResponse) ProtoMessage() {}
 
 func (x *ListCIWebhooksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[546]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[547]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52340,7 +52472,7 @@ func (x *ListCIWebhooksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCIWebhooksResponse.ProtoReflect.Descriptor instead.
 func (*ListCIWebhooksResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{546}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{547}
 }
 
 func (x *ListCIWebhooksResponse) GetWebhooks() []*CIWebhook {
@@ -52360,7 +52492,7 @@ type GetCIWebhookRequest struct {
 
 func (x *GetCIWebhookRequest) Reset() {
 	*x = GetCIWebhookRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[547]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[548]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52372,7 +52504,7 @@ func (x *GetCIWebhookRequest) String() string {
 func (*GetCIWebhookRequest) ProtoMessage() {}
 
 func (x *GetCIWebhookRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[547]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[548]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52385,7 +52517,7 @@ func (x *GetCIWebhookRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCIWebhookRequest.ProtoReflect.Descriptor instead.
 func (*GetCIWebhookRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{547}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{548}
 }
 
 func (x *GetCIWebhookRequest) GetId() string {
@@ -52421,7 +52553,7 @@ type UpdateCIWebhookRequest struct {
 
 func (x *UpdateCIWebhookRequest) Reset() {
 	*x = UpdateCIWebhookRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[548]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[549]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52433,7 +52565,7 @@ func (x *UpdateCIWebhookRequest) String() string {
 func (*UpdateCIWebhookRequest) ProtoMessage() {}
 
 func (x *UpdateCIWebhookRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[548]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[549]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52446,7 +52578,7 @@ func (x *UpdateCIWebhookRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateCIWebhookRequest.ProtoReflect.Descriptor instead.
 func (*UpdateCIWebhookRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{548}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{549}
 }
 
 func (x *UpdateCIWebhookRequest) GetId() string {
@@ -52523,7 +52655,7 @@ type UpdateCIWebhookResponse struct {
 
 func (x *UpdateCIWebhookResponse) Reset() {
 	*x = UpdateCIWebhookResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[549]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[550]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52535,7 +52667,7 @@ func (x *UpdateCIWebhookResponse) String() string {
 func (*UpdateCIWebhookResponse) ProtoMessage() {}
 
 func (x *UpdateCIWebhookResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[549]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[550]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52548,7 +52680,7 @@ func (x *UpdateCIWebhookResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateCIWebhookResponse.ProtoReflect.Descriptor instead.
 func (*UpdateCIWebhookResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{549}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{550}
 }
 
 func (x *UpdateCIWebhookResponse) GetWebhook() *CIWebhook {
@@ -52577,7 +52709,7 @@ type DeleteCIWebhookRequest struct {
 
 func (x *DeleteCIWebhookRequest) Reset() {
 	*x = DeleteCIWebhookRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[550]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[551]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52589,7 +52721,7 @@ func (x *DeleteCIWebhookRequest) String() string {
 func (*DeleteCIWebhookRequest) ProtoMessage() {}
 
 func (x *DeleteCIWebhookRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[550]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[551]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52602,7 +52734,7 @@ func (x *DeleteCIWebhookRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteCIWebhookRequest.ProtoReflect.Descriptor instead.
 func (*DeleteCIWebhookRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{550}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{551}
 }
 
 func (x *DeleteCIWebhookRequest) GetId() string {
@@ -52629,7 +52761,7 @@ type DeleteCIWebhookResponse struct {
 
 func (x *DeleteCIWebhookResponse) Reset() {
 	*x = DeleteCIWebhookResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[551]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[552]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52641,7 +52773,7 @@ func (x *DeleteCIWebhookResponse) String() string {
 func (*DeleteCIWebhookResponse) ProtoMessage() {}
 
 func (x *DeleteCIWebhookResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[551]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[552]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52654,7 +52786,7 @@ func (x *DeleteCIWebhookResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteCIWebhookResponse.ProtoReflect.Descriptor instead.
 func (*DeleteCIWebhookResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{551}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{552}
 }
 
 func (x *DeleteCIWebhookResponse) GetId() string {
@@ -52692,7 +52824,7 @@ type CIJobSkip struct {
 
 func (x *CIJobSkip) Reset() {
 	*x = CIJobSkip{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[552]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[553]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52704,7 +52836,7 @@ func (x *CIJobSkip) String() string {
 func (*CIJobSkip) ProtoMessage() {}
 
 func (x *CIJobSkip) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[552]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[553]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52717,7 +52849,7 @@ func (x *CIJobSkip) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIJobSkip.ProtoReflect.Descriptor instead.
 func (*CIJobSkip) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{552}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{553}
 }
 
 func (x *CIJobSkip) GetId() string {
@@ -52839,7 +52971,7 @@ type SkipCIJobsRequest struct {
 
 func (x *SkipCIJobsRequest) Reset() {
 	*x = SkipCIJobsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[553]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[554]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52851,7 +52983,7 @@ func (x *SkipCIJobsRequest) String() string {
 func (*SkipCIJobsRequest) ProtoMessage() {}
 
 func (x *SkipCIJobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[553]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[554]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52864,7 +52996,7 @@ func (x *SkipCIJobsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkipCIJobsRequest.ProtoReflect.Descriptor instead.
 func (*SkipCIJobsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{553}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{554}
 }
 
 func (x *SkipCIJobsRequest) GetProject() string {
@@ -52957,7 +53089,7 @@ type SkipCIJobsResponse struct {
 
 func (x *SkipCIJobsResponse) Reset() {
 	*x = SkipCIJobsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[554]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[555]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -52969,7 +53101,7 @@ func (x *SkipCIJobsResponse) String() string {
 func (*SkipCIJobsResponse) ProtoMessage() {}
 
 func (x *SkipCIJobsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[554]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[555]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -52982,7 +53114,7 @@ func (x *SkipCIJobsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkipCIJobsResponse.ProtoReflect.Descriptor instead.
 func (*SkipCIJobsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{554}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{555}
 }
 
 func (x *SkipCIJobsResponse) GetSkip() *CIJobSkip {
@@ -53024,7 +53156,7 @@ type ListCISkipsRequest struct {
 
 func (x *ListCISkipsRequest) Reset() {
 	*x = ListCISkipsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[555]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[556]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53036,7 +53168,7 @@ func (x *ListCISkipsRequest) String() string {
 func (*ListCISkipsRequest) ProtoMessage() {}
 
 func (x *ListCISkipsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[555]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[556]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53049,7 +53181,7 @@ func (x *ListCISkipsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCISkipsRequest.ProtoReflect.Descriptor instead.
 func (*ListCISkipsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{555}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{556}
 }
 
 func (x *ListCISkipsRequest) GetProject() string {
@@ -53103,7 +53235,7 @@ type ListCISkipsResponse struct {
 
 func (x *ListCISkipsResponse) Reset() {
 	*x = ListCISkipsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[556]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[557]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53115,7 +53247,7 @@ func (x *ListCISkipsResponse) String() string {
 func (*ListCISkipsResponse) ProtoMessage() {}
 
 func (x *ListCISkipsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[556]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[557]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53128,7 +53260,7 @@ func (x *ListCISkipsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCISkipsResponse.ProtoReflect.Descriptor instead.
 func (*ListCISkipsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{556}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{557}
 }
 
 func (x *ListCISkipsResponse) GetSkips() []*CIJobSkip {
@@ -53148,7 +53280,7 @@ type DeleteCISkipRequest struct {
 
 func (x *DeleteCISkipRequest) Reset() {
 	*x = DeleteCISkipRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[557]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[558]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53160,7 +53292,7 @@ func (x *DeleteCISkipRequest) String() string {
 func (*DeleteCISkipRequest) ProtoMessage() {}
 
 func (x *DeleteCISkipRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[557]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[558]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53173,7 +53305,7 @@ func (x *DeleteCISkipRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteCISkipRequest.ProtoReflect.Descriptor instead.
 func (*DeleteCISkipRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{557}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{558}
 }
 
 func (x *DeleteCISkipRequest) GetId() string {
@@ -53192,7 +53324,7 @@ type DeleteCISkipResponse struct {
 
 func (x *DeleteCISkipResponse) Reset() {
 	*x = DeleteCISkipResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[558]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[559]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53204,7 +53336,7 @@ func (x *DeleteCISkipResponse) String() string {
 func (*DeleteCISkipResponse) ProtoMessage() {}
 
 func (x *DeleteCISkipResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[558]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[559]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53217,7 +53349,7 @@ func (x *DeleteCISkipResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteCISkipResponse.ProtoReflect.Descriptor instead.
 func (*DeleteCISkipResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{558}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{559}
 }
 
 func (x *DeleteCISkipResponse) GetId() string {
@@ -53248,7 +53380,7 @@ type FindCoveringCIJobsRequest struct {
 
 func (x *FindCoveringCIJobsRequest) Reset() {
 	*x = FindCoveringCIJobsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[559]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[560]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53260,7 +53392,7 @@ func (x *FindCoveringCIJobsRequest) String() string {
 func (*FindCoveringCIJobsRequest) ProtoMessage() {}
 
 func (x *FindCoveringCIJobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[559]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[560]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53273,7 +53405,7 @@ func (x *FindCoveringCIJobsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FindCoveringCIJobsRequest.ProtoReflect.Descriptor instead.
 func (*FindCoveringCIJobsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{559}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{560}
 }
 
 func (x *FindCoveringCIJobsRequest) GetArgs() []string {
@@ -53330,7 +53462,7 @@ type FindCoveringCIJobsResponse struct {
 
 func (x *FindCoveringCIJobsResponse) Reset() {
 	*x = FindCoveringCIJobsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[560]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[561]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53342,7 +53474,7 @@ func (x *FindCoveringCIJobsResponse) String() string {
 func (*FindCoveringCIJobsResponse) ProtoMessage() {}
 
 func (x *FindCoveringCIJobsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[560]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[561]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53355,7 +53487,7 @@ func (x *FindCoveringCIJobsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FindCoveringCIJobsResponse.ProtoReflect.Descriptor instead.
 func (*FindCoveringCIJobsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{560}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{561}
 }
 
 func (x *FindCoveringCIJobsResponse) GetProject() string {
@@ -53411,7 +53543,7 @@ type CoveringCIJob struct {
 
 func (x *CoveringCIJob) Reset() {
 	*x = CoveringCIJob{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[561]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[562]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53423,7 +53555,7 @@ func (x *CoveringCIJob) String() string {
 func (*CoveringCIJob) ProtoMessage() {}
 
 func (x *CoveringCIJob) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[561]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[562]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53436,7 +53568,7 @@ func (x *CoveringCIJob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CoveringCIJob.ProtoReflect.Descriptor instead.
 func (*CoveringCIJob) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{561}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{562}
 }
 
 func (x *CoveringCIJob) GetWorkflow() string {
@@ -53515,7 +53647,7 @@ type CoveredCIStep struct {
 
 func (x *CoveredCIStep) Reset() {
 	*x = CoveredCIStep{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[562]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[563]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53527,7 +53659,7 @@ func (x *CoveredCIStep) String() string {
 func (*CoveredCIStep) ProtoMessage() {}
 
 func (x *CoveredCIStep) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[562]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[563]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53540,7 +53672,7 @@ func (x *CoveredCIStep) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CoveredCIStep.ProtoReflect.Descriptor instead.
 func (*CoveredCIStep) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{562}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{563}
 }
 
 func (x *CoveredCIStep) GetIndex() int32 {
@@ -53608,7 +53740,7 @@ type PersistentAgent struct {
 
 func (x *PersistentAgent) Reset() {
 	*x = PersistentAgent{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[563]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[564]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53620,7 +53752,7 @@ func (x *PersistentAgent) String() string {
 func (*PersistentAgent) ProtoMessage() {}
 
 func (x *PersistentAgent) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[563]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[564]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53633,7 +53765,7 @@ func (x *PersistentAgent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PersistentAgent.ProtoReflect.Descriptor instead.
 func (*PersistentAgent) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{563}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{564}
 }
 
 func (x *PersistentAgent) GetId() int32 {
@@ -53790,7 +53922,7 @@ type AgentChange struct {
 
 func (x *AgentChange) Reset() {
 	*x = AgentChange{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[564]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[565]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53802,7 +53934,7 @@ func (x *AgentChange) String() string {
 func (*AgentChange) ProtoMessage() {}
 
 func (x *AgentChange) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[564]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[565]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53815,7 +53947,7 @@ func (x *AgentChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentChange.ProtoReflect.Descriptor instead.
 func (*AgentChange) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{564}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{565}
 }
 
 func (x *AgentChange) GetSeq() int64 {
@@ -53866,7 +53998,7 @@ type AgentIndexEntry struct {
 
 func (x *AgentIndexEntry) Reset() {
 	*x = AgentIndexEntry{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[565]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[566]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53878,7 +54010,7 @@ func (x *AgentIndexEntry) String() string {
 func (*AgentIndexEntry) ProtoMessage() {}
 
 func (x *AgentIndexEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[565]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[566]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -53891,7 +54023,7 @@ func (x *AgentIndexEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentIndexEntry.ProtoReflect.Descriptor instead.
 func (*AgentIndexEntry) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{565}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{566}
 }
 
 func (x *AgentIndexEntry) GetId() int32 {
@@ -53980,7 +54112,7 @@ type AgentBriefing struct {
 
 func (x *AgentBriefing) Reset() {
 	*x = AgentBriefing{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[566]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[567]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53992,7 +54124,7 @@ func (x *AgentBriefing) String() string {
 func (*AgentBriefing) ProtoMessage() {}
 
 func (x *AgentBriefing) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[566]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[567]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54005,7 +54137,7 @@ func (x *AgentBriefing) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentBriefing.ProtoReflect.Descriptor instead.
 func (*AgentBriefing) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{566}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{567}
 }
 
 func (x *AgentBriefing) GetSelf() *AgentIndexEntry {
@@ -54048,7 +54180,7 @@ type AgentBridgeTarget struct {
 
 func (x *AgentBridgeTarget) Reset() {
 	*x = AgentBridgeTarget{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[567]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[568]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54060,7 +54192,7 @@ func (x *AgentBridgeTarget) String() string {
 func (*AgentBridgeTarget) ProtoMessage() {}
 
 func (x *AgentBridgeTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[567]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[568]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54073,7 +54205,7 @@ func (x *AgentBridgeTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentBridgeTarget.ProtoReflect.Descriptor instead.
 func (*AgentBridgeTarget) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{567}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{568}
 }
 
 func (x *AgentBridgeTarget) GetT3CodeThreadId() string {
@@ -54108,7 +54240,7 @@ type AgentBridgeNotice struct {
 
 func (x *AgentBridgeNotice) Reset() {
 	*x = AgentBridgeNotice{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[568]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[569]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54120,7 +54252,7 @@ func (x *AgentBridgeNotice) String() string {
 func (*AgentBridgeNotice) ProtoMessage() {}
 
 func (x *AgentBridgeNotice) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[568]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[569]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54133,7 +54265,7 @@ func (x *AgentBridgeNotice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentBridgeNotice.ProtoReflect.Descriptor instead.
 func (*AgentBridgeNotice) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{568}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{569}
 }
 
 func (x *AgentBridgeNotice) GetAgent() *AgentIndexEntry {
@@ -54189,7 +54321,7 @@ type PersistentAgentMessage struct {
 
 func (x *PersistentAgentMessage) Reset() {
 	*x = PersistentAgentMessage{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[569]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[570]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54201,7 +54333,7 @@ func (x *PersistentAgentMessage) String() string {
 func (*PersistentAgentMessage) ProtoMessage() {}
 
 func (x *PersistentAgentMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[569]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[570]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54214,7 +54346,7 @@ func (x *PersistentAgentMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PersistentAgentMessage.ProtoReflect.Descriptor instead.
 func (*PersistentAgentMessage) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{569}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{570}
 }
 
 func (x *PersistentAgentMessage) GetId() int32 {
@@ -54293,7 +54425,7 @@ type AgentMessageBridgeNotice struct {
 
 func (x *AgentMessageBridgeNotice) Reset() {
 	*x = AgentMessageBridgeNotice{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[570]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[571]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54305,7 +54437,7 @@ func (x *AgentMessageBridgeNotice) String() string {
 func (*AgentMessageBridgeNotice) ProtoMessage() {}
 
 func (x *AgentMessageBridgeNotice) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[570]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[571]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54318,7 +54450,7 @@ func (x *AgentMessageBridgeNotice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentMessageBridgeNotice.ProtoReflect.Descriptor instead.
 func (*AgentMessageBridgeNotice) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{570}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{571}
 }
 
 func (x *AgentMessageBridgeNotice) GetMessage() *PersistentAgentMessage {
@@ -54371,7 +54503,7 @@ type SetAgentRequest struct {
 
 func (x *SetAgentRequest) Reset() {
 	*x = SetAgentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[571]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[572]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54383,7 +54515,7 @@ func (x *SetAgentRequest) String() string {
 func (*SetAgentRequest) ProtoMessage() {}
 
 func (x *SetAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[571]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[572]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54396,7 +54528,7 @@ func (x *SetAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetAgentRequest.ProtoReflect.Descriptor instead.
 func (*SetAgentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{571}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{572}
 }
 
 func (x *SetAgentRequest) GetName() string {
@@ -54493,7 +54625,7 @@ type TakeoverAgentRequest struct {
 
 func (x *TakeoverAgentRequest) Reset() {
 	*x = TakeoverAgentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[572]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[573]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54505,7 +54637,7 @@ func (x *TakeoverAgentRequest) String() string {
 func (*TakeoverAgentRequest) ProtoMessage() {}
 
 func (x *TakeoverAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[572]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[573]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54518,7 +54650,7 @@ func (x *TakeoverAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TakeoverAgentRequest.ProtoReflect.Descriptor instead.
 func (*TakeoverAgentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{572}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{573}
 }
 
 func (x *TakeoverAgentRequest) GetRef() string {
@@ -54582,7 +54714,7 @@ type ListAgentsRequest struct {
 
 func (x *ListAgentsRequest) Reset() {
 	*x = ListAgentsRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[573]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[574]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54594,7 +54726,7 @@ func (x *ListAgentsRequest) String() string {
 func (*ListAgentsRequest) ProtoMessage() {}
 
 func (x *ListAgentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[573]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[574]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54607,7 +54739,7 @@ func (x *ListAgentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListAgentsRequest.ProtoReflect.Descriptor instead.
 func (*ListAgentsRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{573}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{574}
 }
 
 func (x *ListAgentsRequest) GetStates() []PersistentAgentState {
@@ -54662,7 +54794,7 @@ type ListAgentsResponse struct {
 
 func (x *ListAgentsResponse) Reset() {
 	*x = ListAgentsResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[574]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[575]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54674,7 +54806,7 @@ func (x *ListAgentsResponse) String() string {
 func (*ListAgentsResponse) ProtoMessage() {}
 
 func (x *ListAgentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[574]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[575]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54687,7 +54819,7 @@ func (x *ListAgentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListAgentsResponse.ProtoReflect.Descriptor instead.
 func (*ListAgentsResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{574}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{575}
 }
 
 func (x *ListAgentsResponse) GetAgents() []*PersistentAgent {
@@ -54716,7 +54848,7 @@ type ShowAgentRequest struct {
 
 func (x *ShowAgentRequest) Reset() {
 	*x = ShowAgentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[575]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[576]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54728,7 +54860,7 @@ func (x *ShowAgentRequest) String() string {
 func (*ShowAgentRequest) ProtoMessage() {}
 
 func (x *ShowAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[575]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[576]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54741,7 +54873,7 @@ func (x *ShowAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShowAgentRequest.ProtoReflect.Descriptor instead.
 func (*ShowAgentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{575}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{576}
 }
 
 func (x *ShowAgentRequest) GetRef() string {
@@ -54791,7 +54923,7 @@ type EditAgentRequest struct {
 
 func (x *EditAgentRequest) Reset() {
 	*x = EditAgentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[576]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[577]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54803,7 +54935,7 @@ func (x *EditAgentRequest) String() string {
 func (*EditAgentRequest) ProtoMessage() {}
 
 func (x *EditAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[576]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[577]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54816,7 +54948,7 @@ func (x *EditAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EditAgentRequest.ProtoReflect.Descriptor instead.
 func (*EditAgentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{576}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{577}
 }
 
 func (x *EditAgentRequest) GetRef() string {
@@ -54918,7 +55050,7 @@ type ArchiveAgentRequest struct {
 
 func (x *ArchiveAgentRequest) Reset() {
 	*x = ArchiveAgentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[577]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[578]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -54930,7 +55062,7 @@ func (x *ArchiveAgentRequest) String() string {
 func (*ArchiveAgentRequest) ProtoMessage() {}
 
 func (x *ArchiveAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[577]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[578]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54943,7 +55075,7 @@ func (x *ArchiveAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArchiveAgentRequest.ProtoReflect.Descriptor instead.
 func (*ArchiveAgentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{577}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{578}
 }
 
 func (x *ArchiveAgentRequest) GetRef() string {
@@ -54993,7 +55125,7 @@ type RestoreAgentRequest struct {
 
 func (x *RestoreAgentRequest) Reset() {
 	*x = RestoreAgentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[578]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[579]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55005,7 +55137,7 @@ func (x *RestoreAgentRequest) String() string {
 func (*RestoreAgentRequest) ProtoMessage() {}
 
 func (x *RestoreAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[578]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[579]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55018,7 +55150,7 @@ func (x *RestoreAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreAgentRequest.ProtoReflect.Descriptor instead.
 func (*RestoreAgentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{578}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{579}
 }
 
 func (x *RestoreAgentRequest) GetRef() string {
@@ -55054,7 +55186,7 @@ type DeleteAgentRequest struct {
 
 func (x *DeleteAgentRequest) Reset() {
 	*x = DeleteAgentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[579]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[580]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55066,7 +55198,7 @@ func (x *DeleteAgentRequest) String() string {
 func (*DeleteAgentRequest) ProtoMessage() {}
 
 func (x *DeleteAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[579]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[580]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55079,7 +55211,7 @@ func (x *DeleteAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteAgentRequest.ProtoReflect.Descriptor instead.
 func (*DeleteAgentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{579}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{580}
 }
 
 func (x *DeleteAgentRequest) GetRef() string {
@@ -55120,7 +55252,7 @@ type MoveAgentRequest struct {
 
 func (x *MoveAgentRequest) Reset() {
 	*x = MoveAgentRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[580]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[581]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55132,7 +55264,7 @@ func (x *MoveAgentRequest) String() string {
 func (*MoveAgentRequest) ProtoMessage() {}
 
 func (x *MoveAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[580]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[581]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55145,7 +55277,7 @@ func (x *MoveAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MoveAgentRequest.ProtoReflect.Descriptor instead.
 func (*MoveAgentRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{580}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{581}
 }
 
 func (x *MoveAgentRequest) GetId() int32 {
@@ -55235,7 +55367,7 @@ type SendAgentMessageRequest struct {
 
 func (x *SendAgentMessageRequest) Reset() {
 	*x = SendAgentMessageRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[581]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[582]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55247,7 +55379,7 @@ func (x *SendAgentMessageRequest) String() string {
 func (*SendAgentMessageRequest) ProtoMessage() {}
 
 func (x *SendAgentMessageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[581]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[582]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55260,7 +55392,7 @@ func (x *SendAgentMessageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendAgentMessageRequest.ProtoReflect.Descriptor instead.
 func (*SendAgentMessageRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{581}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{582}
 }
 
 func (x *SendAgentMessageRequest) GetRef() string {
@@ -55307,7 +55439,7 @@ type SendAgentMessageResponse struct {
 
 func (x *SendAgentMessageResponse) Reset() {
 	*x = SendAgentMessageResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[582]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[583]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55319,7 +55451,7 @@ func (x *SendAgentMessageResponse) String() string {
 func (*SendAgentMessageResponse) ProtoMessage() {}
 
 func (x *SendAgentMessageResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[582]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[583]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55332,7 +55464,7 @@ func (x *SendAgentMessageResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendAgentMessageResponse.ProtoReflect.Descriptor instead.
 func (*SendAgentMessageResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{582}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{583}
 }
 
 func (x *SendAgentMessageResponse) GetMessage() *PersistentAgentMessage {
@@ -55391,7 +55523,7 @@ type ListAgentMessagesRequest struct {
 
 func (x *ListAgentMessagesRequest) Reset() {
 	*x = ListAgentMessagesRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[583]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[584]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55403,7 +55535,7 @@ func (x *ListAgentMessagesRequest) String() string {
 func (*ListAgentMessagesRequest) ProtoMessage() {}
 
 func (x *ListAgentMessagesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[583]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[584]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55416,7 +55548,7 @@ func (x *ListAgentMessagesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListAgentMessagesRequest.ProtoReflect.Descriptor instead.
 func (*ListAgentMessagesRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{583}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{584}
 }
 
 func (x *ListAgentMessagesRequest) GetRef() string {
@@ -55456,7 +55588,7 @@ type ListAgentMessagesResponse struct {
 
 func (x *ListAgentMessagesResponse) Reset() {
 	*x = ListAgentMessagesResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[584]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[585]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55468,7 +55600,7 @@ func (x *ListAgentMessagesResponse) String() string {
 func (*ListAgentMessagesResponse) ProtoMessage() {}
 
 func (x *ListAgentMessagesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[584]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[585]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55481,7 +55613,7 @@ func (x *ListAgentMessagesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListAgentMessagesResponse.ProtoReflect.Descriptor instead.
 func (*ListAgentMessagesResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{584}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{585}
 }
 
 func (x *ListAgentMessagesResponse) GetMessages() []*PersistentAgentMessage {
@@ -55503,7 +55635,7 @@ type AgentMessageUpdate struct {
 
 func (x *AgentMessageUpdate) Reset() {
 	*x = AgentMessageUpdate{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[585]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[586]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55515,7 +55647,7 @@ func (x *AgentMessageUpdate) String() string {
 func (*AgentMessageUpdate) ProtoMessage() {}
 
 func (x *AgentMessageUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[585]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[586]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55528,7 +55660,7 @@ func (x *AgentMessageUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentMessageUpdate.ProtoReflect.Descriptor instead.
 func (*AgentMessageUpdate) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{585}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{586}
 }
 
 func (x *AgentMessageUpdate) GetMessage() *PersistentAgentMessage {
@@ -55575,7 +55707,7 @@ type BenchmarkSession struct {
 
 func (x *BenchmarkSession) Reset() {
 	*x = BenchmarkSession{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[586]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[587]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55587,7 +55719,7 @@ func (x *BenchmarkSession) String() string {
 func (*BenchmarkSession) ProtoMessage() {}
 
 func (x *BenchmarkSession) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[586]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[587]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55600,7 +55732,7 @@ func (x *BenchmarkSession) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkSession.ProtoReflect.Descriptor instead.
 func (*BenchmarkSession) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{586}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{587}
 }
 
 func (x *BenchmarkSession) GetSessionId() string {
@@ -55738,7 +55870,7 @@ type BenchmarkGit struct {
 
 func (x *BenchmarkGit) Reset() {
 	*x = BenchmarkGit{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[587]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[588]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55750,7 +55882,7 @@ func (x *BenchmarkGit) String() string {
 func (*BenchmarkGit) ProtoMessage() {}
 
 func (x *BenchmarkGit) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[587]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[588]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55763,7 +55895,7 @@ func (x *BenchmarkGit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkGit.ProtoReflect.Descriptor instead.
 func (*BenchmarkGit) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{587}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{588}
 }
 
 func (x *BenchmarkGit) GetRepo() string {
@@ -55927,7 +56059,7 @@ type BenchmarkEnvironment struct {
 
 func (x *BenchmarkEnvironment) Reset() {
 	*x = BenchmarkEnvironment{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[588]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[589]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55939,7 +56071,7 @@ func (x *BenchmarkEnvironment) String() string {
 func (*BenchmarkEnvironment) ProtoMessage() {}
 
 func (x *BenchmarkEnvironment) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[588]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[589]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -55952,7 +56084,7 @@ func (x *BenchmarkEnvironment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkEnvironment.ProtoReflect.Descriptor instead.
 func (*BenchmarkEnvironment) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{588}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{589}
 }
 
 func (x *BenchmarkEnvironment) GetHost() string {
@@ -56045,7 +56177,7 @@ type BenchmarkParam struct {
 
 func (x *BenchmarkParam) Reset() {
 	*x = BenchmarkParam{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[589]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[590]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56057,7 +56189,7 @@ func (x *BenchmarkParam) String() string {
 func (*BenchmarkParam) ProtoMessage() {}
 
 func (x *BenchmarkParam) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[589]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[590]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56070,7 +56202,7 @@ func (x *BenchmarkParam) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkParam.ProtoReflect.Descriptor instead.
 func (*BenchmarkParam) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{589}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{590}
 }
 
 func (x *BenchmarkParam) GetKey() string {
@@ -56110,7 +56242,7 @@ type BenchmarkExpectation struct {
 
 func (x *BenchmarkExpectation) Reset() {
 	*x = BenchmarkExpectation{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[590]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[591]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56122,7 +56254,7 @@ func (x *BenchmarkExpectation) String() string {
 func (*BenchmarkExpectation) ProtoMessage() {}
 
 func (x *BenchmarkExpectation) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[590]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[591]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56135,7 +56267,7 @@ func (x *BenchmarkExpectation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkExpectation.ProtoReflect.Descriptor instead.
 func (*BenchmarkExpectation) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{590}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{591}
 }
 
 func (x *BenchmarkExpectation) GetMin() float64 {
@@ -56206,7 +56338,7 @@ type BenchmarkMetric struct {
 
 func (x *BenchmarkMetric) Reset() {
 	*x = BenchmarkMetric{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[591]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[592]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56218,7 +56350,7 @@ func (x *BenchmarkMetric) String() string {
 func (*BenchmarkMetric) ProtoMessage() {}
 
 func (x *BenchmarkMetric) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[591]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[592]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56231,7 +56363,7 @@ func (x *BenchmarkMetric) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkMetric.ProtoReflect.Descriptor instead.
 func (*BenchmarkMetric) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{591}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{592}
 }
 
 func (x *BenchmarkMetric) GetName() string {
@@ -56305,7 +56437,7 @@ type BenchmarkPhase struct {
 
 func (x *BenchmarkPhase) Reset() {
 	*x = BenchmarkPhase{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[592]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[593]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56317,7 +56449,7 @@ func (x *BenchmarkPhase) String() string {
 func (*BenchmarkPhase) ProtoMessage() {}
 
 func (x *BenchmarkPhase) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[592]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[593]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56330,7 +56462,7 @@ func (x *BenchmarkPhase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkPhase.ProtoReflect.Descriptor instead.
 func (*BenchmarkPhase) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{592}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{593}
 }
 
 func (x *BenchmarkPhase) GetPhase() string {
@@ -56389,7 +56521,7 @@ type BenchmarkHotspot struct {
 
 func (x *BenchmarkHotspot) Reset() {
 	*x = BenchmarkHotspot{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[593]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[594]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56401,7 +56533,7 @@ func (x *BenchmarkHotspot) String() string {
 func (*BenchmarkHotspot) ProtoMessage() {}
 
 func (x *BenchmarkHotspot) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[593]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[594]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56414,7 +56546,7 @@ func (x *BenchmarkHotspot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkHotspot.ProtoReflect.Descriptor instead.
 func (*BenchmarkHotspot) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{593}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{594}
 }
 
 func (x *BenchmarkHotspot) GetSymbol() string {
@@ -56464,7 +56596,7 @@ type BenchmarkHistogramBucket struct {
 
 func (x *BenchmarkHistogramBucket) Reset() {
 	*x = BenchmarkHistogramBucket{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[594]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[595]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56476,7 +56608,7 @@ func (x *BenchmarkHistogramBucket) String() string {
 func (*BenchmarkHistogramBucket) ProtoMessage() {}
 
 func (x *BenchmarkHistogramBucket) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[594]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[595]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56489,7 +56621,7 @@ func (x *BenchmarkHistogramBucket) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkHistogramBucket.ProtoReflect.Descriptor instead.
 func (*BenchmarkHistogramBucket) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{594}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{595}
 }
 
 func (x *BenchmarkHistogramBucket) GetLe() float64 {
@@ -56525,7 +56657,7 @@ type BenchmarkHistogram struct {
 
 func (x *BenchmarkHistogram) Reset() {
 	*x = BenchmarkHistogram{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[595]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[596]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56537,7 +56669,7 @@ func (x *BenchmarkHistogram) String() string {
 func (*BenchmarkHistogram) ProtoMessage() {}
 
 func (x *BenchmarkHistogram) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[595]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[596]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56550,7 +56682,7 @@ func (x *BenchmarkHistogram) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkHistogram.ProtoReflect.Descriptor instead.
 func (*BenchmarkHistogram) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{595}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{596}
 }
 
 func (x *BenchmarkHistogram) GetName() string {
@@ -56585,7 +56717,7 @@ type BenchmarkSeriesPoint struct {
 
 func (x *BenchmarkSeriesPoint) Reset() {
 	*x = BenchmarkSeriesPoint{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[596]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[597]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56597,7 +56729,7 @@ func (x *BenchmarkSeriesPoint) String() string {
 func (*BenchmarkSeriesPoint) ProtoMessage() {}
 
 func (x *BenchmarkSeriesPoint) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[596]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[597]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56610,7 +56742,7 @@ func (x *BenchmarkSeriesPoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkSeriesPoint.ProtoReflect.Descriptor instead.
 func (*BenchmarkSeriesPoint) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{596}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{597}
 }
 
 func (x *BenchmarkSeriesPoint) GetX() float64 {
@@ -56649,7 +56781,7 @@ type BenchmarkSeries struct {
 
 func (x *BenchmarkSeries) Reset() {
 	*x = BenchmarkSeries{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[597]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[598]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56661,7 +56793,7 @@ func (x *BenchmarkSeries) String() string {
 func (*BenchmarkSeries) ProtoMessage() {}
 
 func (x *BenchmarkSeries) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[597]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[598]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56674,7 +56806,7 @@ func (x *BenchmarkSeries) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkSeries.ProtoReflect.Descriptor instead.
 func (*BenchmarkSeries) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{597}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{598}
 }
 
 func (x *BenchmarkSeries) GetName() string {
@@ -56731,7 +56863,7 @@ type BenchmarkCounter struct {
 
 func (x *BenchmarkCounter) Reset() {
 	*x = BenchmarkCounter{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[598]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[599]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56743,7 +56875,7 @@ func (x *BenchmarkCounter) String() string {
 func (*BenchmarkCounter) ProtoMessage() {}
 
 func (x *BenchmarkCounter) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[598]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[599]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56756,7 +56888,7 @@ func (x *BenchmarkCounter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkCounter.ProtoReflect.Descriptor instead.
 func (*BenchmarkCounter) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{598}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{599}
 }
 
 func (x *BenchmarkCounter) GetName() string {
@@ -56800,7 +56932,7 @@ type BenchmarkCase struct {
 
 func (x *BenchmarkCase) Reset() {
 	*x = BenchmarkCase{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[599]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[600]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56812,7 +56944,7 @@ func (x *BenchmarkCase) String() string {
 func (*BenchmarkCase) ProtoMessage() {}
 
 func (x *BenchmarkCase) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[599]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[600]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56825,7 +56957,7 @@ func (x *BenchmarkCase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkCase.ProtoReflect.Descriptor instead.
 func (*BenchmarkCase) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{599}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{600}
 }
 
 func (x *BenchmarkCase) GetSuite() string {
@@ -56942,7 +57074,7 @@ type BenchmarkData struct {
 
 func (x *BenchmarkData) Reset() {
 	*x = BenchmarkData{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[600]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[601]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -56954,7 +57086,7 @@ func (x *BenchmarkData) String() string {
 func (*BenchmarkData) ProtoMessage() {}
 
 func (x *BenchmarkData) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[600]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[601]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56967,7 +57099,7 @@ func (x *BenchmarkData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkData.ProtoReflect.Descriptor instead.
 func (*BenchmarkData) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{600}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{601}
 }
 
 func (x *BenchmarkData) GetSlug() string {
@@ -57125,7 +57257,7 @@ type BenchmarkRun struct {
 
 func (x *BenchmarkRun) Reset() {
 	*x = BenchmarkRun{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[601]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[602]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -57137,7 +57269,7 @@ func (x *BenchmarkRun) String() string {
 func (*BenchmarkRun) ProtoMessage() {}
 
 func (x *BenchmarkRun) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[601]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[602]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -57150,7 +57282,7 @@ func (x *BenchmarkRun) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkRun.ProtoReflect.Descriptor instead.
 func (*BenchmarkRun) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{601}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{602}
 }
 
 func (x *BenchmarkRun) GetId() int32 {
@@ -57362,7 +57494,7 @@ type BenchmarkSummary struct {
 
 func (x *BenchmarkSummary) Reset() {
 	*x = BenchmarkSummary{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[602]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[603]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -57374,7 +57506,7 @@ func (x *BenchmarkSummary) String() string {
 func (*BenchmarkSummary) ProtoMessage() {}
 
 func (x *BenchmarkSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[602]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[603]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -57387,7 +57519,7 @@ func (x *BenchmarkSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkSummary.ProtoReflect.Descriptor instead.
 func (*BenchmarkSummary) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{602}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{603}
 }
 
 func (x *BenchmarkSummary) GetId() int32 {
@@ -57572,7 +57704,7 @@ type BenchmarkHeadlineMetric struct {
 
 func (x *BenchmarkHeadlineMetric) Reset() {
 	*x = BenchmarkHeadlineMetric{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[603]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[604]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -57584,7 +57716,7 @@ func (x *BenchmarkHeadlineMetric) String() string {
 func (*BenchmarkHeadlineMetric) ProtoMessage() {}
 
 func (x *BenchmarkHeadlineMetric) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[603]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[604]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -57597,7 +57729,7 @@ func (x *BenchmarkHeadlineMetric) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkHeadlineMetric.ProtoReflect.Descriptor instead.
 func (*BenchmarkHeadlineMetric) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{603}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{604}
 }
 
 func (x *BenchmarkHeadlineMetric) GetSuite() string {
@@ -57704,7 +57836,7 @@ type RecordBenchmarkRequest struct {
 
 func (x *RecordBenchmarkRequest) Reset() {
 	*x = RecordBenchmarkRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[604]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[605]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -57716,7 +57848,7 @@ func (x *RecordBenchmarkRequest) String() string {
 func (*RecordBenchmarkRequest) ProtoMessage() {}
 
 func (x *RecordBenchmarkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[604]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[605]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -57729,7 +57861,7 @@ func (x *RecordBenchmarkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecordBenchmarkRequest.ProtoReflect.Descriptor instead.
 func (*RecordBenchmarkRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{604}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{605}
 }
 
 func (x *RecordBenchmarkRequest) GetData() *BenchmarkData {
@@ -57963,7 +58095,7 @@ type ListBenchmarksRequest struct {
 
 func (x *ListBenchmarksRequest) Reset() {
 	*x = ListBenchmarksRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[605]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[606]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -57975,7 +58107,7 @@ func (x *ListBenchmarksRequest) String() string {
 func (*ListBenchmarksRequest) ProtoMessage() {}
 
 func (x *ListBenchmarksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[605]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[606]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -57988,7 +58120,7 @@ func (x *ListBenchmarksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBenchmarksRequest.ProtoReflect.Descriptor instead.
 func (*ListBenchmarksRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{605}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{606}
 }
 
 func (x *ListBenchmarksRequest) GetScope() isListBenchmarksRequest_Scope {
@@ -58127,7 +58259,7 @@ type ListBenchmarksResponse struct {
 
 func (x *ListBenchmarksResponse) Reset() {
 	*x = ListBenchmarksResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[606]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[607]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58139,7 +58271,7 @@ func (x *ListBenchmarksResponse) String() string {
 func (*ListBenchmarksResponse) ProtoMessage() {}
 
 func (x *ListBenchmarksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[606]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[607]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58152,7 +58284,7 @@ func (x *ListBenchmarksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBenchmarksResponse.ProtoReflect.Descriptor instead.
 func (*ListBenchmarksResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{606}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{607}
 }
 
 func (x *ListBenchmarksResponse) GetBenchmarks() []*BenchmarkSummary {
@@ -58176,7 +58308,7 @@ type GetBenchmarkRequest struct {
 
 func (x *GetBenchmarkRequest) Reset() {
 	*x = GetBenchmarkRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[607]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[608]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58188,7 +58320,7 @@ func (x *GetBenchmarkRequest) String() string {
 func (*GetBenchmarkRequest) ProtoMessage() {}
 
 func (x *GetBenchmarkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[607]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[608]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58201,7 +58333,7 @@ func (x *GetBenchmarkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBenchmarkRequest.ProtoReflect.Descriptor instead.
 func (*GetBenchmarkRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{607}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{608}
 }
 
 func (x *GetBenchmarkRequest) GetRef() string {
@@ -58252,7 +58384,7 @@ type CompareBenchmarksRequest struct {
 
 func (x *CompareBenchmarksRequest) Reset() {
 	*x = CompareBenchmarksRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[608]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[609]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58264,7 +58396,7 @@ func (x *CompareBenchmarksRequest) String() string {
 func (*CompareBenchmarksRequest) ProtoMessage() {}
 
 func (x *CompareBenchmarksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[608]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[609]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58277,7 +58409,7 @@ func (x *CompareBenchmarksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompareBenchmarksRequest.ProtoReflect.Descriptor instead.
 func (*CompareBenchmarksRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{608}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{609}
 }
 
 func (x *CompareBenchmarksRequest) GetBaseline() string {
@@ -58352,7 +58484,7 @@ type BenchmarkCompareRow struct {
 
 func (x *BenchmarkCompareRow) Reset() {
 	*x = BenchmarkCompareRow{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[609]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[610]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58364,7 +58496,7 @@ func (x *BenchmarkCompareRow) String() string {
 func (*BenchmarkCompareRow) ProtoMessage() {}
 
 func (x *BenchmarkCompareRow) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[609]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[610]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58377,7 +58509,7 @@ func (x *BenchmarkCompareRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkCompareRow.ProtoReflect.Descriptor instead.
 func (*BenchmarkCompareRow) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{609}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{610}
 }
 
 func (x *BenchmarkCompareRow) GetSuite() string {
@@ -58499,7 +58631,7 @@ type BenchmarkUnmatchedMetric struct {
 
 func (x *BenchmarkUnmatchedMetric) Reset() {
 	*x = BenchmarkUnmatchedMetric{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[610]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[611]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58511,7 +58643,7 @@ func (x *BenchmarkUnmatchedMetric) String() string {
 func (*BenchmarkUnmatchedMetric) ProtoMessage() {}
 
 func (x *BenchmarkUnmatchedMetric) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[610]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[611]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58524,7 +58656,7 @@ func (x *BenchmarkUnmatchedMetric) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkUnmatchedMetric.ProtoReflect.Descriptor instead.
 func (*BenchmarkUnmatchedMetric) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{610}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{611}
 }
 
 func (x *BenchmarkUnmatchedMetric) GetSuite() string {
@@ -58583,7 +58715,7 @@ type CompareBenchmarksResponse struct {
 
 func (x *CompareBenchmarksResponse) Reset() {
 	*x = CompareBenchmarksResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[611]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[612]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58595,7 +58727,7 @@ func (x *CompareBenchmarksResponse) String() string {
 func (*CompareBenchmarksResponse) ProtoMessage() {}
 
 func (x *CompareBenchmarksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[611]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[612]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58608,7 +58740,7 @@ func (x *CompareBenchmarksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompareBenchmarksResponse.ProtoReflect.Descriptor instead.
 func (*CompareBenchmarksResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{611}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{612}
 }
 
 func (x *CompareBenchmarksResponse) GetBaseline() *BenchmarkSummary {
@@ -58676,7 +58808,7 @@ type UpdateBenchmarkRequest struct {
 
 func (x *UpdateBenchmarkRequest) Reset() {
 	*x = UpdateBenchmarkRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[612]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[613]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58688,7 +58820,7 @@ func (x *UpdateBenchmarkRequest) String() string {
 func (*UpdateBenchmarkRequest) ProtoMessage() {}
 
 func (x *UpdateBenchmarkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[612]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[613]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58701,7 +58833,7 @@ func (x *UpdateBenchmarkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateBenchmarkRequest.ProtoReflect.Descriptor instead.
 func (*UpdateBenchmarkRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{612}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{613}
 }
 
 func (x *UpdateBenchmarkRequest) GetRef() string {
@@ -58801,7 +58933,7 @@ type DeleteBenchmarkRequest struct {
 
 func (x *DeleteBenchmarkRequest) Reset() {
 	*x = DeleteBenchmarkRequest{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[613]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[614]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58813,7 +58945,7 @@ func (x *DeleteBenchmarkRequest) String() string {
 func (*DeleteBenchmarkRequest) ProtoMessage() {}
 
 func (x *DeleteBenchmarkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[613]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[614]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58826,7 +58958,7 @@ func (x *DeleteBenchmarkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteBenchmarkRequest.ProtoReflect.Descriptor instead.
 func (*DeleteBenchmarkRequest) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{613}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{614}
 }
 
 func (x *DeleteBenchmarkRequest) GetRef() string {
@@ -58867,7 +58999,7 @@ type DeleteBenchmarkResponse struct {
 
 func (x *DeleteBenchmarkResponse) Reset() {
 	*x = DeleteBenchmarkResponse{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[614]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[615]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58879,7 +59011,7 @@ func (x *DeleteBenchmarkResponse) String() string {
 func (*DeleteBenchmarkResponse) ProtoMessage() {}
 
 func (x *DeleteBenchmarkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[614]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[615]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58892,7 +59024,7 @@ func (x *DeleteBenchmarkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteBenchmarkResponse.ProtoReflect.Descriptor instead.
 func (*DeleteBenchmarkResponse) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{614}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{615}
 }
 
 func (x *DeleteBenchmarkResponse) GetId() int32 {
@@ -58921,7 +59053,7 @@ type GroupSpec struct {
 
 func (x *GroupSpec) Reset() {
 	*x = GroupSpec{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[615]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[616]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -58933,7 +59065,7 @@ func (x *GroupSpec) String() string {
 func (*GroupSpec) ProtoMessage() {}
 
 func (x *GroupSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[615]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[616]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58946,7 +59078,7 @@ func (x *GroupSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GroupSpec.ProtoReflect.Descriptor instead.
 func (*GroupSpec) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{615}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{616}
 }
 
 func (x *GroupSpec) GetName() string {
@@ -59005,7 +59137,7 @@ type CommandSpec struct {
 
 func (x *CommandSpec) Reset() {
 	*x = CommandSpec{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[616]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[617]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59017,7 +59149,7 @@ func (x *CommandSpec) String() string {
 func (*CommandSpec) ProtoMessage() {}
 
 func (x *CommandSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[616]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[617]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59030,7 +59162,7 @@ func (x *CommandSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandSpec.ProtoReflect.Descriptor instead.
 func (*CommandSpec) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{616}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{617}
 }
 
 func (x *CommandSpec) GetName() string {
@@ -59148,7 +59280,7 @@ type CommandParam struct {
 
 func (x *CommandParam) Reset() {
 	*x = CommandParam{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[617]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[618]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59160,7 +59292,7 @@ func (x *CommandParam) String() string {
 func (*CommandParam) ProtoMessage() {}
 
 func (x *CommandParam) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[617]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[618]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59173,7 +59305,7 @@ func (x *CommandParam) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandParam.ProtoReflect.Descriptor instead.
 func (*CommandParam) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{617}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{618}
 }
 
 func (x *CommandParam) GetField() string {
@@ -59215,7 +59347,7 @@ type FixedField struct {
 
 func (x *FixedField) Reset() {
 	*x = FixedField{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[618]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[619]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59227,7 +59359,7 @@ func (x *FixedField) String() string {
 func (*FixedField) ProtoMessage() {}
 
 func (x *FixedField) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[618]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[619]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59240,7 +59372,7 @@ func (x *FixedField) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FixedField.ProtoReflect.Descriptor instead.
 func (*FixedField) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{618}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{619}
 }
 
 func (x *FixedField) GetField() string {
@@ -59272,7 +59404,7 @@ type InputSpec struct {
 
 func (x *InputSpec) Reset() {
 	*x = InputSpec{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[619]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[620]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59284,7 +59416,7 @@ func (x *InputSpec) String() string {
 func (*InputSpec) ProtoMessage() {}
 
 func (x *InputSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[619]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[620]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59297,7 +59429,7 @@ func (x *InputSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InputSpec.ProtoReflect.Descriptor instead.
 func (*InputSpec) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{619}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{620}
 }
 
 func (x *InputSpec) GetField() string {
@@ -59374,7 +59506,7 @@ type ParamSpec struct {
 
 func (x *ParamSpec) Reset() {
 	*x = ParamSpec{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[620]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[621]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59386,7 +59518,7 @@ func (x *ParamSpec) String() string {
 func (*ParamSpec) ProtoMessage() {}
 
 func (x *ParamSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[620]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[621]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59399,7 +59531,7 @@ func (x *ParamSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ParamSpec.ProtoReflect.Descriptor instead.
 func (*ParamSpec) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{620}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{621}
 }
 
 func (x *ParamSpec) GetName() string {
@@ -59534,7 +59666,7 @@ type CIFailureBridgeNotice struct {
 
 func (x *CIFailureBridgeNotice) Reset() {
 	*x = CIFailureBridgeNotice{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[621]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[622]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59546,7 +59678,7 @@ func (x *CIFailureBridgeNotice) String() string {
 func (*CIFailureBridgeNotice) ProtoMessage() {}
 
 func (x *CIFailureBridgeNotice) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[621]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[622]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59559,7 +59691,7 @@ func (x *CIFailureBridgeNotice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIFailureBridgeNotice.ProtoReflect.Descriptor instead.
 func (*CIFailureBridgeNotice) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{621}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{622}
 }
 
 func (x *CIFailureBridgeNotice) GetCandidateThreadIds() []string {
@@ -59644,7 +59776,7 @@ type CIMergeGroup struct {
 
 func (x *CIMergeGroup) Reset() {
 	*x = CIMergeGroup{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[622]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[623]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59656,7 +59788,7 @@ func (x *CIMergeGroup) String() string {
 func (*CIMergeGroup) ProtoMessage() {}
 
 func (x *CIMergeGroup) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[622]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[623]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59669,7 +59801,7 @@ func (x *CIMergeGroup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIMergeGroup.ProtoReflect.Descriptor instead.
 func (*CIMergeGroup) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{622}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{623}
 }
 
 func (x *CIMergeGroup) GetMembers() []*CIMergeGroup_Member {
@@ -59706,7 +59838,7 @@ type CIMergeSpec struct {
 
 func (x *CIMergeSpec) Reset() {
 	*x = CIMergeSpec{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[623]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[624]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59718,7 +59850,7 @@ func (x *CIMergeSpec) String() string {
 func (*CIMergeSpec) ProtoMessage() {}
 
 func (x *CIMergeSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[623]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[624]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59731,7 +59863,7 @@ func (x *CIMergeSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIMergeSpec.ProtoReflect.Descriptor instead.
 func (*CIMergeSpec) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{623}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{624}
 }
 
 func (x *CIMergeSpec) GetGroup() *CIMergeGroup {
@@ -59766,7 +59898,7 @@ type CIMergeGroup_Member struct {
 
 func (x *CIMergeGroup_Member) Reset() {
 	*x = CIMergeGroup_Member{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[660]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[661]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59778,7 +59910,7 @@ func (x *CIMergeGroup_Member) String() string {
 func (*CIMergeGroup_Member) ProtoMessage() {}
 
 func (x *CIMergeGroup_Member) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[660]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[661]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59791,7 +59923,7 @@ func (x *CIMergeGroup_Member) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIMergeGroup_Member.ProtoReflect.Descriptor instead.
 func (*CIMergeGroup_Member) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{622, 0}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{623, 0}
 }
 
 func (x *CIMergeGroup_Member) GetJobId() string {
@@ -59825,7 +59957,7 @@ type CIMergeSpec_Bundle struct {
 
 func (x *CIMergeSpec_Bundle) Reset() {
 	*x = CIMergeSpec_Bundle{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[661]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[662]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -59837,7 +59969,7 @@ func (x *CIMergeSpec_Bundle) String() string {
 func (*CIMergeSpec_Bundle) ProtoMessage() {}
 
 func (x *CIMergeSpec_Bundle) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[661]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[662]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59850,7 +59982,7 @@ func (x *CIMergeSpec_Bundle) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CIMergeSpec_Bundle.ProtoReflect.Descriptor instead.
 func (*CIMergeSpec_Bundle) Descriptor() ([]byte, []int) {
-	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{623, 0}
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{624, 0}
 }
 
 func (x *CIMergeSpec_Bundle) GetUrl() string {
@@ -60368,14 +60500,23 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x13cladefs_incarnation\x18\x11 \x01(\x04R\x12cladefsIncarnation\x12\x14\n" +
 	"\x05error\x18\x12 \x01(\tR\x05error\"K\n" +
 	"\x15UpgradeSystemResponse\x122\n" +
-	"\x05nodes\x18\x01 \x03(\v2\x1c.hotbed.v1.NodeSystemUpgradeR\x05nodes\"\xcb\x01\n" +
+	"\x05nodes\x18\x01 \x03(\v2\x1c.hotbed.v1.NodeSystemUpgradeR\x05nodes\"s\n" +
+	"\x13RepoFileFingerprint\x12\x12\n" +
+	"\x04tree\x18\x01 \x01(\tR\x04tree\x12\x1e\n" +
+	"\n" +
+	"extensions\x18\x02 \x03(\tR\n" +
+	"extensions\x12\x14\n" +
+	"\x05files\x18\x03 \x03(\tR\x05files\x12\x12\n" +
+	"\x04dirs\x18\x04 \x03(\tR\x04dirs\"\x96\x02\n" +
 	"\x04Repo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
 	"\x03url\x18\x02 \x01(\tR\x03url\x12\x16\n" +
 	"\x06branch\x18\x03 \x01(\tR\x06branch\x12\x1d\n" +
 	"\n" +
 	"created_at\x18\x06 \x01(\x03R\tcreatedAt\x12\x1f\n" +
-	"\breminder\x18\t \x01(\tH\x00R\breminder\x88\x01\x01B\v\n" +
+	"\breminder\x18\t \x01(\tH\x00R\breminder\x88\x01\x01\x12I\n" +
+	"\x10file_fingerprint\x18\n" +
+	" \x01(\v2\x1e.hotbed.v1.RepoFileFingerprintR\x0ffileFingerprintB\v\n" +
 	"\t_reminderJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\a\x10\bJ\x04\b\b\x10\tR\afreshenR\x05hostsR\rscratch_epochR\x05steps\"\xa3\x01\n" +
 	"\x04Step\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
@@ -60627,7 +60768,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vSyncRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x15.hotbed.v1.SyncHeaderH\x00R\x06header\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\x05\n" +
-	"\x03msg\"\x8c\x04\n" +
+	"\x03msg\"\xcb\x04\n" +
 	"\n" +
 	"SyncHeader\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x16\n" +
@@ -60648,7 +60789,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"steps_only\x18\v \x01(\bR\tstepsOnly\x12 \n" +
 	"\fr2_bundle_id\x18\f \x01(\tR\n" +
 	"r2BundleId\x12=\n" +
-	"\x0fsetup_placement\x18\r \x01(\v2\x14.hotbed.v1.PlacementR\x0esetupPlacement\x126\n" +
+	"\x0fsetup_placement\x18\r \x01(\v2\x14.hotbed.v1.PlacementR\x0esetupPlacement\x12=\n" +
+	"\n" +
+	"repo_files\x18\x0f \x01(\v2\x1e.hotbed.v1.RepoFileFingerprintR\trepoFiles\x126\n" +
 	"\x17hydrate_missing_objects\x18\x0e \x01(\bR\x15hydrateMissingObjects\"^\n" +
 	"\rSyncSubmodule\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
@@ -61213,7 +61356,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"releasedAt\x88\x01\x01\x12\x1f\n" +
 	"\vcockpit_url\x18\x06 \x01(\tR\n" +
 	"cockpitUrlB\x0e\n" +
-	"\f_released_atJ\x04\b\x02\x10\x03R\arepo_id\"\xd8\x02\n" +
+	"\f_released_atJ\x04\b\x02\x10\x03R\arepo_id\"\x97\x03\n" +
 	"\x13StartSessionRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
 	"\x05agent\x18\x02 \x01(\tR\x05agent\x12\x18\n" +
@@ -61228,7 +61371,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	" \x01(\bR\n" +
 	"omitSkills\x12\x1f\n" +
 	"\vomit_agents\x18\v \x01(\bR\n" +
-	"omitAgents\"\xd6\x01\n" +
+	"omitAgents\x12=\n" +
+	"\n" +
+	"repo_files\x18\f \x01(\v2\x1e.hotbed.v1.RepoFileFingerprintR\trepoFiles\"\xd6\x01\n" +
 	"\x13ListSessionsRequest\x12\x1a\n" +
 	"\aproject\x18\x01 \x01(\tH\x00R\aproject\x12#\n" +
 	"\fall_projects\x18\x03 \x01(\bH\x00R\vallProjects\x12\x1d\n" +
@@ -63424,14 +63569,17 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04body\x18\x02 \x01(\tB\a\x82\xb5\x18\x03\x12\x01mR\x04body\x124\n" +
 	"\n" +
 	"session_id\x18\x03 \x01(\tB\x15\x82\xb5\x18\x11*\rnamed_session8\x01R\tsessionId\x12\x12\n" +
-	"\x04type\x18\x04 \x01(\tR\x04type\"\xa3\x01\n" +
+	"\x04type\x18\x04 \x01(\tR\x04type\"\xd3\x01\n" +
 	"\rMemoryContent\x12\x12\n" +
 	"\x04slug\x18\x01 \x01(\tR\x04slug\x12\x14\n" +
 	"\x05title\x18\x02 \x01(\tR\x05title\x12\x18\n" +
 	"\asummary\x18\x03 \x01(\tR\asummary\x12#\n" +
 	"\x04body\x18\x04 \x01(\tB\x0f\x82\xb5\x18\vj\tbody-fileR\x04body\x12\x1d\n" +
 	"\x04tags\x18\x06 \x03(\tB\t\x82\xb5\x18\x05\n" +
-	"\x03tagR\x04tagsJ\x04\b\x05\x10\x06R\x04mode\"\x9a\x01\n" +
+	"\x03tagR\x04tags\x12.\n" +
+	"\n" +
+	"when_files\x18\a \x03(\tB\x0f\x82\xb5\x18\v\n" +
+	"\twhen-fileR\twhenFilesJ\x04\b\x05\x10\x06R\x04mode\"\x9a\x01\n" +
 	"\x10MemoryProvenance\x12(\n" +
 	"\x04from\x18\x01 \x01(\v2\x14.hotbed.v1.AskedFromR\x04from\x12(\n" +
 	"\x10t3code_thread_id\x18\x02 \x01(\tR\x0et3codeThreadId\x12\x14\n" +
@@ -63566,7 +63714,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x03 \x01(\tB\x15\x82\xb5\x18\x11*\rnamed_session8\x01R\tsessionId\x12/\n" +
 	"\x06remote\x18\x04 \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x06remote\x12F\n" +
-	"\x10t3code_thread_id\x18\x05 \x01(\tB\x1c\x82\xb5\x18\x18*\x14env:T3CODE_THREAD_ID8\x01R\x0et3codeThreadId\"\x96\x05\n" +
+	"\x10t3code_thread_id\x18\x05 \x01(\tB\x1c\x82\xb5\x18\x18*\x14env:T3CODE_THREAD_ID8\x01R\x0et3codeThreadId\"\xde\x05\n" +
 	"\x13ReviseMemoryRequest\x12\x16\n" +
 	"\x02id\x18\x01 \x01(\x05B\x06\x82\xb5\x18\x02\x18\x01R\x02id\x12:\n" +
 	"\acontent\x18\x02 \x01(\v2\x18.hotbed.v1.MemoryContentB\x06\x82\xb5\x18\x02@\x01R\acontent\x12\x16\n" +
@@ -63587,7 +63735,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04repo\x18\f \x01(\tH\x00R\x04repo\x88\x01\x01\x12!\n" +
 	"\trationale\x18\r \x01(\tH\x01R\trationale\x88\x01\x01\x12\x1d\n" +
 	"\x05agent\x18\x0e \x01(\tB\a\x82\xb5\x18\x03\x12\x01aR\x05agent\x12F\n" +
-	"\x10t3code_thread_id\x18\x0f \x01(\tB\x1c\x82\xb5\x18\x18*\x14env:T3CODE_THREAD_ID8\x01R\x0et3codeThreadIdB\a\n" +
+	"\x10t3code_thread_id\x18\x0f \x01(\tB\x1c\x82\xb5\x18\x18*\x14env:T3CODE_THREAD_ID8\x01R\x0et3codeThreadId\x12F\n" +
+	"\x12replace_when_files\x18\x10 \x01(\bB\x18\x82\xb5\x18\x14\n" +
+	"\x12replace-when-filesR\x10replaceWhenFilesB\a\n" +
 	"\x05_repoB\f\n" +
 	"\n" +
 	"_rationaleJ\x04\b\a\x10\bJ\x04\b\n" +
@@ -66780,7 +66930,7 @@ func file_hotbed_v1_hotbed_proto_rawDescGZIP() []byte {
 }
 
 var file_hotbed_v1_hotbed_proto_enumTypes = make([]protoimpl.EnumInfo, 44)
-var file_hotbed_v1_hotbed_proto_msgTypes = make([]protoimpl.MessageInfo, 663)
+var file_hotbed_v1_hotbed_proto_msgTypes = make([]protoimpl.MessageInfo, 664)
 var file_hotbed_v1_hotbed_proto_goTypes = []any{
 	(PartCacheShardState)(0),                   // 0: hotbed.v1.PartCacheShardState
 	(StepState)(0),                             // 1: hotbed.v1.StepState
@@ -66863,647 +67013,648 @@ var file_hotbed_v1_hotbed_proto_goTypes = []any{
 	(*WorkerUpgradeSystemRequest)(nil),         // 78: hotbed.v1.WorkerUpgradeSystemRequest
 	(*NodeSystemUpgrade)(nil),                  // 79: hotbed.v1.NodeSystemUpgrade
 	(*UpgradeSystemResponse)(nil),              // 80: hotbed.v1.UpgradeSystemResponse
-	(*Repo)(nil),                               // 81: hotbed.v1.Repo
-	(*Step)(nil),                               // 82: hotbed.v1.Step
-	(*AppliedStep)(nil),                        // 83: hotbed.v1.AppliedStep
-	(*PutStepRequest)(nil),                     // 84: hotbed.v1.PutStepRequest
-	(*DeleteStepRequest)(nil),                  // 85: hotbed.v1.DeleteStepRequest
-	(*ListStepsRequest)(nil),                   // 86: hotbed.v1.ListStepsRequest
-	(*ListStepsResponse)(nil),                  // 87: hotbed.v1.ListStepsResponse
-	(*StepStatus)(nil),                         // 88: hotbed.v1.StepStatus
-	(*StepOnNode)(nil),                         // 89: hotbed.v1.StepOnNode
-	(*ListReposRequest)(nil),                   // 90: hotbed.v1.ListReposRequest
-	(*ListReposResponse)(nil),                  // 91: hotbed.v1.ListReposResponse
-	(*PutRepoRequest)(nil),                     // 92: hotbed.v1.PutRepoRequest
-	(*DeleteRepoRequest)(nil),                  // 93: hotbed.v1.DeleteRepoRequest
-	(*DeleteRepoResponse)(nil),                 // 94: hotbed.v1.DeleteRepoResponse
-	(*RebuildProjectRequest)(nil),              // 95: hotbed.v1.RebuildProjectRequest
-	(*SetProjectHostsRequest)(nil),             // 96: hotbed.v1.SetProjectHostsRequest
-	(*HostedProject)(nil),                      // 97: hotbed.v1.HostedProject
-	(*Base)(nil),                               // 98: hotbed.v1.Base
-	(*FreshenPhase)(nil),                       // 99: hotbed.v1.FreshenPhase
-	(*BaseRepo)(nil),                           // 100: hotbed.v1.BaseRepo
-	(*Workspace)(nil),                          // 101: hotbed.v1.Workspace
-	(*WorkspaceRepo)(nil),                      // 102: hotbed.v1.WorkspaceRepo
-	(*CreateWorkspaceRequest)(nil),             // 103: hotbed.v1.CreateWorkspaceRequest
-	(*Placement)(nil),                          // 104: hotbed.v1.Placement
-	(*GetWorkspaceRequest)(nil),                // 105: hotbed.v1.GetWorkspaceRequest
-	(*WatchWorkspaceRequest)(nil),              // 106: hotbed.v1.WatchWorkspaceRequest
-	(*ListWorkspacesRequest)(nil),              // 107: hotbed.v1.ListWorkspacesRequest
-	(*ListWorkspacesResponse)(nil),             // 108: hotbed.v1.ListWorkspacesResponse
-	(*ReleaseWorkspaceRequest)(nil),            // 109: hotbed.v1.ReleaseWorkspaceRequest
-	(*ReleaseWorkspaceResponse)(nil),           // 110: hotbed.v1.ReleaseWorkspaceResponse
-	(*SyncRequest)(nil),                        // 111: hotbed.v1.SyncRequest
-	(*SyncHeader)(nil),                         // 112: hotbed.v1.SyncHeader
-	(*SyncSubmodule)(nil),                      // 113: hotbed.v1.SyncSubmodule
-	(*SyncResponse)(nil),                       // 114: hotbed.v1.SyncResponse
-	(*FileEntry)(nil),                          // 115: hotbed.v1.FileEntry
-	(*ListFilesRequest)(nil),                   // 116: hotbed.v1.ListFilesRequest
-	(*ListFilesResponse)(nil),                  // 117: hotbed.v1.ListFilesResponse
-	(*GetFileRequest)(nil),                     // 118: hotbed.v1.GetFileRequest
-	(*FileContent)(nil),                        // 119: hotbed.v1.FileContent
-	(*DownloadFilesRequest)(nil),               // 120: hotbed.v1.DownloadFilesRequest
-	(*FileArchiveChunk)(nil),                   // 121: hotbed.v1.FileArchiveChunk
-	(*PutFileRequest)(nil),                     // 122: hotbed.v1.PutFileRequest
-	(*PutFileResponse)(nil),                    // 123: hotbed.v1.PutFileResponse
-	(*DeleteFileRequest)(nil),                  // 124: hotbed.v1.DeleteFileRequest
-	(*DeleteFileResponse)(nil),                 // 125: hotbed.v1.DeleteFileResponse
-	(*WorkspaceSnapshot)(nil),                  // 126: hotbed.v1.WorkspaceSnapshot
-	(*PrepareSnapshotRequest)(nil),             // 127: hotbed.v1.PrepareSnapshotRequest
-	(*PrepareSnapshotResponse)(nil),            // 128: hotbed.v1.PrepareSnapshotResponse
-	(*SnapshotWorkspaceRequest)(nil),           // 129: hotbed.v1.SnapshotWorkspaceRequest
-	(*GetWorkspaceSnapshotRequest)(nil),        // 130: hotbed.v1.GetWorkspaceSnapshotRequest
-	(*ListWorkspaceSnapshotsRequest)(nil),      // 131: hotbed.v1.ListWorkspaceSnapshotsRequest
-	(*ListWorkspaceSnapshotsResponse)(nil),     // 132: hotbed.v1.ListWorkspaceSnapshotsResponse
-	(*DeleteWorkspaceSnapshotRequest)(nil),     // 133: hotbed.v1.DeleteWorkspaceSnapshotRequest
-	(*DeleteWorkspaceSnapshotResponse)(nil),    // 134: hotbed.v1.DeleteWorkspaceSnapshotResponse
-	(*CaptureWorkspaceBaseRequest)(nil),        // 135: hotbed.v1.CaptureWorkspaceBaseRequest
-	(*WorkspaceCaptureMeta)(nil),               // 136: hotbed.v1.WorkspaceCaptureMeta
-	(*WorkspaceCapture)(nil),                   // 137: hotbed.v1.WorkspaceCapture
-	(*ListWorkspaceCapturesRequest)(nil),       // 138: hotbed.v1.ListWorkspaceCapturesRequest
-	(*ListWorkspaceCapturesResponse)(nil),      // 139: hotbed.v1.ListWorkspaceCapturesResponse
-	(*DeleteWorkspaceCaptureRequest)(nil),      // 140: hotbed.v1.DeleteWorkspaceCaptureRequest
-	(*DeleteWorkspaceCaptureResponse)(nil),     // 141: hotbed.v1.DeleteWorkspaceCaptureResponse
-	(*CommandLimits)(nil),                      // 142: hotbed.v1.CommandLimits
-	(*Rebuilt)(nil),                            // 143: hotbed.v1.Rebuilt
-	(*CommandIntervention)(nil),                // 144: hotbed.v1.CommandIntervention
-	(*CommandDiagnostics)(nil),                 // 145: hotbed.v1.CommandDiagnostics
-	(*GetCommandDiagnosticsRequest)(nil),       // 146: hotbed.v1.GetCommandDiagnosticsRequest
-	(*GetCommandDiagnosticsResponse)(nil),      // 147: hotbed.v1.GetCommandDiagnosticsResponse
-	(*SaveCommandDiagnosticsRequest)(nil),      // 148: hotbed.v1.SaveCommandDiagnosticsRequest
-	(*SaveCommandDiagnosticsResponse)(nil),     // 149: hotbed.v1.SaveCommandDiagnosticsResponse
-	(*CommandSample)(nil),                      // 150: hotbed.v1.CommandSample
-	(*ListCommandSamplesRequest)(nil),          // 151: hotbed.v1.ListCommandSamplesRequest
-	(*ListCommandSamplesResponse)(nil),         // 152: hotbed.v1.ListCommandSamplesResponse
-	(*GetCommandSampleRequest)(nil),            // 153: hotbed.v1.GetCommandSampleRequest
-	(*SaveCommandSampleRequest)(nil),           // 154: hotbed.v1.SaveCommandSampleRequest
-	(*SaveCommandSampleResponse)(nil),          // 155: hotbed.v1.SaveCommandSampleResponse
-	(*CommandOutputChunk)(nil),                 // 156: hotbed.v1.CommandOutputChunk
-	(*PushCommandOutputRequest)(nil),           // 157: hotbed.v1.PushCommandOutputRequest
-	(*PushCommandOutputResponse)(nil),          // 158: hotbed.v1.PushCommandOutputResponse
-	(*CommandEvent)(nil),                       // 159: hotbed.v1.CommandEvent
-	(*CommandProgress)(nil),                    // 160: hotbed.v1.CommandProgress
-	(*Command)(nil),                            // 161: hotbed.v1.Command
-	(*FinishedCommand)(nil),                    // 162: hotbed.v1.FinishedCommand
-	(*RunCommandRequest)(nil),                  // 163: hotbed.v1.RunCommandRequest
-	(*OutputFilter)(nil),                       // 164: hotbed.v1.OutputFilter
-	(*CommandEstimate)(nil),                    // 165: hotbed.v1.CommandEstimate
-	(*QueryOutputRequest)(nil),                 // 166: hotbed.v1.QueryOutputRequest
-	(*OutputLine)(nil),                         // 167: hotbed.v1.OutputLine
-	(*OutputQuery)(nil),                        // 168: hotbed.v1.OutputQuery
-	(*DetachCommandRequest)(nil),               // 169: hotbed.v1.DetachCommandRequest
-	(*SendInputRequest)(nil),                   // 170: hotbed.v1.SendInputRequest
-	(*SendInputResponse)(nil),                  // 171: hotbed.v1.SendInputResponse
-	(*OpenShellRequest)(nil),                   // 172: hotbed.v1.OpenShellRequest
-	(*OpenShellResponse)(nil),                  // 173: hotbed.v1.OpenShellResponse
-	(*GetCommandRequest)(nil),                  // 174: hotbed.v1.GetCommandRequest
-	(*ListCommandsRequest)(nil),                // 175: hotbed.v1.ListCommandsRequest
-	(*ListCommandsResponse)(nil),               // 176: hotbed.v1.ListCommandsResponse
-	(*StopCommandRequest)(nil),                 // 177: hotbed.v1.StopCommandRequest
-	(*PauseCommandRequest)(nil),                // 178: hotbed.v1.PauseCommandRequest
-	(*ResumeCommandRequest)(nil),               // 179: hotbed.v1.ResumeCommandRequest
-	(*StartCommandRequest)(nil),                // 180: hotbed.v1.StartCommandRequest
-	(*FollowLogRequest)(nil),                   // 181: hotbed.v1.FollowLogRequest
-	(*LogChunk)(nil),                           // 182: hotbed.v1.LogChunk
-	(*Session)(nil),                            // 183: hotbed.v1.Session
-	(*SessionWorkspace)(nil),                   // 184: hotbed.v1.SessionWorkspace
-	(*StartSessionRequest)(nil),                // 185: hotbed.v1.StartSessionRequest
-	(*ListSessionsRequest)(nil),                // 186: hotbed.v1.ListSessionsRequest
-	(*ListSessionsResponse)(nil),               // 187: hotbed.v1.ListSessionsResponse
-	(*SearchSessionsRequest)(nil),              // 188: hotbed.v1.SearchSessionsRequest
-	(*SearchSessionsResponse)(nil),             // 189: hotbed.v1.SearchSessionsResponse
-	(*Project)(nil),                            // 190: hotbed.v1.Project
-	(*ProjectChange)(nil),                      // 191: hotbed.v1.ProjectChange
-	(*AddProjectRequest)(nil),                  // 192: hotbed.v1.AddProjectRequest
-	(*RemoveProjectReposRequest)(nil),          // 193: hotbed.v1.RemoveProjectReposRequest
-	(*GetProjectRequest)(nil),                  // 194: hotbed.v1.GetProjectRequest
-	(*ListProjectsRequest)(nil),                // 195: hotbed.v1.ListProjectsRequest
-	(*ListProjectsResponse)(nil),               // 196: hotbed.v1.ListProjectsResponse
-	(*ListBasesRequest)(nil),                   // 197: hotbed.v1.ListBasesRequest
-	(*ListBasesResponse)(nil),                  // 198: hotbed.v1.ListBasesResponse
-	(*NodeBase)(nil),                           // 199: hotbed.v1.NodeBase
-	(*ListFreshensRequest)(nil),                // 200: hotbed.v1.ListFreshensRequest
-	(*ListFreshensResponse)(nil),               // 201: hotbed.v1.ListFreshensResponse
-	(*GetFreshenRequest)(nil),                  // 202: hotbed.v1.GetFreshenRequest
-	(*GetFreshenResponse)(nil),                 // 203: hotbed.v1.GetFreshenResponse
-	(*BaseFreshen)(nil),                        // 204: hotbed.v1.BaseFreshen
-	(*DurationStats)(nil),                      // 205: hotbed.v1.DurationStats
-	(*StepTimingSummary)(nil),                  // 206: hotbed.v1.StepTimingSummary
-	(*NodeProjectFreshenSummary)(nil),          // 207: hotbed.v1.NodeProjectFreshenSummary
-	(*FreshenSummary)(nil),                     // 208: hotbed.v1.FreshenSummary
-	(*GetSessionRequest)(nil),                  // 209: hotbed.v1.GetSessionRequest
-	(*GetSessionResponse)(nil),                 // 210: hotbed.v1.GetSessionResponse
-	(*EndSessionRequest)(nil),                  // 211: hotbed.v1.EndSessionRequest
-	(*WatchSessionRequest)(nil),                // 212: hotbed.v1.WatchSessionRequest
-	(*PollRequest)(nil),                        // 213: hotbed.v1.PollRequest
-	(*SessionEvents)(nil),                      // 214: hotbed.v1.SessionEvents
-	(*SessionEvent)(nil),                       // 215: hotbed.v1.SessionEvent
-	(*CommandUpdate)(nil),                      // 216: hotbed.v1.CommandUpdate
-	(*WorkspaceUpdate)(nil),                    // 217: hotbed.v1.WorkspaceUpdate
-	(*QuestionUpdate)(nil),                     // 218: hotbed.v1.QuestionUpdate
-	(*ReviewUpdate)(nil),                       // 219: hotbed.v1.ReviewUpdate
-	(*MemoryUpdate)(nil),                       // 220: hotbed.v1.MemoryUpdate
-	(*GetLogLinesRequest)(nil),                 // 221: hotbed.v1.GetLogLinesRequest
-	(*CommandLog)(nil),                         // 222: hotbed.v1.CommandLog
-	(*WorkerEvent)(nil),                        // 223: hotbed.v1.WorkerEvent
-	(*EventRef)(nil),                           // 224: hotbed.v1.EventRef
-	(*Event)(nil),                              // 225: hotbed.v1.Event
-	(*ProjectSteps)(nil),                       // 226: hotbed.v1.ProjectSteps
-	(*BaseChange)(nil),                         // 227: hotbed.v1.BaseChange
-	(*WorkspaceChange)(nil),                    // 228: hotbed.v1.WorkspaceChange
-	(*CommandChange)(nil),                      // 229: hotbed.v1.CommandChange
-	(*Checkpoint)(nil),                         // 230: hotbed.v1.Checkpoint
-	(*PushEventsRequest)(nil),                  // 231: hotbed.v1.PushEventsRequest
-	(*PushEventsResponse)(nil),                 // 232: hotbed.v1.PushEventsResponse
-	(*CommandUsage)(nil),                       // 233: hotbed.v1.CommandUsage
-	(*BaseUsage)(nil),                          // 234: hotbed.v1.BaseUsage
-	(*WorkspaceUsage)(nil),                     // 235: hotbed.v1.WorkspaceUsage
-	(*HeartbeatRequest)(nil),                   // 236: hotbed.v1.HeartbeatRequest
-	(*NodeActivity)(nil),                       // 237: hotbed.v1.NodeActivity
-	(*CladefsPeerEndpoint)(nil),                // 238: hotbed.v1.CladefsPeerEndpoint
-	(*HeartbeatResponse)(nil),                  // 239: hotbed.v1.HeartbeatResponse
-	(*CloudflareAuthStatus)(nil),               // 240: hotbed.v1.CloudflareAuthStatus
-	(*RepoSummary)(nil),                        // 241: hotbed.v1.RepoSummary
-	(*ClusterEvent)(nil),                       // 242: hotbed.v1.ClusterEvent
-	(*Totals)(nil),                             // 243: hotbed.v1.Totals
-	(*Sample)(nil),                             // 244: hotbed.v1.Sample
-	(*Samples)(nil),                            // 245: hotbed.v1.Samples
-	(*LoadSample)(nil),                         // 246: hotbed.v1.LoadSample
-	(*HourBucket)(nil),                         // 247: hotbed.v1.HourBucket
-	(*NodeHour)(nil),                           // 248: hotbed.v1.NodeHour
-	(*NodeHours)(nil),                          // 249: hotbed.v1.NodeHours
-	(*GetSnapshotRequest)(nil),                 // 250: hotbed.v1.GetSnapshotRequest
-	(*Snapshot)(nil),                           // 251: hotbed.v1.Snapshot
-	(*PlacementDecision)(nil),                  // 252: hotbed.v1.PlacementDecision
-	(*PlacementCandidate)(nil),                 // 253: hotbed.v1.PlacementCandidate
-	(*CostPart)(nil),                           // 254: hotbed.v1.CostPart
-	(*RetireNodeRequest)(nil),                  // 255: hotbed.v1.RetireNodeRequest
-	(*DrainNodeRequest)(nil),                   // 256: hotbed.v1.DrainNodeRequest
-	(*DrainNodeResponse)(nil),                  // 257: hotbed.v1.DrainNodeResponse
-	(*UncordonNodeRequest)(nil),                // 258: hotbed.v1.UncordonNodeRequest
-	(*MigrateWorkspaceRequest)(nil),            // 259: hotbed.v1.MigrateWorkspaceRequest
-	(*MigratedWorkspace)(nil),                  // 260: hotbed.v1.MigratedWorkspace
-	(*MigratedNet)(nil),                        // 261: hotbed.v1.MigratedNet
-	(*MigratedVM)(nil),                         // 262: hotbed.v1.MigratedVM
-	(*MigratedCommand)(nil),                    // 263: hotbed.v1.MigratedCommand
-	(*MigrationPayload)(nil),                   // 264: hotbed.v1.MigrationPayload
-	(*PrepareWorkspaceMigrationRequest)(nil),   // 265: hotbed.v1.PrepareWorkspaceMigrationRequest
-	(*PrepareWorkspaceMigrationResponse)(nil),  // 266: hotbed.v1.PrepareWorkspaceMigrationResponse
-	(*FreezeWorkspaceMigrationRequest)(nil),    // 267: hotbed.v1.FreezeWorkspaceMigrationRequest
-	(*FreezeWorkspaceMigrationResponse)(nil),   // 268: hotbed.v1.FreezeWorkspaceMigrationResponse
-	(*ImportWorkspaceMigrationRequest)(nil),    // 269: hotbed.v1.ImportWorkspaceMigrationRequest
-	(*ImportWorkspaceMigrationResponse)(nil),   // 270: hotbed.v1.ImportWorkspaceMigrationResponse
-	(*FinalizeWorkspaceMigrationRequest)(nil),  // 271: hotbed.v1.FinalizeWorkspaceMigrationRequest
-	(*FinalizeWorkspaceMigrationResponse)(nil), // 272: hotbed.v1.FinalizeWorkspaceMigrationResponse
-	(*AbortWorkspaceMigrationRequest)(nil),     // 273: hotbed.v1.AbortWorkspaceMigrationRequest
-	(*AbortWorkspaceMigrationResponse)(nil),    // 274: hotbed.v1.AbortWorkspaceMigrationResponse
-	(*GetNodeRequest)(nil),                     // 275: hotbed.v1.GetNodeRequest
-	(*NodeDetail)(nil),                         // 276: hotbed.v1.NodeDetail
-	(*ListPlacementsRequest)(nil),              // 277: hotbed.v1.ListPlacementsRequest
-	(*ListPlacementsResponse)(nil),             // 278: hotbed.v1.ListPlacementsResponse
-	(*ListEventsRequest)(nil),                  // 279: hotbed.v1.ListEventsRequest
-	(*ListEventsResponse)(nil),                 // 280: hotbed.v1.ListEventsResponse
-	(*GetDaemonLogsRequest)(nil),               // 281: hotbed.v1.GetDaemonLogsRequest
-	(*DaemonLogEntry)(nil),                     // 282: hotbed.v1.DaemonLogEntry
-	(*PushDaemonLogsRequest)(nil),              // 283: hotbed.v1.PushDaemonLogsRequest
-	(*PushDaemonLogsResponse)(nil),             // 284: hotbed.v1.PushDaemonLogsResponse
-	(*DaemonLogSource)(nil),                    // 285: hotbed.v1.DaemonLogSource
-	(*GetDaemonLogsResponse)(nil),              // 286: hotbed.v1.GetDaemonLogsResponse
-	(*ScheduledCommand)(nil),                   // 287: hotbed.v1.ScheduledCommand
-	(*ScheduledRun)(nil),                       // 288: hotbed.v1.ScheduledRun
-	(*PutScheduleRequest)(nil),                 // 289: hotbed.v1.PutScheduleRequest
-	(*ListSchedulesRequest)(nil),               // 290: hotbed.v1.ListSchedulesRequest
-	(*ListSchedulesResponse)(nil),              // 291: hotbed.v1.ListSchedulesResponse
-	(*GetScheduleRequest)(nil),                 // 292: hotbed.v1.GetScheduleRequest
-	(*DeleteScheduleRequest)(nil),              // 293: hotbed.v1.DeleteScheduleRequest
-	(*DeleteScheduleResponse)(nil),             // 294: hotbed.v1.DeleteScheduleResponse
-	(*RunScheduleRequest)(nil),                 // 295: hotbed.v1.RunScheduleRequest
-	(*PauseScheduleRequest)(nil),               // 296: hotbed.v1.PauseScheduleRequest
-	(*InspectCommandRequest)(nil),              // 297: hotbed.v1.InspectCommandRequest
-	(*ThreadInfo)(nil),                         // 298: hotbed.v1.ThreadInfo
-	(*ProcessInfo)(nil),                        // 299: hotbed.v1.ProcessInfo
-	(*OpenFile)(nil),                           // 300: hotbed.v1.OpenFile
-	(*CgroupIO)(nil),                           // 301: hotbed.v1.CgroupIO
-	(*CgroupStats)(nil),                        // 302: hotbed.v1.CgroupStats
-	(*ThreadKernelStack)(nil),                  // 303: hotbed.v1.ThreadKernelStack
-	(*MemoryRegion)(nil),                       // 304: hotbed.v1.MemoryRegion
-	(*ProcessMemoryMap)(nil),                   // 305: hotbed.v1.ProcessMemoryMap
-	(*ResourceLimit)(nil),                      // 306: hotbed.v1.ResourceLimit
-	(*ProcessLimits)(nil),                      // 307: hotbed.v1.ProcessLimits
-	(*ToolCapability)(nil),                     // 308: hotbed.v1.ToolCapability
-	(*InspectCommandResponse)(nil),             // 309: hotbed.v1.InspectCommandResponse
-	(*TraceCommandRequest)(nil),                // 310: hotbed.v1.TraceCommandRequest
-	(*PerfCounter)(nil),                        // 311: hotbed.v1.PerfCounter
-	(*SyscallStat)(nil),                        // 312: hotbed.v1.SyscallStat
-	(*TraceSummary)(nil),                       // 313: hotbed.v1.TraceSummary
-	(*TraceCommandChunk)(nil),                  // 314: hotbed.v1.TraceCommandChunk
-	(*SampleCommandRequest)(nil),               // 315: hotbed.v1.SampleCommandRequest
-	(*SampleCommandChunk)(nil),                 // 316: hotbed.v1.SampleCommandChunk
-	(*SampleCollector)(nil),                    // 317: hotbed.v1.SampleCollector
-	(*ThreadSyscall)(nil),                      // 318: hotbed.v1.ThreadSyscall
-	(*StackFrame)(nil),                         // 319: hotbed.v1.StackFrame
-	(*SampledThread)(nil),                      // 320: hotbed.v1.SampledThread
-	(*SampledOpenFile)(nil),                    // 321: hotbed.v1.SampledOpenFile
-	(*FileLock)(nil),                           // 322: hotbed.v1.FileLock
-	(*SampledProcess)(nil),                     // 323: hotbed.v1.SampledProcess
-	(*SampledCgroup)(nil),                      // 324: hotbed.v1.SampledCgroup
-	(*ProcessSample)(nil),                      // 325: hotbed.v1.ProcessSample
-	(*GetProfileRequest)(nil),                  // 326: hotbed.v1.GetProfileRequest
-	(*ProfileFrame)(nil),                       // 327: hotbed.v1.ProfileFrame
-	(*FoldedStack)(nil),                        // 328: hotbed.v1.FoldedStack
-	(*ProfileFunction)(nil),                    // 329: hotbed.v1.ProfileFunction
-	(*ProfileBucket)(nil),                      // 330: hotbed.v1.ProfileBucket
-	(*CommandProfile)(nil),                     // 331: hotbed.v1.CommandProfile
-	(*Prompt)(nil),                             // 332: hotbed.v1.Prompt
-	(*PromptOption)(nil),                       // 333: hotbed.v1.PromptOption
-	(*Answer)(nil),                             // 334: hotbed.v1.Answer
-	(*Stamp)(nil),                              // 335: hotbed.v1.Stamp
-	(*AskedFrom)(nil),                          // 336: hotbed.v1.AskedFrom
-	(*Question)(nil),                           // 337: hotbed.v1.Question
-	(*QuestionChange)(nil),                     // 338: hotbed.v1.QuestionChange
-	(*AddQuestionsRequest)(nil),                // 339: hotbed.v1.AddQuestionsRequest
-	(*AddQuestionsResponse)(nil),               // 340: hotbed.v1.AddQuestionsResponse
-	(*EditQuestionRequest)(nil),                // 341: hotbed.v1.EditQuestionRequest
-	(*DeleteQuestionRequest)(nil),              // 342: hotbed.v1.DeleteQuestionRequest
-	(*ListQuestionsRequest)(nil),               // 343: hotbed.v1.ListQuestionsRequest
-	(*QuestionSession)(nil),                    // 344: hotbed.v1.QuestionSession
-	(*ListQuestionsResponse)(nil),              // 345: hotbed.v1.ListQuestionsResponse
-	(*ListQuestionProjectsRequest)(nil),        // 346: hotbed.v1.ListQuestionProjectsRequest
-	(*ListQuestionProjectsResponse)(nil),       // 347: hotbed.v1.ListQuestionProjectsResponse
-	(*QuestionProject)(nil),                    // 348: hotbed.v1.QuestionProject
-	(*GetQuestionRequest)(nil),                 // 349: hotbed.v1.GetQuestionRequest
-	(*AnswerQuestionRequest)(nil),              // 350: hotbed.v1.AnswerQuestionRequest
-	(*DismissQuestionRequest)(nil),             // 351: hotbed.v1.DismissQuestionRequest
-	(*ReviseQuestionRequest)(nil),              // 352: hotbed.v1.ReviseQuestionRequest
-	(*ReopenQuestionRequest)(nil),              // 353: hotbed.v1.ReopenQuestionRequest
-	(*MoveQuestionRequest)(nil),                // 354: hotbed.v1.MoveQuestionRequest
-	(*AckQuestionsRequest)(nil),                // 355: hotbed.v1.AckQuestionsRequest
-	(*AckQuestionsResponse)(nil),               // 356: hotbed.v1.AckQuestionsResponse
-	(*Reviewer)(nil),                           // 357: hotbed.v1.Reviewer
-	(*Location)(nil),                           // 358: hotbed.v1.Location
-	(*ReportedFinding)(nil),                    // 359: hotbed.v1.ReportedFinding
-	(*Finding)(nil),                            // 360: hotbed.v1.Finding
-	(*Fix)(nil),                                // 361: hotbed.v1.Fix
-	(*Review)(nil),                             // 362: hotbed.v1.Review
-	(*ReviewEvent)(nil),                        // 363: hotbed.v1.ReviewEvent
-	(*RequestReviewRequest)(nil),               // 364: hotbed.v1.RequestReviewRequest
-	(*ListReviewsRequest)(nil),                 // 365: hotbed.v1.ListReviewsRequest
-	(*ListReviewsResponse)(nil),                // 366: hotbed.v1.ListReviewsResponse
-	(*GetReviewRequest)(nil),                   // 367: hotbed.v1.GetReviewRequest
-	(*StartReviewRequest)(nil),                 // 368: hotbed.v1.StartReviewRequest
-	(*AddFindingsRequest)(nil),                 // 369: hotbed.v1.AddFindingsRequest
-	(*AddFindingsResponse)(nil),                // 370: hotbed.v1.AddFindingsResponse
-	(*FinishReviewRequest)(nil),                // 371: hotbed.v1.FinishReviewRequest
-	(*CancelReviewRequest)(nil),                // 372: hotbed.v1.CancelReviewRequest
-	(*CloseReviewRequest)(nil),                 // 373: hotbed.v1.CloseReviewRequest
-	(*DecideFindingsRequest)(nil),              // 374: hotbed.v1.DecideFindingsRequest
-	(*DecideFindingsResponse)(nil),             // 375: hotbed.v1.DecideFindingsResponse
-	(*RespondRequest)(nil),                     // 376: hotbed.v1.RespondRequest
-	(*ListResponsesRequest)(nil),               // 377: hotbed.v1.ListResponsesRequest
-	(*ListResponsesResponse)(nil),              // 378: hotbed.v1.ListResponsesResponse
-	(*DiffFile)(nil),                           // 379: hotbed.v1.DiffFile
-	(*HunkFold)(nil),                           // 380: hotbed.v1.HunkFold
-	(*MoveRef)(nil),                            // 381: hotbed.v1.MoveRef
-	(*DiffHunk)(nil),                           // 382: hotbed.v1.DiffHunk
-	(*StepHunk)(nil),                           // 383: hotbed.v1.StepHunk
-	(*WalkthroughStep)(nil),                    // 384: hotbed.v1.WalkthroughStep
-	(*WalkthroughStats)(nil),                   // 385: hotbed.v1.WalkthroughStats
-	(*ReviewWalkthrough)(nil),                  // 386: hotbed.v1.ReviewWalkthrough
-	(*SetWalkthroughRequest)(nil),              // 387: hotbed.v1.SetWalkthroughRequest
-	(*GetWalkthroughRequest)(nil),              // 388: hotbed.v1.GetWalkthroughRequest
-	(*ReviewCommentInput)(nil),                 // 389: hotbed.v1.ReviewCommentInput
-	(*ReviewBatch)(nil),                        // 390: hotbed.v1.ReviewBatch
-	(*ReviewBridgeNotice)(nil),                 // 391: hotbed.v1.ReviewBridgeNotice
-	(*SubmitReviewCommentsRequest)(nil),        // 392: hotbed.v1.SubmitReviewCommentsRequest
-	(*GitCredential)(nil),                      // 393: hotbed.v1.GitCredential
-	(*StartGitHubLoginRequest)(nil),            // 394: hotbed.v1.StartGitHubLoginRequest
-	(*GitHubLoginChallenge)(nil),               // 395: hotbed.v1.GitHubLoginChallenge
-	(*CompleteGitHubLoginRequest)(nil),         // 396: hotbed.v1.CompleteGitHubLoginRequest
-	(*PutGitCredentialRequest)(nil),            // 397: hotbed.v1.PutGitCredentialRequest
-	(*ListGitCredentialsRequest)(nil),          // 398: hotbed.v1.ListGitCredentialsRequest
-	(*ListGitCredentialsResponse)(nil),         // 399: hotbed.v1.ListGitCredentialsResponse
-	(*DeleteGitCredentialRequest)(nil),         // 400: hotbed.v1.DeleteGitCredentialRequest
-	(*DeleteGitCredentialResponse)(nil),        // 401: hotbed.v1.DeleteGitCredentialResponse
-	(*MintGitTokenRequest)(nil),                // 402: hotbed.v1.MintGitTokenRequest
-	(*GitToken)(nil),                           // 403: hotbed.v1.GitToken
-	(*ProxyGitHubAPIRequest)(nil),              // 404: hotbed.v1.ProxyGitHubAPIRequest
-	(*ProxyGitHubAPIResponse)(nil),             // 405: hotbed.v1.ProxyGitHubAPIResponse
-	(*CloudflareCredential)(nil),               // 406: hotbed.v1.CloudflareCredential
-	(*StartCloudflareLoginRequest)(nil),        // 407: hotbed.v1.StartCloudflareLoginRequest
-	(*CloudflareLoginChallenge)(nil),           // 408: hotbed.v1.CloudflareLoginChallenge
-	(*CompleteCloudflareLoginRequest)(nil),     // 409: hotbed.v1.CompleteCloudflareLoginRequest
-	(*PutCloudflareCredentialRequest)(nil),     // 410: hotbed.v1.PutCloudflareCredentialRequest
-	(*ListCloudflareCredentialsRequest)(nil),   // 411: hotbed.v1.ListCloudflareCredentialsRequest
-	(*ListCloudflareCredentialsResponse)(nil),  // 412: hotbed.v1.ListCloudflareCredentialsResponse
-	(*DeleteCloudflareCredentialRequest)(nil),  // 413: hotbed.v1.DeleteCloudflareCredentialRequest
-	(*DeleteCloudflareCredentialResponse)(nil), // 414: hotbed.v1.DeleteCloudflareCredentialResponse
-	(*ProxyCloudflareAPIRequest)(nil),          // 415: hotbed.v1.ProxyCloudflareAPIRequest
-	(*ProxyCloudflareAPIResponse)(nil),         // 416: hotbed.v1.ProxyCloudflareAPIResponse
-	(*ReportIssueRequest)(nil),                 // 417: hotbed.v1.ReportIssueRequest
-	(*MemoryContent)(nil),                      // 418: hotbed.v1.MemoryContent
-	(*MemoryProvenance)(nil),                   // 419: hotbed.v1.MemoryProvenance
-	(*Memory)(nil),                             // 420: hotbed.v1.Memory
-	(*MemoryChange)(nil),                       // 421: hotbed.v1.MemoryChange
-	(*MemoryIndexEntry)(nil),                   // 422: hotbed.v1.MemoryIndexEntry
-	(*MemoryBriefing)(nil),                     // 423: hotbed.v1.MemoryBriefing
-	(*MemoryBridgeTarget)(nil),                 // 424: hotbed.v1.MemoryBridgeTarget
-	(*MemoryBridgeNotice)(nil),                 // 425: hotbed.v1.MemoryBridgeNotice
-	(*ProposeMemoryRequest)(nil),               // 426: hotbed.v1.ProposeMemoryRequest
-	(*ListMemoriesRequest)(nil),                // 427: hotbed.v1.ListMemoriesRequest
-	(*MemoryBudget)(nil),                       // 428: hotbed.v1.MemoryBudget
-	(*ListMemoriesResponse)(nil),               // 429: hotbed.v1.ListMemoriesResponse
-	(*GetMemoriesRequest)(nil),                 // 430: hotbed.v1.GetMemoriesRequest
-	(*GetMemoriesResponse)(nil),                // 431: hotbed.v1.GetMemoriesResponse
-	(*ShowMemoryRequest)(nil),                  // 432: hotbed.v1.ShowMemoryRequest
-	(*ReviseMemoryRequest)(nil),                // 433: hotbed.v1.ReviseMemoryRequest
-	(*ArchiveMemoryRequest)(nil),               // 434: hotbed.v1.ArchiveMemoryRequest
-	(*RestoreMemoryRequest)(nil),               // 435: hotbed.v1.RestoreMemoryRequest
-	(*DeleteMemoryRequest)(nil),                // 436: hotbed.v1.DeleteMemoryRequest
-	(*MoveMemoryRequest)(nil),                  // 437: hotbed.v1.MoveMemoryRequest
-	(*SkillFileMeta)(nil),                      // 438: hotbed.v1.SkillFileMeta
-	(*SkillFile)(nil),                          // 439: hotbed.v1.SkillFile
-	(*SkillSource)(nil),                        // 440: hotbed.v1.SkillSource
-	(*SkillProvenance)(nil),                    // 441: hotbed.v1.SkillProvenance
-	(*Skill)(nil),                              // 442: hotbed.v1.Skill
-	(*SkillChange)(nil),                        // 443: hotbed.v1.SkillChange
-	(*SkillDescriptor)(nil),                    // 444: hotbed.v1.SkillDescriptor
-	(*SkillBriefing)(nil),                      // 445: hotbed.v1.SkillBriefing
-	(*PutSkillRequest)(nil),                    // 446: hotbed.v1.PutSkillRequest
-	(*ListSkillsRequest)(nil),                  // 447: hotbed.v1.ListSkillsRequest
-	(*ListSkillsResponse)(nil),                 // 448: hotbed.v1.ListSkillsResponse
-	(*GetSkillRequest)(nil),                    // 449: hotbed.v1.GetSkillRequest
-	(*GetSkillResponse)(nil),                   // 450: hotbed.v1.GetSkillResponse
-	(*ShowSkillRequest)(nil),                   // 451: hotbed.v1.ShowSkillRequest
-	(*ReviseSkillRequest)(nil),                 // 452: hotbed.v1.ReviseSkillRequest
-	(*ArchiveSkillRequest)(nil),                // 453: hotbed.v1.ArchiveSkillRequest
-	(*RestoreSkillRequest)(nil),                // 454: hotbed.v1.RestoreSkillRequest
-	(*DeleteSkillRequest)(nil),                 // 455: hotbed.v1.DeleteSkillRequest
-	(*MoveSkillRequest)(nil),                   // 456: hotbed.v1.MoveSkillRequest
-	(*BoardAuthor)(nil),                        // 457: hotbed.v1.BoardAuthor
-	(*BoardActor)(nil),                         // 458: hotbed.v1.BoardActor
-	(*BoardAttachment)(nil),                    // 459: hotbed.v1.BoardAttachment
-	(*BoardReaction)(nil),                      // 460: hotbed.v1.BoardReaction
-	(*BoardBlock)(nil),                         // 461: hotbed.v1.BoardBlock
-	(*BoardMention)(nil),                       // 462: hotbed.v1.BoardMention
-	(*BoardTaskClaimView)(nil),                 // 463: hotbed.v1.BoardTaskClaimView
-	(*BoardTaskBlocked)(nil),                   // 464: hotbed.v1.BoardTaskBlocked
-	(*BoardTask)(nil),                          // 465: hotbed.v1.BoardTask
-	(*BoardTaskClaim)(nil),                     // 466: hotbed.v1.BoardTaskClaim
-	(*BoardMessage)(nil),                       // 467: hotbed.v1.BoardMessage
-	(*BoardThreadSummary)(nil),                 // 468: hotbed.v1.BoardThreadSummary
-	(*BoardSchedule)(nil),                      // 469: hotbed.v1.BoardSchedule
-	(*BoardSchema)(nil),                        // 470: hotbed.v1.BoardSchema
-	(*BoardEvent)(nil),                         // 471: hotbed.v1.BoardEvent
-	(*BoardLabelFilter)(nil),                   // 472: hotbed.v1.BoardLabelFilter
-	(*BoardMessageResult)(nil),                 // 473: hotbed.v1.BoardMessageResult
-	(*BoardTaskResult)(nil),                    // 474: hotbed.v1.BoardTaskResult
-	(*BoardScheduleResult)(nil),                // 475: hotbed.v1.BoardScheduleResult
-	(*PostBoardMessageRequest)(nil),            // 476: hotbed.v1.PostBoardMessageRequest
-	(*EditBoardMessageRequest)(nil),            // 477: hotbed.v1.EditBoardMessageRequest
-	(*DeleteBoardMessageRequest)(nil),          // 478: hotbed.v1.DeleteBoardMessageRequest
-	(*ReactBoardMessageRequest)(nil),           // 479: hotbed.v1.ReactBoardMessageRequest
-	(*LabelBoardMessageRequest)(nil),           // 480: hotbed.v1.LabelBoardMessageRequest
-	(*ListBoardThreadsRequest)(nil),            // 481: hotbed.v1.ListBoardThreadsRequest
-	(*ListBoardThreadsResponse)(nil),           // 482: hotbed.v1.ListBoardThreadsResponse
-	(*GetBoardThreadRequest)(nil),              // 483: hotbed.v1.GetBoardThreadRequest
-	(*GetBoardThreadResponse)(nil),             // 484: hotbed.v1.GetBoardThreadResponse
-	(*ListBoardEventsRequest)(nil),             // 485: hotbed.v1.ListBoardEventsRequest
-	(*ListBoardEventsResponse)(nil),            // 486: hotbed.v1.ListBoardEventsResponse
-	(*ListBoardActorsRequest)(nil),             // 487: hotbed.v1.ListBoardActorsRequest
-	(*ListBoardActorsResponse)(nil),            // 488: hotbed.v1.ListBoardActorsResponse
-	(*UploadBoardAttachmentRequest)(nil),       // 489: hotbed.v1.UploadBoardAttachmentRequest
-	(*DownloadBoardAttachmentRequest)(nil),     // 490: hotbed.v1.DownloadBoardAttachmentRequest
-	(*DownloadBoardAttachmentResponse)(nil),    // 491: hotbed.v1.DownloadBoardAttachmentResponse
-	(*ListBoardSchemasRequest)(nil),            // 492: hotbed.v1.ListBoardSchemasRequest
-	(*ListBoardSchemasResponse)(nil),           // 493: hotbed.v1.ListBoardSchemasResponse
-	(*GetBoardSchemaRequest)(nil),              // 494: hotbed.v1.GetBoardSchemaRequest
-	(*CreateBoardSchemaRequest)(nil),           // 495: hotbed.v1.CreateBoardSchemaRequest
-	(*CreateBoardSchemaResponse)(nil),          // 496: hotbed.v1.CreateBoardSchemaResponse
-	(*ScheduleBoardMessageRequest)(nil),        // 497: hotbed.v1.ScheduleBoardMessageRequest
-	(*ListBoardSchedulesRequest)(nil),          // 498: hotbed.v1.ListBoardSchedulesRequest
-	(*ListBoardSchedulesResponse)(nil),         // 499: hotbed.v1.ListBoardSchedulesResponse
-	(*CancelBoardScheduleRequest)(nil),         // 500: hotbed.v1.CancelBoardScheduleRequest
-	(*CancelBoardScheduleResponse)(nil),        // 501: hotbed.v1.CancelBoardScheduleResponse
-	(*CreateBoardTaskRequest)(nil),             // 502: hotbed.v1.CreateBoardTaskRequest
-	(*BatchBoardTaskNeed)(nil),                 // 503: hotbed.v1.BatchBoardTaskNeed
-	(*BatchBoardTaskSpec)(nil),                 // 504: hotbed.v1.BatchBoardTaskSpec
-	(*BatchCreateBoardTasksRequest)(nil),       // 505: hotbed.v1.BatchCreateBoardTasksRequest
-	(*BatchCreateBoardTasksResponse)(nil),      // 506: hotbed.v1.BatchCreateBoardTasksResponse
-	(*ListBoardTasksRequest)(nil),              // 507: hotbed.v1.ListBoardTasksRequest
-	(*ListBoardTasksResponse)(nil),             // 508: hotbed.v1.ListBoardTasksResponse
-	(*ClaimBoardTaskRequest)(nil),              // 509: hotbed.v1.ClaimBoardTaskRequest
-	(*RenewBoardTaskRequest)(nil),              // 510: hotbed.v1.RenewBoardTaskRequest
-	(*ReleaseBoardTaskRequest)(nil),            // 511: hotbed.v1.ReleaseBoardTaskRequest
-	(*CompleteBoardTaskRequest)(nil),           // 512: hotbed.v1.CompleteBoardTaskRequest
-	(*FailBoardTaskRequest)(nil),               // 513: hotbed.v1.FailBoardTaskRequest
-	(*BlockBoardTaskRequest)(nil),              // 514: hotbed.v1.BlockBoardTaskRequest
-	(*UnblockBoardTaskRequest)(nil),            // 515: hotbed.v1.UnblockBoardTaskRequest
-	(*ReopenBoardTaskRequest)(nil),             // 516: hotbed.v1.ReopenBoardTaskRequest
-	(*AssignBoardTaskRequest)(nil),             // 517: hotbed.v1.AssignBoardTaskRequest
-	(*SetBoardTaskNeedsRequest)(nil),           // 518: hotbed.v1.SetBoardTaskNeedsRequest
-	(*CancelBoardTaskRequest)(nil),             // 519: hotbed.v1.CancelBoardTaskRequest
-	(*ImportedBoardTask)(nil),                  // 520: hotbed.v1.ImportedBoardTask
-	(*ImportedBoardMessage)(nil),               // 521: hotbed.v1.ImportedBoardMessage
-	(*ImportBoardRequest)(nil),                 // 522: hotbed.v1.ImportBoardRequest
-	(*ImportBoardResponse)(nil),                // 523: hotbed.v1.ImportBoardResponse
-	(*CloudNode)(nil),                          // 524: hotbed.v1.CloudNode
-	(*CloudOffer)(nil),                         // 525: hotbed.v1.CloudOffer
-	(*ListCloudOffersRequest)(nil),             // 526: hotbed.v1.ListCloudOffersRequest
-	(*ListCloudOffersResponse)(nil),            // 527: hotbed.v1.ListCloudOffersResponse
-	(*CreateCloudNodeRequest)(nil),             // 528: hotbed.v1.CreateCloudNodeRequest
-	(*ListCloudNodesRequest)(nil),              // 529: hotbed.v1.ListCloudNodesRequest
-	(*ListCloudNodesResponse)(nil),             // 530: hotbed.v1.ListCloudNodesResponse
-	(*UpdateCloudNodeRequest)(nil),             // 531: hotbed.v1.UpdateCloudNodeRequest
-	(*DestroyCloudNodeRequest)(nil),            // 532: hotbed.v1.DestroyCloudNodeRequest
-	(*CloudSecret)(nil),                        // 533: hotbed.v1.CloudSecret
-	(*PutCloudSecretRequest)(nil),              // 534: hotbed.v1.PutCloudSecretRequest
-	(*ListCloudSecretsRequest)(nil),            // 535: hotbed.v1.ListCloudSecretsRequest
-	(*ListCloudSecretsResponse)(nil),           // 536: hotbed.v1.ListCloudSecretsResponse
-	(*DeleteCloudSecretRequest)(nil),           // 537: hotbed.v1.DeleteCloudSecretRequest
-	(*ReportCloudBootRequest)(nil),             // 538: hotbed.v1.ReportCloudBootRequest
-	(*ReportCloudBootResponse)(nil),            // 539: hotbed.v1.ReportCloudBootResponse
-	(*TakeCloudBootSecretsRequest)(nil),        // 540: hotbed.v1.TakeCloudBootSecretsRequest
-	(*CladefsSecrets)(nil),                     // 541: hotbed.v1.CladefsSecrets
-	(*CladefsPeerTLS)(nil),                     // 542: hotbed.v1.CladefsPeerTLS
-	(*GetCladefsSecretsRequest)(nil),           // 543: hotbed.v1.GetCladefsSecretsRequest
-	(*EnsureOSBaseImageRequest)(nil),           // 544: hotbed.v1.EnsureOSBaseImageRequest
-	(*EnsureOSBaseImageResponse)(nil),          // 545: hotbed.v1.EnsureOSBaseImageResponse
-	(*ImportOSBaseImageRequest)(nil),           // 546: hotbed.v1.ImportOSBaseImageRequest
-	(*ImportOSBaseImageResponse)(nil),          // 547: hotbed.v1.ImportOSBaseImageResponse
-	(*CIRun)(nil),                              // 548: hotbed.v1.CIRun
-	(*CIStep)(nil),                             // 549: hotbed.v1.CIStep
-	(*CIAnnotation)(nil),                       // 550: hotbed.v1.CIAnnotation
-	(*CIJob)(nil),                              // 551: hotbed.v1.CIJob
-	(*CIBlob)(nil),                             // 552: hotbed.v1.CIBlob
-	(*CIPerfSummary)(nil),                      // 553: hotbed.v1.CIPerfSummary
-	(*CIRunDetail)(nil),                        // 554: hotbed.v1.CIRunDetail
-	(*StartCIRunRequest)(nil),                  // 555: hotbed.v1.StartCIRunRequest
-	(*ListCIRunsRequest)(nil),                  // 556: hotbed.v1.ListCIRunsRequest
-	(*ListCIRunsResponse)(nil),                 // 557: hotbed.v1.ListCIRunsResponse
-	(*GetCIRunRequest)(nil),                    // 558: hotbed.v1.GetCIRunRequest
-	(*RerunCINodesRequest)(nil),                // 559: hotbed.v1.RerunCINodesRequest
-	(*CancelCIRunRequest)(nil),                 // 560: hotbed.v1.CancelCIRunRequest
-	(*GetCILogRequest)(nil),                    // 561: hotbed.v1.GetCILogRequest
-	(*GetCILogResponse)(nil),                   // 562: hotbed.v1.GetCILogResponse
-	(*GetCIOutputRequest)(nil),                 // 563: hotbed.v1.GetCIOutputRequest
-	(*GetCIOutputResponse)(nil),                // 564: hotbed.v1.GetCIOutputResponse
-	(*CIArtifact)(nil),                         // 565: hotbed.v1.CIArtifact
-	(*ListCIArtifactsRequest)(nil),             // 566: hotbed.v1.ListCIArtifactsRequest
-	(*ListCIArtifactsResponse)(nil),            // 567: hotbed.v1.ListCIArtifactsResponse
-	(*GetCIArtifactRequest)(nil),               // 568: hotbed.v1.GetCIArtifactRequest
-	(*CIArtifactEntry)(nil),                    // 569: hotbed.v1.CIArtifactEntry
-	(*GetCIArtifactResponse)(nil),              // 570: hotbed.v1.GetCIArtifactResponse
-	(*SweepCIObjectsRequest)(nil),              // 571: hotbed.v1.SweepCIObjectsRequest
-	(*SweepCIObjectsResponse)(nil),             // 572: hotbed.v1.SweepCIObjectsResponse
-	(*ReportCIJobResultRequest)(nil),           // 573: hotbed.v1.ReportCIJobResultRequest
-	(*ReportCIJobResultResponse)(nil),          // 574: hotbed.v1.ReportCIJobResultResponse
-	(*PutCIBlobRequest)(nil),                   // 575: hotbed.v1.PutCIBlobRequest
-	(*PutCIBlobResponse)(nil),                  // 576: hotbed.v1.PutCIBlobResponse
-	(*GetCIBlobRequest)(nil),                   // 577: hotbed.v1.GetCIBlobRequest
-	(*GetCIBlobResponse)(nil),                  // 578: hotbed.v1.GetCIBlobResponse
-	(*CIWorkflow)(nil),                         // 579: hotbed.v1.CIWorkflow
-	(*RegisterCIWorkflowRequest)(nil),          // 580: hotbed.v1.RegisterCIWorkflowRequest
-	(*ListCIWorkflowsRequest)(nil),             // 581: hotbed.v1.ListCIWorkflowsRequest
-	(*ListCIWorkflowsResponse)(nil),            // 582: hotbed.v1.ListCIWorkflowsResponse
-	(*TriggerCIWorkflowRequest)(nil),           // 583: hotbed.v1.TriggerCIWorkflowRequest
-	(*UnregisterCIWorkflowRequest)(nil),        // 584: hotbed.v1.UnregisterCIWorkflowRequest
-	(*UnregisterCIWorkflowResponse)(nil),       // 585: hotbed.v1.UnregisterCIWorkflowResponse
-	(*CIWebhook)(nil),                          // 586: hotbed.v1.CIWebhook
-	(*CreateCIWebhookRequest)(nil),             // 587: hotbed.v1.CreateCIWebhookRequest
-	(*CreateCIWebhookResponse)(nil),            // 588: hotbed.v1.CreateCIWebhookResponse
-	(*ListCIWebhooksRequest)(nil),              // 589: hotbed.v1.ListCIWebhooksRequest
-	(*ListCIWebhooksResponse)(nil),             // 590: hotbed.v1.ListCIWebhooksResponse
-	(*GetCIWebhookRequest)(nil),                // 591: hotbed.v1.GetCIWebhookRequest
-	(*UpdateCIWebhookRequest)(nil),             // 592: hotbed.v1.UpdateCIWebhookRequest
-	(*UpdateCIWebhookResponse)(nil),            // 593: hotbed.v1.UpdateCIWebhookResponse
-	(*DeleteCIWebhookRequest)(nil),             // 594: hotbed.v1.DeleteCIWebhookRequest
-	(*DeleteCIWebhookResponse)(nil),            // 595: hotbed.v1.DeleteCIWebhookResponse
-	(*CIJobSkip)(nil),                          // 596: hotbed.v1.CIJobSkip
-	(*SkipCIJobsRequest)(nil),                  // 597: hotbed.v1.SkipCIJobsRequest
-	(*SkipCIJobsResponse)(nil),                 // 598: hotbed.v1.SkipCIJobsResponse
-	(*ListCISkipsRequest)(nil),                 // 599: hotbed.v1.ListCISkipsRequest
-	(*ListCISkipsResponse)(nil),                // 600: hotbed.v1.ListCISkipsResponse
-	(*DeleteCISkipRequest)(nil),                // 601: hotbed.v1.DeleteCISkipRequest
-	(*DeleteCISkipResponse)(nil),               // 602: hotbed.v1.DeleteCISkipResponse
-	(*FindCoveringCIJobsRequest)(nil),          // 603: hotbed.v1.FindCoveringCIJobsRequest
-	(*FindCoveringCIJobsResponse)(nil),         // 604: hotbed.v1.FindCoveringCIJobsResponse
-	(*CoveringCIJob)(nil),                      // 605: hotbed.v1.CoveringCIJob
-	(*CoveredCIStep)(nil),                      // 606: hotbed.v1.CoveredCIStep
-	(*PersistentAgent)(nil),                    // 607: hotbed.v1.PersistentAgent
-	(*AgentChange)(nil),                        // 608: hotbed.v1.AgentChange
-	(*AgentIndexEntry)(nil),                    // 609: hotbed.v1.AgentIndexEntry
-	(*AgentBriefing)(nil),                      // 610: hotbed.v1.AgentBriefing
-	(*AgentBridgeTarget)(nil),                  // 611: hotbed.v1.AgentBridgeTarget
-	(*AgentBridgeNotice)(nil),                  // 612: hotbed.v1.AgentBridgeNotice
-	(*PersistentAgentMessage)(nil),             // 613: hotbed.v1.PersistentAgentMessage
-	(*AgentMessageBridgeNotice)(nil),           // 614: hotbed.v1.AgentMessageBridgeNotice
-	(*SetAgentRequest)(nil),                    // 615: hotbed.v1.SetAgentRequest
-	(*TakeoverAgentRequest)(nil),               // 616: hotbed.v1.TakeoverAgentRequest
-	(*ListAgentsRequest)(nil),                  // 617: hotbed.v1.ListAgentsRequest
-	(*ListAgentsResponse)(nil),                 // 618: hotbed.v1.ListAgentsResponse
-	(*ShowAgentRequest)(nil),                   // 619: hotbed.v1.ShowAgentRequest
-	(*EditAgentRequest)(nil),                   // 620: hotbed.v1.EditAgentRequest
-	(*ArchiveAgentRequest)(nil),                // 621: hotbed.v1.ArchiveAgentRequest
-	(*RestoreAgentRequest)(nil),                // 622: hotbed.v1.RestoreAgentRequest
-	(*DeleteAgentRequest)(nil),                 // 623: hotbed.v1.DeleteAgentRequest
-	(*MoveAgentRequest)(nil),                   // 624: hotbed.v1.MoveAgentRequest
-	(*SendAgentMessageRequest)(nil),            // 625: hotbed.v1.SendAgentMessageRequest
-	(*SendAgentMessageResponse)(nil),           // 626: hotbed.v1.SendAgentMessageResponse
-	(*ListAgentMessagesRequest)(nil),           // 627: hotbed.v1.ListAgentMessagesRequest
-	(*ListAgentMessagesResponse)(nil),          // 628: hotbed.v1.ListAgentMessagesResponse
-	(*AgentMessageUpdate)(nil),                 // 629: hotbed.v1.AgentMessageUpdate
-	(*BenchmarkSession)(nil),                   // 630: hotbed.v1.BenchmarkSession
-	(*BenchmarkGit)(nil),                       // 631: hotbed.v1.BenchmarkGit
-	(*BenchmarkEnvironment)(nil),               // 632: hotbed.v1.BenchmarkEnvironment
-	(*BenchmarkParam)(nil),                     // 633: hotbed.v1.BenchmarkParam
-	(*BenchmarkExpectation)(nil),               // 634: hotbed.v1.BenchmarkExpectation
-	(*BenchmarkMetric)(nil),                    // 635: hotbed.v1.BenchmarkMetric
-	(*BenchmarkPhase)(nil),                     // 636: hotbed.v1.BenchmarkPhase
-	(*BenchmarkHotspot)(nil),                   // 637: hotbed.v1.BenchmarkHotspot
-	(*BenchmarkHistogramBucket)(nil),           // 638: hotbed.v1.BenchmarkHistogramBucket
-	(*BenchmarkHistogram)(nil),                 // 639: hotbed.v1.BenchmarkHistogram
-	(*BenchmarkSeriesPoint)(nil),               // 640: hotbed.v1.BenchmarkSeriesPoint
-	(*BenchmarkSeries)(nil),                    // 641: hotbed.v1.BenchmarkSeries
-	(*BenchmarkCounter)(nil),                   // 642: hotbed.v1.BenchmarkCounter
-	(*BenchmarkCase)(nil),                      // 643: hotbed.v1.BenchmarkCase
-	(*BenchmarkData)(nil),                      // 644: hotbed.v1.BenchmarkData
-	(*BenchmarkRun)(nil),                       // 645: hotbed.v1.BenchmarkRun
-	(*BenchmarkSummary)(nil),                   // 646: hotbed.v1.BenchmarkSummary
-	(*BenchmarkHeadlineMetric)(nil),            // 647: hotbed.v1.BenchmarkHeadlineMetric
-	(*RecordBenchmarkRequest)(nil),             // 648: hotbed.v1.RecordBenchmarkRequest
-	(*ListBenchmarksRequest)(nil),              // 649: hotbed.v1.ListBenchmarksRequest
-	(*ListBenchmarksResponse)(nil),             // 650: hotbed.v1.ListBenchmarksResponse
-	(*GetBenchmarkRequest)(nil),                // 651: hotbed.v1.GetBenchmarkRequest
-	(*CompareBenchmarksRequest)(nil),           // 652: hotbed.v1.CompareBenchmarksRequest
-	(*BenchmarkCompareRow)(nil),                // 653: hotbed.v1.BenchmarkCompareRow
-	(*BenchmarkUnmatchedMetric)(nil),           // 654: hotbed.v1.BenchmarkUnmatchedMetric
-	(*CompareBenchmarksResponse)(nil),          // 655: hotbed.v1.CompareBenchmarksResponse
-	(*UpdateBenchmarkRequest)(nil),             // 656: hotbed.v1.UpdateBenchmarkRequest
-	(*DeleteBenchmarkRequest)(nil),             // 657: hotbed.v1.DeleteBenchmarkRequest
-	(*DeleteBenchmarkResponse)(nil),            // 658: hotbed.v1.DeleteBenchmarkResponse
-	(*GroupSpec)(nil),                          // 659: hotbed.v1.GroupSpec
-	(*CommandSpec)(nil),                        // 660: hotbed.v1.CommandSpec
-	(*CommandParam)(nil),                       // 661: hotbed.v1.CommandParam
-	(*FixedField)(nil),                         // 662: hotbed.v1.FixedField
-	(*InputSpec)(nil),                          // 663: hotbed.v1.InputSpec
-	(*ParamSpec)(nil),                          // 664: hotbed.v1.ParamSpec
-	(*CIFailureBridgeNotice)(nil),              // 665: hotbed.v1.CIFailureBridgeNotice
-	(*CIMergeGroup)(nil),                       // 666: hotbed.v1.CIMergeGroup
-	(*CIMergeSpec)(nil),                        // 667: hotbed.v1.CIMergeSpec
-	nil,                                        // 668: hotbed.v1.RelayCloudRequestRequest.HeadersEntry
-	nil,                                        // 669: hotbed.v1.SharedBase.ReposEntry
-	nil,                                        // 670: hotbed.v1.SharedBase.StepHashesEntry
-	nil,                                        // 671: hotbed.v1.WorkerVMConfig.KernelsEntry
-	nil,                                        // 672: hotbed.v1.WorkerVMConfig.GuestdEntry
-	nil,                                        // 673: hotbed.v1.WorkerSystemConfig.CladefsdEntry
-	nil,                                        // 674: hotbed.v1.WorkerSystemConfig.FirecrackerEntry
-	nil,                                        // 675: hotbed.v1.WorkspaceCaptureMeta.StepHashesEntry
-	nil,                                        // 676: hotbed.v1.WorkspaceCaptureMeta.ReposEntry
-	nil,                                        // 677: hotbed.v1.NodeProjectFreshenSummary.ColdReasonsEntry
-	nil,                                        // 678: hotbed.v1.GetSessionResponse.NodeHostsEntry
-	nil,                                        // 679: hotbed.v1.Snapshot.SeriesEntry
-	nil,                                        // 680: hotbed.v1.Snapshot.NodeHourlyEntry
-	nil,                                        // 681: hotbed.v1.MigratedCommand.SetupStepHashesEntry
-	nil,                                        // 682: hotbed.v1.MigrationPayload.StepHashesEntry
-	nil,                                        // 683: hotbed.v1.MigrationPayload.FailedStepHashesEntry
-	nil,                                        // 684: hotbed.v1.SampledThread.StateCountsEntry
-	nil,                                        // 685: hotbed.v1.SampledThread.SyscallCountsEntry
-	nil,                                        // 686: hotbed.v1.BoardMessage.LabelsEntry
-	nil,                                        // 687: hotbed.v1.BoardSchedule.LabelsEntry
-	nil,                                        // 688: hotbed.v1.PostBoardMessageRequest.LabelsEntry
-	nil,                                        // 689: hotbed.v1.LabelBoardMessageRequest.SetEntry
-	nil,                                        // 690: hotbed.v1.LabelBoardMessageRequest.IfEqualsEntry
-	nil,                                        // 691: hotbed.v1.ScheduleBoardMessageRequest.LabelsEntry
-	nil,                                        // 692: hotbed.v1.CreateBoardTaskRequest.LabelsEntry
-	nil,                                        // 693: hotbed.v1.BatchBoardTaskSpec.LabelsEntry
-	nil,                                        // 694: hotbed.v1.ImportedBoardMessage.LabelsEntry
-	nil,                                        // 695: hotbed.v1.ImportBoardResponse.IdMapEntry
-	nil,                                        // 696: hotbed.v1.ListCloudOffersResponse.RegionNamesEntry
-	nil,                                        // 697: hotbed.v1.ListCloudOffersResponse.DefaultPlansEntry
-	nil,                                        // 698: hotbed.v1.CIJob.MatrixEntry
-	nil,                                        // 699: hotbed.v1.CIJob.OutputsEntry
-	nil,                                        // 700: hotbed.v1.GetCIOutputResponse.OutputsEntry
-	nil,                                        // 701: hotbed.v1.ReportCIJobResultRequest.OutputsEntry
-	nil,                                        // 702: hotbed.v1.FindCoveringCIJobsRequest.CheckoutWorkflowsEntry
-	nil,                                        // 703: hotbed.v1.CoveringCIJob.MatrixEntry
-	(*CIMergeGroup_Member)(nil),                // 704: hotbed.v1.CIMergeGroup.Member
-	(*CIMergeSpec_Bundle)(nil),                 // 705: hotbed.v1.CIMergeSpec.Bundle
-	nil,                                        // 706: hotbed.v1.CIMergeSpec.BundlesEntry
-	(*descriptorpb.ServiceOptions)(nil),        // 707: google.protobuf.ServiceOptions
-	(*descriptorpb.MethodOptions)(nil),         // 708: google.protobuf.MethodOptions
-	(*descriptorpb.FieldOptions)(nil),          // 709: google.protobuf.FieldOptions
+	(*RepoFileFingerprint)(nil),                // 81: hotbed.v1.RepoFileFingerprint
+	(*Repo)(nil),                               // 82: hotbed.v1.Repo
+	(*Step)(nil),                               // 83: hotbed.v1.Step
+	(*AppliedStep)(nil),                        // 84: hotbed.v1.AppliedStep
+	(*PutStepRequest)(nil),                     // 85: hotbed.v1.PutStepRequest
+	(*DeleteStepRequest)(nil),                  // 86: hotbed.v1.DeleteStepRequest
+	(*ListStepsRequest)(nil),                   // 87: hotbed.v1.ListStepsRequest
+	(*ListStepsResponse)(nil),                  // 88: hotbed.v1.ListStepsResponse
+	(*StepStatus)(nil),                         // 89: hotbed.v1.StepStatus
+	(*StepOnNode)(nil),                         // 90: hotbed.v1.StepOnNode
+	(*ListReposRequest)(nil),                   // 91: hotbed.v1.ListReposRequest
+	(*ListReposResponse)(nil),                  // 92: hotbed.v1.ListReposResponse
+	(*PutRepoRequest)(nil),                     // 93: hotbed.v1.PutRepoRequest
+	(*DeleteRepoRequest)(nil),                  // 94: hotbed.v1.DeleteRepoRequest
+	(*DeleteRepoResponse)(nil),                 // 95: hotbed.v1.DeleteRepoResponse
+	(*RebuildProjectRequest)(nil),              // 96: hotbed.v1.RebuildProjectRequest
+	(*SetProjectHostsRequest)(nil),             // 97: hotbed.v1.SetProjectHostsRequest
+	(*HostedProject)(nil),                      // 98: hotbed.v1.HostedProject
+	(*Base)(nil),                               // 99: hotbed.v1.Base
+	(*FreshenPhase)(nil),                       // 100: hotbed.v1.FreshenPhase
+	(*BaseRepo)(nil),                           // 101: hotbed.v1.BaseRepo
+	(*Workspace)(nil),                          // 102: hotbed.v1.Workspace
+	(*WorkspaceRepo)(nil),                      // 103: hotbed.v1.WorkspaceRepo
+	(*CreateWorkspaceRequest)(nil),             // 104: hotbed.v1.CreateWorkspaceRequest
+	(*Placement)(nil),                          // 105: hotbed.v1.Placement
+	(*GetWorkspaceRequest)(nil),                // 106: hotbed.v1.GetWorkspaceRequest
+	(*WatchWorkspaceRequest)(nil),              // 107: hotbed.v1.WatchWorkspaceRequest
+	(*ListWorkspacesRequest)(nil),              // 108: hotbed.v1.ListWorkspacesRequest
+	(*ListWorkspacesResponse)(nil),             // 109: hotbed.v1.ListWorkspacesResponse
+	(*ReleaseWorkspaceRequest)(nil),            // 110: hotbed.v1.ReleaseWorkspaceRequest
+	(*ReleaseWorkspaceResponse)(nil),           // 111: hotbed.v1.ReleaseWorkspaceResponse
+	(*SyncRequest)(nil),                        // 112: hotbed.v1.SyncRequest
+	(*SyncHeader)(nil),                         // 113: hotbed.v1.SyncHeader
+	(*SyncSubmodule)(nil),                      // 114: hotbed.v1.SyncSubmodule
+	(*SyncResponse)(nil),                       // 115: hotbed.v1.SyncResponse
+	(*FileEntry)(nil),                          // 116: hotbed.v1.FileEntry
+	(*ListFilesRequest)(nil),                   // 117: hotbed.v1.ListFilesRequest
+	(*ListFilesResponse)(nil),                  // 118: hotbed.v1.ListFilesResponse
+	(*GetFileRequest)(nil),                     // 119: hotbed.v1.GetFileRequest
+	(*FileContent)(nil),                        // 120: hotbed.v1.FileContent
+	(*DownloadFilesRequest)(nil),               // 121: hotbed.v1.DownloadFilesRequest
+	(*FileArchiveChunk)(nil),                   // 122: hotbed.v1.FileArchiveChunk
+	(*PutFileRequest)(nil),                     // 123: hotbed.v1.PutFileRequest
+	(*PutFileResponse)(nil),                    // 124: hotbed.v1.PutFileResponse
+	(*DeleteFileRequest)(nil),                  // 125: hotbed.v1.DeleteFileRequest
+	(*DeleteFileResponse)(nil),                 // 126: hotbed.v1.DeleteFileResponse
+	(*WorkspaceSnapshot)(nil),                  // 127: hotbed.v1.WorkspaceSnapshot
+	(*PrepareSnapshotRequest)(nil),             // 128: hotbed.v1.PrepareSnapshotRequest
+	(*PrepareSnapshotResponse)(nil),            // 129: hotbed.v1.PrepareSnapshotResponse
+	(*SnapshotWorkspaceRequest)(nil),           // 130: hotbed.v1.SnapshotWorkspaceRequest
+	(*GetWorkspaceSnapshotRequest)(nil),        // 131: hotbed.v1.GetWorkspaceSnapshotRequest
+	(*ListWorkspaceSnapshotsRequest)(nil),      // 132: hotbed.v1.ListWorkspaceSnapshotsRequest
+	(*ListWorkspaceSnapshotsResponse)(nil),     // 133: hotbed.v1.ListWorkspaceSnapshotsResponse
+	(*DeleteWorkspaceSnapshotRequest)(nil),     // 134: hotbed.v1.DeleteWorkspaceSnapshotRequest
+	(*DeleteWorkspaceSnapshotResponse)(nil),    // 135: hotbed.v1.DeleteWorkspaceSnapshotResponse
+	(*CaptureWorkspaceBaseRequest)(nil),        // 136: hotbed.v1.CaptureWorkspaceBaseRequest
+	(*WorkspaceCaptureMeta)(nil),               // 137: hotbed.v1.WorkspaceCaptureMeta
+	(*WorkspaceCapture)(nil),                   // 138: hotbed.v1.WorkspaceCapture
+	(*ListWorkspaceCapturesRequest)(nil),       // 139: hotbed.v1.ListWorkspaceCapturesRequest
+	(*ListWorkspaceCapturesResponse)(nil),      // 140: hotbed.v1.ListWorkspaceCapturesResponse
+	(*DeleteWorkspaceCaptureRequest)(nil),      // 141: hotbed.v1.DeleteWorkspaceCaptureRequest
+	(*DeleteWorkspaceCaptureResponse)(nil),     // 142: hotbed.v1.DeleteWorkspaceCaptureResponse
+	(*CommandLimits)(nil),                      // 143: hotbed.v1.CommandLimits
+	(*Rebuilt)(nil),                            // 144: hotbed.v1.Rebuilt
+	(*CommandIntervention)(nil),                // 145: hotbed.v1.CommandIntervention
+	(*CommandDiagnostics)(nil),                 // 146: hotbed.v1.CommandDiagnostics
+	(*GetCommandDiagnosticsRequest)(nil),       // 147: hotbed.v1.GetCommandDiagnosticsRequest
+	(*GetCommandDiagnosticsResponse)(nil),      // 148: hotbed.v1.GetCommandDiagnosticsResponse
+	(*SaveCommandDiagnosticsRequest)(nil),      // 149: hotbed.v1.SaveCommandDiagnosticsRequest
+	(*SaveCommandDiagnosticsResponse)(nil),     // 150: hotbed.v1.SaveCommandDiagnosticsResponse
+	(*CommandSample)(nil),                      // 151: hotbed.v1.CommandSample
+	(*ListCommandSamplesRequest)(nil),          // 152: hotbed.v1.ListCommandSamplesRequest
+	(*ListCommandSamplesResponse)(nil),         // 153: hotbed.v1.ListCommandSamplesResponse
+	(*GetCommandSampleRequest)(nil),            // 154: hotbed.v1.GetCommandSampleRequest
+	(*SaveCommandSampleRequest)(nil),           // 155: hotbed.v1.SaveCommandSampleRequest
+	(*SaveCommandSampleResponse)(nil),          // 156: hotbed.v1.SaveCommandSampleResponse
+	(*CommandOutputChunk)(nil),                 // 157: hotbed.v1.CommandOutputChunk
+	(*PushCommandOutputRequest)(nil),           // 158: hotbed.v1.PushCommandOutputRequest
+	(*PushCommandOutputResponse)(nil),          // 159: hotbed.v1.PushCommandOutputResponse
+	(*CommandEvent)(nil),                       // 160: hotbed.v1.CommandEvent
+	(*CommandProgress)(nil),                    // 161: hotbed.v1.CommandProgress
+	(*Command)(nil),                            // 162: hotbed.v1.Command
+	(*FinishedCommand)(nil),                    // 163: hotbed.v1.FinishedCommand
+	(*RunCommandRequest)(nil),                  // 164: hotbed.v1.RunCommandRequest
+	(*OutputFilter)(nil),                       // 165: hotbed.v1.OutputFilter
+	(*CommandEstimate)(nil),                    // 166: hotbed.v1.CommandEstimate
+	(*QueryOutputRequest)(nil),                 // 167: hotbed.v1.QueryOutputRequest
+	(*OutputLine)(nil),                         // 168: hotbed.v1.OutputLine
+	(*OutputQuery)(nil),                        // 169: hotbed.v1.OutputQuery
+	(*DetachCommandRequest)(nil),               // 170: hotbed.v1.DetachCommandRequest
+	(*SendInputRequest)(nil),                   // 171: hotbed.v1.SendInputRequest
+	(*SendInputResponse)(nil),                  // 172: hotbed.v1.SendInputResponse
+	(*OpenShellRequest)(nil),                   // 173: hotbed.v1.OpenShellRequest
+	(*OpenShellResponse)(nil),                  // 174: hotbed.v1.OpenShellResponse
+	(*GetCommandRequest)(nil),                  // 175: hotbed.v1.GetCommandRequest
+	(*ListCommandsRequest)(nil),                // 176: hotbed.v1.ListCommandsRequest
+	(*ListCommandsResponse)(nil),               // 177: hotbed.v1.ListCommandsResponse
+	(*StopCommandRequest)(nil),                 // 178: hotbed.v1.StopCommandRequest
+	(*PauseCommandRequest)(nil),                // 179: hotbed.v1.PauseCommandRequest
+	(*ResumeCommandRequest)(nil),               // 180: hotbed.v1.ResumeCommandRequest
+	(*StartCommandRequest)(nil),                // 181: hotbed.v1.StartCommandRequest
+	(*FollowLogRequest)(nil),                   // 182: hotbed.v1.FollowLogRequest
+	(*LogChunk)(nil),                           // 183: hotbed.v1.LogChunk
+	(*Session)(nil),                            // 184: hotbed.v1.Session
+	(*SessionWorkspace)(nil),                   // 185: hotbed.v1.SessionWorkspace
+	(*StartSessionRequest)(nil),                // 186: hotbed.v1.StartSessionRequest
+	(*ListSessionsRequest)(nil),                // 187: hotbed.v1.ListSessionsRequest
+	(*ListSessionsResponse)(nil),               // 188: hotbed.v1.ListSessionsResponse
+	(*SearchSessionsRequest)(nil),              // 189: hotbed.v1.SearchSessionsRequest
+	(*SearchSessionsResponse)(nil),             // 190: hotbed.v1.SearchSessionsResponse
+	(*Project)(nil),                            // 191: hotbed.v1.Project
+	(*ProjectChange)(nil),                      // 192: hotbed.v1.ProjectChange
+	(*AddProjectRequest)(nil),                  // 193: hotbed.v1.AddProjectRequest
+	(*RemoveProjectReposRequest)(nil),          // 194: hotbed.v1.RemoveProjectReposRequest
+	(*GetProjectRequest)(nil),                  // 195: hotbed.v1.GetProjectRequest
+	(*ListProjectsRequest)(nil),                // 196: hotbed.v1.ListProjectsRequest
+	(*ListProjectsResponse)(nil),               // 197: hotbed.v1.ListProjectsResponse
+	(*ListBasesRequest)(nil),                   // 198: hotbed.v1.ListBasesRequest
+	(*ListBasesResponse)(nil),                  // 199: hotbed.v1.ListBasesResponse
+	(*NodeBase)(nil),                           // 200: hotbed.v1.NodeBase
+	(*ListFreshensRequest)(nil),                // 201: hotbed.v1.ListFreshensRequest
+	(*ListFreshensResponse)(nil),               // 202: hotbed.v1.ListFreshensResponse
+	(*GetFreshenRequest)(nil),                  // 203: hotbed.v1.GetFreshenRequest
+	(*GetFreshenResponse)(nil),                 // 204: hotbed.v1.GetFreshenResponse
+	(*BaseFreshen)(nil),                        // 205: hotbed.v1.BaseFreshen
+	(*DurationStats)(nil),                      // 206: hotbed.v1.DurationStats
+	(*StepTimingSummary)(nil),                  // 207: hotbed.v1.StepTimingSummary
+	(*NodeProjectFreshenSummary)(nil),          // 208: hotbed.v1.NodeProjectFreshenSummary
+	(*FreshenSummary)(nil),                     // 209: hotbed.v1.FreshenSummary
+	(*GetSessionRequest)(nil),                  // 210: hotbed.v1.GetSessionRequest
+	(*GetSessionResponse)(nil),                 // 211: hotbed.v1.GetSessionResponse
+	(*EndSessionRequest)(nil),                  // 212: hotbed.v1.EndSessionRequest
+	(*WatchSessionRequest)(nil),                // 213: hotbed.v1.WatchSessionRequest
+	(*PollRequest)(nil),                        // 214: hotbed.v1.PollRequest
+	(*SessionEvents)(nil),                      // 215: hotbed.v1.SessionEvents
+	(*SessionEvent)(nil),                       // 216: hotbed.v1.SessionEvent
+	(*CommandUpdate)(nil),                      // 217: hotbed.v1.CommandUpdate
+	(*WorkspaceUpdate)(nil),                    // 218: hotbed.v1.WorkspaceUpdate
+	(*QuestionUpdate)(nil),                     // 219: hotbed.v1.QuestionUpdate
+	(*ReviewUpdate)(nil),                       // 220: hotbed.v1.ReviewUpdate
+	(*MemoryUpdate)(nil),                       // 221: hotbed.v1.MemoryUpdate
+	(*GetLogLinesRequest)(nil),                 // 222: hotbed.v1.GetLogLinesRequest
+	(*CommandLog)(nil),                         // 223: hotbed.v1.CommandLog
+	(*WorkerEvent)(nil),                        // 224: hotbed.v1.WorkerEvent
+	(*EventRef)(nil),                           // 225: hotbed.v1.EventRef
+	(*Event)(nil),                              // 226: hotbed.v1.Event
+	(*ProjectSteps)(nil),                       // 227: hotbed.v1.ProjectSteps
+	(*BaseChange)(nil),                         // 228: hotbed.v1.BaseChange
+	(*WorkspaceChange)(nil),                    // 229: hotbed.v1.WorkspaceChange
+	(*CommandChange)(nil),                      // 230: hotbed.v1.CommandChange
+	(*Checkpoint)(nil),                         // 231: hotbed.v1.Checkpoint
+	(*PushEventsRequest)(nil),                  // 232: hotbed.v1.PushEventsRequest
+	(*PushEventsResponse)(nil),                 // 233: hotbed.v1.PushEventsResponse
+	(*CommandUsage)(nil),                       // 234: hotbed.v1.CommandUsage
+	(*BaseUsage)(nil),                          // 235: hotbed.v1.BaseUsage
+	(*WorkspaceUsage)(nil),                     // 236: hotbed.v1.WorkspaceUsage
+	(*HeartbeatRequest)(nil),                   // 237: hotbed.v1.HeartbeatRequest
+	(*NodeActivity)(nil),                       // 238: hotbed.v1.NodeActivity
+	(*CladefsPeerEndpoint)(nil),                // 239: hotbed.v1.CladefsPeerEndpoint
+	(*HeartbeatResponse)(nil),                  // 240: hotbed.v1.HeartbeatResponse
+	(*CloudflareAuthStatus)(nil),               // 241: hotbed.v1.CloudflareAuthStatus
+	(*RepoSummary)(nil),                        // 242: hotbed.v1.RepoSummary
+	(*ClusterEvent)(nil),                       // 243: hotbed.v1.ClusterEvent
+	(*Totals)(nil),                             // 244: hotbed.v1.Totals
+	(*Sample)(nil),                             // 245: hotbed.v1.Sample
+	(*Samples)(nil),                            // 246: hotbed.v1.Samples
+	(*LoadSample)(nil),                         // 247: hotbed.v1.LoadSample
+	(*HourBucket)(nil),                         // 248: hotbed.v1.HourBucket
+	(*NodeHour)(nil),                           // 249: hotbed.v1.NodeHour
+	(*NodeHours)(nil),                          // 250: hotbed.v1.NodeHours
+	(*GetSnapshotRequest)(nil),                 // 251: hotbed.v1.GetSnapshotRequest
+	(*Snapshot)(nil),                           // 252: hotbed.v1.Snapshot
+	(*PlacementDecision)(nil),                  // 253: hotbed.v1.PlacementDecision
+	(*PlacementCandidate)(nil),                 // 254: hotbed.v1.PlacementCandidate
+	(*CostPart)(nil),                           // 255: hotbed.v1.CostPart
+	(*RetireNodeRequest)(nil),                  // 256: hotbed.v1.RetireNodeRequest
+	(*DrainNodeRequest)(nil),                   // 257: hotbed.v1.DrainNodeRequest
+	(*DrainNodeResponse)(nil),                  // 258: hotbed.v1.DrainNodeResponse
+	(*UncordonNodeRequest)(nil),                // 259: hotbed.v1.UncordonNodeRequest
+	(*MigrateWorkspaceRequest)(nil),            // 260: hotbed.v1.MigrateWorkspaceRequest
+	(*MigratedWorkspace)(nil),                  // 261: hotbed.v1.MigratedWorkspace
+	(*MigratedNet)(nil),                        // 262: hotbed.v1.MigratedNet
+	(*MigratedVM)(nil),                         // 263: hotbed.v1.MigratedVM
+	(*MigratedCommand)(nil),                    // 264: hotbed.v1.MigratedCommand
+	(*MigrationPayload)(nil),                   // 265: hotbed.v1.MigrationPayload
+	(*PrepareWorkspaceMigrationRequest)(nil),   // 266: hotbed.v1.PrepareWorkspaceMigrationRequest
+	(*PrepareWorkspaceMigrationResponse)(nil),  // 267: hotbed.v1.PrepareWorkspaceMigrationResponse
+	(*FreezeWorkspaceMigrationRequest)(nil),    // 268: hotbed.v1.FreezeWorkspaceMigrationRequest
+	(*FreezeWorkspaceMigrationResponse)(nil),   // 269: hotbed.v1.FreezeWorkspaceMigrationResponse
+	(*ImportWorkspaceMigrationRequest)(nil),    // 270: hotbed.v1.ImportWorkspaceMigrationRequest
+	(*ImportWorkspaceMigrationResponse)(nil),   // 271: hotbed.v1.ImportWorkspaceMigrationResponse
+	(*FinalizeWorkspaceMigrationRequest)(nil),  // 272: hotbed.v1.FinalizeWorkspaceMigrationRequest
+	(*FinalizeWorkspaceMigrationResponse)(nil), // 273: hotbed.v1.FinalizeWorkspaceMigrationResponse
+	(*AbortWorkspaceMigrationRequest)(nil),     // 274: hotbed.v1.AbortWorkspaceMigrationRequest
+	(*AbortWorkspaceMigrationResponse)(nil),    // 275: hotbed.v1.AbortWorkspaceMigrationResponse
+	(*GetNodeRequest)(nil),                     // 276: hotbed.v1.GetNodeRequest
+	(*NodeDetail)(nil),                         // 277: hotbed.v1.NodeDetail
+	(*ListPlacementsRequest)(nil),              // 278: hotbed.v1.ListPlacementsRequest
+	(*ListPlacementsResponse)(nil),             // 279: hotbed.v1.ListPlacementsResponse
+	(*ListEventsRequest)(nil),                  // 280: hotbed.v1.ListEventsRequest
+	(*ListEventsResponse)(nil),                 // 281: hotbed.v1.ListEventsResponse
+	(*GetDaemonLogsRequest)(nil),               // 282: hotbed.v1.GetDaemonLogsRequest
+	(*DaemonLogEntry)(nil),                     // 283: hotbed.v1.DaemonLogEntry
+	(*PushDaemonLogsRequest)(nil),              // 284: hotbed.v1.PushDaemonLogsRequest
+	(*PushDaemonLogsResponse)(nil),             // 285: hotbed.v1.PushDaemonLogsResponse
+	(*DaemonLogSource)(nil),                    // 286: hotbed.v1.DaemonLogSource
+	(*GetDaemonLogsResponse)(nil),              // 287: hotbed.v1.GetDaemonLogsResponse
+	(*ScheduledCommand)(nil),                   // 288: hotbed.v1.ScheduledCommand
+	(*ScheduledRun)(nil),                       // 289: hotbed.v1.ScheduledRun
+	(*PutScheduleRequest)(nil),                 // 290: hotbed.v1.PutScheduleRequest
+	(*ListSchedulesRequest)(nil),               // 291: hotbed.v1.ListSchedulesRequest
+	(*ListSchedulesResponse)(nil),              // 292: hotbed.v1.ListSchedulesResponse
+	(*GetScheduleRequest)(nil),                 // 293: hotbed.v1.GetScheduleRequest
+	(*DeleteScheduleRequest)(nil),              // 294: hotbed.v1.DeleteScheduleRequest
+	(*DeleteScheduleResponse)(nil),             // 295: hotbed.v1.DeleteScheduleResponse
+	(*RunScheduleRequest)(nil),                 // 296: hotbed.v1.RunScheduleRequest
+	(*PauseScheduleRequest)(nil),               // 297: hotbed.v1.PauseScheduleRequest
+	(*InspectCommandRequest)(nil),              // 298: hotbed.v1.InspectCommandRequest
+	(*ThreadInfo)(nil),                         // 299: hotbed.v1.ThreadInfo
+	(*ProcessInfo)(nil),                        // 300: hotbed.v1.ProcessInfo
+	(*OpenFile)(nil),                           // 301: hotbed.v1.OpenFile
+	(*CgroupIO)(nil),                           // 302: hotbed.v1.CgroupIO
+	(*CgroupStats)(nil),                        // 303: hotbed.v1.CgroupStats
+	(*ThreadKernelStack)(nil),                  // 304: hotbed.v1.ThreadKernelStack
+	(*MemoryRegion)(nil),                       // 305: hotbed.v1.MemoryRegion
+	(*ProcessMemoryMap)(nil),                   // 306: hotbed.v1.ProcessMemoryMap
+	(*ResourceLimit)(nil),                      // 307: hotbed.v1.ResourceLimit
+	(*ProcessLimits)(nil),                      // 308: hotbed.v1.ProcessLimits
+	(*ToolCapability)(nil),                     // 309: hotbed.v1.ToolCapability
+	(*InspectCommandResponse)(nil),             // 310: hotbed.v1.InspectCommandResponse
+	(*TraceCommandRequest)(nil),                // 311: hotbed.v1.TraceCommandRequest
+	(*PerfCounter)(nil),                        // 312: hotbed.v1.PerfCounter
+	(*SyscallStat)(nil),                        // 313: hotbed.v1.SyscallStat
+	(*TraceSummary)(nil),                       // 314: hotbed.v1.TraceSummary
+	(*TraceCommandChunk)(nil),                  // 315: hotbed.v1.TraceCommandChunk
+	(*SampleCommandRequest)(nil),               // 316: hotbed.v1.SampleCommandRequest
+	(*SampleCommandChunk)(nil),                 // 317: hotbed.v1.SampleCommandChunk
+	(*SampleCollector)(nil),                    // 318: hotbed.v1.SampleCollector
+	(*ThreadSyscall)(nil),                      // 319: hotbed.v1.ThreadSyscall
+	(*StackFrame)(nil),                         // 320: hotbed.v1.StackFrame
+	(*SampledThread)(nil),                      // 321: hotbed.v1.SampledThread
+	(*SampledOpenFile)(nil),                    // 322: hotbed.v1.SampledOpenFile
+	(*FileLock)(nil),                           // 323: hotbed.v1.FileLock
+	(*SampledProcess)(nil),                     // 324: hotbed.v1.SampledProcess
+	(*SampledCgroup)(nil),                      // 325: hotbed.v1.SampledCgroup
+	(*ProcessSample)(nil),                      // 326: hotbed.v1.ProcessSample
+	(*GetProfileRequest)(nil),                  // 327: hotbed.v1.GetProfileRequest
+	(*ProfileFrame)(nil),                       // 328: hotbed.v1.ProfileFrame
+	(*FoldedStack)(nil),                        // 329: hotbed.v1.FoldedStack
+	(*ProfileFunction)(nil),                    // 330: hotbed.v1.ProfileFunction
+	(*ProfileBucket)(nil),                      // 331: hotbed.v1.ProfileBucket
+	(*CommandProfile)(nil),                     // 332: hotbed.v1.CommandProfile
+	(*Prompt)(nil),                             // 333: hotbed.v1.Prompt
+	(*PromptOption)(nil),                       // 334: hotbed.v1.PromptOption
+	(*Answer)(nil),                             // 335: hotbed.v1.Answer
+	(*Stamp)(nil),                              // 336: hotbed.v1.Stamp
+	(*AskedFrom)(nil),                          // 337: hotbed.v1.AskedFrom
+	(*Question)(nil),                           // 338: hotbed.v1.Question
+	(*QuestionChange)(nil),                     // 339: hotbed.v1.QuestionChange
+	(*AddQuestionsRequest)(nil),                // 340: hotbed.v1.AddQuestionsRequest
+	(*AddQuestionsResponse)(nil),               // 341: hotbed.v1.AddQuestionsResponse
+	(*EditQuestionRequest)(nil),                // 342: hotbed.v1.EditQuestionRequest
+	(*DeleteQuestionRequest)(nil),              // 343: hotbed.v1.DeleteQuestionRequest
+	(*ListQuestionsRequest)(nil),               // 344: hotbed.v1.ListQuestionsRequest
+	(*QuestionSession)(nil),                    // 345: hotbed.v1.QuestionSession
+	(*ListQuestionsResponse)(nil),              // 346: hotbed.v1.ListQuestionsResponse
+	(*ListQuestionProjectsRequest)(nil),        // 347: hotbed.v1.ListQuestionProjectsRequest
+	(*ListQuestionProjectsResponse)(nil),       // 348: hotbed.v1.ListQuestionProjectsResponse
+	(*QuestionProject)(nil),                    // 349: hotbed.v1.QuestionProject
+	(*GetQuestionRequest)(nil),                 // 350: hotbed.v1.GetQuestionRequest
+	(*AnswerQuestionRequest)(nil),              // 351: hotbed.v1.AnswerQuestionRequest
+	(*DismissQuestionRequest)(nil),             // 352: hotbed.v1.DismissQuestionRequest
+	(*ReviseQuestionRequest)(nil),              // 353: hotbed.v1.ReviseQuestionRequest
+	(*ReopenQuestionRequest)(nil),              // 354: hotbed.v1.ReopenQuestionRequest
+	(*MoveQuestionRequest)(nil),                // 355: hotbed.v1.MoveQuestionRequest
+	(*AckQuestionsRequest)(nil),                // 356: hotbed.v1.AckQuestionsRequest
+	(*AckQuestionsResponse)(nil),               // 357: hotbed.v1.AckQuestionsResponse
+	(*Reviewer)(nil),                           // 358: hotbed.v1.Reviewer
+	(*Location)(nil),                           // 359: hotbed.v1.Location
+	(*ReportedFinding)(nil),                    // 360: hotbed.v1.ReportedFinding
+	(*Finding)(nil),                            // 361: hotbed.v1.Finding
+	(*Fix)(nil),                                // 362: hotbed.v1.Fix
+	(*Review)(nil),                             // 363: hotbed.v1.Review
+	(*ReviewEvent)(nil),                        // 364: hotbed.v1.ReviewEvent
+	(*RequestReviewRequest)(nil),               // 365: hotbed.v1.RequestReviewRequest
+	(*ListReviewsRequest)(nil),                 // 366: hotbed.v1.ListReviewsRequest
+	(*ListReviewsResponse)(nil),                // 367: hotbed.v1.ListReviewsResponse
+	(*GetReviewRequest)(nil),                   // 368: hotbed.v1.GetReviewRequest
+	(*StartReviewRequest)(nil),                 // 369: hotbed.v1.StartReviewRequest
+	(*AddFindingsRequest)(nil),                 // 370: hotbed.v1.AddFindingsRequest
+	(*AddFindingsResponse)(nil),                // 371: hotbed.v1.AddFindingsResponse
+	(*FinishReviewRequest)(nil),                // 372: hotbed.v1.FinishReviewRequest
+	(*CancelReviewRequest)(nil),                // 373: hotbed.v1.CancelReviewRequest
+	(*CloseReviewRequest)(nil),                 // 374: hotbed.v1.CloseReviewRequest
+	(*DecideFindingsRequest)(nil),              // 375: hotbed.v1.DecideFindingsRequest
+	(*DecideFindingsResponse)(nil),             // 376: hotbed.v1.DecideFindingsResponse
+	(*RespondRequest)(nil),                     // 377: hotbed.v1.RespondRequest
+	(*ListResponsesRequest)(nil),               // 378: hotbed.v1.ListResponsesRequest
+	(*ListResponsesResponse)(nil),              // 379: hotbed.v1.ListResponsesResponse
+	(*DiffFile)(nil),                           // 380: hotbed.v1.DiffFile
+	(*HunkFold)(nil),                           // 381: hotbed.v1.HunkFold
+	(*MoveRef)(nil),                            // 382: hotbed.v1.MoveRef
+	(*DiffHunk)(nil),                           // 383: hotbed.v1.DiffHunk
+	(*StepHunk)(nil),                           // 384: hotbed.v1.StepHunk
+	(*WalkthroughStep)(nil),                    // 385: hotbed.v1.WalkthroughStep
+	(*WalkthroughStats)(nil),                   // 386: hotbed.v1.WalkthroughStats
+	(*ReviewWalkthrough)(nil),                  // 387: hotbed.v1.ReviewWalkthrough
+	(*SetWalkthroughRequest)(nil),              // 388: hotbed.v1.SetWalkthroughRequest
+	(*GetWalkthroughRequest)(nil),              // 389: hotbed.v1.GetWalkthroughRequest
+	(*ReviewCommentInput)(nil),                 // 390: hotbed.v1.ReviewCommentInput
+	(*ReviewBatch)(nil),                        // 391: hotbed.v1.ReviewBatch
+	(*ReviewBridgeNotice)(nil),                 // 392: hotbed.v1.ReviewBridgeNotice
+	(*SubmitReviewCommentsRequest)(nil),        // 393: hotbed.v1.SubmitReviewCommentsRequest
+	(*GitCredential)(nil),                      // 394: hotbed.v1.GitCredential
+	(*StartGitHubLoginRequest)(nil),            // 395: hotbed.v1.StartGitHubLoginRequest
+	(*GitHubLoginChallenge)(nil),               // 396: hotbed.v1.GitHubLoginChallenge
+	(*CompleteGitHubLoginRequest)(nil),         // 397: hotbed.v1.CompleteGitHubLoginRequest
+	(*PutGitCredentialRequest)(nil),            // 398: hotbed.v1.PutGitCredentialRequest
+	(*ListGitCredentialsRequest)(nil),          // 399: hotbed.v1.ListGitCredentialsRequest
+	(*ListGitCredentialsResponse)(nil),         // 400: hotbed.v1.ListGitCredentialsResponse
+	(*DeleteGitCredentialRequest)(nil),         // 401: hotbed.v1.DeleteGitCredentialRequest
+	(*DeleteGitCredentialResponse)(nil),        // 402: hotbed.v1.DeleteGitCredentialResponse
+	(*MintGitTokenRequest)(nil),                // 403: hotbed.v1.MintGitTokenRequest
+	(*GitToken)(nil),                           // 404: hotbed.v1.GitToken
+	(*ProxyGitHubAPIRequest)(nil),              // 405: hotbed.v1.ProxyGitHubAPIRequest
+	(*ProxyGitHubAPIResponse)(nil),             // 406: hotbed.v1.ProxyGitHubAPIResponse
+	(*CloudflareCredential)(nil),               // 407: hotbed.v1.CloudflareCredential
+	(*StartCloudflareLoginRequest)(nil),        // 408: hotbed.v1.StartCloudflareLoginRequest
+	(*CloudflareLoginChallenge)(nil),           // 409: hotbed.v1.CloudflareLoginChallenge
+	(*CompleteCloudflareLoginRequest)(nil),     // 410: hotbed.v1.CompleteCloudflareLoginRequest
+	(*PutCloudflareCredentialRequest)(nil),     // 411: hotbed.v1.PutCloudflareCredentialRequest
+	(*ListCloudflareCredentialsRequest)(nil),   // 412: hotbed.v1.ListCloudflareCredentialsRequest
+	(*ListCloudflareCredentialsResponse)(nil),  // 413: hotbed.v1.ListCloudflareCredentialsResponse
+	(*DeleteCloudflareCredentialRequest)(nil),  // 414: hotbed.v1.DeleteCloudflareCredentialRequest
+	(*DeleteCloudflareCredentialResponse)(nil), // 415: hotbed.v1.DeleteCloudflareCredentialResponse
+	(*ProxyCloudflareAPIRequest)(nil),          // 416: hotbed.v1.ProxyCloudflareAPIRequest
+	(*ProxyCloudflareAPIResponse)(nil),         // 417: hotbed.v1.ProxyCloudflareAPIResponse
+	(*ReportIssueRequest)(nil),                 // 418: hotbed.v1.ReportIssueRequest
+	(*MemoryContent)(nil),                      // 419: hotbed.v1.MemoryContent
+	(*MemoryProvenance)(nil),                   // 420: hotbed.v1.MemoryProvenance
+	(*Memory)(nil),                             // 421: hotbed.v1.Memory
+	(*MemoryChange)(nil),                       // 422: hotbed.v1.MemoryChange
+	(*MemoryIndexEntry)(nil),                   // 423: hotbed.v1.MemoryIndexEntry
+	(*MemoryBriefing)(nil),                     // 424: hotbed.v1.MemoryBriefing
+	(*MemoryBridgeTarget)(nil),                 // 425: hotbed.v1.MemoryBridgeTarget
+	(*MemoryBridgeNotice)(nil),                 // 426: hotbed.v1.MemoryBridgeNotice
+	(*ProposeMemoryRequest)(nil),               // 427: hotbed.v1.ProposeMemoryRequest
+	(*ListMemoriesRequest)(nil),                // 428: hotbed.v1.ListMemoriesRequest
+	(*MemoryBudget)(nil),                       // 429: hotbed.v1.MemoryBudget
+	(*ListMemoriesResponse)(nil),               // 430: hotbed.v1.ListMemoriesResponse
+	(*GetMemoriesRequest)(nil),                 // 431: hotbed.v1.GetMemoriesRequest
+	(*GetMemoriesResponse)(nil),                // 432: hotbed.v1.GetMemoriesResponse
+	(*ShowMemoryRequest)(nil),                  // 433: hotbed.v1.ShowMemoryRequest
+	(*ReviseMemoryRequest)(nil),                // 434: hotbed.v1.ReviseMemoryRequest
+	(*ArchiveMemoryRequest)(nil),               // 435: hotbed.v1.ArchiveMemoryRequest
+	(*RestoreMemoryRequest)(nil),               // 436: hotbed.v1.RestoreMemoryRequest
+	(*DeleteMemoryRequest)(nil),                // 437: hotbed.v1.DeleteMemoryRequest
+	(*MoveMemoryRequest)(nil),                  // 438: hotbed.v1.MoveMemoryRequest
+	(*SkillFileMeta)(nil),                      // 439: hotbed.v1.SkillFileMeta
+	(*SkillFile)(nil),                          // 440: hotbed.v1.SkillFile
+	(*SkillSource)(nil),                        // 441: hotbed.v1.SkillSource
+	(*SkillProvenance)(nil),                    // 442: hotbed.v1.SkillProvenance
+	(*Skill)(nil),                              // 443: hotbed.v1.Skill
+	(*SkillChange)(nil),                        // 444: hotbed.v1.SkillChange
+	(*SkillDescriptor)(nil),                    // 445: hotbed.v1.SkillDescriptor
+	(*SkillBriefing)(nil),                      // 446: hotbed.v1.SkillBriefing
+	(*PutSkillRequest)(nil),                    // 447: hotbed.v1.PutSkillRequest
+	(*ListSkillsRequest)(nil),                  // 448: hotbed.v1.ListSkillsRequest
+	(*ListSkillsResponse)(nil),                 // 449: hotbed.v1.ListSkillsResponse
+	(*GetSkillRequest)(nil),                    // 450: hotbed.v1.GetSkillRequest
+	(*GetSkillResponse)(nil),                   // 451: hotbed.v1.GetSkillResponse
+	(*ShowSkillRequest)(nil),                   // 452: hotbed.v1.ShowSkillRequest
+	(*ReviseSkillRequest)(nil),                 // 453: hotbed.v1.ReviseSkillRequest
+	(*ArchiveSkillRequest)(nil),                // 454: hotbed.v1.ArchiveSkillRequest
+	(*RestoreSkillRequest)(nil),                // 455: hotbed.v1.RestoreSkillRequest
+	(*DeleteSkillRequest)(nil),                 // 456: hotbed.v1.DeleteSkillRequest
+	(*MoveSkillRequest)(nil),                   // 457: hotbed.v1.MoveSkillRequest
+	(*BoardAuthor)(nil),                        // 458: hotbed.v1.BoardAuthor
+	(*BoardActor)(nil),                         // 459: hotbed.v1.BoardActor
+	(*BoardAttachment)(nil),                    // 460: hotbed.v1.BoardAttachment
+	(*BoardReaction)(nil),                      // 461: hotbed.v1.BoardReaction
+	(*BoardBlock)(nil),                         // 462: hotbed.v1.BoardBlock
+	(*BoardMention)(nil),                       // 463: hotbed.v1.BoardMention
+	(*BoardTaskClaimView)(nil),                 // 464: hotbed.v1.BoardTaskClaimView
+	(*BoardTaskBlocked)(nil),                   // 465: hotbed.v1.BoardTaskBlocked
+	(*BoardTask)(nil),                          // 466: hotbed.v1.BoardTask
+	(*BoardTaskClaim)(nil),                     // 467: hotbed.v1.BoardTaskClaim
+	(*BoardMessage)(nil),                       // 468: hotbed.v1.BoardMessage
+	(*BoardThreadSummary)(nil),                 // 469: hotbed.v1.BoardThreadSummary
+	(*BoardSchedule)(nil),                      // 470: hotbed.v1.BoardSchedule
+	(*BoardSchema)(nil),                        // 471: hotbed.v1.BoardSchema
+	(*BoardEvent)(nil),                         // 472: hotbed.v1.BoardEvent
+	(*BoardLabelFilter)(nil),                   // 473: hotbed.v1.BoardLabelFilter
+	(*BoardMessageResult)(nil),                 // 474: hotbed.v1.BoardMessageResult
+	(*BoardTaskResult)(nil),                    // 475: hotbed.v1.BoardTaskResult
+	(*BoardScheduleResult)(nil),                // 476: hotbed.v1.BoardScheduleResult
+	(*PostBoardMessageRequest)(nil),            // 477: hotbed.v1.PostBoardMessageRequest
+	(*EditBoardMessageRequest)(nil),            // 478: hotbed.v1.EditBoardMessageRequest
+	(*DeleteBoardMessageRequest)(nil),          // 479: hotbed.v1.DeleteBoardMessageRequest
+	(*ReactBoardMessageRequest)(nil),           // 480: hotbed.v1.ReactBoardMessageRequest
+	(*LabelBoardMessageRequest)(nil),           // 481: hotbed.v1.LabelBoardMessageRequest
+	(*ListBoardThreadsRequest)(nil),            // 482: hotbed.v1.ListBoardThreadsRequest
+	(*ListBoardThreadsResponse)(nil),           // 483: hotbed.v1.ListBoardThreadsResponse
+	(*GetBoardThreadRequest)(nil),              // 484: hotbed.v1.GetBoardThreadRequest
+	(*GetBoardThreadResponse)(nil),             // 485: hotbed.v1.GetBoardThreadResponse
+	(*ListBoardEventsRequest)(nil),             // 486: hotbed.v1.ListBoardEventsRequest
+	(*ListBoardEventsResponse)(nil),            // 487: hotbed.v1.ListBoardEventsResponse
+	(*ListBoardActorsRequest)(nil),             // 488: hotbed.v1.ListBoardActorsRequest
+	(*ListBoardActorsResponse)(nil),            // 489: hotbed.v1.ListBoardActorsResponse
+	(*UploadBoardAttachmentRequest)(nil),       // 490: hotbed.v1.UploadBoardAttachmentRequest
+	(*DownloadBoardAttachmentRequest)(nil),     // 491: hotbed.v1.DownloadBoardAttachmentRequest
+	(*DownloadBoardAttachmentResponse)(nil),    // 492: hotbed.v1.DownloadBoardAttachmentResponse
+	(*ListBoardSchemasRequest)(nil),            // 493: hotbed.v1.ListBoardSchemasRequest
+	(*ListBoardSchemasResponse)(nil),           // 494: hotbed.v1.ListBoardSchemasResponse
+	(*GetBoardSchemaRequest)(nil),              // 495: hotbed.v1.GetBoardSchemaRequest
+	(*CreateBoardSchemaRequest)(nil),           // 496: hotbed.v1.CreateBoardSchemaRequest
+	(*CreateBoardSchemaResponse)(nil),          // 497: hotbed.v1.CreateBoardSchemaResponse
+	(*ScheduleBoardMessageRequest)(nil),        // 498: hotbed.v1.ScheduleBoardMessageRequest
+	(*ListBoardSchedulesRequest)(nil),          // 499: hotbed.v1.ListBoardSchedulesRequest
+	(*ListBoardSchedulesResponse)(nil),         // 500: hotbed.v1.ListBoardSchedulesResponse
+	(*CancelBoardScheduleRequest)(nil),         // 501: hotbed.v1.CancelBoardScheduleRequest
+	(*CancelBoardScheduleResponse)(nil),        // 502: hotbed.v1.CancelBoardScheduleResponse
+	(*CreateBoardTaskRequest)(nil),             // 503: hotbed.v1.CreateBoardTaskRequest
+	(*BatchBoardTaskNeed)(nil),                 // 504: hotbed.v1.BatchBoardTaskNeed
+	(*BatchBoardTaskSpec)(nil),                 // 505: hotbed.v1.BatchBoardTaskSpec
+	(*BatchCreateBoardTasksRequest)(nil),       // 506: hotbed.v1.BatchCreateBoardTasksRequest
+	(*BatchCreateBoardTasksResponse)(nil),      // 507: hotbed.v1.BatchCreateBoardTasksResponse
+	(*ListBoardTasksRequest)(nil),              // 508: hotbed.v1.ListBoardTasksRequest
+	(*ListBoardTasksResponse)(nil),             // 509: hotbed.v1.ListBoardTasksResponse
+	(*ClaimBoardTaskRequest)(nil),              // 510: hotbed.v1.ClaimBoardTaskRequest
+	(*RenewBoardTaskRequest)(nil),              // 511: hotbed.v1.RenewBoardTaskRequest
+	(*ReleaseBoardTaskRequest)(nil),            // 512: hotbed.v1.ReleaseBoardTaskRequest
+	(*CompleteBoardTaskRequest)(nil),           // 513: hotbed.v1.CompleteBoardTaskRequest
+	(*FailBoardTaskRequest)(nil),               // 514: hotbed.v1.FailBoardTaskRequest
+	(*BlockBoardTaskRequest)(nil),              // 515: hotbed.v1.BlockBoardTaskRequest
+	(*UnblockBoardTaskRequest)(nil),            // 516: hotbed.v1.UnblockBoardTaskRequest
+	(*ReopenBoardTaskRequest)(nil),             // 517: hotbed.v1.ReopenBoardTaskRequest
+	(*AssignBoardTaskRequest)(nil),             // 518: hotbed.v1.AssignBoardTaskRequest
+	(*SetBoardTaskNeedsRequest)(nil),           // 519: hotbed.v1.SetBoardTaskNeedsRequest
+	(*CancelBoardTaskRequest)(nil),             // 520: hotbed.v1.CancelBoardTaskRequest
+	(*ImportedBoardTask)(nil),                  // 521: hotbed.v1.ImportedBoardTask
+	(*ImportedBoardMessage)(nil),               // 522: hotbed.v1.ImportedBoardMessage
+	(*ImportBoardRequest)(nil),                 // 523: hotbed.v1.ImportBoardRequest
+	(*ImportBoardResponse)(nil),                // 524: hotbed.v1.ImportBoardResponse
+	(*CloudNode)(nil),                          // 525: hotbed.v1.CloudNode
+	(*CloudOffer)(nil),                         // 526: hotbed.v1.CloudOffer
+	(*ListCloudOffersRequest)(nil),             // 527: hotbed.v1.ListCloudOffersRequest
+	(*ListCloudOffersResponse)(nil),            // 528: hotbed.v1.ListCloudOffersResponse
+	(*CreateCloudNodeRequest)(nil),             // 529: hotbed.v1.CreateCloudNodeRequest
+	(*ListCloudNodesRequest)(nil),              // 530: hotbed.v1.ListCloudNodesRequest
+	(*ListCloudNodesResponse)(nil),             // 531: hotbed.v1.ListCloudNodesResponse
+	(*UpdateCloudNodeRequest)(nil),             // 532: hotbed.v1.UpdateCloudNodeRequest
+	(*DestroyCloudNodeRequest)(nil),            // 533: hotbed.v1.DestroyCloudNodeRequest
+	(*CloudSecret)(nil),                        // 534: hotbed.v1.CloudSecret
+	(*PutCloudSecretRequest)(nil),              // 535: hotbed.v1.PutCloudSecretRequest
+	(*ListCloudSecretsRequest)(nil),            // 536: hotbed.v1.ListCloudSecretsRequest
+	(*ListCloudSecretsResponse)(nil),           // 537: hotbed.v1.ListCloudSecretsResponse
+	(*DeleteCloudSecretRequest)(nil),           // 538: hotbed.v1.DeleteCloudSecretRequest
+	(*ReportCloudBootRequest)(nil),             // 539: hotbed.v1.ReportCloudBootRequest
+	(*ReportCloudBootResponse)(nil),            // 540: hotbed.v1.ReportCloudBootResponse
+	(*TakeCloudBootSecretsRequest)(nil),        // 541: hotbed.v1.TakeCloudBootSecretsRequest
+	(*CladefsSecrets)(nil),                     // 542: hotbed.v1.CladefsSecrets
+	(*CladefsPeerTLS)(nil),                     // 543: hotbed.v1.CladefsPeerTLS
+	(*GetCladefsSecretsRequest)(nil),           // 544: hotbed.v1.GetCladefsSecretsRequest
+	(*EnsureOSBaseImageRequest)(nil),           // 545: hotbed.v1.EnsureOSBaseImageRequest
+	(*EnsureOSBaseImageResponse)(nil),          // 546: hotbed.v1.EnsureOSBaseImageResponse
+	(*ImportOSBaseImageRequest)(nil),           // 547: hotbed.v1.ImportOSBaseImageRequest
+	(*ImportOSBaseImageResponse)(nil),          // 548: hotbed.v1.ImportOSBaseImageResponse
+	(*CIRun)(nil),                              // 549: hotbed.v1.CIRun
+	(*CIStep)(nil),                             // 550: hotbed.v1.CIStep
+	(*CIAnnotation)(nil),                       // 551: hotbed.v1.CIAnnotation
+	(*CIJob)(nil),                              // 552: hotbed.v1.CIJob
+	(*CIBlob)(nil),                             // 553: hotbed.v1.CIBlob
+	(*CIPerfSummary)(nil),                      // 554: hotbed.v1.CIPerfSummary
+	(*CIRunDetail)(nil),                        // 555: hotbed.v1.CIRunDetail
+	(*StartCIRunRequest)(nil),                  // 556: hotbed.v1.StartCIRunRequest
+	(*ListCIRunsRequest)(nil),                  // 557: hotbed.v1.ListCIRunsRequest
+	(*ListCIRunsResponse)(nil),                 // 558: hotbed.v1.ListCIRunsResponse
+	(*GetCIRunRequest)(nil),                    // 559: hotbed.v1.GetCIRunRequest
+	(*RerunCINodesRequest)(nil),                // 560: hotbed.v1.RerunCINodesRequest
+	(*CancelCIRunRequest)(nil),                 // 561: hotbed.v1.CancelCIRunRequest
+	(*GetCILogRequest)(nil),                    // 562: hotbed.v1.GetCILogRequest
+	(*GetCILogResponse)(nil),                   // 563: hotbed.v1.GetCILogResponse
+	(*GetCIOutputRequest)(nil),                 // 564: hotbed.v1.GetCIOutputRequest
+	(*GetCIOutputResponse)(nil),                // 565: hotbed.v1.GetCIOutputResponse
+	(*CIArtifact)(nil),                         // 566: hotbed.v1.CIArtifact
+	(*ListCIArtifactsRequest)(nil),             // 567: hotbed.v1.ListCIArtifactsRequest
+	(*ListCIArtifactsResponse)(nil),            // 568: hotbed.v1.ListCIArtifactsResponse
+	(*GetCIArtifactRequest)(nil),               // 569: hotbed.v1.GetCIArtifactRequest
+	(*CIArtifactEntry)(nil),                    // 570: hotbed.v1.CIArtifactEntry
+	(*GetCIArtifactResponse)(nil),              // 571: hotbed.v1.GetCIArtifactResponse
+	(*SweepCIObjectsRequest)(nil),              // 572: hotbed.v1.SweepCIObjectsRequest
+	(*SweepCIObjectsResponse)(nil),             // 573: hotbed.v1.SweepCIObjectsResponse
+	(*ReportCIJobResultRequest)(nil),           // 574: hotbed.v1.ReportCIJobResultRequest
+	(*ReportCIJobResultResponse)(nil),          // 575: hotbed.v1.ReportCIJobResultResponse
+	(*PutCIBlobRequest)(nil),                   // 576: hotbed.v1.PutCIBlobRequest
+	(*PutCIBlobResponse)(nil),                  // 577: hotbed.v1.PutCIBlobResponse
+	(*GetCIBlobRequest)(nil),                   // 578: hotbed.v1.GetCIBlobRequest
+	(*GetCIBlobResponse)(nil),                  // 579: hotbed.v1.GetCIBlobResponse
+	(*CIWorkflow)(nil),                         // 580: hotbed.v1.CIWorkflow
+	(*RegisterCIWorkflowRequest)(nil),          // 581: hotbed.v1.RegisterCIWorkflowRequest
+	(*ListCIWorkflowsRequest)(nil),             // 582: hotbed.v1.ListCIWorkflowsRequest
+	(*ListCIWorkflowsResponse)(nil),            // 583: hotbed.v1.ListCIWorkflowsResponse
+	(*TriggerCIWorkflowRequest)(nil),           // 584: hotbed.v1.TriggerCIWorkflowRequest
+	(*UnregisterCIWorkflowRequest)(nil),        // 585: hotbed.v1.UnregisterCIWorkflowRequest
+	(*UnregisterCIWorkflowResponse)(nil),       // 586: hotbed.v1.UnregisterCIWorkflowResponse
+	(*CIWebhook)(nil),                          // 587: hotbed.v1.CIWebhook
+	(*CreateCIWebhookRequest)(nil),             // 588: hotbed.v1.CreateCIWebhookRequest
+	(*CreateCIWebhookResponse)(nil),            // 589: hotbed.v1.CreateCIWebhookResponse
+	(*ListCIWebhooksRequest)(nil),              // 590: hotbed.v1.ListCIWebhooksRequest
+	(*ListCIWebhooksResponse)(nil),             // 591: hotbed.v1.ListCIWebhooksResponse
+	(*GetCIWebhookRequest)(nil),                // 592: hotbed.v1.GetCIWebhookRequest
+	(*UpdateCIWebhookRequest)(nil),             // 593: hotbed.v1.UpdateCIWebhookRequest
+	(*UpdateCIWebhookResponse)(nil),            // 594: hotbed.v1.UpdateCIWebhookResponse
+	(*DeleteCIWebhookRequest)(nil),             // 595: hotbed.v1.DeleteCIWebhookRequest
+	(*DeleteCIWebhookResponse)(nil),            // 596: hotbed.v1.DeleteCIWebhookResponse
+	(*CIJobSkip)(nil),                          // 597: hotbed.v1.CIJobSkip
+	(*SkipCIJobsRequest)(nil),                  // 598: hotbed.v1.SkipCIJobsRequest
+	(*SkipCIJobsResponse)(nil),                 // 599: hotbed.v1.SkipCIJobsResponse
+	(*ListCISkipsRequest)(nil),                 // 600: hotbed.v1.ListCISkipsRequest
+	(*ListCISkipsResponse)(nil),                // 601: hotbed.v1.ListCISkipsResponse
+	(*DeleteCISkipRequest)(nil),                // 602: hotbed.v1.DeleteCISkipRequest
+	(*DeleteCISkipResponse)(nil),               // 603: hotbed.v1.DeleteCISkipResponse
+	(*FindCoveringCIJobsRequest)(nil),          // 604: hotbed.v1.FindCoveringCIJobsRequest
+	(*FindCoveringCIJobsResponse)(nil),         // 605: hotbed.v1.FindCoveringCIJobsResponse
+	(*CoveringCIJob)(nil),                      // 606: hotbed.v1.CoveringCIJob
+	(*CoveredCIStep)(nil),                      // 607: hotbed.v1.CoveredCIStep
+	(*PersistentAgent)(nil),                    // 608: hotbed.v1.PersistentAgent
+	(*AgentChange)(nil),                        // 609: hotbed.v1.AgentChange
+	(*AgentIndexEntry)(nil),                    // 610: hotbed.v1.AgentIndexEntry
+	(*AgentBriefing)(nil),                      // 611: hotbed.v1.AgentBriefing
+	(*AgentBridgeTarget)(nil),                  // 612: hotbed.v1.AgentBridgeTarget
+	(*AgentBridgeNotice)(nil),                  // 613: hotbed.v1.AgentBridgeNotice
+	(*PersistentAgentMessage)(nil),             // 614: hotbed.v1.PersistentAgentMessage
+	(*AgentMessageBridgeNotice)(nil),           // 615: hotbed.v1.AgentMessageBridgeNotice
+	(*SetAgentRequest)(nil),                    // 616: hotbed.v1.SetAgentRequest
+	(*TakeoverAgentRequest)(nil),               // 617: hotbed.v1.TakeoverAgentRequest
+	(*ListAgentsRequest)(nil),                  // 618: hotbed.v1.ListAgentsRequest
+	(*ListAgentsResponse)(nil),                 // 619: hotbed.v1.ListAgentsResponse
+	(*ShowAgentRequest)(nil),                   // 620: hotbed.v1.ShowAgentRequest
+	(*EditAgentRequest)(nil),                   // 621: hotbed.v1.EditAgentRequest
+	(*ArchiveAgentRequest)(nil),                // 622: hotbed.v1.ArchiveAgentRequest
+	(*RestoreAgentRequest)(nil),                // 623: hotbed.v1.RestoreAgentRequest
+	(*DeleteAgentRequest)(nil),                 // 624: hotbed.v1.DeleteAgentRequest
+	(*MoveAgentRequest)(nil),                   // 625: hotbed.v1.MoveAgentRequest
+	(*SendAgentMessageRequest)(nil),            // 626: hotbed.v1.SendAgentMessageRequest
+	(*SendAgentMessageResponse)(nil),           // 627: hotbed.v1.SendAgentMessageResponse
+	(*ListAgentMessagesRequest)(nil),           // 628: hotbed.v1.ListAgentMessagesRequest
+	(*ListAgentMessagesResponse)(nil),          // 629: hotbed.v1.ListAgentMessagesResponse
+	(*AgentMessageUpdate)(nil),                 // 630: hotbed.v1.AgentMessageUpdate
+	(*BenchmarkSession)(nil),                   // 631: hotbed.v1.BenchmarkSession
+	(*BenchmarkGit)(nil),                       // 632: hotbed.v1.BenchmarkGit
+	(*BenchmarkEnvironment)(nil),               // 633: hotbed.v1.BenchmarkEnvironment
+	(*BenchmarkParam)(nil),                     // 634: hotbed.v1.BenchmarkParam
+	(*BenchmarkExpectation)(nil),               // 635: hotbed.v1.BenchmarkExpectation
+	(*BenchmarkMetric)(nil),                    // 636: hotbed.v1.BenchmarkMetric
+	(*BenchmarkPhase)(nil),                     // 637: hotbed.v1.BenchmarkPhase
+	(*BenchmarkHotspot)(nil),                   // 638: hotbed.v1.BenchmarkHotspot
+	(*BenchmarkHistogramBucket)(nil),           // 639: hotbed.v1.BenchmarkHistogramBucket
+	(*BenchmarkHistogram)(nil),                 // 640: hotbed.v1.BenchmarkHistogram
+	(*BenchmarkSeriesPoint)(nil),               // 641: hotbed.v1.BenchmarkSeriesPoint
+	(*BenchmarkSeries)(nil),                    // 642: hotbed.v1.BenchmarkSeries
+	(*BenchmarkCounter)(nil),                   // 643: hotbed.v1.BenchmarkCounter
+	(*BenchmarkCase)(nil),                      // 644: hotbed.v1.BenchmarkCase
+	(*BenchmarkData)(nil),                      // 645: hotbed.v1.BenchmarkData
+	(*BenchmarkRun)(nil),                       // 646: hotbed.v1.BenchmarkRun
+	(*BenchmarkSummary)(nil),                   // 647: hotbed.v1.BenchmarkSummary
+	(*BenchmarkHeadlineMetric)(nil),            // 648: hotbed.v1.BenchmarkHeadlineMetric
+	(*RecordBenchmarkRequest)(nil),             // 649: hotbed.v1.RecordBenchmarkRequest
+	(*ListBenchmarksRequest)(nil),              // 650: hotbed.v1.ListBenchmarksRequest
+	(*ListBenchmarksResponse)(nil),             // 651: hotbed.v1.ListBenchmarksResponse
+	(*GetBenchmarkRequest)(nil),                // 652: hotbed.v1.GetBenchmarkRequest
+	(*CompareBenchmarksRequest)(nil),           // 653: hotbed.v1.CompareBenchmarksRequest
+	(*BenchmarkCompareRow)(nil),                // 654: hotbed.v1.BenchmarkCompareRow
+	(*BenchmarkUnmatchedMetric)(nil),           // 655: hotbed.v1.BenchmarkUnmatchedMetric
+	(*CompareBenchmarksResponse)(nil),          // 656: hotbed.v1.CompareBenchmarksResponse
+	(*UpdateBenchmarkRequest)(nil),             // 657: hotbed.v1.UpdateBenchmarkRequest
+	(*DeleteBenchmarkRequest)(nil),             // 658: hotbed.v1.DeleteBenchmarkRequest
+	(*DeleteBenchmarkResponse)(nil),            // 659: hotbed.v1.DeleteBenchmarkResponse
+	(*GroupSpec)(nil),                          // 660: hotbed.v1.GroupSpec
+	(*CommandSpec)(nil),                        // 661: hotbed.v1.CommandSpec
+	(*CommandParam)(nil),                       // 662: hotbed.v1.CommandParam
+	(*FixedField)(nil),                         // 663: hotbed.v1.FixedField
+	(*InputSpec)(nil),                          // 664: hotbed.v1.InputSpec
+	(*ParamSpec)(nil),                          // 665: hotbed.v1.ParamSpec
+	(*CIFailureBridgeNotice)(nil),              // 666: hotbed.v1.CIFailureBridgeNotice
+	(*CIMergeGroup)(nil),                       // 667: hotbed.v1.CIMergeGroup
+	(*CIMergeSpec)(nil),                        // 668: hotbed.v1.CIMergeSpec
+	nil,                                        // 669: hotbed.v1.RelayCloudRequestRequest.HeadersEntry
+	nil,                                        // 670: hotbed.v1.SharedBase.ReposEntry
+	nil,                                        // 671: hotbed.v1.SharedBase.StepHashesEntry
+	nil,                                        // 672: hotbed.v1.WorkerVMConfig.KernelsEntry
+	nil,                                        // 673: hotbed.v1.WorkerVMConfig.GuestdEntry
+	nil,                                        // 674: hotbed.v1.WorkerSystemConfig.CladefsdEntry
+	nil,                                        // 675: hotbed.v1.WorkerSystemConfig.FirecrackerEntry
+	nil,                                        // 676: hotbed.v1.WorkspaceCaptureMeta.StepHashesEntry
+	nil,                                        // 677: hotbed.v1.WorkspaceCaptureMeta.ReposEntry
+	nil,                                        // 678: hotbed.v1.NodeProjectFreshenSummary.ColdReasonsEntry
+	nil,                                        // 679: hotbed.v1.GetSessionResponse.NodeHostsEntry
+	nil,                                        // 680: hotbed.v1.Snapshot.SeriesEntry
+	nil,                                        // 681: hotbed.v1.Snapshot.NodeHourlyEntry
+	nil,                                        // 682: hotbed.v1.MigratedCommand.SetupStepHashesEntry
+	nil,                                        // 683: hotbed.v1.MigrationPayload.StepHashesEntry
+	nil,                                        // 684: hotbed.v1.MigrationPayload.FailedStepHashesEntry
+	nil,                                        // 685: hotbed.v1.SampledThread.StateCountsEntry
+	nil,                                        // 686: hotbed.v1.SampledThread.SyscallCountsEntry
+	nil,                                        // 687: hotbed.v1.BoardMessage.LabelsEntry
+	nil,                                        // 688: hotbed.v1.BoardSchedule.LabelsEntry
+	nil,                                        // 689: hotbed.v1.PostBoardMessageRequest.LabelsEntry
+	nil,                                        // 690: hotbed.v1.LabelBoardMessageRequest.SetEntry
+	nil,                                        // 691: hotbed.v1.LabelBoardMessageRequest.IfEqualsEntry
+	nil,                                        // 692: hotbed.v1.ScheduleBoardMessageRequest.LabelsEntry
+	nil,                                        // 693: hotbed.v1.CreateBoardTaskRequest.LabelsEntry
+	nil,                                        // 694: hotbed.v1.BatchBoardTaskSpec.LabelsEntry
+	nil,                                        // 695: hotbed.v1.ImportedBoardMessage.LabelsEntry
+	nil,                                        // 696: hotbed.v1.ImportBoardResponse.IdMapEntry
+	nil,                                        // 697: hotbed.v1.ListCloudOffersResponse.RegionNamesEntry
+	nil,                                        // 698: hotbed.v1.ListCloudOffersResponse.DefaultPlansEntry
+	nil,                                        // 699: hotbed.v1.CIJob.MatrixEntry
+	nil,                                        // 700: hotbed.v1.CIJob.OutputsEntry
+	nil,                                        // 701: hotbed.v1.GetCIOutputResponse.OutputsEntry
+	nil,                                        // 702: hotbed.v1.ReportCIJobResultRequest.OutputsEntry
+	nil,                                        // 703: hotbed.v1.FindCoveringCIJobsRequest.CheckoutWorkflowsEntry
+	nil,                                        // 704: hotbed.v1.CoveringCIJob.MatrixEntry
+	(*CIMergeGroup_Member)(nil),                // 705: hotbed.v1.CIMergeGroup.Member
+	(*CIMergeSpec_Bundle)(nil),                 // 706: hotbed.v1.CIMergeSpec.Bundle
+	nil,                                        // 707: hotbed.v1.CIMergeSpec.BundlesEntry
+	(*descriptorpb.ServiceOptions)(nil),        // 708: google.protobuf.ServiceOptions
+	(*descriptorpb.MethodOptions)(nil),         // 709: google.protobuf.MethodOptions
+	(*descriptorpb.FieldOptions)(nil),          // 710: google.protobuf.FieldOptions
 }
 var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
-	668, // 0: hotbed.v1.RelayCloudRequestRequest.headers:type_name -> hotbed.v1.RelayCloudRequestRequest.HeadersEntry
+	669, // 0: hotbed.v1.RelayCloudRequestRequest.headers:type_name -> hotbed.v1.RelayCloudRequestRequest.HeadersEntry
 	48,  // 1: hotbed.v1.SharedBase.cell:type_name -> hotbed.v1.CladefsCell
-	669, // 2: hotbed.v1.SharedBase.repos:type_name -> hotbed.v1.SharedBase.ReposEntry
-	670, // 3: hotbed.v1.SharedBase.step_hashes:type_name -> hotbed.v1.SharedBase.StepHashesEntry
+	670, // 2: hotbed.v1.SharedBase.repos:type_name -> hotbed.v1.SharedBase.ReposEntry
+	671, // 3: hotbed.v1.SharedBase.step_hashes:type_name -> hotbed.v1.SharedBase.StepHashesEntry
 	53,  // 4: hotbed.v1.Admission.signals:type_name -> hotbed.v1.AdmissionSignal
 	47,  // 5: hotbed.v1.Node.resources:type_name -> hotbed.v1.Resources
 	51,  // 6: hotbed.v1.Node.usage:type_name -> hotbed.v1.NodeUsage
 	54,  // 7: hotbed.v1.Node.disk:type_name -> hotbed.v1.DiskUsage
 	59,  // 8: hotbed.v1.Node.profiler:type_name -> hotbed.v1.ProfilerStatus
-	285, // 9: hotbed.v1.Node.daemon_logs:type_name -> hotbed.v1.DaemonLogSource
+	286, // 9: hotbed.v1.Node.daemon_logs:type_name -> hotbed.v1.DaemonLogSource
 	52,  // 10: hotbed.v1.Node.admission:type_name -> hotbed.v1.Admission
 	56,  // 11: hotbed.v1.Node.object_store:type_name -> hotbed.v1.ObjectStoreStats
 	49,  // 12: hotbed.v1.Node.cladefs_store:type_name -> hotbed.v1.CladefsStore
@@ -67513,10 +67664,10 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	55,  // 16: hotbed.v1.JoinResponse.node:type_name -> hotbed.v1.Node
 	55,  // 17: hotbed.v1.ListNodesResponse.nodes:type_name -> hotbed.v1.Node
 	64,  // 18: hotbed.v1.Build.guestd:type_name -> hotbed.v1.ManagedArtifact
-	671, // 19: hotbed.v1.WorkerVMConfig.kernels:type_name -> hotbed.v1.WorkerVMConfig.KernelsEntry
-	672, // 20: hotbed.v1.WorkerVMConfig.guestd:type_name -> hotbed.v1.WorkerVMConfig.GuestdEntry
-	673, // 21: hotbed.v1.WorkerSystemConfig.cladefsd:type_name -> hotbed.v1.WorkerSystemConfig.CladefsdEntry
-	674, // 22: hotbed.v1.WorkerSystemConfig.firecracker:type_name -> hotbed.v1.WorkerSystemConfig.FirecrackerEntry
+	672, // 19: hotbed.v1.WorkerVMConfig.kernels:type_name -> hotbed.v1.WorkerVMConfig.KernelsEntry
+	673, // 20: hotbed.v1.WorkerVMConfig.guestd:type_name -> hotbed.v1.WorkerVMConfig.GuestdEntry
+	674, // 21: hotbed.v1.WorkerSystemConfig.cladefsd:type_name -> hotbed.v1.WorkerSystemConfig.CladefsdEntry
+	675, // 22: hotbed.v1.WorkerSystemConfig.firecracker:type_name -> hotbed.v1.WorkerSystemConfig.FirecrackerEntry
 	66,  // 23: hotbed.v1.WorkerConfig.vm:type_name -> hotbed.v1.WorkerVMConfig
 	67,  // 24: hotbed.v1.WorkerConfig.system:type_name -> hotbed.v1.WorkerSystemConfig
 	68,  // 25: hotbed.v1.WorkerConfig.freshen:type_name -> hotbed.v1.WorkerFreshenConfig
@@ -67529,1090 +67680,1093 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	64,  // 32: hotbed.v1.WorkerUpgradeSystemRequest.firecracker:type_name -> hotbed.v1.ManagedArtifact
 	64,  // 33: hotbed.v1.WorkerUpgradeSystemRequest.kernel:type_name -> hotbed.v1.ManagedArtifact
 	79,  // 34: hotbed.v1.UpgradeSystemResponse.nodes:type_name -> hotbed.v1.NodeSystemUpgrade
-	82,  // 35: hotbed.v1.PutStepRequest.step:type_name -> hotbed.v1.Step
-	82,  // 36: hotbed.v1.ListStepsRequest.steps:type_name -> hotbed.v1.Step
-	88,  // 37: hotbed.v1.ListStepsResponse.steps:type_name -> hotbed.v1.StepStatus
-	82,  // 38: hotbed.v1.StepStatus.step:type_name -> hotbed.v1.Step
-	89,  // 39: hotbed.v1.StepStatus.nodes:type_name -> hotbed.v1.StepOnNode
-	1,   // 40: hotbed.v1.StepOnNode.state:type_name -> hotbed.v1.StepState
-	81,  // 41: hotbed.v1.ListReposResponse.repos:type_name -> hotbed.v1.Repo
-	81,  // 42: hotbed.v1.PutRepoRequest.repo:type_name -> hotbed.v1.Repo
-	81,  // 43: hotbed.v1.HostedProject.repos:type_name -> hotbed.v1.Repo
-	82,  // 44: hotbed.v1.HostedProject.steps:type_name -> hotbed.v1.Step
-	81,  // 45: hotbed.v1.HostedProject.config_repo:type_name -> hotbed.v1.Repo
-	2,   // 46: hotbed.v1.Base.state:type_name -> hotbed.v1.BaseState
-	83,  // 47: hotbed.v1.Base.steps:type_name -> hotbed.v1.AppliedStep
-	100, // 48: hotbed.v1.Base.repos:type_name -> hotbed.v1.BaseRepo
-	48,  // 49: hotbed.v1.Base.cladefs_cell:type_name -> hotbed.v1.CladefsCell
-	99,  // 50: hotbed.v1.Base.phases:type_name -> hotbed.v1.FreshenPhase
-	3,   // 51: hotbed.v1.Workspace.state:type_name -> hotbed.v1.WorkspaceState
-	102, // 52: hotbed.v1.Workspace.repos:type_name -> hotbed.v1.WorkspaceRepo
-	48,  // 53: hotbed.v1.Workspace.cladefs_cell:type_name -> hotbed.v1.CladefsCell
-	252, // 54: hotbed.v1.Workspace.placement:type_name -> hotbed.v1.PlacementDecision
-	136, // 55: hotbed.v1.Workspace.capture_meta:type_name -> hotbed.v1.WorkspaceCaptureMeta
-	104, // 56: hotbed.v1.CreateWorkspaceRequest.placement:type_name -> hotbed.v1.Placement
-	97,  // 57: hotbed.v1.CreateWorkspaceRequest.project:type_name -> hotbed.v1.HostedProject
-	50,  // 58: hotbed.v1.CreateWorkspaceRequest.shared_base:type_name -> hotbed.v1.SharedBase
-	82,  // 59: hotbed.v1.CreateWorkspaceRequest.catch_up_steps:type_name -> hotbed.v1.Step
-	48,  // 60: hotbed.v1.CreateWorkspaceRequest.from_snapshot_cell:type_name -> hotbed.v1.CladefsCell
-	137, // 61: hotbed.v1.CreateWorkspaceRequest.resume_capture_target:type_name -> hotbed.v1.WorkspaceCapture
-	101, // 62: hotbed.v1.ListWorkspacesResponse.workspaces:type_name -> hotbed.v1.Workspace
-	112, // 63: hotbed.v1.SyncRequest.header:type_name -> hotbed.v1.SyncHeader
-	113, // 64: hotbed.v1.SyncHeader.submodules:type_name -> hotbed.v1.SyncSubmodule
-	82,  // 65: hotbed.v1.SyncHeader.steps:type_name -> hotbed.v1.Step
-	104, // 66: hotbed.v1.SyncHeader.setup_placement:type_name -> hotbed.v1.Placement
-	115, // 67: hotbed.v1.ListFilesResponse.files:type_name -> hotbed.v1.FileEntry
-	48,  // 68: hotbed.v1.WorkspaceSnapshot.cell:type_name -> hotbed.v1.CladefsCell
-	126, // 69: hotbed.v1.ListWorkspaceSnapshotsResponse.snapshots:type_name -> hotbed.v1.WorkspaceSnapshot
-	48,  // 70: hotbed.v1.DeleteWorkspaceSnapshotRequest.cell:type_name -> hotbed.v1.CladefsCell
-	675, // 71: hotbed.v1.WorkspaceCaptureMeta.step_hashes:type_name -> hotbed.v1.WorkspaceCaptureMeta.StepHashesEntry
-	676, // 72: hotbed.v1.WorkspaceCaptureMeta.repos:type_name -> hotbed.v1.WorkspaceCaptureMeta.ReposEntry
-	48,  // 73: hotbed.v1.WorkspaceCapture.cell:type_name -> hotbed.v1.CladefsCell
-	136, // 74: hotbed.v1.WorkspaceCapture.meta:type_name -> hotbed.v1.WorkspaceCaptureMeta
-	137, // 75: hotbed.v1.ListWorkspaceCapturesResponse.captures:type_name -> hotbed.v1.WorkspaceCapture
-	48,  // 76: hotbed.v1.DeleteWorkspaceCaptureRequest.cell:type_name -> hotbed.v1.CladefsCell
-	5,   // 77: hotbed.v1.CommandIntervention.kind:type_name -> hotbed.v1.InterventionKind
-	335, // 78: hotbed.v1.CommandIntervention.by:type_name -> hotbed.v1.Stamp
-	144, // 79: hotbed.v1.CommandDiagnostics.intervention:type_name -> hotbed.v1.CommandIntervention
-	325, // 80: hotbed.v1.CommandDiagnostics.sample:type_name -> hotbed.v1.ProcessSample
-	309, // 81: hotbed.v1.CommandDiagnostics.inspect:type_name -> hotbed.v1.InspectCommandResponse
-	145, // 82: hotbed.v1.GetCommandDiagnosticsResponse.diagnostics:type_name -> hotbed.v1.CommandDiagnostics
-	145, // 83: hotbed.v1.SaveCommandDiagnosticsRequest.diagnostics:type_name -> hotbed.v1.CommandDiagnostics
-	335, // 84: hotbed.v1.CommandSample.by:type_name -> hotbed.v1.Stamp
-	325, // 85: hotbed.v1.CommandSample.sample:type_name -> hotbed.v1.ProcessSample
-	150, // 86: hotbed.v1.ListCommandSamplesResponse.samples:type_name -> hotbed.v1.CommandSample
-	150, // 87: hotbed.v1.SaveCommandSampleRequest.sample:type_name -> hotbed.v1.CommandSample
-	156, // 88: hotbed.v1.PushCommandOutputRequest.chunks:type_name -> hotbed.v1.CommandOutputChunk
-	4,   // 89: hotbed.v1.Command.state:type_name -> hotbed.v1.CommandState
-	142, // 90: hotbed.v1.Command.limits:type_name -> hotbed.v1.CommandLimits
-	143, // 91: hotbed.v1.Command.rebuilt:type_name -> hotbed.v1.Rebuilt
-	159, // 92: hotbed.v1.Command.timeline:type_name -> hotbed.v1.CommandEvent
-	144, // 93: hotbed.v1.Command.interventions:type_name -> hotbed.v1.CommandIntervention
-	165, // 94: hotbed.v1.Command.estimate:type_name -> hotbed.v1.CommandEstimate
-	252, // 95: hotbed.v1.Command.placement:type_name -> hotbed.v1.PlacementDecision
-	160, // 96: hotbed.v1.Command.progress:type_name -> hotbed.v1.CommandProgress
-	164, // 97: hotbed.v1.Command.filter:type_name -> hotbed.v1.OutputFilter
-	4,   // 98: hotbed.v1.FinishedCommand.state:type_name -> hotbed.v1.CommandState
-	144, // 99: hotbed.v1.FinishedCommand.interventions:type_name -> hotbed.v1.CommandIntervention
-	165, // 100: hotbed.v1.FinishedCommand.estimate:type_name -> hotbed.v1.CommandEstimate
-	252, // 101: hotbed.v1.FinishedCommand.placement:type_name -> hotbed.v1.PlacementDecision
-	160, // 102: hotbed.v1.FinishedCommand.progress:type_name -> hotbed.v1.CommandProgress
-	164, // 103: hotbed.v1.FinishedCommand.filter:type_name -> hotbed.v1.OutputFilter
-	142, // 104: hotbed.v1.RunCommandRequest.limits:type_name -> hotbed.v1.CommandLimits
-	6,   // 105: hotbed.v1.RunCommandRequest.tty:type_name -> hotbed.v1.TtyMode
-	165, // 106: hotbed.v1.RunCommandRequest.estimate:type_name -> hotbed.v1.CommandEstimate
-	252, // 107: hotbed.v1.RunCommandRequest.placement:type_name -> hotbed.v1.PlacementDecision
-	164, // 108: hotbed.v1.RunCommandRequest.filter:type_name -> hotbed.v1.OutputFilter
-	4,   // 109: hotbed.v1.OutputQuery.state:type_name -> hotbed.v1.CommandState
-	167, // 110: hotbed.v1.OutputQuery.lines:type_name -> hotbed.v1.OutputLine
-	160, // 111: hotbed.v1.OutputQuery.progress:type_name -> hotbed.v1.CommandProgress
-	164, // 112: hotbed.v1.OutputQuery.filter:type_name -> hotbed.v1.OutputFilter
-	164, // 113: hotbed.v1.OutputQuery.run_filter:type_name -> hotbed.v1.OutputFilter
-	161, // 114: hotbed.v1.ListCommandsResponse.commands:type_name -> hotbed.v1.Command
-	4,   // 115: hotbed.v1.LogChunk.state:type_name -> hotbed.v1.CommandState
-	144, // 116: hotbed.v1.LogChunk.ended_by:type_name -> hotbed.v1.CommandIntervention
-	184, // 117: hotbed.v1.Session.workspaces:type_name -> hotbed.v1.SessionWorkspace
-	423, // 118: hotbed.v1.Session.memories:type_name -> hotbed.v1.MemoryBriefing
-	445, // 119: hotbed.v1.Session.skills:type_name -> hotbed.v1.SkillBriefing
-	610, // 120: hotbed.v1.Session.agents:type_name -> hotbed.v1.AgentBriefing
-	183, // 121: hotbed.v1.ListSessionsResponse.sessions:type_name -> hotbed.v1.Session
-	183, // 122: hotbed.v1.SearchSessionsResponse.sessions:type_name -> hotbed.v1.Session
-	191, // 123: hotbed.v1.Project.history:type_name -> hotbed.v1.ProjectChange
-	82,  // 124: hotbed.v1.Project.steps:type_name -> hotbed.v1.Step
-	335, // 125: hotbed.v1.ProjectChange.by:type_name -> hotbed.v1.Stamp
-	190, // 126: hotbed.v1.ListProjectsResponse.projects:type_name -> hotbed.v1.Project
-	2,   // 127: hotbed.v1.ListBasesRequest.state:type_name -> hotbed.v1.BaseState
-	199, // 128: hotbed.v1.ListBasesResponse.bases:type_name -> hotbed.v1.NodeBase
-	98,  // 129: hotbed.v1.NodeBase.base:type_name -> hotbed.v1.Base
-	7,   // 130: hotbed.v1.ListFreshensRequest.state:type_name -> hotbed.v1.FreshenState
-	208, // 131: hotbed.v1.ListFreshensResponse.summary:type_name -> hotbed.v1.FreshenSummary
-	204, // 132: hotbed.v1.ListFreshensResponse.freshens:type_name -> hotbed.v1.BaseFreshen
-	204, // 133: hotbed.v1.GetFreshenResponse.freshen:type_name -> hotbed.v1.BaseFreshen
-	52,  // 134: hotbed.v1.GetFreshenResponse.node_admission:type_name -> hotbed.v1.Admission
-	242, // 135: hotbed.v1.GetFreshenResponse.related_events:type_name -> hotbed.v1.ClusterEvent
-	7,   // 136: hotbed.v1.BaseFreshen.state:type_name -> hotbed.v1.FreshenState
-	100, // 137: hotbed.v1.BaseFreshen.repos:type_name -> hotbed.v1.BaseRepo
-	83,  // 138: hotbed.v1.BaseFreshen.steps:type_name -> hotbed.v1.AppliedStep
-	99,  // 139: hotbed.v1.BaseFreshen.phases:type_name -> hotbed.v1.FreshenPhase
-	159, // 140: hotbed.v1.BaseFreshen.timeline:type_name -> hotbed.v1.CommandEvent
-	7,   // 141: hotbed.v1.NodeProjectFreshenSummary.active_state:type_name -> hotbed.v1.FreshenState
-	677, // 142: hotbed.v1.NodeProjectFreshenSummary.cold_reasons:type_name -> hotbed.v1.NodeProjectFreshenSummary.ColdReasonsEntry
-	205, // 143: hotbed.v1.FreshenSummary.total_duration:type_name -> hotbed.v1.DurationStats
-	205, // 144: hotbed.v1.FreshenSummary.queue_duration:type_name -> hotbed.v1.DurationStats
-	205, // 145: hotbed.v1.FreshenSummary.prep_duration:type_name -> hotbed.v1.DurationStats
-	205, // 146: hotbed.v1.FreshenSummary.git_duration:type_name -> hotbed.v1.DurationStats
-	205, // 147: hotbed.v1.FreshenSummary.steps_duration:type_name -> hotbed.v1.DurationStats
-	205, // 148: hotbed.v1.FreshenSummary.parked_duration:type_name -> hotbed.v1.DurationStats
-	205, // 149: hotbed.v1.FreshenSummary.finalize_duration:type_name -> hotbed.v1.DurationStats
-	206, // 150: hotbed.v1.FreshenSummary.slowest_steps:type_name -> hotbed.v1.StepTimingSummary
-	207, // 151: hotbed.v1.FreshenSummary.by_node_project:type_name -> hotbed.v1.NodeProjectFreshenSummary
-	183, // 152: hotbed.v1.GetSessionResponse.session:type_name -> hotbed.v1.Session
-	101, // 153: hotbed.v1.GetSessionResponse.workspaces:type_name -> hotbed.v1.Workspace
-	161, // 154: hotbed.v1.GetSessionResponse.commands:type_name -> hotbed.v1.Command
-	678, // 155: hotbed.v1.GetSessionResponse.node_hosts:type_name -> hotbed.v1.GetSessionResponse.NodeHostsEntry
-	215, // 156: hotbed.v1.SessionEvents.events:type_name -> hotbed.v1.SessionEvent
-	216, // 157: hotbed.v1.SessionEvent.command:type_name -> hotbed.v1.CommandUpdate
-	217, // 158: hotbed.v1.SessionEvent.workspace:type_name -> hotbed.v1.WorkspaceUpdate
-	218, // 159: hotbed.v1.SessionEvent.question:type_name -> hotbed.v1.QuestionUpdate
-	219, // 160: hotbed.v1.SessionEvent.review:type_name -> hotbed.v1.ReviewUpdate
-	220, // 161: hotbed.v1.SessionEvent.memory:type_name -> hotbed.v1.MemoryUpdate
-	629, // 162: hotbed.v1.SessionEvent.agent_message:type_name -> hotbed.v1.AgentMessageUpdate
-	39,  // 163: hotbed.v1.CommandUpdate.what:type_name -> hotbed.v1.CommandUpdate.What
-	4,   // 164: hotbed.v1.CommandUpdate.state:type_name -> hotbed.v1.CommandState
-	40,  // 165: hotbed.v1.WorkspaceUpdate.what:type_name -> hotbed.v1.WorkspaceUpdate.What
-	41,  // 166: hotbed.v1.QuestionUpdate.what:type_name -> hotbed.v1.QuestionUpdate.What
-	337, // 167: hotbed.v1.QuestionUpdate.question:type_name -> hotbed.v1.Question
-	42,  // 168: hotbed.v1.ReviewUpdate.what:type_name -> hotbed.v1.ReviewUpdate.What
-	363, // 169: hotbed.v1.ReviewUpdate.response:type_name -> hotbed.v1.ReviewEvent
-	390, // 170: hotbed.v1.ReviewUpdate.batch:type_name -> hotbed.v1.ReviewBatch
-	43,  // 171: hotbed.v1.MemoryUpdate.what:type_name -> hotbed.v1.MemoryUpdate.What
-	420, // 172: hotbed.v1.MemoryUpdate.memory:type_name -> hotbed.v1.Memory
-	224, // 173: hotbed.v1.WorkerEvent.ref:type_name -> hotbed.v1.EventRef
-	227, // 174: hotbed.v1.Event.base:type_name -> hotbed.v1.BaseChange
-	228, // 175: hotbed.v1.Event.workspace:type_name -> hotbed.v1.WorkspaceChange
-	229, // 176: hotbed.v1.Event.command:type_name -> hotbed.v1.CommandChange
-	226, // 177: hotbed.v1.Event.project_steps:type_name -> hotbed.v1.ProjectSteps
-	223, // 178: hotbed.v1.Event.feed:type_name -> hotbed.v1.WorkerEvent
-	82,  // 179: hotbed.v1.ProjectSteps.steps:type_name -> hotbed.v1.Step
-	98,  // 180: hotbed.v1.BaseChange.base:type_name -> hotbed.v1.Base
-	101, // 181: hotbed.v1.WorkspaceChange.workspace:type_name -> hotbed.v1.Workspace
-	161, // 182: hotbed.v1.CommandChange.command:type_name -> hotbed.v1.Command
-	162, // 183: hotbed.v1.CommandChange.finished:type_name -> hotbed.v1.FinishedCommand
-	331, // 184: hotbed.v1.CommandChange.profile:type_name -> hotbed.v1.CommandProfile
-	145, // 185: hotbed.v1.CommandChange.diagnostics:type_name -> hotbed.v1.CommandDiagnostics
-	98,  // 186: hotbed.v1.Checkpoint.bases:type_name -> hotbed.v1.Base
-	101, // 187: hotbed.v1.Checkpoint.workspaces:type_name -> hotbed.v1.Workspace
-	161, // 188: hotbed.v1.Checkpoint.commands:type_name -> hotbed.v1.Command
-	226, // 189: hotbed.v1.Checkpoint.project_steps:type_name -> hotbed.v1.ProjectSteps
-	225, // 190: hotbed.v1.PushEventsRequest.events:type_name -> hotbed.v1.Event
-	230, // 191: hotbed.v1.PushEventsRequest.checkpoint:type_name -> hotbed.v1.Checkpoint
-	160, // 192: hotbed.v1.CommandUsage.progress:type_name -> hotbed.v1.CommandProgress
-	47,  // 193: hotbed.v1.HeartbeatRequest.resources:type_name -> hotbed.v1.Resources
-	51,  // 194: hotbed.v1.HeartbeatRequest.usage:type_name -> hotbed.v1.NodeUsage
-	54,  // 195: hotbed.v1.HeartbeatRequest.disk:type_name -> hotbed.v1.DiskUsage
-	233, // 196: hotbed.v1.HeartbeatRequest.commands:type_name -> hotbed.v1.CommandUsage
-	234, // 197: hotbed.v1.HeartbeatRequest.bases:type_name -> hotbed.v1.BaseUsage
-	235, // 198: hotbed.v1.HeartbeatRequest.workspaces:type_name -> hotbed.v1.WorkspaceUsage
-	59,  // 199: hotbed.v1.HeartbeatRequest.profiler:type_name -> hotbed.v1.ProfilerStatus
-	285, // 200: hotbed.v1.HeartbeatRequest.daemon_logs:type_name -> hotbed.v1.DaemonLogSource
-	52,  // 201: hotbed.v1.HeartbeatRequest.admission:type_name -> hotbed.v1.Admission
-	56,  // 202: hotbed.v1.HeartbeatRequest.object_store:type_name -> hotbed.v1.ObjectStoreStats
-	50,  // 203: hotbed.v1.HeartbeatRequest.held_bases:type_name -> hotbed.v1.SharedBase
-	48,  // 204: hotbed.v1.HeartbeatRequest.retired_bases:type_name -> hotbed.v1.CladefsCell
-	49,  // 205: hotbed.v1.HeartbeatRequest.cladefs_store:type_name -> hotbed.v1.CladefsStore
-	237, // 206: hotbed.v1.HeartbeatRequest.activity:type_name -> hotbed.v1.NodeActivity
-	97,  // 207: hotbed.v1.HeartbeatResponse.projects:type_name -> hotbed.v1.HostedProject
-	65,  // 208: hotbed.v1.HeartbeatResponse.build:type_name -> hotbed.v1.Build
-	70,  // 209: hotbed.v1.HeartbeatResponse.worker_config:type_name -> hotbed.v1.WorkerConfig
-	48,  // 210: hotbed.v1.HeartbeatResponse.retire_bases:type_name -> hotbed.v1.CladefsCell
-	240, // 211: hotbed.v1.HeartbeatResponse.cloudflare_auth:type_name -> hotbed.v1.CloudflareAuthStatus
-	238, // 212: hotbed.v1.HeartbeatResponse.cladefs_scoped_peers:type_name -> hotbed.v1.CladefsPeerEndpoint
-	50,  // 213: hotbed.v1.HeartbeatResponse.adopt_bases:type_name -> hotbed.v1.SharedBase
-	224, // 214: hotbed.v1.ClusterEvent.ref:type_name -> hotbed.v1.EventRef
-	244, // 215: hotbed.v1.Samples.samples:type_name -> hotbed.v1.Sample
-	248, // 216: hotbed.v1.NodeHours.hours:type_name -> hotbed.v1.NodeHour
-	55,  // 217: hotbed.v1.Snapshot.nodes:type_name -> hotbed.v1.Node
-	241, // 218: hotbed.v1.Snapshot.repos:type_name -> hotbed.v1.RepoSummary
-	98,  // 219: hotbed.v1.Snapshot.bases:type_name -> hotbed.v1.Base
-	101, // 220: hotbed.v1.Snapshot.workspaces:type_name -> hotbed.v1.Workspace
-	161, // 221: hotbed.v1.Snapshot.commands:type_name -> hotbed.v1.Command
-	242, // 222: hotbed.v1.Snapshot.events:type_name -> hotbed.v1.ClusterEvent
-	243, // 223: hotbed.v1.Snapshot.totals24h:type_name -> hotbed.v1.Totals
-	679, // 224: hotbed.v1.Snapshot.series:type_name -> hotbed.v1.Snapshot.SeriesEntry
-	246, // 225: hotbed.v1.Snapshot.load:type_name -> hotbed.v1.LoadSample
-	247, // 226: hotbed.v1.Snapshot.hourly:type_name -> hotbed.v1.HourBucket
-	680, // 227: hotbed.v1.Snapshot.node_hourly:type_name -> hotbed.v1.Snapshot.NodeHourlyEntry
-	162, // 228: hotbed.v1.Snapshot.history:type_name -> hotbed.v1.FinishedCommand
-	183, // 229: hotbed.v1.Snapshot.sessions:type_name -> hotbed.v1.Session
-	287, // 230: hotbed.v1.Snapshot.schedules:type_name -> hotbed.v1.ScheduledCommand
-	190, // 231: hotbed.v1.Snapshot.projects:type_name -> hotbed.v1.Project
-	285, // 232: hotbed.v1.Snapshot.controller_logs:type_name -> hotbed.v1.DaemonLogSource
-	252, // 233: hotbed.v1.Snapshot.placements:type_name -> hotbed.v1.PlacementDecision
-	242, // 234: hotbed.v1.Snapshot.admission_events:type_name -> hotbed.v1.ClusterEvent
-	253, // 235: hotbed.v1.PlacementDecision.candidates:type_name -> hotbed.v1.PlacementCandidate
-	104, // 236: hotbed.v1.PlacementDecision.request:type_name -> hotbed.v1.Placement
-	254, // 237: hotbed.v1.PlacementCandidate.parts:type_name -> hotbed.v1.CostPart
-	260, // 238: hotbed.v1.DrainNodeResponse.workspaces:type_name -> hotbed.v1.MigratedWorkspace
-	48,  // 239: hotbed.v1.MigratedVM.memory_cell:type_name -> hotbed.v1.CladefsCell
-	261, // 240: hotbed.v1.MigratedVM.net:type_name -> hotbed.v1.MigratedNet
-	161, // 241: hotbed.v1.MigratedCommand.command:type_name -> hotbed.v1.Command
-	681, // 242: hotbed.v1.MigratedCommand.setup_step_hashes:type_name -> hotbed.v1.MigratedCommand.SetupStepHashesEntry
-	101, // 243: hotbed.v1.MigrationPayload.workspace:type_name -> hotbed.v1.Workspace
-	263, // 244: hotbed.v1.MigrationPayload.commands:type_name -> hotbed.v1.MigratedCommand
-	48,  // 245: hotbed.v1.MigrationPayload.disk_cell:type_name -> hotbed.v1.CladefsCell
-	682, // 246: hotbed.v1.MigrationPayload.step_hashes:type_name -> hotbed.v1.MigrationPayload.StepHashesEntry
-	683, // 247: hotbed.v1.MigrationPayload.failed_step_hashes:type_name -> hotbed.v1.MigrationPayload.FailedStepHashesEntry
-	262, // 248: hotbed.v1.MigrationPayload.vm:type_name -> hotbed.v1.MigratedVM
-	264, // 249: hotbed.v1.FreezeWorkspaceMigrationResponse.payload:type_name -> hotbed.v1.MigrationPayload
-	264, // 250: hotbed.v1.ImportWorkspaceMigrationRequest.payload:type_name -> hotbed.v1.MigrationPayload
-	101, // 251: hotbed.v1.ImportWorkspaceMigrationResponse.workspace:type_name -> hotbed.v1.Workspace
-	161, // 252: hotbed.v1.ImportWorkspaceMigrationResponse.commands:type_name -> hotbed.v1.Command
-	55,  // 253: hotbed.v1.NodeDetail.node:type_name -> hotbed.v1.Node
-	242, // 254: hotbed.v1.NodeDetail.events:type_name -> hotbed.v1.ClusterEvent
-	252, // 255: hotbed.v1.NodeDetail.placements:type_name -> hotbed.v1.PlacementDecision
-	252, // 256: hotbed.v1.ListPlacementsResponse.placements:type_name -> hotbed.v1.PlacementDecision
-	242, // 257: hotbed.v1.ListEventsResponse.events:type_name -> hotbed.v1.ClusterEvent
-	8,   // 258: hotbed.v1.GetDaemonLogsRequest.level:type_name -> hotbed.v1.DaemonLogLevel
-	8,   // 259: hotbed.v1.DaemonLogEntry.level:type_name -> hotbed.v1.DaemonLogLevel
-	282, // 260: hotbed.v1.PushDaemonLogsRequest.entries:type_name -> hotbed.v1.DaemonLogEntry
-	282, // 261: hotbed.v1.GetDaemonLogsResponse.entries:type_name -> hotbed.v1.DaemonLogEntry
-	285, // 262: hotbed.v1.GetDaemonLogsResponse.sources:type_name -> hotbed.v1.DaemonLogSource
-	163, // 263: hotbed.v1.ScheduledCommand.command:type_name -> hotbed.v1.RunCommandRequest
-	288, // 264: hotbed.v1.ScheduledCommand.runs:type_name -> hotbed.v1.ScheduledRun
-	9,   // 265: hotbed.v1.ScheduledRun.outcome:type_name -> hotbed.v1.RunOutcome
-	287, // 266: hotbed.v1.PutScheduleRequest.schedule:type_name -> hotbed.v1.ScheduledCommand
-	287, // 267: hotbed.v1.ListSchedulesResponse.schedules:type_name -> hotbed.v1.ScheduledCommand
-	10,  // 268: hotbed.v1.InspectCommandRequest.sections:type_name -> hotbed.v1.InspectSection
-	298, // 269: hotbed.v1.ProcessInfo.threads:type_name -> hotbed.v1.ThreadInfo
-	301, // 270: hotbed.v1.CgroupStats.io:type_name -> hotbed.v1.CgroupIO
-	304, // 271: hotbed.v1.ProcessMemoryMap.top_regions:type_name -> hotbed.v1.MemoryRegion
-	306, // 272: hotbed.v1.ProcessLimits.items:type_name -> hotbed.v1.ResourceLimit
-	299, // 273: hotbed.v1.InspectCommandResponse.procs:type_name -> hotbed.v1.ProcessInfo
-	300, // 274: hotbed.v1.InspectCommandResponse.files:type_name -> hotbed.v1.OpenFile
-	302, // 275: hotbed.v1.InspectCommandResponse.cgroup_stats:type_name -> hotbed.v1.CgroupStats
-	303, // 276: hotbed.v1.InspectCommandResponse.kstacks:type_name -> hotbed.v1.ThreadKernelStack
-	305, // 277: hotbed.v1.InspectCommandResponse.maps:type_name -> hotbed.v1.ProcessMemoryMap
-	307, // 278: hotbed.v1.InspectCommandResponse.limits:type_name -> hotbed.v1.ProcessLimits
-	308, // 279: hotbed.v1.InspectCommandResponse.available_tools:type_name -> hotbed.v1.ToolCapability
-	11,  // 280: hotbed.v1.TraceCommandRequest.kind:type_name -> hotbed.v1.TraceKind
-	11,  // 281: hotbed.v1.TraceSummary.kind:type_name -> hotbed.v1.TraceKind
-	328, // 282: hotbed.v1.TraceSummary.stacks:type_name -> hotbed.v1.FoldedStack
-	329, // 283: hotbed.v1.TraceSummary.top_functions:type_name -> hotbed.v1.ProfileFunction
-	311, // 284: hotbed.v1.TraceSummary.counters:type_name -> hotbed.v1.PerfCounter
-	312, // 285: hotbed.v1.TraceSummary.syscalls:type_name -> hotbed.v1.SyscallStat
-	327, // 286: hotbed.v1.TraceSummary.frames:type_name -> hotbed.v1.ProfileFrame
-	313, // 287: hotbed.v1.TraceCommandChunk.summary:type_name -> hotbed.v1.TraceSummary
-	325, // 288: hotbed.v1.SampleCommandChunk.sample:type_name -> hotbed.v1.ProcessSample
-	150, // 289: hotbed.v1.SampleCommandChunk.kept:type_name -> hotbed.v1.CommandSample
-	684, // 290: hotbed.v1.SampledThread.state_counts:type_name -> hotbed.v1.SampledThread.StateCountsEntry
-	318, // 291: hotbed.v1.SampledThread.syscall:type_name -> hotbed.v1.ThreadSyscall
-	685, // 292: hotbed.v1.SampledThread.syscall_counts:type_name -> hotbed.v1.SampledThread.SyscallCountsEntry
-	319, // 293: hotbed.v1.SampledThread.user_frames:type_name -> hotbed.v1.StackFrame
-	320, // 294: hotbed.v1.SampledProcess.threads:type_name -> hotbed.v1.SampledThread
-	305, // 295: hotbed.v1.SampledProcess.memory_map:type_name -> hotbed.v1.ProcessMemoryMap
-	307, // 296: hotbed.v1.SampledProcess.limits:type_name -> hotbed.v1.ProcessLimits
-	302, // 297: hotbed.v1.SampledCgroup.end:type_name -> hotbed.v1.CgroupStats
-	317, // 298: hotbed.v1.ProcessSample.collectors:type_name -> hotbed.v1.SampleCollector
-	323, // 299: hotbed.v1.ProcessSample.procs:type_name -> hotbed.v1.SampledProcess
-	321, // 300: hotbed.v1.ProcessSample.files:type_name -> hotbed.v1.SampledOpenFile
-	322, // 301: hotbed.v1.ProcessSample.locks:type_name -> hotbed.v1.FileLock
-	324, // 302: hotbed.v1.ProcessSample.cgroup_stats:type_name -> hotbed.v1.SampledCgroup
-	328, // 303: hotbed.v1.ProcessSample.sampled_stacks:type_name -> hotbed.v1.FoldedStack
-	328, // 304: hotbed.v1.ProcessSample.on_cpu_stacks:type_name -> hotbed.v1.FoldedStack
-	329, // 305: hotbed.v1.ProcessSample.on_cpu_top_functions:type_name -> hotbed.v1.ProfileFunction
-	311, // 306: hotbed.v1.ProcessSample.perf_counters:type_name -> hotbed.v1.PerfCounter
-	327, // 307: hotbed.v1.ProcessSample.frames:type_name -> hotbed.v1.ProfileFrame
-	328, // 308: hotbed.v1.CommandProfile.stacks:type_name -> hotbed.v1.FoldedStack
-	329, // 309: hotbed.v1.CommandProfile.top_functions:type_name -> hotbed.v1.ProfileFunction
-	330, // 310: hotbed.v1.CommandProfile.buckets:type_name -> hotbed.v1.ProfileBucket
-	327, // 311: hotbed.v1.CommandProfile.frames:type_name -> hotbed.v1.ProfileFrame
-	333, // 312: hotbed.v1.Prompt.options:type_name -> hotbed.v1.PromptOption
-	13,  // 313: hotbed.v1.Stamp.actor_kind:type_name -> hotbed.v1.ActorKind
-	332, // 314: hotbed.v1.Question.prompt:type_name -> hotbed.v1.Prompt
-	12,  // 315: hotbed.v1.Question.state:type_name -> hotbed.v1.QuestionState
-	334, // 316: hotbed.v1.Question.answer:type_name -> hotbed.v1.Answer
-	335, // 317: hotbed.v1.Question.asked:type_name -> hotbed.v1.Stamp
-	336, // 318: hotbed.v1.Question.asked_from:type_name -> hotbed.v1.AskedFrom
-	335, // 319: hotbed.v1.Question.edited:type_name -> hotbed.v1.Stamp
-	335, // 320: hotbed.v1.Question.answered:type_name -> hotbed.v1.Stamp
-	335, // 321: hotbed.v1.Question.dismissed:type_name -> hotbed.v1.Stamp
-	335, // 322: hotbed.v1.Question.handled:type_name -> hotbed.v1.Stamp
-	335, // 323: hotbed.v1.Question.deleted:type_name -> hotbed.v1.Stamp
-	338, // 324: hotbed.v1.Question.history:type_name -> hotbed.v1.QuestionChange
-	335, // 325: hotbed.v1.QuestionChange.by:type_name -> hotbed.v1.Stamp
-	337, // 326: hotbed.v1.QuestionChange.question:type_name -> hotbed.v1.Question
-	332, // 327: hotbed.v1.AddQuestionsRequest.questions:type_name -> hotbed.v1.Prompt
-	336, // 328: hotbed.v1.AddQuestionsRequest.asked_from:type_name -> hotbed.v1.AskedFrom
-	337, // 329: hotbed.v1.AddQuestionsResponse.questions:type_name -> hotbed.v1.Question
-	332, // 330: hotbed.v1.EditQuestionRequest.prompt:type_name -> hotbed.v1.Prompt
-	12,  // 331: hotbed.v1.ListQuestionsRequest.states:type_name -> hotbed.v1.QuestionState
-	14,  // 332: hotbed.v1.ListQuestionsRequest.order:type_name -> hotbed.v1.QuestionOrder
-	337, // 333: hotbed.v1.ListQuestionsResponse.questions:type_name -> hotbed.v1.Question
-	344, // 334: hotbed.v1.ListQuestionsResponse.sessions:type_name -> hotbed.v1.QuestionSession
-	348, // 335: hotbed.v1.ListQuestionProjectsResponse.projects:type_name -> hotbed.v1.QuestionProject
-	334, // 336: hotbed.v1.AnswerQuestionRequest.answer:type_name -> hotbed.v1.Answer
-	332, // 337: hotbed.v1.ReviseQuestionRequest.prompt:type_name -> hotbed.v1.Prompt
-	337, // 338: hotbed.v1.AckQuestionsResponse.questions:type_name -> hotbed.v1.Question
-	19,  // 339: hotbed.v1.Reviewer.state:type_name -> hotbed.v1.ReviewerState
-	335, // 340: hotbed.v1.Reviewer.started:type_name -> hotbed.v1.Stamp
-	335, // 341: hotbed.v1.Reviewer.ended:type_name -> hotbed.v1.Stamp
-	358, // 342: hotbed.v1.ReportedFinding.locations:type_name -> hotbed.v1.Location
-	16,  // 343: hotbed.v1.Finding.severity:type_name -> hotbed.v1.FindingSeverity
-	17,  // 344: hotbed.v1.Finding.verdict:type_name -> hotbed.v1.FindingVerdict
-	358, // 345: hotbed.v1.Finding.locations:type_name -> hotbed.v1.Location
-	18,  // 346: hotbed.v1.Finding.decision:type_name -> hotbed.v1.FindingDecision
-	335, // 347: hotbed.v1.Finding.decided:type_name -> hotbed.v1.Stamp
-	335, // 348: hotbed.v1.Finding.found:type_name -> hotbed.v1.Stamp
-	20,  // 349: hotbed.v1.Finding.quick:type_name -> hotbed.v1.QuickResponse
-	361, // 350: hotbed.v1.Finding.fix:type_name -> hotbed.v1.Fix
-	335, // 351: hotbed.v1.Finding.quick_by:type_name -> hotbed.v1.Stamp
-	358, // 352: hotbed.v1.Fix.locations:type_name -> hotbed.v1.Location
-	15,  // 353: hotbed.v1.Review.state:type_name -> hotbed.v1.ReviewState
-	335, // 354: hotbed.v1.Review.requested:type_name -> hotbed.v1.Stamp
-	335, // 355: hotbed.v1.Review.started:type_name -> hotbed.v1.Stamp
-	335, // 356: hotbed.v1.Review.ended:type_name -> hotbed.v1.Stamp
-	360, // 357: hotbed.v1.Review.findings:type_name -> hotbed.v1.Finding
-	363, // 358: hotbed.v1.Review.events:type_name -> hotbed.v1.ReviewEvent
-	335, // 359: hotbed.v1.Review.implementer:type_name -> hotbed.v1.Stamp
-	357, // 360: hotbed.v1.Review.reviewers:type_name -> hotbed.v1.Reviewer
-	335, // 361: hotbed.v1.Review.closed:type_name -> hotbed.v1.Stamp
-	335, // 362: hotbed.v1.ReviewEvent.by:type_name -> hotbed.v1.Stamp
-	20,  // 363: hotbed.v1.ReviewEvent.quick:type_name -> hotbed.v1.QuickResponse
-	15,  // 364: hotbed.v1.ListReviewsRequest.states:type_name -> hotbed.v1.ReviewState
-	362, // 365: hotbed.v1.ListReviewsResponse.reviews:type_name -> hotbed.v1.Review
-	359, // 366: hotbed.v1.AddFindingsRequest.findings:type_name -> hotbed.v1.ReportedFinding
-	360, // 367: hotbed.v1.AddFindingsResponse.findings:type_name -> hotbed.v1.Finding
-	13,  // 368: hotbed.v1.CloseReviewRequest.actor_kind:type_name -> hotbed.v1.ActorKind
-	18,  // 369: hotbed.v1.DecideFindingsRequest.decision:type_name -> hotbed.v1.FindingDecision
-	361, // 370: hotbed.v1.DecideFindingsRequest.fix:type_name -> hotbed.v1.Fix
-	13,  // 371: hotbed.v1.DecideFindingsRequest.actor_kind:type_name -> hotbed.v1.ActorKind
-	360, // 372: hotbed.v1.DecideFindingsResponse.findings:type_name -> hotbed.v1.Finding
-	20,  // 373: hotbed.v1.RespondRequest.quick:type_name -> hotbed.v1.QuickResponse
-	13,  // 374: hotbed.v1.RespondRequest.actor_kind:type_name -> hotbed.v1.ActorKind
-	363, // 375: hotbed.v1.ListResponsesResponse.responses:type_name -> hotbed.v1.ReviewEvent
-	21,  // 376: hotbed.v1.DiffFile.filter_kind:type_name -> hotbed.v1.DiffFilterKind
-	21,  // 377: hotbed.v1.DiffHunk.filter_kind:type_name -> hotbed.v1.DiffFilterKind
-	381, // 378: hotbed.v1.DiffHunk.moves:type_name -> hotbed.v1.MoveRef
-	380, // 379: hotbed.v1.StepHunk.folds:type_name -> hotbed.v1.HunkFold
-	21,  // 380: hotbed.v1.StepHunk.filter_kind:type_name -> hotbed.v1.DiffFilterKind
-	22,  // 381: hotbed.v1.WalkthroughStep.kind:type_name -> hotbed.v1.WalkthroughStepKind
-	383, // 382: hotbed.v1.WalkthroughStep.hunks:type_name -> hotbed.v1.StepHunk
-	384, // 383: hotbed.v1.ReviewWalkthrough.steps:type_name -> hotbed.v1.WalkthroughStep
-	379, // 384: hotbed.v1.ReviewWalkthrough.files:type_name -> hotbed.v1.DiffFile
-	382, // 385: hotbed.v1.ReviewWalkthrough.hunks:type_name -> hotbed.v1.DiffHunk
-	385, // 386: hotbed.v1.ReviewWalkthrough.stats:type_name -> hotbed.v1.WalkthroughStats
-	335, // 387: hotbed.v1.ReviewWalkthrough.authored:type_name -> hotbed.v1.Stamp
-	386, // 388: hotbed.v1.SetWalkthroughRequest.walkthrough:type_name -> hotbed.v1.ReviewWalkthrough
-	20,  // 389: hotbed.v1.ReviewCommentInput.quick:type_name -> hotbed.v1.QuickResponse
-	23,  // 390: hotbed.v1.ReviewBatch.verdict:type_name -> hotbed.v1.ReviewVerdict
-	335, // 391: hotbed.v1.ReviewBatch.by:type_name -> hotbed.v1.Stamp
-	363, // 392: hotbed.v1.ReviewBatch.comments:type_name -> hotbed.v1.ReviewEvent
-	390, // 393: hotbed.v1.ReviewBridgeNotice.batch:type_name -> hotbed.v1.ReviewBatch
-	23,  // 394: hotbed.v1.SubmitReviewCommentsRequest.verdict:type_name -> hotbed.v1.ReviewVerdict
-	389, // 395: hotbed.v1.SubmitReviewCommentsRequest.comments:type_name -> hotbed.v1.ReviewCommentInput
-	13,  // 396: hotbed.v1.SubmitReviewCommentsRequest.actor_kind:type_name -> hotbed.v1.ActorKind
-	393, // 397: hotbed.v1.ListGitCredentialsResponse.credentials:type_name -> hotbed.v1.GitCredential
-	406, // 398: hotbed.v1.ListCloudflareCredentialsResponse.credentials:type_name -> hotbed.v1.CloudflareCredential
-	336, // 399: hotbed.v1.MemoryProvenance.from:type_name -> hotbed.v1.AskedFrom
-	24,  // 400: hotbed.v1.Memory.scope:type_name -> hotbed.v1.MemoryScope
-	418, // 401: hotbed.v1.Memory.content:type_name -> hotbed.v1.MemoryContent
-	25,  // 402: hotbed.v1.Memory.state:type_name -> hotbed.v1.MemoryState
-	419, // 403: hotbed.v1.Memory.provenance:type_name -> hotbed.v1.MemoryProvenance
-	335, // 404: hotbed.v1.Memory.proposed:type_name -> hotbed.v1.Stamp
-	335, // 405: hotbed.v1.Memory.edited:type_name -> hotbed.v1.Stamp
-	335, // 406: hotbed.v1.Memory.decided:type_name -> hotbed.v1.Stamp
-	335, // 407: hotbed.v1.Memory.archived:type_name -> hotbed.v1.Stamp
-	421, // 408: hotbed.v1.Memory.history:type_name -> hotbed.v1.MemoryChange
-	335, // 409: hotbed.v1.MemoryChange.by:type_name -> hotbed.v1.Stamp
-	420, // 410: hotbed.v1.MemoryChange.memory:type_name -> hotbed.v1.Memory
-	24,  // 411: hotbed.v1.MemoryIndexEntry.scope:type_name -> hotbed.v1.MemoryScope
-	422, // 412: hotbed.v1.MemoryBriefing.entries:type_name -> hotbed.v1.MemoryIndexEntry
-	422, // 413: hotbed.v1.MemoryBriefing.agent_entries:type_name -> hotbed.v1.MemoryIndexEntry
-	422, // 414: hotbed.v1.MemoryBridgeNotice.memory:type_name -> hotbed.v1.MemoryIndexEntry
-	424, // 415: hotbed.v1.MemoryBridgeNotice.targets:type_name -> hotbed.v1.MemoryBridgeTarget
-	418, // 416: hotbed.v1.ProposeMemoryRequest.content:type_name -> hotbed.v1.MemoryContent
-	336, // 417: hotbed.v1.ProposeMemoryRequest.from:type_name -> hotbed.v1.AskedFrom
-	25,  // 418: hotbed.v1.ListMemoriesRequest.states:type_name -> hotbed.v1.MemoryState
-	24,  // 419: hotbed.v1.ListMemoriesRequest.scope:type_name -> hotbed.v1.MemoryScope
-	26,  // 420: hotbed.v1.ListMemoriesRequest.order:type_name -> hotbed.v1.MemoryOrder
-	420, // 421: hotbed.v1.ListMemoriesResponse.memories:type_name -> hotbed.v1.Memory
-	428, // 422: hotbed.v1.ListMemoriesResponse.budget:type_name -> hotbed.v1.MemoryBudget
-	420, // 423: hotbed.v1.GetMemoriesResponse.memories:type_name -> hotbed.v1.Memory
-	418, // 424: hotbed.v1.ReviseMemoryRequest.content:type_name -> hotbed.v1.MemoryContent
-	336, // 425: hotbed.v1.SkillProvenance.from:type_name -> hotbed.v1.AskedFrom
-	27,  // 426: hotbed.v1.Skill.scope:type_name -> hotbed.v1.SkillScope
-	438, // 427: hotbed.v1.Skill.files:type_name -> hotbed.v1.SkillFileMeta
-	28,  // 428: hotbed.v1.Skill.state:type_name -> hotbed.v1.SkillState
-	440, // 429: hotbed.v1.Skill.source:type_name -> hotbed.v1.SkillSource
-	441, // 430: hotbed.v1.Skill.provenance:type_name -> hotbed.v1.SkillProvenance
-	335, // 431: hotbed.v1.Skill.created:type_name -> hotbed.v1.Stamp
-	335, // 432: hotbed.v1.Skill.edited:type_name -> hotbed.v1.Stamp
-	335, // 433: hotbed.v1.Skill.archived:type_name -> hotbed.v1.Stamp
-	443, // 434: hotbed.v1.Skill.history:type_name -> hotbed.v1.SkillChange
-	335, // 435: hotbed.v1.SkillChange.by:type_name -> hotbed.v1.Stamp
-	442, // 436: hotbed.v1.SkillChange.skill:type_name -> hotbed.v1.Skill
-	27,  // 437: hotbed.v1.SkillDescriptor.scope:type_name -> hotbed.v1.SkillScope
-	444, // 438: hotbed.v1.SkillBriefing.skills:type_name -> hotbed.v1.SkillDescriptor
-	439, // 439: hotbed.v1.PutSkillRequest.files:type_name -> hotbed.v1.SkillFile
-	440, // 440: hotbed.v1.PutSkillRequest.source:type_name -> hotbed.v1.SkillSource
-	336, // 441: hotbed.v1.PutSkillRequest.from:type_name -> hotbed.v1.AskedFrom
-	28,  // 442: hotbed.v1.ListSkillsRequest.states:type_name -> hotbed.v1.SkillState
-	27,  // 443: hotbed.v1.ListSkillsRequest.scope:type_name -> hotbed.v1.SkillScope
-	29,  // 444: hotbed.v1.ListSkillsRequest.order:type_name -> hotbed.v1.SkillOrder
-	442, // 445: hotbed.v1.ListSkillsResponse.skills:type_name -> hotbed.v1.Skill
-	442, // 446: hotbed.v1.GetSkillResponse.skill:type_name -> hotbed.v1.Skill
-	439, // 447: hotbed.v1.GetSkillResponse.files:type_name -> hotbed.v1.SkillFile
-	30,  // 448: hotbed.v1.BoardActor.kind:type_name -> hotbed.v1.BoardActorKind
-	458, // 449: hotbed.v1.BoardMention.actor:type_name -> hotbed.v1.BoardActor
-	458, // 450: hotbed.v1.BoardMention.candidates:type_name -> hotbed.v1.BoardActor
-	31,  // 451: hotbed.v1.BoardTask.state:type_name -> hotbed.v1.BoardTaskState
-	463, // 452: hotbed.v1.BoardTask.claim:type_name -> hotbed.v1.BoardTaskClaimView
-	464, // 453: hotbed.v1.BoardTask.blocked:type_name -> hotbed.v1.BoardTaskBlocked
-	686, // 454: hotbed.v1.BoardMessage.labels:type_name -> hotbed.v1.BoardMessage.LabelsEntry
-	460, // 455: hotbed.v1.BoardMessage.reactions:type_name -> hotbed.v1.BoardReaction
-	457, // 456: hotbed.v1.BoardMessage.by:type_name -> hotbed.v1.BoardAuthor
-	458, // 457: hotbed.v1.BoardMessage.author:type_name -> hotbed.v1.BoardActor
-	459, // 458: hotbed.v1.BoardMessage.attachments:type_name -> hotbed.v1.BoardAttachment
-	461, // 459: hotbed.v1.BoardMessage.blocks:type_name -> hotbed.v1.BoardBlock
-	465, // 460: hotbed.v1.BoardMessage.task:type_name -> hotbed.v1.BoardTask
-	467, // 461: hotbed.v1.BoardThreadSummary.message:type_name -> hotbed.v1.BoardMessage
-	467, // 462: hotbed.v1.BoardThreadSummary.last:type_name -> hotbed.v1.BoardMessage
-	687, // 463: hotbed.v1.BoardSchedule.labels:type_name -> hotbed.v1.BoardSchedule.LabelsEntry
-	459, // 464: hotbed.v1.BoardSchedule.attachments:type_name -> hotbed.v1.BoardAttachment
-	457, // 465: hotbed.v1.BoardSchedule.by:type_name -> hotbed.v1.BoardAuthor
-	458, // 466: hotbed.v1.BoardSchedule.author:type_name -> hotbed.v1.BoardActor
-	32,  // 467: hotbed.v1.BoardSchedule.state:type_name -> hotbed.v1.BoardScheduleState
-	467, // 468: hotbed.v1.BoardEvent.message:type_name -> hotbed.v1.BoardMessage
-	458, // 469: hotbed.v1.BoardEvent.actor:type_name -> hotbed.v1.BoardActor
-	467, // 470: hotbed.v1.BoardMessageResult.message:type_name -> hotbed.v1.BoardMessage
-	462, // 471: hotbed.v1.BoardMessageResult.mentions:type_name -> hotbed.v1.BoardMention
-	467, // 472: hotbed.v1.BoardTaskResult.task:type_name -> hotbed.v1.BoardMessage
-	466, // 473: hotbed.v1.BoardTaskResult.claim:type_name -> hotbed.v1.BoardTaskClaim
-	462, // 474: hotbed.v1.BoardTaskResult.mentions:type_name -> hotbed.v1.BoardMention
-	469, // 475: hotbed.v1.BoardScheduleResult.schedule:type_name -> hotbed.v1.BoardSchedule
-	462, // 476: hotbed.v1.BoardScheduleResult.mentions:type_name -> hotbed.v1.BoardMention
-	688, // 477: hotbed.v1.PostBoardMessageRequest.labels:type_name -> hotbed.v1.PostBoardMessageRequest.LabelsEntry
-	689, // 478: hotbed.v1.LabelBoardMessageRequest.set:type_name -> hotbed.v1.LabelBoardMessageRequest.SetEntry
-	690, // 479: hotbed.v1.LabelBoardMessageRequest.if_equals:type_name -> hotbed.v1.LabelBoardMessageRequest.IfEqualsEntry
-	472, // 480: hotbed.v1.ListBoardThreadsRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
-	468, // 481: hotbed.v1.ListBoardThreadsResponse.threads:type_name -> hotbed.v1.BoardThreadSummary
-	472, // 482: hotbed.v1.GetBoardThreadRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
-	467, // 483: hotbed.v1.GetBoardThreadResponse.message:type_name -> hotbed.v1.BoardMessage
-	467, // 484: hotbed.v1.GetBoardThreadResponse.replies:type_name -> hotbed.v1.BoardMessage
-	469, // 485: hotbed.v1.GetBoardThreadResponse.schedules:type_name -> hotbed.v1.BoardSchedule
-	472, // 486: hotbed.v1.ListBoardEventsRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
-	471, // 487: hotbed.v1.ListBoardEventsResponse.events:type_name -> hotbed.v1.BoardEvent
-	458, // 488: hotbed.v1.ListBoardActorsResponse.actors:type_name -> hotbed.v1.BoardActor
-	459, // 489: hotbed.v1.DownloadBoardAttachmentResponse.attachment:type_name -> hotbed.v1.BoardAttachment
-	470, // 490: hotbed.v1.ListBoardSchemasResponse.schemas:type_name -> hotbed.v1.BoardSchema
-	470, // 491: hotbed.v1.CreateBoardSchemaResponse.schema:type_name -> hotbed.v1.BoardSchema
-	691, // 492: hotbed.v1.ScheduleBoardMessageRequest.labels:type_name -> hotbed.v1.ScheduleBoardMessageRequest.LabelsEntry
-	469, // 493: hotbed.v1.ListBoardSchedulesResponse.schedules:type_name -> hotbed.v1.BoardSchedule
-	469, // 494: hotbed.v1.CancelBoardScheduleResponse.schedule:type_name -> hotbed.v1.BoardSchedule
-	692, // 495: hotbed.v1.CreateBoardTaskRequest.labels:type_name -> hotbed.v1.CreateBoardTaskRequest.LabelsEntry
-	693, // 496: hotbed.v1.BatchBoardTaskSpec.labels:type_name -> hotbed.v1.BatchBoardTaskSpec.LabelsEntry
-	503, // 497: hotbed.v1.BatchBoardTaskSpec.needs:type_name -> hotbed.v1.BatchBoardTaskNeed
-	504, // 498: hotbed.v1.BatchCreateBoardTasksRequest.tasks:type_name -> hotbed.v1.BatchBoardTaskSpec
-	467, // 499: hotbed.v1.BatchCreateBoardTasksResponse.tasks:type_name -> hotbed.v1.BoardMessage
-	31,  // 500: hotbed.v1.ListBoardTasksRequest.states:type_name -> hotbed.v1.BoardTaskState
-	472, // 501: hotbed.v1.ListBoardTasksRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
-	468, // 502: hotbed.v1.ListBoardTasksResponse.tasks:type_name -> hotbed.v1.BoardThreadSummary
-	472, // 503: hotbed.v1.ClaimBoardTaskRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
-	31,  // 504: hotbed.v1.ImportedBoardTask.state:type_name -> hotbed.v1.BoardTaskState
-	694, // 505: hotbed.v1.ImportedBoardMessage.labels:type_name -> hotbed.v1.ImportedBoardMessage.LabelsEntry
-	460, // 506: hotbed.v1.ImportedBoardMessage.reactions:type_name -> hotbed.v1.BoardReaction
-	457, // 507: hotbed.v1.ImportedBoardMessage.by:type_name -> hotbed.v1.BoardAuthor
-	458, // 508: hotbed.v1.ImportedBoardMessage.author:type_name -> hotbed.v1.BoardActor
-	459, // 509: hotbed.v1.ImportedBoardMessage.attachments:type_name -> hotbed.v1.BoardAttachment
-	520, // 510: hotbed.v1.ImportedBoardMessage.task:type_name -> hotbed.v1.ImportedBoardTask
-	458, // 511: hotbed.v1.ImportBoardRequest.actors:type_name -> hotbed.v1.BoardActor
-	495, // 512: hotbed.v1.ImportBoardRequest.schemas:type_name -> hotbed.v1.CreateBoardSchemaRequest
-	521, // 513: hotbed.v1.ImportBoardRequest.messages:type_name -> hotbed.v1.ImportedBoardMessage
-	695, // 514: hotbed.v1.ImportBoardResponse.id_map:type_name -> hotbed.v1.ImportBoardResponse.IdMapEntry
-	33,  // 515: hotbed.v1.CloudNode.state:type_name -> hotbed.v1.CloudNodeState
-	335, // 516: hotbed.v1.CloudNode.created:type_name -> hotbed.v1.Stamp
-	335, // 517: hotbed.v1.CloudNode.destroyed:type_name -> hotbed.v1.Stamp
-	525, // 518: hotbed.v1.ListCloudOffersResponse.offers:type_name -> hotbed.v1.CloudOffer
-	696, // 519: hotbed.v1.ListCloudOffersResponse.region_names:type_name -> hotbed.v1.ListCloudOffersResponse.RegionNamesEntry
-	697, // 520: hotbed.v1.ListCloudOffersResponse.default_plans:type_name -> hotbed.v1.ListCloudOffersResponse.DefaultPlansEntry
-	524, // 521: hotbed.v1.ListCloudNodesResponse.nodes:type_name -> hotbed.v1.CloudNode
-	533, // 522: hotbed.v1.ListCloudSecretsResponse.secrets:type_name -> hotbed.v1.CloudSecret
-	542, // 523: hotbed.v1.CladefsSecrets.peer_tls:type_name -> hotbed.v1.CladefsPeerTLS
-	48,  // 524: hotbed.v1.EnsureOSBaseImageRequest.publish_cell:type_name -> hotbed.v1.CladefsCell
-	48,  // 525: hotbed.v1.EnsureOSBaseImageResponse.cell:type_name -> hotbed.v1.CladefsCell
-	48,  // 526: hotbed.v1.ImportOSBaseImageResponse.cell:type_name -> hotbed.v1.CladefsCell
-	698, // 527: hotbed.v1.CIJob.matrix:type_name -> hotbed.v1.CIJob.MatrixEntry
-	699, // 528: hotbed.v1.CIJob.outputs:type_name -> hotbed.v1.CIJob.OutputsEntry
-	549, // 529: hotbed.v1.CIJob.steps:type_name -> hotbed.v1.CIStep
-	666, // 530: hotbed.v1.CIJob.merge_group:type_name -> hotbed.v1.CIMergeGroup
-	548, // 531: hotbed.v1.CIRunDetail.run:type_name -> hotbed.v1.CIRun
-	551, // 532: hotbed.v1.CIRunDetail.jobs:type_name -> hotbed.v1.CIJob
-	550, // 533: hotbed.v1.CIRunDetail.annotations:type_name -> hotbed.v1.CIAnnotation
-	552, // 534: hotbed.v1.CIRunDetail.blobs:type_name -> hotbed.v1.CIBlob
-	553, // 535: hotbed.v1.CIRunDetail.perf:type_name -> hotbed.v1.CIPerfSummary
-	565, // 536: hotbed.v1.CIRunDetail.artifacts:type_name -> hotbed.v1.CIArtifact
-	548, // 537: hotbed.v1.ListCIRunsResponse.runs:type_name -> hotbed.v1.CIRun
-	34,  // 538: hotbed.v1.RerunCINodesRequest.mode:type_name -> hotbed.v1.CIRerunMode
-	700, // 539: hotbed.v1.GetCIOutputResponse.outputs:type_name -> hotbed.v1.GetCIOutputResponse.OutputsEntry
-	565, // 540: hotbed.v1.ListCIArtifactsResponse.artifacts:type_name -> hotbed.v1.CIArtifact
-	565, // 541: hotbed.v1.GetCIArtifactResponse.artifact:type_name -> hotbed.v1.CIArtifact
-	569, // 542: hotbed.v1.GetCIArtifactResponse.entries:type_name -> hotbed.v1.CIArtifactEntry
-	701, // 543: hotbed.v1.ReportCIJobResultRequest.outputs:type_name -> hotbed.v1.ReportCIJobResultRequest.OutputsEntry
-	549, // 544: hotbed.v1.ReportCIJobResultRequest.steps:type_name -> hotbed.v1.CIStep
-	550, // 545: hotbed.v1.ReportCIJobResultRequest.annotations:type_name -> hotbed.v1.CIAnnotation
-	552, // 546: hotbed.v1.PutCIBlobResponse.blob:type_name -> hotbed.v1.CIBlob
-	552, // 547: hotbed.v1.GetCIBlobResponse.blob:type_name -> hotbed.v1.CIBlob
-	579, // 548: hotbed.v1.ListCIWorkflowsResponse.workflows:type_name -> hotbed.v1.CIWorkflow
-	586, // 549: hotbed.v1.CreateCIWebhookResponse.webhook:type_name -> hotbed.v1.CIWebhook
-	586, // 550: hotbed.v1.ListCIWebhooksResponse.webhooks:type_name -> hotbed.v1.CIWebhook
-	586, // 551: hotbed.v1.UpdateCIWebhookResponse.webhook:type_name -> hotbed.v1.CIWebhook
-	596, // 552: hotbed.v1.SkipCIJobsResponse.skip:type_name -> hotbed.v1.CIJobSkip
-	596, // 553: hotbed.v1.ListCISkipsResponse.skips:type_name -> hotbed.v1.CIJobSkip
-	702, // 554: hotbed.v1.FindCoveringCIJobsRequest.checkout_workflows:type_name -> hotbed.v1.FindCoveringCIJobsRequest.CheckoutWorkflowsEntry
-	605, // 555: hotbed.v1.FindCoveringCIJobsResponse.jobs:type_name -> hotbed.v1.CoveringCIJob
-	703, // 556: hotbed.v1.CoveringCIJob.matrix:type_name -> hotbed.v1.CoveringCIJob.MatrixEntry
-	606, // 557: hotbed.v1.CoveringCIJob.steps:type_name -> hotbed.v1.CoveredCIStep
-	35,  // 558: hotbed.v1.PersistentAgent.state:type_name -> hotbed.v1.PersistentAgentState
-	335, // 559: hotbed.v1.PersistentAgent.created:type_name -> hotbed.v1.Stamp
-	335, // 560: hotbed.v1.PersistentAgent.edited:type_name -> hotbed.v1.Stamp
-	335, // 561: hotbed.v1.PersistentAgent.archived:type_name -> hotbed.v1.Stamp
-	608, // 562: hotbed.v1.PersistentAgent.history:type_name -> hotbed.v1.AgentChange
-	335, // 563: hotbed.v1.AgentChange.by:type_name -> hotbed.v1.Stamp
-	607, // 564: hotbed.v1.AgentChange.agent:type_name -> hotbed.v1.PersistentAgent
-	609, // 565: hotbed.v1.AgentBriefing.self:type_name -> hotbed.v1.AgentIndexEntry
-	609, // 566: hotbed.v1.AgentBriefing.entries:type_name -> hotbed.v1.AgentIndexEntry
-	609, // 567: hotbed.v1.AgentBridgeNotice.agent:type_name -> hotbed.v1.AgentIndexEntry
-	611, // 568: hotbed.v1.AgentBridgeNotice.targets:type_name -> hotbed.v1.AgentBridgeTarget
-	613, // 569: hotbed.v1.AgentMessageBridgeNotice.message:type_name -> hotbed.v1.PersistentAgentMessage
-	35,  // 570: hotbed.v1.ListAgentsRequest.states:type_name -> hotbed.v1.PersistentAgentState
-	36,  // 571: hotbed.v1.ListAgentsRequest.order:type_name -> hotbed.v1.PersistentAgentOrder
-	607, // 572: hotbed.v1.ListAgentsResponse.agents:type_name -> hotbed.v1.PersistentAgent
-	613, // 573: hotbed.v1.SendAgentMessageResponse.message:type_name -> hotbed.v1.PersistentAgentMessage
-	613, // 574: hotbed.v1.ListAgentMessagesResponse.messages:type_name -> hotbed.v1.PersistentAgentMessage
-	613, // 575: hotbed.v1.AgentMessageUpdate.message:type_name -> hotbed.v1.PersistentAgentMessage
-	13,  // 576: hotbed.v1.BenchmarkSession.actor_kind:type_name -> hotbed.v1.ActorKind
-	37,  // 577: hotbed.v1.BenchmarkMetric.direction:type_name -> hotbed.v1.BenchmarkDirection
-	634, // 578: hotbed.v1.BenchmarkMetric.expected:type_name -> hotbed.v1.BenchmarkExpectation
-	638, // 579: hotbed.v1.BenchmarkHistogram.buckets:type_name -> hotbed.v1.BenchmarkHistogramBucket
-	640, // 580: hotbed.v1.BenchmarkSeries.points:type_name -> hotbed.v1.BenchmarkSeriesPoint
-	633, // 581: hotbed.v1.BenchmarkCase.parameters:type_name -> hotbed.v1.BenchmarkParam
-	635, // 582: hotbed.v1.BenchmarkCase.metrics:type_name -> hotbed.v1.BenchmarkMetric
-	636, // 583: hotbed.v1.BenchmarkCase.breakdown:type_name -> hotbed.v1.BenchmarkPhase
-	637, // 584: hotbed.v1.BenchmarkCase.hotspots:type_name -> hotbed.v1.BenchmarkHotspot
-	639, // 585: hotbed.v1.BenchmarkCase.histograms:type_name -> hotbed.v1.BenchmarkHistogram
-	641, // 586: hotbed.v1.BenchmarkCase.series:type_name -> hotbed.v1.BenchmarkSeries
-	642, // 587: hotbed.v1.BenchmarkCase.counters:type_name -> hotbed.v1.BenchmarkCounter
-	631, // 588: hotbed.v1.BenchmarkData.git:type_name -> hotbed.v1.BenchmarkGit
-	632, // 589: hotbed.v1.BenchmarkData.environment:type_name -> hotbed.v1.BenchmarkEnvironment
-	643, // 590: hotbed.v1.BenchmarkData.cases:type_name -> hotbed.v1.BenchmarkCase
-	335, // 591: hotbed.v1.BenchmarkRun.recorded_by:type_name -> hotbed.v1.Stamp
-	630, // 592: hotbed.v1.BenchmarkRun.session:type_name -> hotbed.v1.BenchmarkSession
-	631, // 593: hotbed.v1.BenchmarkRun.git:type_name -> hotbed.v1.BenchmarkGit
-	632, // 594: hotbed.v1.BenchmarkRun.environment:type_name -> hotbed.v1.BenchmarkEnvironment
-	643, // 595: hotbed.v1.BenchmarkRun.cases:type_name -> hotbed.v1.BenchmarkCase
-	630, // 596: hotbed.v1.BenchmarkSummary.session:type_name -> hotbed.v1.BenchmarkSession
-	631, // 597: hotbed.v1.BenchmarkSummary.git:type_name -> hotbed.v1.BenchmarkGit
-	632, // 598: hotbed.v1.BenchmarkSummary.environment:type_name -> hotbed.v1.BenchmarkEnvironment
-	647, // 599: hotbed.v1.BenchmarkSummary.headline_metrics:type_name -> hotbed.v1.BenchmarkHeadlineMetric
-	37,  // 600: hotbed.v1.BenchmarkHeadlineMetric.direction:type_name -> hotbed.v1.BenchmarkDirection
-	644, // 601: hotbed.v1.RecordBenchmarkRequest.data:type_name -> hotbed.v1.BenchmarkData
-	646, // 602: hotbed.v1.ListBenchmarksResponse.benchmarks:type_name -> hotbed.v1.BenchmarkSummary
-	37,  // 603: hotbed.v1.BenchmarkCompareRow.direction:type_name -> hotbed.v1.BenchmarkDirection
-	38,  // 604: hotbed.v1.BenchmarkCompareRow.verdict:type_name -> hotbed.v1.BenchmarkCompareVerdict
-	37,  // 605: hotbed.v1.BenchmarkUnmatchedMetric.direction:type_name -> hotbed.v1.BenchmarkDirection
-	646, // 606: hotbed.v1.CompareBenchmarksResponse.baseline:type_name -> hotbed.v1.BenchmarkSummary
-	646, // 607: hotbed.v1.CompareBenchmarksResponse.candidate:type_name -> hotbed.v1.BenchmarkSummary
-	653, // 608: hotbed.v1.CompareBenchmarksResponse.rows:type_name -> hotbed.v1.BenchmarkCompareRow
-	654, // 609: hotbed.v1.CompareBenchmarksResponse.baseline_only:type_name -> hotbed.v1.BenchmarkUnmatchedMetric
-	654, // 610: hotbed.v1.CompareBenchmarksResponse.candidate_only:type_name -> hotbed.v1.BenchmarkUnmatchedMetric
-	662, // 611: hotbed.v1.CommandSpec.fixed:type_name -> hotbed.v1.FixedField
-	663, // 612: hotbed.v1.CommandSpec.input:type_name -> hotbed.v1.InputSpec
-	661, // 613: hotbed.v1.CommandSpec.params:type_name -> hotbed.v1.CommandParam
-	704, // 614: hotbed.v1.CIMergeGroup.members:type_name -> hotbed.v1.CIMergeGroup.Member
-	666, // 615: hotbed.v1.CIMergeSpec.group:type_name -> hotbed.v1.CIMergeGroup
-	706, // 616: hotbed.v1.CIMergeSpec.bundles:type_name -> hotbed.v1.CIMergeSpec.BundlesEntry
-	64,  // 617: hotbed.v1.WorkerVMConfig.KernelsEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	64,  // 618: hotbed.v1.WorkerVMConfig.GuestdEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	64,  // 619: hotbed.v1.WorkerSystemConfig.CladefsdEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	64,  // 620: hotbed.v1.WorkerSystemConfig.FirecrackerEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	245, // 621: hotbed.v1.Snapshot.SeriesEntry.value:type_name -> hotbed.v1.Samples
-	249, // 622: hotbed.v1.Snapshot.NodeHourlyEntry.value:type_name -> hotbed.v1.NodeHours
-	705, // 623: hotbed.v1.CIMergeSpec.BundlesEntry.value:type_name -> hotbed.v1.CIMergeSpec.Bundle
-	707, // 624: hotbed.v1.group:extendee -> google.protobuf.ServiceOptions
-	708, // 625: hotbed.v1.command:extendee -> google.protobuf.MethodOptions
-	709, // 626: hotbed.v1.param:extendee -> google.protobuf.FieldOptions
-	659, // 627: hotbed.v1.group:type_name -> hotbed.v1.GroupSpec
-	660, // 628: hotbed.v1.command:type_name -> hotbed.v1.CommandSpec
-	664, // 629: hotbed.v1.param:type_name -> hotbed.v1.ParamSpec
-	60,  // 630: hotbed.v1.ClusterService.Join:input_type -> hotbed.v1.JoinRequest
-	231, // 631: hotbed.v1.ClusterService.PushEvents:input_type -> hotbed.v1.PushEventsRequest
-	236, // 632: hotbed.v1.ClusterService.Heartbeat:input_type -> hotbed.v1.HeartbeatRequest
-	543, // 633: hotbed.v1.ClusterService.GetCladefsSecrets:input_type -> hotbed.v1.GetCladefsSecretsRequest
-	544, // 634: hotbed.v1.ClusterService.EnsureOSBaseImage:input_type -> hotbed.v1.EnsureOSBaseImageRequest
-	62,  // 635: hotbed.v1.ClusterService.ListNodes:input_type -> hotbed.v1.ListNodesRequest
-	76,  // 636: hotbed.v1.ClusterService.GetBuild:input_type -> hotbed.v1.GetBuildRequest
-	90,  // 637: hotbed.v1.ClusterService.ListRepos:input_type -> hotbed.v1.ListReposRequest
-	92,  // 638: hotbed.v1.ClusterService.PutRepo:input_type -> hotbed.v1.PutRepoRequest
-	93,  // 639: hotbed.v1.ClusterService.DeleteRepo:input_type -> hotbed.v1.DeleteRepoRequest
-	95,  // 640: hotbed.v1.ClusterService.RebuildProject:input_type -> hotbed.v1.RebuildProjectRequest
-	96,  // 641: hotbed.v1.ClusterService.SetProjectHosts:input_type -> hotbed.v1.SetProjectHostsRequest
-	84,  // 642: hotbed.v1.ClusterService.PutStep:input_type -> hotbed.v1.PutStepRequest
-	85,  // 643: hotbed.v1.ClusterService.DeleteStep:input_type -> hotbed.v1.DeleteStepRequest
-	86,  // 644: hotbed.v1.ClusterService.ListSteps:input_type -> hotbed.v1.ListStepsRequest
-	192, // 645: hotbed.v1.ClusterService.AddProject:input_type -> hotbed.v1.AddProjectRequest
-	193, // 646: hotbed.v1.ClusterService.RemoveProjectRepos:input_type -> hotbed.v1.RemoveProjectReposRequest
-	195, // 647: hotbed.v1.ClusterService.ListProjects:input_type -> hotbed.v1.ListProjectsRequest
-	194, // 648: hotbed.v1.ClusterService.GetProject:input_type -> hotbed.v1.GetProjectRequest
-	197, // 649: hotbed.v1.ClusterService.ListBases:input_type -> hotbed.v1.ListBasesRequest
-	200, // 650: hotbed.v1.ClusterService.ListFreshens:input_type -> hotbed.v1.ListFreshensRequest
-	202, // 651: hotbed.v1.ClusterService.GetFreshen:input_type -> hotbed.v1.GetFreshenRequest
-	250, // 652: hotbed.v1.ClusterService.GetSnapshot:input_type -> hotbed.v1.GetSnapshotRequest
-	146, // 653: hotbed.v1.ClusterService.GetCommandDiagnostics:input_type -> hotbed.v1.GetCommandDiagnosticsRequest
-	148, // 654: hotbed.v1.ClusterService.SaveCommandDiagnostics:input_type -> hotbed.v1.SaveCommandDiagnosticsRequest
-	151, // 655: hotbed.v1.ClusterService.ListCommandSamples:input_type -> hotbed.v1.ListCommandSamplesRequest
-	153, // 656: hotbed.v1.ClusterService.GetCommandSample:input_type -> hotbed.v1.GetCommandSampleRequest
-	154, // 657: hotbed.v1.ClusterService.SaveCommandSample:input_type -> hotbed.v1.SaveCommandSampleRequest
-	157, // 658: hotbed.v1.ClusterService.PushCommandOutput:input_type -> hotbed.v1.PushCommandOutputRequest
-	283, // 659: hotbed.v1.ClusterService.PushDaemonLogs:input_type -> hotbed.v1.PushDaemonLogsRequest
-	275, // 660: hotbed.v1.ClusterService.GetNode:input_type -> hotbed.v1.GetNodeRequest
-	255, // 661: hotbed.v1.ClusterService.RetireNode:input_type -> hotbed.v1.RetireNodeRequest
-	256, // 662: hotbed.v1.ClusterService.DrainNode:input_type -> hotbed.v1.DrainNodeRequest
-	258, // 663: hotbed.v1.ClusterService.UncordonNode:input_type -> hotbed.v1.UncordonNodeRequest
-	277, // 664: hotbed.v1.ClusterService.ListPlacements:input_type -> hotbed.v1.ListPlacementsRequest
-	279, // 665: hotbed.v1.ClusterService.ListEvents:input_type -> hotbed.v1.ListEventsRequest
-	71,  // 666: hotbed.v1.ClusterService.GetWorkerConfig:input_type -> hotbed.v1.GetWorkerConfigRequest
-	73,  // 667: hotbed.v1.ClusterService.SetWorkerConfig:input_type -> hotbed.v1.SetWorkerConfigRequest
-	74,  // 668: hotbed.v1.ClusterService.DeleteWorkerConfig:input_type -> hotbed.v1.DeleteWorkerConfigRequest
-	77,  // 669: hotbed.v1.ClusterService.UpgradeSystem:input_type -> hotbed.v1.UpgradeSystemRequest
-	185, // 670: hotbed.v1.SessionService.StartSession:input_type -> hotbed.v1.StartSessionRequest
-	209, // 671: hotbed.v1.SessionService.GetSession:input_type -> hotbed.v1.GetSessionRequest
-	186, // 672: hotbed.v1.SessionService.ListSessions:input_type -> hotbed.v1.ListSessionsRequest
-	188, // 673: hotbed.v1.SessionService.SearchSessions:input_type -> hotbed.v1.SearchSessionsRequest
-	211, // 674: hotbed.v1.SessionService.EndSession:input_type -> hotbed.v1.EndSessionRequest
-	212, // 675: hotbed.v1.SessionService.WatchSession:input_type -> hotbed.v1.WatchSessionRequest
-	213, // 676: hotbed.v1.SessionService.Poll:input_type -> hotbed.v1.PollRequest
-	103, // 677: hotbed.v1.WorkspaceService.CreateWorkspace:input_type -> hotbed.v1.CreateWorkspaceRequest
-	105, // 678: hotbed.v1.WorkspaceService.GetWorkspace:input_type -> hotbed.v1.GetWorkspaceRequest
-	106, // 679: hotbed.v1.WorkspaceService.WatchWorkspace:input_type -> hotbed.v1.WatchWorkspaceRequest
-	107, // 680: hotbed.v1.WorkspaceService.ListWorkspaces:input_type -> hotbed.v1.ListWorkspacesRequest
-	109, // 681: hotbed.v1.WorkspaceService.ReleaseWorkspace:input_type -> hotbed.v1.ReleaseWorkspaceRequest
-	111, // 682: hotbed.v1.WorkspaceService.Sync:input_type -> hotbed.v1.SyncRequest
-	116, // 683: hotbed.v1.WorkspaceService.ListFiles:input_type -> hotbed.v1.ListFilesRequest
-	118, // 684: hotbed.v1.WorkspaceService.GetFile:input_type -> hotbed.v1.GetFileRequest
-	120, // 685: hotbed.v1.WorkspaceService.DownloadFiles:input_type -> hotbed.v1.DownloadFilesRequest
-	122, // 686: hotbed.v1.WorkspaceService.PutFile:input_type -> hotbed.v1.PutFileRequest
-	124, // 687: hotbed.v1.WorkspaceService.DeleteFile:input_type -> hotbed.v1.DeleteFileRequest
-	127, // 688: hotbed.v1.WorkspaceService.PrepareSnapshot:input_type -> hotbed.v1.PrepareSnapshotRequest
-	129, // 689: hotbed.v1.WorkspaceService.SnapshotWorkspace:input_type -> hotbed.v1.SnapshotWorkspaceRequest
-	130, // 690: hotbed.v1.WorkspaceService.GetWorkspaceSnapshot:input_type -> hotbed.v1.GetWorkspaceSnapshotRequest
-	131, // 691: hotbed.v1.WorkspaceService.ListWorkspaceSnapshots:input_type -> hotbed.v1.ListWorkspaceSnapshotsRequest
-	133, // 692: hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot:input_type -> hotbed.v1.DeleteWorkspaceSnapshotRequest
-	135, // 693: hotbed.v1.WorkspaceService.CaptureWorkspaceBase:input_type -> hotbed.v1.CaptureWorkspaceBaseRequest
-	138, // 694: hotbed.v1.WorkspaceService.ListWorkspaceCaptures:input_type -> hotbed.v1.ListWorkspaceCapturesRequest
-	140, // 695: hotbed.v1.WorkspaceService.DeleteWorkspaceCapture:input_type -> hotbed.v1.DeleteWorkspaceCaptureRequest
-	259, // 696: hotbed.v1.WorkspaceService.MigrateWorkspace:input_type -> hotbed.v1.MigrateWorkspaceRequest
-	163, // 697: hotbed.v1.WorkspaceService.RunCommand:input_type -> hotbed.v1.RunCommandRequest
-	172, // 698: hotbed.v1.WorkspaceService.OpenShell:input_type -> hotbed.v1.OpenShellRequest
-	174, // 699: hotbed.v1.WorkspaceService.GetCommand:input_type -> hotbed.v1.GetCommandRequest
-	175, // 700: hotbed.v1.WorkspaceService.ListCommands:input_type -> hotbed.v1.ListCommandsRequest
-	177, // 701: hotbed.v1.WorkspaceService.StopCommand:input_type -> hotbed.v1.StopCommandRequest
-	178, // 702: hotbed.v1.WorkspaceService.PauseCommand:input_type -> hotbed.v1.PauseCommandRequest
-	179, // 703: hotbed.v1.WorkspaceService.ResumeCommand:input_type -> hotbed.v1.ResumeCommandRequest
-	180, // 704: hotbed.v1.WorkspaceService.StartCommand:input_type -> hotbed.v1.StartCommandRequest
-	181, // 705: hotbed.v1.WorkspaceService.FollowLog:input_type -> hotbed.v1.FollowLogRequest
-	221, // 706: hotbed.v1.WorkspaceService.GetLogLines:input_type -> hotbed.v1.GetLogLinesRequest
-	166, // 707: hotbed.v1.WorkspaceService.QueryOutput:input_type -> hotbed.v1.QueryOutputRequest
-	169, // 708: hotbed.v1.WorkspaceService.DetachCommand:input_type -> hotbed.v1.DetachCommandRequest
-	170, // 709: hotbed.v1.WorkspaceService.SendInput:input_type -> hotbed.v1.SendInputRequest
-	297, // 710: hotbed.v1.WorkspaceService.InspectCommand:input_type -> hotbed.v1.InspectCommandRequest
-	310, // 711: hotbed.v1.WorkspaceService.TraceCommand:input_type -> hotbed.v1.TraceCommandRequest
-	315, // 712: hotbed.v1.WorkspaceService.SampleCommand:input_type -> hotbed.v1.SampleCommandRequest
-	326, // 713: hotbed.v1.WorkspaceService.GetProfile:input_type -> hotbed.v1.GetProfileRequest
-	281, // 714: hotbed.v1.WorkspaceService.GetDaemonLogs:input_type -> hotbed.v1.GetDaemonLogsRequest
-	78,  // 715: hotbed.v1.WorkspaceService.UpgradeSystem:input_type -> hotbed.v1.WorkerUpgradeSystemRequest
-	44,  // 716: hotbed.v1.WorkspaceService.RelayCloudRequest:input_type -> hotbed.v1.RelayCloudRequestRequest
-	265, // 717: hotbed.v1.WorkspaceService.PrepareWorkspaceMigration:input_type -> hotbed.v1.PrepareWorkspaceMigrationRequest
-	267, // 718: hotbed.v1.WorkspaceService.FreezeWorkspaceMigration:input_type -> hotbed.v1.FreezeWorkspaceMigrationRequest
-	269, // 719: hotbed.v1.WorkspaceService.ImportWorkspaceMigration:input_type -> hotbed.v1.ImportWorkspaceMigrationRequest
-	271, // 720: hotbed.v1.WorkspaceService.FinalizeWorkspaceMigration:input_type -> hotbed.v1.FinalizeWorkspaceMigrationRequest
-	273, // 721: hotbed.v1.WorkspaceService.AbortWorkspaceMigration:input_type -> hotbed.v1.AbortWorkspaceMigrationRequest
-	546, // 722: hotbed.v1.WorkspaceService.ImportOSBaseImage:input_type -> hotbed.v1.ImportOSBaseImageRequest
-	289, // 723: hotbed.v1.ScheduleService.PutSchedule:input_type -> hotbed.v1.PutScheduleRequest
-	290, // 724: hotbed.v1.ScheduleService.ListSchedules:input_type -> hotbed.v1.ListSchedulesRequest
-	292, // 725: hotbed.v1.ScheduleService.GetSchedule:input_type -> hotbed.v1.GetScheduleRequest
-	293, // 726: hotbed.v1.ScheduleService.DeleteSchedule:input_type -> hotbed.v1.DeleteScheduleRequest
-	295, // 727: hotbed.v1.ScheduleService.RunSchedule:input_type -> hotbed.v1.RunScheduleRequest
-	296, // 728: hotbed.v1.ScheduleService.PauseSchedule:input_type -> hotbed.v1.PauseScheduleRequest
-	339, // 729: hotbed.v1.QuestionService.AddQuestions:input_type -> hotbed.v1.AddQuestionsRequest
-	341, // 730: hotbed.v1.QuestionService.EditQuestion:input_type -> hotbed.v1.EditQuestionRequest
-	342, // 731: hotbed.v1.QuestionService.DeleteQuestion:input_type -> hotbed.v1.DeleteQuestionRequest
-	343, // 732: hotbed.v1.QuestionService.ListQuestions:input_type -> hotbed.v1.ListQuestionsRequest
-	346, // 733: hotbed.v1.QuestionService.ListQuestionProjects:input_type -> hotbed.v1.ListQuestionProjectsRequest
-	349, // 734: hotbed.v1.QuestionService.GetQuestion:input_type -> hotbed.v1.GetQuestionRequest
-	350, // 735: hotbed.v1.QuestionService.AnswerQuestion:input_type -> hotbed.v1.AnswerQuestionRequest
-	351, // 736: hotbed.v1.QuestionService.DismissQuestion:input_type -> hotbed.v1.DismissQuestionRequest
-	352, // 737: hotbed.v1.QuestionService.ReviseQuestion:input_type -> hotbed.v1.ReviseQuestionRequest
-	353, // 738: hotbed.v1.QuestionService.ReopenQuestion:input_type -> hotbed.v1.ReopenQuestionRequest
-	354, // 739: hotbed.v1.QuestionService.MoveQuestion:input_type -> hotbed.v1.MoveQuestionRequest
-	355, // 740: hotbed.v1.QuestionService.AckQuestions:input_type -> hotbed.v1.AckQuestionsRequest
-	364, // 741: hotbed.v1.ReviewService.RequestReview:input_type -> hotbed.v1.RequestReviewRequest
-	365, // 742: hotbed.v1.ReviewService.ListReviews:input_type -> hotbed.v1.ListReviewsRequest
-	367, // 743: hotbed.v1.ReviewService.GetReview:input_type -> hotbed.v1.GetReviewRequest
-	368, // 744: hotbed.v1.ReviewService.StartReview:input_type -> hotbed.v1.StartReviewRequest
-	369, // 745: hotbed.v1.ReviewService.AddFindings:input_type -> hotbed.v1.AddFindingsRequest
-	371, // 746: hotbed.v1.ReviewService.FinishReview:input_type -> hotbed.v1.FinishReviewRequest
-	372, // 747: hotbed.v1.ReviewService.CancelReview:input_type -> hotbed.v1.CancelReviewRequest
-	373, // 748: hotbed.v1.ReviewService.CloseReview:input_type -> hotbed.v1.CloseReviewRequest
-	374, // 749: hotbed.v1.ReviewService.DecideFindings:input_type -> hotbed.v1.DecideFindingsRequest
-	376, // 750: hotbed.v1.ReviewService.Respond:input_type -> hotbed.v1.RespondRequest
-	377, // 751: hotbed.v1.ReviewService.ListResponses:input_type -> hotbed.v1.ListResponsesRequest
-	387, // 752: hotbed.v1.ReviewService.SetWalkthrough:input_type -> hotbed.v1.SetWalkthroughRequest
-	388, // 753: hotbed.v1.ReviewService.GetWalkthrough:input_type -> hotbed.v1.GetWalkthroughRequest
-	392, // 754: hotbed.v1.ReviewService.SubmitReviewComments:input_type -> hotbed.v1.SubmitReviewCommentsRequest
-	394, // 755: hotbed.v1.GitAuthService.StartGitHubLogin:input_type -> hotbed.v1.StartGitHubLoginRequest
-	396, // 756: hotbed.v1.GitAuthService.CompleteGitHubLogin:input_type -> hotbed.v1.CompleteGitHubLoginRequest
-	397, // 757: hotbed.v1.GitAuthService.PutGitCredential:input_type -> hotbed.v1.PutGitCredentialRequest
-	398, // 758: hotbed.v1.GitAuthService.ListGitCredentials:input_type -> hotbed.v1.ListGitCredentialsRequest
-	400, // 759: hotbed.v1.GitAuthService.DeleteGitCredential:input_type -> hotbed.v1.DeleteGitCredentialRequest
-	402, // 760: hotbed.v1.GitAuthService.MintGitToken:input_type -> hotbed.v1.MintGitTokenRequest
-	404, // 761: hotbed.v1.GitAuthService.ProxyGitHubAPI:input_type -> hotbed.v1.ProxyGitHubAPIRequest
-	407, // 762: hotbed.v1.CloudflareAuthService.StartCloudflareLogin:input_type -> hotbed.v1.StartCloudflareLoginRequest
-	409, // 763: hotbed.v1.CloudflareAuthService.CompleteCloudflareLogin:input_type -> hotbed.v1.CompleteCloudflareLoginRequest
-	410, // 764: hotbed.v1.CloudflareAuthService.PutCloudflareCredential:input_type -> hotbed.v1.PutCloudflareCredentialRequest
-	411, // 765: hotbed.v1.CloudflareAuthService.ListCloudflareCredentials:input_type -> hotbed.v1.ListCloudflareCredentialsRequest
-	413, // 766: hotbed.v1.CloudflareAuthService.DeleteCloudflareCredential:input_type -> hotbed.v1.DeleteCloudflareCredentialRequest
-	415, // 767: hotbed.v1.CloudflareAuthService.ProxyCloudflareAPI:input_type -> hotbed.v1.ProxyCloudflareAPIRequest
-	417, // 768: hotbed.v1.IssueService.ReportIssue:input_type -> hotbed.v1.ReportIssueRequest
-	426, // 769: hotbed.v1.MemoryService.ProposeMemory:input_type -> hotbed.v1.ProposeMemoryRequest
-	427, // 770: hotbed.v1.MemoryService.ListMemories:input_type -> hotbed.v1.ListMemoriesRequest
-	430, // 771: hotbed.v1.MemoryService.GetMemories:input_type -> hotbed.v1.GetMemoriesRequest
-	432, // 772: hotbed.v1.MemoryService.ShowMemory:input_type -> hotbed.v1.ShowMemoryRequest
-	433, // 773: hotbed.v1.MemoryService.ReviseMemory:input_type -> hotbed.v1.ReviseMemoryRequest
-	434, // 774: hotbed.v1.MemoryService.ArchiveMemory:input_type -> hotbed.v1.ArchiveMemoryRequest
-	435, // 775: hotbed.v1.MemoryService.RestoreMemory:input_type -> hotbed.v1.RestoreMemoryRequest
-	436, // 776: hotbed.v1.MemoryService.DeleteMemory:input_type -> hotbed.v1.DeleteMemoryRequest
-	437, // 777: hotbed.v1.MemoryService.MoveMemory:input_type -> hotbed.v1.MoveMemoryRequest
-	446, // 778: hotbed.v1.SkillService.PutSkill:input_type -> hotbed.v1.PutSkillRequest
-	447, // 779: hotbed.v1.SkillService.ListSkills:input_type -> hotbed.v1.ListSkillsRequest
-	449, // 780: hotbed.v1.SkillService.GetSkill:input_type -> hotbed.v1.GetSkillRequest
-	451, // 781: hotbed.v1.SkillService.ShowSkill:input_type -> hotbed.v1.ShowSkillRequest
-	452, // 782: hotbed.v1.SkillService.ReviseSkill:input_type -> hotbed.v1.ReviseSkillRequest
-	453, // 783: hotbed.v1.SkillService.ArchiveSkill:input_type -> hotbed.v1.ArchiveSkillRequest
-	454, // 784: hotbed.v1.SkillService.RestoreSkill:input_type -> hotbed.v1.RestoreSkillRequest
-	455, // 785: hotbed.v1.SkillService.DeleteSkill:input_type -> hotbed.v1.DeleteSkillRequest
-	456, // 786: hotbed.v1.SkillService.MoveSkill:input_type -> hotbed.v1.MoveSkillRequest
-	476, // 787: hotbed.v1.BoardService.PostBoardMessage:input_type -> hotbed.v1.PostBoardMessageRequest
-	477, // 788: hotbed.v1.BoardService.EditBoardMessage:input_type -> hotbed.v1.EditBoardMessageRequest
-	478, // 789: hotbed.v1.BoardService.DeleteBoardMessage:input_type -> hotbed.v1.DeleteBoardMessageRequest
-	479, // 790: hotbed.v1.BoardService.ReactBoardMessage:input_type -> hotbed.v1.ReactBoardMessageRequest
-	480, // 791: hotbed.v1.BoardService.LabelBoardMessage:input_type -> hotbed.v1.LabelBoardMessageRequest
-	481, // 792: hotbed.v1.BoardService.ListBoardThreads:input_type -> hotbed.v1.ListBoardThreadsRequest
-	483, // 793: hotbed.v1.BoardService.GetBoardThread:input_type -> hotbed.v1.GetBoardThreadRequest
-	485, // 794: hotbed.v1.BoardService.ListBoardEvents:input_type -> hotbed.v1.ListBoardEventsRequest
-	487, // 795: hotbed.v1.BoardService.ListBoardActors:input_type -> hotbed.v1.ListBoardActorsRequest
-	489, // 796: hotbed.v1.BoardService.UploadBoardAttachment:input_type -> hotbed.v1.UploadBoardAttachmentRequest
-	490, // 797: hotbed.v1.BoardService.DownloadBoardAttachment:input_type -> hotbed.v1.DownloadBoardAttachmentRequest
-	492, // 798: hotbed.v1.BoardService.ListBoardSchemas:input_type -> hotbed.v1.ListBoardSchemasRequest
-	494, // 799: hotbed.v1.BoardService.GetBoardSchema:input_type -> hotbed.v1.GetBoardSchemaRequest
-	495, // 800: hotbed.v1.BoardService.CreateBoardSchema:input_type -> hotbed.v1.CreateBoardSchemaRequest
-	497, // 801: hotbed.v1.BoardService.ScheduleBoardMessage:input_type -> hotbed.v1.ScheduleBoardMessageRequest
-	498, // 802: hotbed.v1.BoardService.ListBoardSchedules:input_type -> hotbed.v1.ListBoardSchedulesRequest
-	500, // 803: hotbed.v1.BoardService.CancelBoardSchedule:input_type -> hotbed.v1.CancelBoardScheduleRequest
-	502, // 804: hotbed.v1.BoardService.CreateBoardTask:input_type -> hotbed.v1.CreateBoardTaskRequest
-	505, // 805: hotbed.v1.BoardService.BatchCreateBoardTasks:input_type -> hotbed.v1.BatchCreateBoardTasksRequest
-	507, // 806: hotbed.v1.BoardService.ListBoardTasks:input_type -> hotbed.v1.ListBoardTasksRequest
-	509, // 807: hotbed.v1.BoardService.ClaimBoardTask:input_type -> hotbed.v1.ClaimBoardTaskRequest
-	510, // 808: hotbed.v1.BoardService.RenewBoardTask:input_type -> hotbed.v1.RenewBoardTaskRequest
-	511, // 809: hotbed.v1.BoardService.ReleaseBoardTask:input_type -> hotbed.v1.ReleaseBoardTaskRequest
-	512, // 810: hotbed.v1.BoardService.CompleteBoardTask:input_type -> hotbed.v1.CompleteBoardTaskRequest
-	513, // 811: hotbed.v1.BoardService.FailBoardTask:input_type -> hotbed.v1.FailBoardTaskRequest
-	514, // 812: hotbed.v1.BoardService.BlockBoardTask:input_type -> hotbed.v1.BlockBoardTaskRequest
-	515, // 813: hotbed.v1.BoardService.UnblockBoardTask:input_type -> hotbed.v1.UnblockBoardTaskRequest
-	516, // 814: hotbed.v1.BoardService.ReopenBoardTask:input_type -> hotbed.v1.ReopenBoardTaskRequest
-	517, // 815: hotbed.v1.BoardService.AssignBoardTask:input_type -> hotbed.v1.AssignBoardTaskRequest
-	518, // 816: hotbed.v1.BoardService.SetBoardTaskNeeds:input_type -> hotbed.v1.SetBoardTaskNeedsRequest
-	519, // 817: hotbed.v1.BoardService.CancelBoardTask:input_type -> hotbed.v1.CancelBoardTaskRequest
-	522, // 818: hotbed.v1.BoardService.ImportBoard:input_type -> hotbed.v1.ImportBoardRequest
-	526, // 819: hotbed.v1.CloudService.ListCloudOffers:input_type -> hotbed.v1.ListCloudOffersRequest
-	528, // 820: hotbed.v1.CloudService.CreateCloudNode:input_type -> hotbed.v1.CreateCloudNodeRequest
-	529, // 821: hotbed.v1.CloudService.ListCloudNodes:input_type -> hotbed.v1.ListCloudNodesRequest
-	531, // 822: hotbed.v1.CloudService.UpdateCloudNode:input_type -> hotbed.v1.UpdateCloudNodeRequest
-	532, // 823: hotbed.v1.CloudService.DestroyCloudNode:input_type -> hotbed.v1.DestroyCloudNodeRequest
-	534, // 824: hotbed.v1.CloudService.PutCloudSecret:input_type -> hotbed.v1.PutCloudSecretRequest
-	535, // 825: hotbed.v1.CloudService.ListCloudSecrets:input_type -> hotbed.v1.ListCloudSecretsRequest
-	537, // 826: hotbed.v1.CloudService.DeleteCloudSecret:input_type -> hotbed.v1.DeleteCloudSecretRequest
-	538, // 827: hotbed.v1.CloudService.ReportCloudBoot:input_type -> hotbed.v1.ReportCloudBootRequest
-	540, // 828: hotbed.v1.CloudService.TakeCloudBootSecrets:input_type -> hotbed.v1.TakeCloudBootSecretsRequest
-	555, // 829: hotbed.v1.CIService.StartCIRun:input_type -> hotbed.v1.StartCIRunRequest
-	556, // 830: hotbed.v1.CIService.ListCIRuns:input_type -> hotbed.v1.ListCIRunsRequest
-	558, // 831: hotbed.v1.CIService.GetCIRun:input_type -> hotbed.v1.GetCIRunRequest
-	559, // 832: hotbed.v1.CIService.RerunCINodes:input_type -> hotbed.v1.RerunCINodesRequest
-	560, // 833: hotbed.v1.CIService.CancelCIRun:input_type -> hotbed.v1.CancelCIRunRequest
-	561, // 834: hotbed.v1.CIService.GetCILog:input_type -> hotbed.v1.GetCILogRequest
-	563, // 835: hotbed.v1.CIService.GetCIOutput:input_type -> hotbed.v1.GetCIOutputRequest
-	566, // 836: hotbed.v1.CIService.ListCIArtifacts:input_type -> hotbed.v1.ListCIArtifactsRequest
-	568, // 837: hotbed.v1.CIService.GetCIArtifact:input_type -> hotbed.v1.GetCIArtifactRequest
-	571, // 838: hotbed.v1.CIService.SweepCIObjects:input_type -> hotbed.v1.SweepCIObjectsRequest
-	580, // 839: hotbed.v1.CIService.RegisterCIWorkflow:input_type -> hotbed.v1.RegisterCIWorkflowRequest
-	581, // 840: hotbed.v1.CIService.ListCIWorkflows:input_type -> hotbed.v1.ListCIWorkflowsRequest
-	583, // 841: hotbed.v1.CIService.TriggerCIWorkflow:input_type -> hotbed.v1.TriggerCIWorkflowRequest
-	584, // 842: hotbed.v1.CIService.UnregisterCIWorkflow:input_type -> hotbed.v1.UnregisterCIWorkflowRequest
-	587, // 843: hotbed.v1.CIService.CreateCIWebhook:input_type -> hotbed.v1.CreateCIWebhookRequest
-	589, // 844: hotbed.v1.CIService.ListCIWebhooks:input_type -> hotbed.v1.ListCIWebhooksRequest
-	591, // 845: hotbed.v1.CIService.GetCIWebhook:input_type -> hotbed.v1.GetCIWebhookRequest
-	592, // 846: hotbed.v1.CIService.UpdateCIWebhook:input_type -> hotbed.v1.UpdateCIWebhookRequest
-	594, // 847: hotbed.v1.CIService.DeleteCIWebhook:input_type -> hotbed.v1.DeleteCIWebhookRequest
-	597, // 848: hotbed.v1.CIService.SkipCIJobs:input_type -> hotbed.v1.SkipCIJobsRequest
-	599, // 849: hotbed.v1.CIService.ListCISkips:input_type -> hotbed.v1.ListCISkipsRequest
-	601, // 850: hotbed.v1.CIService.DeleteCISkip:input_type -> hotbed.v1.DeleteCISkipRequest
-	603, // 851: hotbed.v1.CIService.FindCoveringCIJobs:input_type -> hotbed.v1.FindCoveringCIJobsRequest
-	573, // 852: hotbed.v1.CIService.ReportCIJobResult:input_type -> hotbed.v1.ReportCIJobResultRequest
-	575, // 853: hotbed.v1.CIService.PutCIBlob:input_type -> hotbed.v1.PutCIBlobRequest
-	577, // 854: hotbed.v1.CIService.GetCIBlob:input_type -> hotbed.v1.GetCIBlobRequest
-	615, // 855: hotbed.v1.AgentService.SetAgent:input_type -> hotbed.v1.SetAgentRequest
-	616, // 856: hotbed.v1.AgentService.TakeoverAgent:input_type -> hotbed.v1.TakeoverAgentRequest
-	617, // 857: hotbed.v1.AgentService.ListAgents:input_type -> hotbed.v1.ListAgentsRequest
-	619, // 858: hotbed.v1.AgentService.ShowAgent:input_type -> hotbed.v1.ShowAgentRequest
-	620, // 859: hotbed.v1.AgentService.EditAgent:input_type -> hotbed.v1.EditAgentRequest
-	621, // 860: hotbed.v1.AgentService.ArchiveAgent:input_type -> hotbed.v1.ArchiveAgentRequest
-	622, // 861: hotbed.v1.AgentService.RestoreAgent:input_type -> hotbed.v1.RestoreAgentRequest
-	623, // 862: hotbed.v1.AgentService.DeleteAgent:input_type -> hotbed.v1.DeleteAgentRequest
-	624, // 863: hotbed.v1.AgentService.MoveAgent:input_type -> hotbed.v1.MoveAgentRequest
-	625, // 864: hotbed.v1.AgentService.SendAgentMessage:input_type -> hotbed.v1.SendAgentMessageRequest
-	627, // 865: hotbed.v1.AgentService.ListAgentMessages:input_type -> hotbed.v1.ListAgentMessagesRequest
-	648, // 866: hotbed.v1.BenchmarkService.RecordBenchmark:input_type -> hotbed.v1.RecordBenchmarkRequest
-	649, // 867: hotbed.v1.BenchmarkService.ListBenchmarks:input_type -> hotbed.v1.ListBenchmarksRequest
-	651, // 868: hotbed.v1.BenchmarkService.GetBenchmark:input_type -> hotbed.v1.GetBenchmarkRequest
-	652, // 869: hotbed.v1.BenchmarkService.CompareBenchmarks:input_type -> hotbed.v1.CompareBenchmarksRequest
-	656, // 870: hotbed.v1.BenchmarkService.UpdateBenchmark:input_type -> hotbed.v1.UpdateBenchmarkRequest
-	657, // 871: hotbed.v1.BenchmarkService.DeleteBenchmark:input_type -> hotbed.v1.DeleteBenchmarkRequest
-	61,  // 872: hotbed.v1.ClusterService.Join:output_type -> hotbed.v1.JoinResponse
-	232, // 873: hotbed.v1.ClusterService.PushEvents:output_type -> hotbed.v1.PushEventsResponse
-	239, // 874: hotbed.v1.ClusterService.Heartbeat:output_type -> hotbed.v1.HeartbeatResponse
-	541, // 875: hotbed.v1.ClusterService.GetCladefsSecrets:output_type -> hotbed.v1.CladefsSecrets
-	545, // 876: hotbed.v1.ClusterService.EnsureOSBaseImage:output_type -> hotbed.v1.EnsureOSBaseImageResponse
-	63,  // 877: hotbed.v1.ClusterService.ListNodes:output_type -> hotbed.v1.ListNodesResponse
-	65,  // 878: hotbed.v1.ClusterService.GetBuild:output_type -> hotbed.v1.Build
-	91,  // 879: hotbed.v1.ClusterService.ListRepos:output_type -> hotbed.v1.ListReposResponse
-	81,  // 880: hotbed.v1.ClusterService.PutRepo:output_type -> hotbed.v1.Repo
-	94,  // 881: hotbed.v1.ClusterService.DeleteRepo:output_type -> hotbed.v1.DeleteRepoResponse
-	190, // 882: hotbed.v1.ClusterService.RebuildProject:output_type -> hotbed.v1.Project
-	190, // 883: hotbed.v1.ClusterService.SetProjectHosts:output_type -> hotbed.v1.Project
-	190, // 884: hotbed.v1.ClusterService.PutStep:output_type -> hotbed.v1.Project
-	190, // 885: hotbed.v1.ClusterService.DeleteStep:output_type -> hotbed.v1.Project
-	87,  // 886: hotbed.v1.ClusterService.ListSteps:output_type -> hotbed.v1.ListStepsResponse
-	190, // 887: hotbed.v1.ClusterService.AddProject:output_type -> hotbed.v1.Project
-	190, // 888: hotbed.v1.ClusterService.RemoveProjectRepos:output_type -> hotbed.v1.Project
-	196, // 889: hotbed.v1.ClusterService.ListProjects:output_type -> hotbed.v1.ListProjectsResponse
-	190, // 890: hotbed.v1.ClusterService.GetProject:output_type -> hotbed.v1.Project
-	198, // 891: hotbed.v1.ClusterService.ListBases:output_type -> hotbed.v1.ListBasesResponse
-	201, // 892: hotbed.v1.ClusterService.ListFreshens:output_type -> hotbed.v1.ListFreshensResponse
-	203, // 893: hotbed.v1.ClusterService.GetFreshen:output_type -> hotbed.v1.GetFreshenResponse
-	251, // 894: hotbed.v1.ClusterService.GetSnapshot:output_type -> hotbed.v1.Snapshot
-	147, // 895: hotbed.v1.ClusterService.GetCommandDiagnostics:output_type -> hotbed.v1.GetCommandDiagnosticsResponse
-	149, // 896: hotbed.v1.ClusterService.SaveCommandDiagnostics:output_type -> hotbed.v1.SaveCommandDiagnosticsResponse
-	152, // 897: hotbed.v1.ClusterService.ListCommandSamples:output_type -> hotbed.v1.ListCommandSamplesResponse
-	150, // 898: hotbed.v1.ClusterService.GetCommandSample:output_type -> hotbed.v1.CommandSample
-	155, // 899: hotbed.v1.ClusterService.SaveCommandSample:output_type -> hotbed.v1.SaveCommandSampleResponse
-	158, // 900: hotbed.v1.ClusterService.PushCommandOutput:output_type -> hotbed.v1.PushCommandOutputResponse
-	284, // 901: hotbed.v1.ClusterService.PushDaemonLogs:output_type -> hotbed.v1.PushDaemonLogsResponse
-	276, // 902: hotbed.v1.ClusterService.GetNode:output_type -> hotbed.v1.NodeDetail
-	55,  // 903: hotbed.v1.ClusterService.RetireNode:output_type -> hotbed.v1.Node
-	257, // 904: hotbed.v1.ClusterService.DrainNode:output_type -> hotbed.v1.DrainNodeResponse
-	55,  // 905: hotbed.v1.ClusterService.UncordonNode:output_type -> hotbed.v1.Node
-	278, // 906: hotbed.v1.ClusterService.ListPlacements:output_type -> hotbed.v1.ListPlacementsResponse
-	280, // 907: hotbed.v1.ClusterService.ListEvents:output_type -> hotbed.v1.ListEventsResponse
-	72,  // 908: hotbed.v1.ClusterService.GetWorkerConfig:output_type -> hotbed.v1.GetWorkerConfigResponse
-	70,  // 909: hotbed.v1.ClusterService.SetWorkerConfig:output_type -> hotbed.v1.WorkerConfig
-	75,  // 910: hotbed.v1.ClusterService.DeleteWorkerConfig:output_type -> hotbed.v1.DeleteWorkerConfigResponse
-	80,  // 911: hotbed.v1.ClusterService.UpgradeSystem:output_type -> hotbed.v1.UpgradeSystemResponse
-	183, // 912: hotbed.v1.SessionService.StartSession:output_type -> hotbed.v1.Session
-	210, // 913: hotbed.v1.SessionService.GetSession:output_type -> hotbed.v1.GetSessionResponse
-	187, // 914: hotbed.v1.SessionService.ListSessions:output_type -> hotbed.v1.ListSessionsResponse
-	189, // 915: hotbed.v1.SessionService.SearchSessions:output_type -> hotbed.v1.SearchSessionsResponse
-	183, // 916: hotbed.v1.SessionService.EndSession:output_type -> hotbed.v1.Session
-	214, // 917: hotbed.v1.SessionService.WatchSession:output_type -> hotbed.v1.SessionEvents
-	214, // 918: hotbed.v1.SessionService.Poll:output_type -> hotbed.v1.SessionEvents
-	101, // 919: hotbed.v1.WorkspaceService.CreateWorkspace:output_type -> hotbed.v1.Workspace
-	101, // 920: hotbed.v1.WorkspaceService.GetWorkspace:output_type -> hotbed.v1.Workspace
-	101, // 921: hotbed.v1.WorkspaceService.WatchWorkspace:output_type -> hotbed.v1.Workspace
-	108, // 922: hotbed.v1.WorkspaceService.ListWorkspaces:output_type -> hotbed.v1.ListWorkspacesResponse
-	110, // 923: hotbed.v1.WorkspaceService.ReleaseWorkspace:output_type -> hotbed.v1.ReleaseWorkspaceResponse
-	114, // 924: hotbed.v1.WorkspaceService.Sync:output_type -> hotbed.v1.SyncResponse
-	117, // 925: hotbed.v1.WorkspaceService.ListFiles:output_type -> hotbed.v1.ListFilesResponse
-	119, // 926: hotbed.v1.WorkspaceService.GetFile:output_type -> hotbed.v1.FileContent
-	121, // 927: hotbed.v1.WorkspaceService.DownloadFiles:output_type -> hotbed.v1.FileArchiveChunk
-	123, // 928: hotbed.v1.WorkspaceService.PutFile:output_type -> hotbed.v1.PutFileResponse
-	125, // 929: hotbed.v1.WorkspaceService.DeleteFile:output_type -> hotbed.v1.DeleteFileResponse
-	128, // 930: hotbed.v1.WorkspaceService.PrepareSnapshot:output_type -> hotbed.v1.PrepareSnapshotResponse
-	126, // 931: hotbed.v1.WorkspaceService.SnapshotWorkspace:output_type -> hotbed.v1.WorkspaceSnapshot
-	126, // 932: hotbed.v1.WorkspaceService.GetWorkspaceSnapshot:output_type -> hotbed.v1.WorkspaceSnapshot
-	132, // 933: hotbed.v1.WorkspaceService.ListWorkspaceSnapshots:output_type -> hotbed.v1.ListWorkspaceSnapshotsResponse
-	134, // 934: hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot:output_type -> hotbed.v1.DeleteWorkspaceSnapshotResponse
-	50,  // 935: hotbed.v1.WorkspaceService.CaptureWorkspaceBase:output_type -> hotbed.v1.SharedBase
-	139, // 936: hotbed.v1.WorkspaceService.ListWorkspaceCaptures:output_type -> hotbed.v1.ListWorkspaceCapturesResponse
-	141, // 937: hotbed.v1.WorkspaceService.DeleteWorkspaceCapture:output_type -> hotbed.v1.DeleteWorkspaceCaptureResponse
-	260, // 938: hotbed.v1.WorkspaceService.MigrateWorkspace:output_type -> hotbed.v1.MigratedWorkspace
-	161, // 939: hotbed.v1.WorkspaceService.RunCommand:output_type -> hotbed.v1.Command
-	173, // 940: hotbed.v1.WorkspaceService.OpenShell:output_type -> hotbed.v1.OpenShellResponse
-	161, // 941: hotbed.v1.WorkspaceService.GetCommand:output_type -> hotbed.v1.Command
-	176, // 942: hotbed.v1.WorkspaceService.ListCommands:output_type -> hotbed.v1.ListCommandsResponse
-	161, // 943: hotbed.v1.WorkspaceService.StopCommand:output_type -> hotbed.v1.Command
-	161, // 944: hotbed.v1.WorkspaceService.PauseCommand:output_type -> hotbed.v1.Command
-	161, // 945: hotbed.v1.WorkspaceService.ResumeCommand:output_type -> hotbed.v1.Command
-	161, // 946: hotbed.v1.WorkspaceService.StartCommand:output_type -> hotbed.v1.Command
-	182, // 947: hotbed.v1.WorkspaceService.FollowLog:output_type -> hotbed.v1.LogChunk
-	222, // 948: hotbed.v1.WorkspaceService.GetLogLines:output_type -> hotbed.v1.CommandLog
-	168, // 949: hotbed.v1.WorkspaceService.QueryOutput:output_type -> hotbed.v1.OutputQuery
-	161, // 950: hotbed.v1.WorkspaceService.DetachCommand:output_type -> hotbed.v1.Command
-	171, // 951: hotbed.v1.WorkspaceService.SendInput:output_type -> hotbed.v1.SendInputResponse
-	309, // 952: hotbed.v1.WorkspaceService.InspectCommand:output_type -> hotbed.v1.InspectCommandResponse
-	314, // 953: hotbed.v1.WorkspaceService.TraceCommand:output_type -> hotbed.v1.TraceCommandChunk
-	316, // 954: hotbed.v1.WorkspaceService.SampleCommand:output_type -> hotbed.v1.SampleCommandChunk
-	331, // 955: hotbed.v1.WorkspaceService.GetProfile:output_type -> hotbed.v1.CommandProfile
-	286, // 956: hotbed.v1.WorkspaceService.GetDaemonLogs:output_type -> hotbed.v1.GetDaemonLogsResponse
-	79,  // 957: hotbed.v1.WorkspaceService.UpgradeSystem:output_type -> hotbed.v1.NodeSystemUpgrade
-	45,  // 958: hotbed.v1.WorkspaceService.RelayCloudRequest:output_type -> hotbed.v1.RelayCloudRequestResponse
-	266, // 959: hotbed.v1.WorkspaceService.PrepareWorkspaceMigration:output_type -> hotbed.v1.PrepareWorkspaceMigrationResponse
-	268, // 960: hotbed.v1.WorkspaceService.FreezeWorkspaceMigration:output_type -> hotbed.v1.FreezeWorkspaceMigrationResponse
-	270, // 961: hotbed.v1.WorkspaceService.ImportWorkspaceMigration:output_type -> hotbed.v1.ImportWorkspaceMigrationResponse
-	272, // 962: hotbed.v1.WorkspaceService.FinalizeWorkspaceMigration:output_type -> hotbed.v1.FinalizeWorkspaceMigrationResponse
-	274, // 963: hotbed.v1.WorkspaceService.AbortWorkspaceMigration:output_type -> hotbed.v1.AbortWorkspaceMigrationResponse
-	547, // 964: hotbed.v1.WorkspaceService.ImportOSBaseImage:output_type -> hotbed.v1.ImportOSBaseImageResponse
-	287, // 965: hotbed.v1.ScheduleService.PutSchedule:output_type -> hotbed.v1.ScheduledCommand
-	291, // 966: hotbed.v1.ScheduleService.ListSchedules:output_type -> hotbed.v1.ListSchedulesResponse
-	287, // 967: hotbed.v1.ScheduleService.GetSchedule:output_type -> hotbed.v1.ScheduledCommand
-	294, // 968: hotbed.v1.ScheduleService.DeleteSchedule:output_type -> hotbed.v1.DeleteScheduleResponse
-	288, // 969: hotbed.v1.ScheduleService.RunSchedule:output_type -> hotbed.v1.ScheduledRun
-	287, // 970: hotbed.v1.ScheduleService.PauseSchedule:output_type -> hotbed.v1.ScheduledCommand
-	340, // 971: hotbed.v1.QuestionService.AddQuestions:output_type -> hotbed.v1.AddQuestionsResponse
-	337, // 972: hotbed.v1.QuestionService.EditQuestion:output_type -> hotbed.v1.Question
-	337, // 973: hotbed.v1.QuestionService.DeleteQuestion:output_type -> hotbed.v1.Question
-	345, // 974: hotbed.v1.QuestionService.ListQuestions:output_type -> hotbed.v1.ListQuestionsResponse
-	347, // 975: hotbed.v1.QuestionService.ListQuestionProjects:output_type -> hotbed.v1.ListQuestionProjectsResponse
-	337, // 976: hotbed.v1.QuestionService.GetQuestion:output_type -> hotbed.v1.Question
-	337, // 977: hotbed.v1.QuestionService.AnswerQuestion:output_type -> hotbed.v1.Question
-	337, // 978: hotbed.v1.QuestionService.DismissQuestion:output_type -> hotbed.v1.Question
-	337, // 979: hotbed.v1.QuestionService.ReviseQuestion:output_type -> hotbed.v1.Question
-	337, // 980: hotbed.v1.QuestionService.ReopenQuestion:output_type -> hotbed.v1.Question
-	337, // 981: hotbed.v1.QuestionService.MoveQuestion:output_type -> hotbed.v1.Question
-	356, // 982: hotbed.v1.QuestionService.AckQuestions:output_type -> hotbed.v1.AckQuestionsResponse
-	362, // 983: hotbed.v1.ReviewService.RequestReview:output_type -> hotbed.v1.Review
-	366, // 984: hotbed.v1.ReviewService.ListReviews:output_type -> hotbed.v1.ListReviewsResponse
-	362, // 985: hotbed.v1.ReviewService.GetReview:output_type -> hotbed.v1.Review
-	362, // 986: hotbed.v1.ReviewService.StartReview:output_type -> hotbed.v1.Review
-	370, // 987: hotbed.v1.ReviewService.AddFindings:output_type -> hotbed.v1.AddFindingsResponse
-	362, // 988: hotbed.v1.ReviewService.FinishReview:output_type -> hotbed.v1.Review
-	362, // 989: hotbed.v1.ReviewService.CancelReview:output_type -> hotbed.v1.Review
-	362, // 990: hotbed.v1.ReviewService.CloseReview:output_type -> hotbed.v1.Review
-	375, // 991: hotbed.v1.ReviewService.DecideFindings:output_type -> hotbed.v1.DecideFindingsResponse
-	363, // 992: hotbed.v1.ReviewService.Respond:output_type -> hotbed.v1.ReviewEvent
-	378, // 993: hotbed.v1.ReviewService.ListResponses:output_type -> hotbed.v1.ListResponsesResponse
-	386, // 994: hotbed.v1.ReviewService.SetWalkthrough:output_type -> hotbed.v1.ReviewWalkthrough
-	386, // 995: hotbed.v1.ReviewService.GetWalkthrough:output_type -> hotbed.v1.ReviewWalkthrough
-	390, // 996: hotbed.v1.ReviewService.SubmitReviewComments:output_type -> hotbed.v1.ReviewBatch
-	395, // 997: hotbed.v1.GitAuthService.StartGitHubLogin:output_type -> hotbed.v1.GitHubLoginChallenge
-	393, // 998: hotbed.v1.GitAuthService.CompleteGitHubLogin:output_type -> hotbed.v1.GitCredential
-	393, // 999: hotbed.v1.GitAuthService.PutGitCredential:output_type -> hotbed.v1.GitCredential
-	399, // 1000: hotbed.v1.GitAuthService.ListGitCredentials:output_type -> hotbed.v1.ListGitCredentialsResponse
-	401, // 1001: hotbed.v1.GitAuthService.DeleteGitCredential:output_type -> hotbed.v1.DeleteGitCredentialResponse
-	403, // 1002: hotbed.v1.GitAuthService.MintGitToken:output_type -> hotbed.v1.GitToken
-	405, // 1003: hotbed.v1.GitAuthService.ProxyGitHubAPI:output_type -> hotbed.v1.ProxyGitHubAPIResponse
-	408, // 1004: hotbed.v1.CloudflareAuthService.StartCloudflareLogin:output_type -> hotbed.v1.CloudflareLoginChallenge
-	406, // 1005: hotbed.v1.CloudflareAuthService.CompleteCloudflareLogin:output_type -> hotbed.v1.CloudflareCredential
-	406, // 1006: hotbed.v1.CloudflareAuthService.PutCloudflareCredential:output_type -> hotbed.v1.CloudflareCredential
-	412, // 1007: hotbed.v1.CloudflareAuthService.ListCloudflareCredentials:output_type -> hotbed.v1.ListCloudflareCredentialsResponse
-	414, // 1008: hotbed.v1.CloudflareAuthService.DeleteCloudflareCredential:output_type -> hotbed.v1.DeleteCloudflareCredentialResponse
-	416, // 1009: hotbed.v1.CloudflareAuthService.ProxyCloudflareAPI:output_type -> hotbed.v1.ProxyCloudflareAPIResponse
-	474, // 1010: hotbed.v1.IssueService.ReportIssue:output_type -> hotbed.v1.BoardTaskResult
-	420, // 1011: hotbed.v1.MemoryService.ProposeMemory:output_type -> hotbed.v1.Memory
-	429, // 1012: hotbed.v1.MemoryService.ListMemories:output_type -> hotbed.v1.ListMemoriesResponse
-	431, // 1013: hotbed.v1.MemoryService.GetMemories:output_type -> hotbed.v1.GetMemoriesResponse
-	420, // 1014: hotbed.v1.MemoryService.ShowMemory:output_type -> hotbed.v1.Memory
-	420, // 1015: hotbed.v1.MemoryService.ReviseMemory:output_type -> hotbed.v1.Memory
-	420, // 1016: hotbed.v1.MemoryService.ArchiveMemory:output_type -> hotbed.v1.Memory
-	420, // 1017: hotbed.v1.MemoryService.RestoreMemory:output_type -> hotbed.v1.Memory
-	420, // 1018: hotbed.v1.MemoryService.DeleteMemory:output_type -> hotbed.v1.Memory
-	420, // 1019: hotbed.v1.MemoryService.MoveMemory:output_type -> hotbed.v1.Memory
-	442, // 1020: hotbed.v1.SkillService.PutSkill:output_type -> hotbed.v1.Skill
-	448, // 1021: hotbed.v1.SkillService.ListSkills:output_type -> hotbed.v1.ListSkillsResponse
-	450, // 1022: hotbed.v1.SkillService.GetSkill:output_type -> hotbed.v1.GetSkillResponse
-	442, // 1023: hotbed.v1.SkillService.ShowSkill:output_type -> hotbed.v1.Skill
-	442, // 1024: hotbed.v1.SkillService.ReviseSkill:output_type -> hotbed.v1.Skill
-	442, // 1025: hotbed.v1.SkillService.ArchiveSkill:output_type -> hotbed.v1.Skill
-	442, // 1026: hotbed.v1.SkillService.RestoreSkill:output_type -> hotbed.v1.Skill
-	442, // 1027: hotbed.v1.SkillService.DeleteSkill:output_type -> hotbed.v1.Skill
-	442, // 1028: hotbed.v1.SkillService.MoveSkill:output_type -> hotbed.v1.Skill
-	473, // 1029: hotbed.v1.BoardService.PostBoardMessage:output_type -> hotbed.v1.BoardMessageResult
-	473, // 1030: hotbed.v1.BoardService.EditBoardMessage:output_type -> hotbed.v1.BoardMessageResult
-	467, // 1031: hotbed.v1.BoardService.DeleteBoardMessage:output_type -> hotbed.v1.BoardMessage
-	467, // 1032: hotbed.v1.BoardService.ReactBoardMessage:output_type -> hotbed.v1.BoardMessage
-	467, // 1033: hotbed.v1.BoardService.LabelBoardMessage:output_type -> hotbed.v1.BoardMessage
-	482, // 1034: hotbed.v1.BoardService.ListBoardThreads:output_type -> hotbed.v1.ListBoardThreadsResponse
-	484, // 1035: hotbed.v1.BoardService.GetBoardThread:output_type -> hotbed.v1.GetBoardThreadResponse
-	486, // 1036: hotbed.v1.BoardService.ListBoardEvents:output_type -> hotbed.v1.ListBoardEventsResponse
-	488, // 1037: hotbed.v1.BoardService.ListBoardActors:output_type -> hotbed.v1.ListBoardActorsResponse
-	459, // 1038: hotbed.v1.BoardService.UploadBoardAttachment:output_type -> hotbed.v1.BoardAttachment
-	491, // 1039: hotbed.v1.BoardService.DownloadBoardAttachment:output_type -> hotbed.v1.DownloadBoardAttachmentResponse
-	493, // 1040: hotbed.v1.BoardService.ListBoardSchemas:output_type -> hotbed.v1.ListBoardSchemasResponse
-	470, // 1041: hotbed.v1.BoardService.GetBoardSchema:output_type -> hotbed.v1.BoardSchema
-	496, // 1042: hotbed.v1.BoardService.CreateBoardSchema:output_type -> hotbed.v1.CreateBoardSchemaResponse
-	475, // 1043: hotbed.v1.BoardService.ScheduleBoardMessage:output_type -> hotbed.v1.BoardScheduleResult
-	499, // 1044: hotbed.v1.BoardService.ListBoardSchedules:output_type -> hotbed.v1.ListBoardSchedulesResponse
-	501, // 1045: hotbed.v1.BoardService.CancelBoardSchedule:output_type -> hotbed.v1.CancelBoardScheduleResponse
-	474, // 1046: hotbed.v1.BoardService.CreateBoardTask:output_type -> hotbed.v1.BoardTaskResult
-	506, // 1047: hotbed.v1.BoardService.BatchCreateBoardTasks:output_type -> hotbed.v1.BatchCreateBoardTasksResponse
-	508, // 1048: hotbed.v1.BoardService.ListBoardTasks:output_type -> hotbed.v1.ListBoardTasksResponse
-	474, // 1049: hotbed.v1.BoardService.ClaimBoardTask:output_type -> hotbed.v1.BoardTaskResult
-	474, // 1050: hotbed.v1.BoardService.RenewBoardTask:output_type -> hotbed.v1.BoardTaskResult
-	467, // 1051: hotbed.v1.BoardService.ReleaseBoardTask:output_type -> hotbed.v1.BoardMessage
-	467, // 1052: hotbed.v1.BoardService.CompleteBoardTask:output_type -> hotbed.v1.BoardMessage
-	467, // 1053: hotbed.v1.BoardService.FailBoardTask:output_type -> hotbed.v1.BoardMessage
-	467, // 1054: hotbed.v1.BoardService.BlockBoardTask:output_type -> hotbed.v1.BoardMessage
-	467, // 1055: hotbed.v1.BoardService.UnblockBoardTask:output_type -> hotbed.v1.BoardMessage
-	467, // 1056: hotbed.v1.BoardService.ReopenBoardTask:output_type -> hotbed.v1.BoardMessage
-	467, // 1057: hotbed.v1.BoardService.AssignBoardTask:output_type -> hotbed.v1.BoardMessage
-	467, // 1058: hotbed.v1.BoardService.SetBoardTaskNeeds:output_type -> hotbed.v1.BoardMessage
-	467, // 1059: hotbed.v1.BoardService.CancelBoardTask:output_type -> hotbed.v1.BoardMessage
-	523, // 1060: hotbed.v1.BoardService.ImportBoard:output_type -> hotbed.v1.ImportBoardResponse
-	527, // 1061: hotbed.v1.CloudService.ListCloudOffers:output_type -> hotbed.v1.ListCloudOffersResponse
-	524, // 1062: hotbed.v1.CloudService.CreateCloudNode:output_type -> hotbed.v1.CloudNode
-	530, // 1063: hotbed.v1.CloudService.ListCloudNodes:output_type -> hotbed.v1.ListCloudNodesResponse
-	524, // 1064: hotbed.v1.CloudService.UpdateCloudNode:output_type -> hotbed.v1.CloudNode
-	524, // 1065: hotbed.v1.CloudService.DestroyCloudNode:output_type -> hotbed.v1.CloudNode
-	533, // 1066: hotbed.v1.CloudService.PutCloudSecret:output_type -> hotbed.v1.CloudSecret
-	536, // 1067: hotbed.v1.CloudService.ListCloudSecrets:output_type -> hotbed.v1.ListCloudSecretsResponse
-	533, // 1068: hotbed.v1.CloudService.DeleteCloudSecret:output_type -> hotbed.v1.CloudSecret
-	539, // 1069: hotbed.v1.CloudService.ReportCloudBoot:output_type -> hotbed.v1.ReportCloudBootResponse
-	541, // 1070: hotbed.v1.CloudService.TakeCloudBootSecrets:output_type -> hotbed.v1.CladefsSecrets
-	548, // 1071: hotbed.v1.CIService.StartCIRun:output_type -> hotbed.v1.CIRun
-	557, // 1072: hotbed.v1.CIService.ListCIRuns:output_type -> hotbed.v1.ListCIRunsResponse
-	554, // 1073: hotbed.v1.CIService.GetCIRun:output_type -> hotbed.v1.CIRunDetail
-	554, // 1074: hotbed.v1.CIService.RerunCINodes:output_type -> hotbed.v1.CIRunDetail
-	548, // 1075: hotbed.v1.CIService.CancelCIRun:output_type -> hotbed.v1.CIRun
-	562, // 1076: hotbed.v1.CIService.GetCILog:output_type -> hotbed.v1.GetCILogResponse
-	564, // 1077: hotbed.v1.CIService.GetCIOutput:output_type -> hotbed.v1.GetCIOutputResponse
-	567, // 1078: hotbed.v1.CIService.ListCIArtifacts:output_type -> hotbed.v1.ListCIArtifactsResponse
-	570, // 1079: hotbed.v1.CIService.GetCIArtifact:output_type -> hotbed.v1.GetCIArtifactResponse
-	572, // 1080: hotbed.v1.CIService.SweepCIObjects:output_type -> hotbed.v1.SweepCIObjectsResponse
-	579, // 1081: hotbed.v1.CIService.RegisterCIWorkflow:output_type -> hotbed.v1.CIWorkflow
-	582, // 1082: hotbed.v1.CIService.ListCIWorkflows:output_type -> hotbed.v1.ListCIWorkflowsResponse
-	548, // 1083: hotbed.v1.CIService.TriggerCIWorkflow:output_type -> hotbed.v1.CIRun
-	585, // 1084: hotbed.v1.CIService.UnregisterCIWorkflow:output_type -> hotbed.v1.UnregisterCIWorkflowResponse
-	588, // 1085: hotbed.v1.CIService.CreateCIWebhook:output_type -> hotbed.v1.CreateCIWebhookResponse
-	590, // 1086: hotbed.v1.CIService.ListCIWebhooks:output_type -> hotbed.v1.ListCIWebhooksResponse
-	586, // 1087: hotbed.v1.CIService.GetCIWebhook:output_type -> hotbed.v1.CIWebhook
-	593, // 1088: hotbed.v1.CIService.UpdateCIWebhook:output_type -> hotbed.v1.UpdateCIWebhookResponse
-	595, // 1089: hotbed.v1.CIService.DeleteCIWebhook:output_type -> hotbed.v1.DeleteCIWebhookResponse
-	598, // 1090: hotbed.v1.CIService.SkipCIJobs:output_type -> hotbed.v1.SkipCIJobsResponse
-	600, // 1091: hotbed.v1.CIService.ListCISkips:output_type -> hotbed.v1.ListCISkipsResponse
-	602, // 1092: hotbed.v1.CIService.DeleteCISkip:output_type -> hotbed.v1.DeleteCISkipResponse
-	604, // 1093: hotbed.v1.CIService.FindCoveringCIJobs:output_type -> hotbed.v1.FindCoveringCIJobsResponse
-	574, // 1094: hotbed.v1.CIService.ReportCIJobResult:output_type -> hotbed.v1.ReportCIJobResultResponse
-	576, // 1095: hotbed.v1.CIService.PutCIBlob:output_type -> hotbed.v1.PutCIBlobResponse
-	578, // 1096: hotbed.v1.CIService.GetCIBlob:output_type -> hotbed.v1.GetCIBlobResponse
-	607, // 1097: hotbed.v1.AgentService.SetAgent:output_type -> hotbed.v1.PersistentAgent
-	607, // 1098: hotbed.v1.AgentService.TakeoverAgent:output_type -> hotbed.v1.PersistentAgent
-	618, // 1099: hotbed.v1.AgentService.ListAgents:output_type -> hotbed.v1.ListAgentsResponse
-	607, // 1100: hotbed.v1.AgentService.ShowAgent:output_type -> hotbed.v1.PersistentAgent
-	607, // 1101: hotbed.v1.AgentService.EditAgent:output_type -> hotbed.v1.PersistentAgent
-	607, // 1102: hotbed.v1.AgentService.ArchiveAgent:output_type -> hotbed.v1.PersistentAgent
-	607, // 1103: hotbed.v1.AgentService.RestoreAgent:output_type -> hotbed.v1.PersistentAgent
-	607, // 1104: hotbed.v1.AgentService.DeleteAgent:output_type -> hotbed.v1.PersistentAgent
-	607, // 1105: hotbed.v1.AgentService.MoveAgent:output_type -> hotbed.v1.PersistentAgent
-	626, // 1106: hotbed.v1.AgentService.SendAgentMessage:output_type -> hotbed.v1.SendAgentMessageResponse
-	628, // 1107: hotbed.v1.AgentService.ListAgentMessages:output_type -> hotbed.v1.ListAgentMessagesResponse
-	645, // 1108: hotbed.v1.BenchmarkService.RecordBenchmark:output_type -> hotbed.v1.BenchmarkRun
-	650, // 1109: hotbed.v1.BenchmarkService.ListBenchmarks:output_type -> hotbed.v1.ListBenchmarksResponse
-	645, // 1110: hotbed.v1.BenchmarkService.GetBenchmark:output_type -> hotbed.v1.BenchmarkRun
-	655, // 1111: hotbed.v1.BenchmarkService.CompareBenchmarks:output_type -> hotbed.v1.CompareBenchmarksResponse
-	645, // 1112: hotbed.v1.BenchmarkService.UpdateBenchmark:output_type -> hotbed.v1.BenchmarkRun
-	658, // 1113: hotbed.v1.BenchmarkService.DeleteBenchmark:output_type -> hotbed.v1.DeleteBenchmarkResponse
-	872, // [872:1114] is the sub-list for method output_type
-	630, // [630:872] is the sub-list for method input_type
-	627, // [627:630] is the sub-list for extension type_name
-	624, // [624:627] is the sub-list for extension extendee
-	0,   // [0:624] is the sub-list for field type_name
+	81,  // 35: hotbed.v1.Repo.file_fingerprint:type_name -> hotbed.v1.RepoFileFingerprint
+	83,  // 36: hotbed.v1.PutStepRequest.step:type_name -> hotbed.v1.Step
+	83,  // 37: hotbed.v1.ListStepsRequest.steps:type_name -> hotbed.v1.Step
+	89,  // 38: hotbed.v1.ListStepsResponse.steps:type_name -> hotbed.v1.StepStatus
+	83,  // 39: hotbed.v1.StepStatus.step:type_name -> hotbed.v1.Step
+	90,  // 40: hotbed.v1.StepStatus.nodes:type_name -> hotbed.v1.StepOnNode
+	1,   // 41: hotbed.v1.StepOnNode.state:type_name -> hotbed.v1.StepState
+	82,  // 42: hotbed.v1.ListReposResponse.repos:type_name -> hotbed.v1.Repo
+	82,  // 43: hotbed.v1.PutRepoRequest.repo:type_name -> hotbed.v1.Repo
+	82,  // 44: hotbed.v1.HostedProject.repos:type_name -> hotbed.v1.Repo
+	83,  // 45: hotbed.v1.HostedProject.steps:type_name -> hotbed.v1.Step
+	82,  // 46: hotbed.v1.HostedProject.config_repo:type_name -> hotbed.v1.Repo
+	2,   // 47: hotbed.v1.Base.state:type_name -> hotbed.v1.BaseState
+	84,  // 48: hotbed.v1.Base.steps:type_name -> hotbed.v1.AppliedStep
+	101, // 49: hotbed.v1.Base.repos:type_name -> hotbed.v1.BaseRepo
+	48,  // 50: hotbed.v1.Base.cladefs_cell:type_name -> hotbed.v1.CladefsCell
+	100, // 51: hotbed.v1.Base.phases:type_name -> hotbed.v1.FreshenPhase
+	3,   // 52: hotbed.v1.Workspace.state:type_name -> hotbed.v1.WorkspaceState
+	103, // 53: hotbed.v1.Workspace.repos:type_name -> hotbed.v1.WorkspaceRepo
+	48,  // 54: hotbed.v1.Workspace.cladefs_cell:type_name -> hotbed.v1.CladefsCell
+	253, // 55: hotbed.v1.Workspace.placement:type_name -> hotbed.v1.PlacementDecision
+	137, // 56: hotbed.v1.Workspace.capture_meta:type_name -> hotbed.v1.WorkspaceCaptureMeta
+	105, // 57: hotbed.v1.CreateWorkspaceRequest.placement:type_name -> hotbed.v1.Placement
+	98,  // 58: hotbed.v1.CreateWorkspaceRequest.project:type_name -> hotbed.v1.HostedProject
+	50,  // 59: hotbed.v1.CreateWorkspaceRequest.shared_base:type_name -> hotbed.v1.SharedBase
+	83,  // 60: hotbed.v1.CreateWorkspaceRequest.catch_up_steps:type_name -> hotbed.v1.Step
+	48,  // 61: hotbed.v1.CreateWorkspaceRequest.from_snapshot_cell:type_name -> hotbed.v1.CladefsCell
+	138, // 62: hotbed.v1.CreateWorkspaceRequest.resume_capture_target:type_name -> hotbed.v1.WorkspaceCapture
+	102, // 63: hotbed.v1.ListWorkspacesResponse.workspaces:type_name -> hotbed.v1.Workspace
+	113, // 64: hotbed.v1.SyncRequest.header:type_name -> hotbed.v1.SyncHeader
+	114, // 65: hotbed.v1.SyncHeader.submodules:type_name -> hotbed.v1.SyncSubmodule
+	83,  // 66: hotbed.v1.SyncHeader.steps:type_name -> hotbed.v1.Step
+	105, // 67: hotbed.v1.SyncHeader.setup_placement:type_name -> hotbed.v1.Placement
+	81,  // 68: hotbed.v1.SyncHeader.repo_files:type_name -> hotbed.v1.RepoFileFingerprint
+	116, // 69: hotbed.v1.ListFilesResponse.files:type_name -> hotbed.v1.FileEntry
+	48,  // 70: hotbed.v1.WorkspaceSnapshot.cell:type_name -> hotbed.v1.CladefsCell
+	127, // 71: hotbed.v1.ListWorkspaceSnapshotsResponse.snapshots:type_name -> hotbed.v1.WorkspaceSnapshot
+	48,  // 72: hotbed.v1.DeleteWorkspaceSnapshotRequest.cell:type_name -> hotbed.v1.CladefsCell
+	676, // 73: hotbed.v1.WorkspaceCaptureMeta.step_hashes:type_name -> hotbed.v1.WorkspaceCaptureMeta.StepHashesEntry
+	677, // 74: hotbed.v1.WorkspaceCaptureMeta.repos:type_name -> hotbed.v1.WorkspaceCaptureMeta.ReposEntry
+	48,  // 75: hotbed.v1.WorkspaceCapture.cell:type_name -> hotbed.v1.CladefsCell
+	137, // 76: hotbed.v1.WorkspaceCapture.meta:type_name -> hotbed.v1.WorkspaceCaptureMeta
+	138, // 77: hotbed.v1.ListWorkspaceCapturesResponse.captures:type_name -> hotbed.v1.WorkspaceCapture
+	48,  // 78: hotbed.v1.DeleteWorkspaceCaptureRequest.cell:type_name -> hotbed.v1.CladefsCell
+	5,   // 79: hotbed.v1.CommandIntervention.kind:type_name -> hotbed.v1.InterventionKind
+	336, // 80: hotbed.v1.CommandIntervention.by:type_name -> hotbed.v1.Stamp
+	145, // 81: hotbed.v1.CommandDiagnostics.intervention:type_name -> hotbed.v1.CommandIntervention
+	326, // 82: hotbed.v1.CommandDiagnostics.sample:type_name -> hotbed.v1.ProcessSample
+	310, // 83: hotbed.v1.CommandDiagnostics.inspect:type_name -> hotbed.v1.InspectCommandResponse
+	146, // 84: hotbed.v1.GetCommandDiagnosticsResponse.diagnostics:type_name -> hotbed.v1.CommandDiagnostics
+	146, // 85: hotbed.v1.SaveCommandDiagnosticsRequest.diagnostics:type_name -> hotbed.v1.CommandDiagnostics
+	336, // 86: hotbed.v1.CommandSample.by:type_name -> hotbed.v1.Stamp
+	326, // 87: hotbed.v1.CommandSample.sample:type_name -> hotbed.v1.ProcessSample
+	151, // 88: hotbed.v1.ListCommandSamplesResponse.samples:type_name -> hotbed.v1.CommandSample
+	151, // 89: hotbed.v1.SaveCommandSampleRequest.sample:type_name -> hotbed.v1.CommandSample
+	157, // 90: hotbed.v1.PushCommandOutputRequest.chunks:type_name -> hotbed.v1.CommandOutputChunk
+	4,   // 91: hotbed.v1.Command.state:type_name -> hotbed.v1.CommandState
+	143, // 92: hotbed.v1.Command.limits:type_name -> hotbed.v1.CommandLimits
+	144, // 93: hotbed.v1.Command.rebuilt:type_name -> hotbed.v1.Rebuilt
+	160, // 94: hotbed.v1.Command.timeline:type_name -> hotbed.v1.CommandEvent
+	145, // 95: hotbed.v1.Command.interventions:type_name -> hotbed.v1.CommandIntervention
+	166, // 96: hotbed.v1.Command.estimate:type_name -> hotbed.v1.CommandEstimate
+	253, // 97: hotbed.v1.Command.placement:type_name -> hotbed.v1.PlacementDecision
+	161, // 98: hotbed.v1.Command.progress:type_name -> hotbed.v1.CommandProgress
+	165, // 99: hotbed.v1.Command.filter:type_name -> hotbed.v1.OutputFilter
+	4,   // 100: hotbed.v1.FinishedCommand.state:type_name -> hotbed.v1.CommandState
+	145, // 101: hotbed.v1.FinishedCommand.interventions:type_name -> hotbed.v1.CommandIntervention
+	166, // 102: hotbed.v1.FinishedCommand.estimate:type_name -> hotbed.v1.CommandEstimate
+	253, // 103: hotbed.v1.FinishedCommand.placement:type_name -> hotbed.v1.PlacementDecision
+	161, // 104: hotbed.v1.FinishedCommand.progress:type_name -> hotbed.v1.CommandProgress
+	165, // 105: hotbed.v1.FinishedCommand.filter:type_name -> hotbed.v1.OutputFilter
+	143, // 106: hotbed.v1.RunCommandRequest.limits:type_name -> hotbed.v1.CommandLimits
+	6,   // 107: hotbed.v1.RunCommandRequest.tty:type_name -> hotbed.v1.TtyMode
+	166, // 108: hotbed.v1.RunCommandRequest.estimate:type_name -> hotbed.v1.CommandEstimate
+	253, // 109: hotbed.v1.RunCommandRequest.placement:type_name -> hotbed.v1.PlacementDecision
+	165, // 110: hotbed.v1.RunCommandRequest.filter:type_name -> hotbed.v1.OutputFilter
+	4,   // 111: hotbed.v1.OutputQuery.state:type_name -> hotbed.v1.CommandState
+	168, // 112: hotbed.v1.OutputQuery.lines:type_name -> hotbed.v1.OutputLine
+	161, // 113: hotbed.v1.OutputQuery.progress:type_name -> hotbed.v1.CommandProgress
+	165, // 114: hotbed.v1.OutputQuery.filter:type_name -> hotbed.v1.OutputFilter
+	165, // 115: hotbed.v1.OutputQuery.run_filter:type_name -> hotbed.v1.OutputFilter
+	162, // 116: hotbed.v1.ListCommandsResponse.commands:type_name -> hotbed.v1.Command
+	4,   // 117: hotbed.v1.LogChunk.state:type_name -> hotbed.v1.CommandState
+	145, // 118: hotbed.v1.LogChunk.ended_by:type_name -> hotbed.v1.CommandIntervention
+	185, // 119: hotbed.v1.Session.workspaces:type_name -> hotbed.v1.SessionWorkspace
+	424, // 120: hotbed.v1.Session.memories:type_name -> hotbed.v1.MemoryBriefing
+	446, // 121: hotbed.v1.Session.skills:type_name -> hotbed.v1.SkillBriefing
+	611, // 122: hotbed.v1.Session.agents:type_name -> hotbed.v1.AgentBriefing
+	81,  // 123: hotbed.v1.StartSessionRequest.repo_files:type_name -> hotbed.v1.RepoFileFingerprint
+	184, // 124: hotbed.v1.ListSessionsResponse.sessions:type_name -> hotbed.v1.Session
+	184, // 125: hotbed.v1.SearchSessionsResponse.sessions:type_name -> hotbed.v1.Session
+	192, // 126: hotbed.v1.Project.history:type_name -> hotbed.v1.ProjectChange
+	83,  // 127: hotbed.v1.Project.steps:type_name -> hotbed.v1.Step
+	336, // 128: hotbed.v1.ProjectChange.by:type_name -> hotbed.v1.Stamp
+	191, // 129: hotbed.v1.ListProjectsResponse.projects:type_name -> hotbed.v1.Project
+	2,   // 130: hotbed.v1.ListBasesRequest.state:type_name -> hotbed.v1.BaseState
+	200, // 131: hotbed.v1.ListBasesResponse.bases:type_name -> hotbed.v1.NodeBase
+	99,  // 132: hotbed.v1.NodeBase.base:type_name -> hotbed.v1.Base
+	7,   // 133: hotbed.v1.ListFreshensRequest.state:type_name -> hotbed.v1.FreshenState
+	209, // 134: hotbed.v1.ListFreshensResponse.summary:type_name -> hotbed.v1.FreshenSummary
+	205, // 135: hotbed.v1.ListFreshensResponse.freshens:type_name -> hotbed.v1.BaseFreshen
+	205, // 136: hotbed.v1.GetFreshenResponse.freshen:type_name -> hotbed.v1.BaseFreshen
+	52,  // 137: hotbed.v1.GetFreshenResponse.node_admission:type_name -> hotbed.v1.Admission
+	243, // 138: hotbed.v1.GetFreshenResponse.related_events:type_name -> hotbed.v1.ClusterEvent
+	7,   // 139: hotbed.v1.BaseFreshen.state:type_name -> hotbed.v1.FreshenState
+	101, // 140: hotbed.v1.BaseFreshen.repos:type_name -> hotbed.v1.BaseRepo
+	84,  // 141: hotbed.v1.BaseFreshen.steps:type_name -> hotbed.v1.AppliedStep
+	100, // 142: hotbed.v1.BaseFreshen.phases:type_name -> hotbed.v1.FreshenPhase
+	160, // 143: hotbed.v1.BaseFreshen.timeline:type_name -> hotbed.v1.CommandEvent
+	7,   // 144: hotbed.v1.NodeProjectFreshenSummary.active_state:type_name -> hotbed.v1.FreshenState
+	678, // 145: hotbed.v1.NodeProjectFreshenSummary.cold_reasons:type_name -> hotbed.v1.NodeProjectFreshenSummary.ColdReasonsEntry
+	206, // 146: hotbed.v1.FreshenSummary.total_duration:type_name -> hotbed.v1.DurationStats
+	206, // 147: hotbed.v1.FreshenSummary.queue_duration:type_name -> hotbed.v1.DurationStats
+	206, // 148: hotbed.v1.FreshenSummary.prep_duration:type_name -> hotbed.v1.DurationStats
+	206, // 149: hotbed.v1.FreshenSummary.git_duration:type_name -> hotbed.v1.DurationStats
+	206, // 150: hotbed.v1.FreshenSummary.steps_duration:type_name -> hotbed.v1.DurationStats
+	206, // 151: hotbed.v1.FreshenSummary.parked_duration:type_name -> hotbed.v1.DurationStats
+	206, // 152: hotbed.v1.FreshenSummary.finalize_duration:type_name -> hotbed.v1.DurationStats
+	207, // 153: hotbed.v1.FreshenSummary.slowest_steps:type_name -> hotbed.v1.StepTimingSummary
+	208, // 154: hotbed.v1.FreshenSummary.by_node_project:type_name -> hotbed.v1.NodeProjectFreshenSummary
+	184, // 155: hotbed.v1.GetSessionResponse.session:type_name -> hotbed.v1.Session
+	102, // 156: hotbed.v1.GetSessionResponse.workspaces:type_name -> hotbed.v1.Workspace
+	162, // 157: hotbed.v1.GetSessionResponse.commands:type_name -> hotbed.v1.Command
+	679, // 158: hotbed.v1.GetSessionResponse.node_hosts:type_name -> hotbed.v1.GetSessionResponse.NodeHostsEntry
+	216, // 159: hotbed.v1.SessionEvents.events:type_name -> hotbed.v1.SessionEvent
+	217, // 160: hotbed.v1.SessionEvent.command:type_name -> hotbed.v1.CommandUpdate
+	218, // 161: hotbed.v1.SessionEvent.workspace:type_name -> hotbed.v1.WorkspaceUpdate
+	219, // 162: hotbed.v1.SessionEvent.question:type_name -> hotbed.v1.QuestionUpdate
+	220, // 163: hotbed.v1.SessionEvent.review:type_name -> hotbed.v1.ReviewUpdate
+	221, // 164: hotbed.v1.SessionEvent.memory:type_name -> hotbed.v1.MemoryUpdate
+	630, // 165: hotbed.v1.SessionEvent.agent_message:type_name -> hotbed.v1.AgentMessageUpdate
+	39,  // 166: hotbed.v1.CommandUpdate.what:type_name -> hotbed.v1.CommandUpdate.What
+	4,   // 167: hotbed.v1.CommandUpdate.state:type_name -> hotbed.v1.CommandState
+	40,  // 168: hotbed.v1.WorkspaceUpdate.what:type_name -> hotbed.v1.WorkspaceUpdate.What
+	41,  // 169: hotbed.v1.QuestionUpdate.what:type_name -> hotbed.v1.QuestionUpdate.What
+	338, // 170: hotbed.v1.QuestionUpdate.question:type_name -> hotbed.v1.Question
+	42,  // 171: hotbed.v1.ReviewUpdate.what:type_name -> hotbed.v1.ReviewUpdate.What
+	364, // 172: hotbed.v1.ReviewUpdate.response:type_name -> hotbed.v1.ReviewEvent
+	391, // 173: hotbed.v1.ReviewUpdate.batch:type_name -> hotbed.v1.ReviewBatch
+	43,  // 174: hotbed.v1.MemoryUpdate.what:type_name -> hotbed.v1.MemoryUpdate.What
+	421, // 175: hotbed.v1.MemoryUpdate.memory:type_name -> hotbed.v1.Memory
+	225, // 176: hotbed.v1.WorkerEvent.ref:type_name -> hotbed.v1.EventRef
+	228, // 177: hotbed.v1.Event.base:type_name -> hotbed.v1.BaseChange
+	229, // 178: hotbed.v1.Event.workspace:type_name -> hotbed.v1.WorkspaceChange
+	230, // 179: hotbed.v1.Event.command:type_name -> hotbed.v1.CommandChange
+	227, // 180: hotbed.v1.Event.project_steps:type_name -> hotbed.v1.ProjectSteps
+	224, // 181: hotbed.v1.Event.feed:type_name -> hotbed.v1.WorkerEvent
+	83,  // 182: hotbed.v1.ProjectSteps.steps:type_name -> hotbed.v1.Step
+	99,  // 183: hotbed.v1.BaseChange.base:type_name -> hotbed.v1.Base
+	102, // 184: hotbed.v1.WorkspaceChange.workspace:type_name -> hotbed.v1.Workspace
+	162, // 185: hotbed.v1.CommandChange.command:type_name -> hotbed.v1.Command
+	163, // 186: hotbed.v1.CommandChange.finished:type_name -> hotbed.v1.FinishedCommand
+	332, // 187: hotbed.v1.CommandChange.profile:type_name -> hotbed.v1.CommandProfile
+	146, // 188: hotbed.v1.CommandChange.diagnostics:type_name -> hotbed.v1.CommandDiagnostics
+	99,  // 189: hotbed.v1.Checkpoint.bases:type_name -> hotbed.v1.Base
+	102, // 190: hotbed.v1.Checkpoint.workspaces:type_name -> hotbed.v1.Workspace
+	162, // 191: hotbed.v1.Checkpoint.commands:type_name -> hotbed.v1.Command
+	227, // 192: hotbed.v1.Checkpoint.project_steps:type_name -> hotbed.v1.ProjectSteps
+	226, // 193: hotbed.v1.PushEventsRequest.events:type_name -> hotbed.v1.Event
+	231, // 194: hotbed.v1.PushEventsRequest.checkpoint:type_name -> hotbed.v1.Checkpoint
+	161, // 195: hotbed.v1.CommandUsage.progress:type_name -> hotbed.v1.CommandProgress
+	47,  // 196: hotbed.v1.HeartbeatRequest.resources:type_name -> hotbed.v1.Resources
+	51,  // 197: hotbed.v1.HeartbeatRequest.usage:type_name -> hotbed.v1.NodeUsage
+	54,  // 198: hotbed.v1.HeartbeatRequest.disk:type_name -> hotbed.v1.DiskUsage
+	234, // 199: hotbed.v1.HeartbeatRequest.commands:type_name -> hotbed.v1.CommandUsage
+	235, // 200: hotbed.v1.HeartbeatRequest.bases:type_name -> hotbed.v1.BaseUsage
+	236, // 201: hotbed.v1.HeartbeatRequest.workspaces:type_name -> hotbed.v1.WorkspaceUsage
+	59,  // 202: hotbed.v1.HeartbeatRequest.profiler:type_name -> hotbed.v1.ProfilerStatus
+	286, // 203: hotbed.v1.HeartbeatRequest.daemon_logs:type_name -> hotbed.v1.DaemonLogSource
+	52,  // 204: hotbed.v1.HeartbeatRequest.admission:type_name -> hotbed.v1.Admission
+	56,  // 205: hotbed.v1.HeartbeatRequest.object_store:type_name -> hotbed.v1.ObjectStoreStats
+	50,  // 206: hotbed.v1.HeartbeatRequest.held_bases:type_name -> hotbed.v1.SharedBase
+	48,  // 207: hotbed.v1.HeartbeatRequest.retired_bases:type_name -> hotbed.v1.CladefsCell
+	49,  // 208: hotbed.v1.HeartbeatRequest.cladefs_store:type_name -> hotbed.v1.CladefsStore
+	238, // 209: hotbed.v1.HeartbeatRequest.activity:type_name -> hotbed.v1.NodeActivity
+	98,  // 210: hotbed.v1.HeartbeatResponse.projects:type_name -> hotbed.v1.HostedProject
+	65,  // 211: hotbed.v1.HeartbeatResponse.build:type_name -> hotbed.v1.Build
+	70,  // 212: hotbed.v1.HeartbeatResponse.worker_config:type_name -> hotbed.v1.WorkerConfig
+	48,  // 213: hotbed.v1.HeartbeatResponse.retire_bases:type_name -> hotbed.v1.CladefsCell
+	241, // 214: hotbed.v1.HeartbeatResponse.cloudflare_auth:type_name -> hotbed.v1.CloudflareAuthStatus
+	239, // 215: hotbed.v1.HeartbeatResponse.cladefs_scoped_peers:type_name -> hotbed.v1.CladefsPeerEndpoint
+	50,  // 216: hotbed.v1.HeartbeatResponse.adopt_bases:type_name -> hotbed.v1.SharedBase
+	225, // 217: hotbed.v1.ClusterEvent.ref:type_name -> hotbed.v1.EventRef
+	245, // 218: hotbed.v1.Samples.samples:type_name -> hotbed.v1.Sample
+	249, // 219: hotbed.v1.NodeHours.hours:type_name -> hotbed.v1.NodeHour
+	55,  // 220: hotbed.v1.Snapshot.nodes:type_name -> hotbed.v1.Node
+	242, // 221: hotbed.v1.Snapshot.repos:type_name -> hotbed.v1.RepoSummary
+	99,  // 222: hotbed.v1.Snapshot.bases:type_name -> hotbed.v1.Base
+	102, // 223: hotbed.v1.Snapshot.workspaces:type_name -> hotbed.v1.Workspace
+	162, // 224: hotbed.v1.Snapshot.commands:type_name -> hotbed.v1.Command
+	243, // 225: hotbed.v1.Snapshot.events:type_name -> hotbed.v1.ClusterEvent
+	244, // 226: hotbed.v1.Snapshot.totals24h:type_name -> hotbed.v1.Totals
+	680, // 227: hotbed.v1.Snapshot.series:type_name -> hotbed.v1.Snapshot.SeriesEntry
+	247, // 228: hotbed.v1.Snapshot.load:type_name -> hotbed.v1.LoadSample
+	248, // 229: hotbed.v1.Snapshot.hourly:type_name -> hotbed.v1.HourBucket
+	681, // 230: hotbed.v1.Snapshot.node_hourly:type_name -> hotbed.v1.Snapshot.NodeHourlyEntry
+	163, // 231: hotbed.v1.Snapshot.history:type_name -> hotbed.v1.FinishedCommand
+	184, // 232: hotbed.v1.Snapshot.sessions:type_name -> hotbed.v1.Session
+	288, // 233: hotbed.v1.Snapshot.schedules:type_name -> hotbed.v1.ScheduledCommand
+	191, // 234: hotbed.v1.Snapshot.projects:type_name -> hotbed.v1.Project
+	286, // 235: hotbed.v1.Snapshot.controller_logs:type_name -> hotbed.v1.DaemonLogSource
+	253, // 236: hotbed.v1.Snapshot.placements:type_name -> hotbed.v1.PlacementDecision
+	243, // 237: hotbed.v1.Snapshot.admission_events:type_name -> hotbed.v1.ClusterEvent
+	254, // 238: hotbed.v1.PlacementDecision.candidates:type_name -> hotbed.v1.PlacementCandidate
+	105, // 239: hotbed.v1.PlacementDecision.request:type_name -> hotbed.v1.Placement
+	255, // 240: hotbed.v1.PlacementCandidate.parts:type_name -> hotbed.v1.CostPart
+	261, // 241: hotbed.v1.DrainNodeResponse.workspaces:type_name -> hotbed.v1.MigratedWorkspace
+	48,  // 242: hotbed.v1.MigratedVM.memory_cell:type_name -> hotbed.v1.CladefsCell
+	262, // 243: hotbed.v1.MigratedVM.net:type_name -> hotbed.v1.MigratedNet
+	162, // 244: hotbed.v1.MigratedCommand.command:type_name -> hotbed.v1.Command
+	682, // 245: hotbed.v1.MigratedCommand.setup_step_hashes:type_name -> hotbed.v1.MigratedCommand.SetupStepHashesEntry
+	102, // 246: hotbed.v1.MigrationPayload.workspace:type_name -> hotbed.v1.Workspace
+	264, // 247: hotbed.v1.MigrationPayload.commands:type_name -> hotbed.v1.MigratedCommand
+	48,  // 248: hotbed.v1.MigrationPayload.disk_cell:type_name -> hotbed.v1.CladefsCell
+	683, // 249: hotbed.v1.MigrationPayload.step_hashes:type_name -> hotbed.v1.MigrationPayload.StepHashesEntry
+	684, // 250: hotbed.v1.MigrationPayload.failed_step_hashes:type_name -> hotbed.v1.MigrationPayload.FailedStepHashesEntry
+	263, // 251: hotbed.v1.MigrationPayload.vm:type_name -> hotbed.v1.MigratedVM
+	265, // 252: hotbed.v1.FreezeWorkspaceMigrationResponse.payload:type_name -> hotbed.v1.MigrationPayload
+	265, // 253: hotbed.v1.ImportWorkspaceMigrationRequest.payload:type_name -> hotbed.v1.MigrationPayload
+	102, // 254: hotbed.v1.ImportWorkspaceMigrationResponse.workspace:type_name -> hotbed.v1.Workspace
+	162, // 255: hotbed.v1.ImportWorkspaceMigrationResponse.commands:type_name -> hotbed.v1.Command
+	55,  // 256: hotbed.v1.NodeDetail.node:type_name -> hotbed.v1.Node
+	243, // 257: hotbed.v1.NodeDetail.events:type_name -> hotbed.v1.ClusterEvent
+	253, // 258: hotbed.v1.NodeDetail.placements:type_name -> hotbed.v1.PlacementDecision
+	253, // 259: hotbed.v1.ListPlacementsResponse.placements:type_name -> hotbed.v1.PlacementDecision
+	243, // 260: hotbed.v1.ListEventsResponse.events:type_name -> hotbed.v1.ClusterEvent
+	8,   // 261: hotbed.v1.GetDaemonLogsRequest.level:type_name -> hotbed.v1.DaemonLogLevel
+	8,   // 262: hotbed.v1.DaemonLogEntry.level:type_name -> hotbed.v1.DaemonLogLevel
+	283, // 263: hotbed.v1.PushDaemonLogsRequest.entries:type_name -> hotbed.v1.DaemonLogEntry
+	283, // 264: hotbed.v1.GetDaemonLogsResponse.entries:type_name -> hotbed.v1.DaemonLogEntry
+	286, // 265: hotbed.v1.GetDaemonLogsResponse.sources:type_name -> hotbed.v1.DaemonLogSource
+	164, // 266: hotbed.v1.ScheduledCommand.command:type_name -> hotbed.v1.RunCommandRequest
+	289, // 267: hotbed.v1.ScheduledCommand.runs:type_name -> hotbed.v1.ScheduledRun
+	9,   // 268: hotbed.v1.ScheduledRun.outcome:type_name -> hotbed.v1.RunOutcome
+	288, // 269: hotbed.v1.PutScheduleRequest.schedule:type_name -> hotbed.v1.ScheduledCommand
+	288, // 270: hotbed.v1.ListSchedulesResponse.schedules:type_name -> hotbed.v1.ScheduledCommand
+	10,  // 271: hotbed.v1.InspectCommandRequest.sections:type_name -> hotbed.v1.InspectSection
+	299, // 272: hotbed.v1.ProcessInfo.threads:type_name -> hotbed.v1.ThreadInfo
+	302, // 273: hotbed.v1.CgroupStats.io:type_name -> hotbed.v1.CgroupIO
+	305, // 274: hotbed.v1.ProcessMemoryMap.top_regions:type_name -> hotbed.v1.MemoryRegion
+	307, // 275: hotbed.v1.ProcessLimits.items:type_name -> hotbed.v1.ResourceLimit
+	300, // 276: hotbed.v1.InspectCommandResponse.procs:type_name -> hotbed.v1.ProcessInfo
+	301, // 277: hotbed.v1.InspectCommandResponse.files:type_name -> hotbed.v1.OpenFile
+	303, // 278: hotbed.v1.InspectCommandResponse.cgroup_stats:type_name -> hotbed.v1.CgroupStats
+	304, // 279: hotbed.v1.InspectCommandResponse.kstacks:type_name -> hotbed.v1.ThreadKernelStack
+	306, // 280: hotbed.v1.InspectCommandResponse.maps:type_name -> hotbed.v1.ProcessMemoryMap
+	308, // 281: hotbed.v1.InspectCommandResponse.limits:type_name -> hotbed.v1.ProcessLimits
+	309, // 282: hotbed.v1.InspectCommandResponse.available_tools:type_name -> hotbed.v1.ToolCapability
+	11,  // 283: hotbed.v1.TraceCommandRequest.kind:type_name -> hotbed.v1.TraceKind
+	11,  // 284: hotbed.v1.TraceSummary.kind:type_name -> hotbed.v1.TraceKind
+	329, // 285: hotbed.v1.TraceSummary.stacks:type_name -> hotbed.v1.FoldedStack
+	330, // 286: hotbed.v1.TraceSummary.top_functions:type_name -> hotbed.v1.ProfileFunction
+	312, // 287: hotbed.v1.TraceSummary.counters:type_name -> hotbed.v1.PerfCounter
+	313, // 288: hotbed.v1.TraceSummary.syscalls:type_name -> hotbed.v1.SyscallStat
+	328, // 289: hotbed.v1.TraceSummary.frames:type_name -> hotbed.v1.ProfileFrame
+	314, // 290: hotbed.v1.TraceCommandChunk.summary:type_name -> hotbed.v1.TraceSummary
+	326, // 291: hotbed.v1.SampleCommandChunk.sample:type_name -> hotbed.v1.ProcessSample
+	151, // 292: hotbed.v1.SampleCommandChunk.kept:type_name -> hotbed.v1.CommandSample
+	685, // 293: hotbed.v1.SampledThread.state_counts:type_name -> hotbed.v1.SampledThread.StateCountsEntry
+	319, // 294: hotbed.v1.SampledThread.syscall:type_name -> hotbed.v1.ThreadSyscall
+	686, // 295: hotbed.v1.SampledThread.syscall_counts:type_name -> hotbed.v1.SampledThread.SyscallCountsEntry
+	320, // 296: hotbed.v1.SampledThread.user_frames:type_name -> hotbed.v1.StackFrame
+	321, // 297: hotbed.v1.SampledProcess.threads:type_name -> hotbed.v1.SampledThread
+	306, // 298: hotbed.v1.SampledProcess.memory_map:type_name -> hotbed.v1.ProcessMemoryMap
+	308, // 299: hotbed.v1.SampledProcess.limits:type_name -> hotbed.v1.ProcessLimits
+	303, // 300: hotbed.v1.SampledCgroup.end:type_name -> hotbed.v1.CgroupStats
+	318, // 301: hotbed.v1.ProcessSample.collectors:type_name -> hotbed.v1.SampleCollector
+	324, // 302: hotbed.v1.ProcessSample.procs:type_name -> hotbed.v1.SampledProcess
+	322, // 303: hotbed.v1.ProcessSample.files:type_name -> hotbed.v1.SampledOpenFile
+	323, // 304: hotbed.v1.ProcessSample.locks:type_name -> hotbed.v1.FileLock
+	325, // 305: hotbed.v1.ProcessSample.cgroup_stats:type_name -> hotbed.v1.SampledCgroup
+	329, // 306: hotbed.v1.ProcessSample.sampled_stacks:type_name -> hotbed.v1.FoldedStack
+	329, // 307: hotbed.v1.ProcessSample.on_cpu_stacks:type_name -> hotbed.v1.FoldedStack
+	330, // 308: hotbed.v1.ProcessSample.on_cpu_top_functions:type_name -> hotbed.v1.ProfileFunction
+	312, // 309: hotbed.v1.ProcessSample.perf_counters:type_name -> hotbed.v1.PerfCounter
+	328, // 310: hotbed.v1.ProcessSample.frames:type_name -> hotbed.v1.ProfileFrame
+	329, // 311: hotbed.v1.CommandProfile.stacks:type_name -> hotbed.v1.FoldedStack
+	330, // 312: hotbed.v1.CommandProfile.top_functions:type_name -> hotbed.v1.ProfileFunction
+	331, // 313: hotbed.v1.CommandProfile.buckets:type_name -> hotbed.v1.ProfileBucket
+	328, // 314: hotbed.v1.CommandProfile.frames:type_name -> hotbed.v1.ProfileFrame
+	334, // 315: hotbed.v1.Prompt.options:type_name -> hotbed.v1.PromptOption
+	13,  // 316: hotbed.v1.Stamp.actor_kind:type_name -> hotbed.v1.ActorKind
+	333, // 317: hotbed.v1.Question.prompt:type_name -> hotbed.v1.Prompt
+	12,  // 318: hotbed.v1.Question.state:type_name -> hotbed.v1.QuestionState
+	335, // 319: hotbed.v1.Question.answer:type_name -> hotbed.v1.Answer
+	336, // 320: hotbed.v1.Question.asked:type_name -> hotbed.v1.Stamp
+	337, // 321: hotbed.v1.Question.asked_from:type_name -> hotbed.v1.AskedFrom
+	336, // 322: hotbed.v1.Question.edited:type_name -> hotbed.v1.Stamp
+	336, // 323: hotbed.v1.Question.answered:type_name -> hotbed.v1.Stamp
+	336, // 324: hotbed.v1.Question.dismissed:type_name -> hotbed.v1.Stamp
+	336, // 325: hotbed.v1.Question.handled:type_name -> hotbed.v1.Stamp
+	336, // 326: hotbed.v1.Question.deleted:type_name -> hotbed.v1.Stamp
+	339, // 327: hotbed.v1.Question.history:type_name -> hotbed.v1.QuestionChange
+	336, // 328: hotbed.v1.QuestionChange.by:type_name -> hotbed.v1.Stamp
+	338, // 329: hotbed.v1.QuestionChange.question:type_name -> hotbed.v1.Question
+	333, // 330: hotbed.v1.AddQuestionsRequest.questions:type_name -> hotbed.v1.Prompt
+	337, // 331: hotbed.v1.AddQuestionsRequest.asked_from:type_name -> hotbed.v1.AskedFrom
+	338, // 332: hotbed.v1.AddQuestionsResponse.questions:type_name -> hotbed.v1.Question
+	333, // 333: hotbed.v1.EditQuestionRequest.prompt:type_name -> hotbed.v1.Prompt
+	12,  // 334: hotbed.v1.ListQuestionsRequest.states:type_name -> hotbed.v1.QuestionState
+	14,  // 335: hotbed.v1.ListQuestionsRequest.order:type_name -> hotbed.v1.QuestionOrder
+	338, // 336: hotbed.v1.ListQuestionsResponse.questions:type_name -> hotbed.v1.Question
+	345, // 337: hotbed.v1.ListQuestionsResponse.sessions:type_name -> hotbed.v1.QuestionSession
+	349, // 338: hotbed.v1.ListQuestionProjectsResponse.projects:type_name -> hotbed.v1.QuestionProject
+	335, // 339: hotbed.v1.AnswerQuestionRequest.answer:type_name -> hotbed.v1.Answer
+	333, // 340: hotbed.v1.ReviseQuestionRequest.prompt:type_name -> hotbed.v1.Prompt
+	338, // 341: hotbed.v1.AckQuestionsResponse.questions:type_name -> hotbed.v1.Question
+	19,  // 342: hotbed.v1.Reviewer.state:type_name -> hotbed.v1.ReviewerState
+	336, // 343: hotbed.v1.Reviewer.started:type_name -> hotbed.v1.Stamp
+	336, // 344: hotbed.v1.Reviewer.ended:type_name -> hotbed.v1.Stamp
+	359, // 345: hotbed.v1.ReportedFinding.locations:type_name -> hotbed.v1.Location
+	16,  // 346: hotbed.v1.Finding.severity:type_name -> hotbed.v1.FindingSeverity
+	17,  // 347: hotbed.v1.Finding.verdict:type_name -> hotbed.v1.FindingVerdict
+	359, // 348: hotbed.v1.Finding.locations:type_name -> hotbed.v1.Location
+	18,  // 349: hotbed.v1.Finding.decision:type_name -> hotbed.v1.FindingDecision
+	336, // 350: hotbed.v1.Finding.decided:type_name -> hotbed.v1.Stamp
+	336, // 351: hotbed.v1.Finding.found:type_name -> hotbed.v1.Stamp
+	20,  // 352: hotbed.v1.Finding.quick:type_name -> hotbed.v1.QuickResponse
+	362, // 353: hotbed.v1.Finding.fix:type_name -> hotbed.v1.Fix
+	336, // 354: hotbed.v1.Finding.quick_by:type_name -> hotbed.v1.Stamp
+	359, // 355: hotbed.v1.Fix.locations:type_name -> hotbed.v1.Location
+	15,  // 356: hotbed.v1.Review.state:type_name -> hotbed.v1.ReviewState
+	336, // 357: hotbed.v1.Review.requested:type_name -> hotbed.v1.Stamp
+	336, // 358: hotbed.v1.Review.started:type_name -> hotbed.v1.Stamp
+	336, // 359: hotbed.v1.Review.ended:type_name -> hotbed.v1.Stamp
+	361, // 360: hotbed.v1.Review.findings:type_name -> hotbed.v1.Finding
+	364, // 361: hotbed.v1.Review.events:type_name -> hotbed.v1.ReviewEvent
+	336, // 362: hotbed.v1.Review.implementer:type_name -> hotbed.v1.Stamp
+	358, // 363: hotbed.v1.Review.reviewers:type_name -> hotbed.v1.Reviewer
+	336, // 364: hotbed.v1.Review.closed:type_name -> hotbed.v1.Stamp
+	336, // 365: hotbed.v1.ReviewEvent.by:type_name -> hotbed.v1.Stamp
+	20,  // 366: hotbed.v1.ReviewEvent.quick:type_name -> hotbed.v1.QuickResponse
+	15,  // 367: hotbed.v1.ListReviewsRequest.states:type_name -> hotbed.v1.ReviewState
+	363, // 368: hotbed.v1.ListReviewsResponse.reviews:type_name -> hotbed.v1.Review
+	360, // 369: hotbed.v1.AddFindingsRequest.findings:type_name -> hotbed.v1.ReportedFinding
+	361, // 370: hotbed.v1.AddFindingsResponse.findings:type_name -> hotbed.v1.Finding
+	13,  // 371: hotbed.v1.CloseReviewRequest.actor_kind:type_name -> hotbed.v1.ActorKind
+	18,  // 372: hotbed.v1.DecideFindingsRequest.decision:type_name -> hotbed.v1.FindingDecision
+	362, // 373: hotbed.v1.DecideFindingsRequest.fix:type_name -> hotbed.v1.Fix
+	13,  // 374: hotbed.v1.DecideFindingsRequest.actor_kind:type_name -> hotbed.v1.ActorKind
+	361, // 375: hotbed.v1.DecideFindingsResponse.findings:type_name -> hotbed.v1.Finding
+	20,  // 376: hotbed.v1.RespondRequest.quick:type_name -> hotbed.v1.QuickResponse
+	13,  // 377: hotbed.v1.RespondRequest.actor_kind:type_name -> hotbed.v1.ActorKind
+	364, // 378: hotbed.v1.ListResponsesResponse.responses:type_name -> hotbed.v1.ReviewEvent
+	21,  // 379: hotbed.v1.DiffFile.filter_kind:type_name -> hotbed.v1.DiffFilterKind
+	21,  // 380: hotbed.v1.DiffHunk.filter_kind:type_name -> hotbed.v1.DiffFilterKind
+	382, // 381: hotbed.v1.DiffHunk.moves:type_name -> hotbed.v1.MoveRef
+	381, // 382: hotbed.v1.StepHunk.folds:type_name -> hotbed.v1.HunkFold
+	21,  // 383: hotbed.v1.StepHunk.filter_kind:type_name -> hotbed.v1.DiffFilterKind
+	22,  // 384: hotbed.v1.WalkthroughStep.kind:type_name -> hotbed.v1.WalkthroughStepKind
+	384, // 385: hotbed.v1.WalkthroughStep.hunks:type_name -> hotbed.v1.StepHunk
+	385, // 386: hotbed.v1.ReviewWalkthrough.steps:type_name -> hotbed.v1.WalkthroughStep
+	380, // 387: hotbed.v1.ReviewWalkthrough.files:type_name -> hotbed.v1.DiffFile
+	383, // 388: hotbed.v1.ReviewWalkthrough.hunks:type_name -> hotbed.v1.DiffHunk
+	386, // 389: hotbed.v1.ReviewWalkthrough.stats:type_name -> hotbed.v1.WalkthroughStats
+	336, // 390: hotbed.v1.ReviewWalkthrough.authored:type_name -> hotbed.v1.Stamp
+	387, // 391: hotbed.v1.SetWalkthroughRequest.walkthrough:type_name -> hotbed.v1.ReviewWalkthrough
+	20,  // 392: hotbed.v1.ReviewCommentInput.quick:type_name -> hotbed.v1.QuickResponse
+	23,  // 393: hotbed.v1.ReviewBatch.verdict:type_name -> hotbed.v1.ReviewVerdict
+	336, // 394: hotbed.v1.ReviewBatch.by:type_name -> hotbed.v1.Stamp
+	364, // 395: hotbed.v1.ReviewBatch.comments:type_name -> hotbed.v1.ReviewEvent
+	391, // 396: hotbed.v1.ReviewBridgeNotice.batch:type_name -> hotbed.v1.ReviewBatch
+	23,  // 397: hotbed.v1.SubmitReviewCommentsRequest.verdict:type_name -> hotbed.v1.ReviewVerdict
+	390, // 398: hotbed.v1.SubmitReviewCommentsRequest.comments:type_name -> hotbed.v1.ReviewCommentInput
+	13,  // 399: hotbed.v1.SubmitReviewCommentsRequest.actor_kind:type_name -> hotbed.v1.ActorKind
+	394, // 400: hotbed.v1.ListGitCredentialsResponse.credentials:type_name -> hotbed.v1.GitCredential
+	407, // 401: hotbed.v1.ListCloudflareCredentialsResponse.credentials:type_name -> hotbed.v1.CloudflareCredential
+	337, // 402: hotbed.v1.MemoryProvenance.from:type_name -> hotbed.v1.AskedFrom
+	24,  // 403: hotbed.v1.Memory.scope:type_name -> hotbed.v1.MemoryScope
+	419, // 404: hotbed.v1.Memory.content:type_name -> hotbed.v1.MemoryContent
+	25,  // 405: hotbed.v1.Memory.state:type_name -> hotbed.v1.MemoryState
+	420, // 406: hotbed.v1.Memory.provenance:type_name -> hotbed.v1.MemoryProvenance
+	336, // 407: hotbed.v1.Memory.proposed:type_name -> hotbed.v1.Stamp
+	336, // 408: hotbed.v1.Memory.edited:type_name -> hotbed.v1.Stamp
+	336, // 409: hotbed.v1.Memory.decided:type_name -> hotbed.v1.Stamp
+	336, // 410: hotbed.v1.Memory.archived:type_name -> hotbed.v1.Stamp
+	422, // 411: hotbed.v1.Memory.history:type_name -> hotbed.v1.MemoryChange
+	336, // 412: hotbed.v1.MemoryChange.by:type_name -> hotbed.v1.Stamp
+	421, // 413: hotbed.v1.MemoryChange.memory:type_name -> hotbed.v1.Memory
+	24,  // 414: hotbed.v1.MemoryIndexEntry.scope:type_name -> hotbed.v1.MemoryScope
+	423, // 415: hotbed.v1.MemoryBriefing.entries:type_name -> hotbed.v1.MemoryIndexEntry
+	423, // 416: hotbed.v1.MemoryBriefing.agent_entries:type_name -> hotbed.v1.MemoryIndexEntry
+	423, // 417: hotbed.v1.MemoryBridgeNotice.memory:type_name -> hotbed.v1.MemoryIndexEntry
+	425, // 418: hotbed.v1.MemoryBridgeNotice.targets:type_name -> hotbed.v1.MemoryBridgeTarget
+	419, // 419: hotbed.v1.ProposeMemoryRequest.content:type_name -> hotbed.v1.MemoryContent
+	337, // 420: hotbed.v1.ProposeMemoryRequest.from:type_name -> hotbed.v1.AskedFrom
+	25,  // 421: hotbed.v1.ListMemoriesRequest.states:type_name -> hotbed.v1.MemoryState
+	24,  // 422: hotbed.v1.ListMemoriesRequest.scope:type_name -> hotbed.v1.MemoryScope
+	26,  // 423: hotbed.v1.ListMemoriesRequest.order:type_name -> hotbed.v1.MemoryOrder
+	421, // 424: hotbed.v1.ListMemoriesResponse.memories:type_name -> hotbed.v1.Memory
+	429, // 425: hotbed.v1.ListMemoriesResponse.budget:type_name -> hotbed.v1.MemoryBudget
+	421, // 426: hotbed.v1.GetMemoriesResponse.memories:type_name -> hotbed.v1.Memory
+	419, // 427: hotbed.v1.ReviseMemoryRequest.content:type_name -> hotbed.v1.MemoryContent
+	337, // 428: hotbed.v1.SkillProvenance.from:type_name -> hotbed.v1.AskedFrom
+	27,  // 429: hotbed.v1.Skill.scope:type_name -> hotbed.v1.SkillScope
+	439, // 430: hotbed.v1.Skill.files:type_name -> hotbed.v1.SkillFileMeta
+	28,  // 431: hotbed.v1.Skill.state:type_name -> hotbed.v1.SkillState
+	441, // 432: hotbed.v1.Skill.source:type_name -> hotbed.v1.SkillSource
+	442, // 433: hotbed.v1.Skill.provenance:type_name -> hotbed.v1.SkillProvenance
+	336, // 434: hotbed.v1.Skill.created:type_name -> hotbed.v1.Stamp
+	336, // 435: hotbed.v1.Skill.edited:type_name -> hotbed.v1.Stamp
+	336, // 436: hotbed.v1.Skill.archived:type_name -> hotbed.v1.Stamp
+	444, // 437: hotbed.v1.Skill.history:type_name -> hotbed.v1.SkillChange
+	336, // 438: hotbed.v1.SkillChange.by:type_name -> hotbed.v1.Stamp
+	443, // 439: hotbed.v1.SkillChange.skill:type_name -> hotbed.v1.Skill
+	27,  // 440: hotbed.v1.SkillDescriptor.scope:type_name -> hotbed.v1.SkillScope
+	445, // 441: hotbed.v1.SkillBriefing.skills:type_name -> hotbed.v1.SkillDescriptor
+	440, // 442: hotbed.v1.PutSkillRequest.files:type_name -> hotbed.v1.SkillFile
+	441, // 443: hotbed.v1.PutSkillRequest.source:type_name -> hotbed.v1.SkillSource
+	337, // 444: hotbed.v1.PutSkillRequest.from:type_name -> hotbed.v1.AskedFrom
+	28,  // 445: hotbed.v1.ListSkillsRequest.states:type_name -> hotbed.v1.SkillState
+	27,  // 446: hotbed.v1.ListSkillsRequest.scope:type_name -> hotbed.v1.SkillScope
+	29,  // 447: hotbed.v1.ListSkillsRequest.order:type_name -> hotbed.v1.SkillOrder
+	443, // 448: hotbed.v1.ListSkillsResponse.skills:type_name -> hotbed.v1.Skill
+	443, // 449: hotbed.v1.GetSkillResponse.skill:type_name -> hotbed.v1.Skill
+	440, // 450: hotbed.v1.GetSkillResponse.files:type_name -> hotbed.v1.SkillFile
+	30,  // 451: hotbed.v1.BoardActor.kind:type_name -> hotbed.v1.BoardActorKind
+	459, // 452: hotbed.v1.BoardMention.actor:type_name -> hotbed.v1.BoardActor
+	459, // 453: hotbed.v1.BoardMention.candidates:type_name -> hotbed.v1.BoardActor
+	31,  // 454: hotbed.v1.BoardTask.state:type_name -> hotbed.v1.BoardTaskState
+	464, // 455: hotbed.v1.BoardTask.claim:type_name -> hotbed.v1.BoardTaskClaimView
+	465, // 456: hotbed.v1.BoardTask.blocked:type_name -> hotbed.v1.BoardTaskBlocked
+	687, // 457: hotbed.v1.BoardMessage.labels:type_name -> hotbed.v1.BoardMessage.LabelsEntry
+	461, // 458: hotbed.v1.BoardMessage.reactions:type_name -> hotbed.v1.BoardReaction
+	458, // 459: hotbed.v1.BoardMessage.by:type_name -> hotbed.v1.BoardAuthor
+	459, // 460: hotbed.v1.BoardMessage.author:type_name -> hotbed.v1.BoardActor
+	460, // 461: hotbed.v1.BoardMessage.attachments:type_name -> hotbed.v1.BoardAttachment
+	462, // 462: hotbed.v1.BoardMessage.blocks:type_name -> hotbed.v1.BoardBlock
+	466, // 463: hotbed.v1.BoardMessage.task:type_name -> hotbed.v1.BoardTask
+	468, // 464: hotbed.v1.BoardThreadSummary.message:type_name -> hotbed.v1.BoardMessage
+	468, // 465: hotbed.v1.BoardThreadSummary.last:type_name -> hotbed.v1.BoardMessage
+	688, // 466: hotbed.v1.BoardSchedule.labels:type_name -> hotbed.v1.BoardSchedule.LabelsEntry
+	460, // 467: hotbed.v1.BoardSchedule.attachments:type_name -> hotbed.v1.BoardAttachment
+	458, // 468: hotbed.v1.BoardSchedule.by:type_name -> hotbed.v1.BoardAuthor
+	459, // 469: hotbed.v1.BoardSchedule.author:type_name -> hotbed.v1.BoardActor
+	32,  // 470: hotbed.v1.BoardSchedule.state:type_name -> hotbed.v1.BoardScheduleState
+	468, // 471: hotbed.v1.BoardEvent.message:type_name -> hotbed.v1.BoardMessage
+	459, // 472: hotbed.v1.BoardEvent.actor:type_name -> hotbed.v1.BoardActor
+	468, // 473: hotbed.v1.BoardMessageResult.message:type_name -> hotbed.v1.BoardMessage
+	463, // 474: hotbed.v1.BoardMessageResult.mentions:type_name -> hotbed.v1.BoardMention
+	468, // 475: hotbed.v1.BoardTaskResult.task:type_name -> hotbed.v1.BoardMessage
+	467, // 476: hotbed.v1.BoardTaskResult.claim:type_name -> hotbed.v1.BoardTaskClaim
+	463, // 477: hotbed.v1.BoardTaskResult.mentions:type_name -> hotbed.v1.BoardMention
+	470, // 478: hotbed.v1.BoardScheduleResult.schedule:type_name -> hotbed.v1.BoardSchedule
+	463, // 479: hotbed.v1.BoardScheduleResult.mentions:type_name -> hotbed.v1.BoardMention
+	689, // 480: hotbed.v1.PostBoardMessageRequest.labels:type_name -> hotbed.v1.PostBoardMessageRequest.LabelsEntry
+	690, // 481: hotbed.v1.LabelBoardMessageRequest.set:type_name -> hotbed.v1.LabelBoardMessageRequest.SetEntry
+	691, // 482: hotbed.v1.LabelBoardMessageRequest.if_equals:type_name -> hotbed.v1.LabelBoardMessageRequest.IfEqualsEntry
+	473, // 483: hotbed.v1.ListBoardThreadsRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
+	469, // 484: hotbed.v1.ListBoardThreadsResponse.threads:type_name -> hotbed.v1.BoardThreadSummary
+	473, // 485: hotbed.v1.GetBoardThreadRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
+	468, // 486: hotbed.v1.GetBoardThreadResponse.message:type_name -> hotbed.v1.BoardMessage
+	468, // 487: hotbed.v1.GetBoardThreadResponse.replies:type_name -> hotbed.v1.BoardMessage
+	470, // 488: hotbed.v1.GetBoardThreadResponse.schedules:type_name -> hotbed.v1.BoardSchedule
+	473, // 489: hotbed.v1.ListBoardEventsRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
+	472, // 490: hotbed.v1.ListBoardEventsResponse.events:type_name -> hotbed.v1.BoardEvent
+	459, // 491: hotbed.v1.ListBoardActorsResponse.actors:type_name -> hotbed.v1.BoardActor
+	460, // 492: hotbed.v1.DownloadBoardAttachmentResponse.attachment:type_name -> hotbed.v1.BoardAttachment
+	471, // 493: hotbed.v1.ListBoardSchemasResponse.schemas:type_name -> hotbed.v1.BoardSchema
+	471, // 494: hotbed.v1.CreateBoardSchemaResponse.schema:type_name -> hotbed.v1.BoardSchema
+	692, // 495: hotbed.v1.ScheduleBoardMessageRequest.labels:type_name -> hotbed.v1.ScheduleBoardMessageRequest.LabelsEntry
+	470, // 496: hotbed.v1.ListBoardSchedulesResponse.schedules:type_name -> hotbed.v1.BoardSchedule
+	470, // 497: hotbed.v1.CancelBoardScheduleResponse.schedule:type_name -> hotbed.v1.BoardSchedule
+	693, // 498: hotbed.v1.CreateBoardTaskRequest.labels:type_name -> hotbed.v1.CreateBoardTaskRequest.LabelsEntry
+	694, // 499: hotbed.v1.BatchBoardTaskSpec.labels:type_name -> hotbed.v1.BatchBoardTaskSpec.LabelsEntry
+	504, // 500: hotbed.v1.BatchBoardTaskSpec.needs:type_name -> hotbed.v1.BatchBoardTaskNeed
+	505, // 501: hotbed.v1.BatchCreateBoardTasksRequest.tasks:type_name -> hotbed.v1.BatchBoardTaskSpec
+	468, // 502: hotbed.v1.BatchCreateBoardTasksResponse.tasks:type_name -> hotbed.v1.BoardMessage
+	31,  // 503: hotbed.v1.ListBoardTasksRequest.states:type_name -> hotbed.v1.BoardTaskState
+	473, // 504: hotbed.v1.ListBoardTasksRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
+	469, // 505: hotbed.v1.ListBoardTasksResponse.tasks:type_name -> hotbed.v1.BoardThreadSummary
+	473, // 506: hotbed.v1.ClaimBoardTaskRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
+	31,  // 507: hotbed.v1.ImportedBoardTask.state:type_name -> hotbed.v1.BoardTaskState
+	695, // 508: hotbed.v1.ImportedBoardMessage.labels:type_name -> hotbed.v1.ImportedBoardMessage.LabelsEntry
+	461, // 509: hotbed.v1.ImportedBoardMessage.reactions:type_name -> hotbed.v1.BoardReaction
+	458, // 510: hotbed.v1.ImportedBoardMessage.by:type_name -> hotbed.v1.BoardAuthor
+	459, // 511: hotbed.v1.ImportedBoardMessage.author:type_name -> hotbed.v1.BoardActor
+	460, // 512: hotbed.v1.ImportedBoardMessage.attachments:type_name -> hotbed.v1.BoardAttachment
+	521, // 513: hotbed.v1.ImportedBoardMessage.task:type_name -> hotbed.v1.ImportedBoardTask
+	459, // 514: hotbed.v1.ImportBoardRequest.actors:type_name -> hotbed.v1.BoardActor
+	496, // 515: hotbed.v1.ImportBoardRequest.schemas:type_name -> hotbed.v1.CreateBoardSchemaRequest
+	522, // 516: hotbed.v1.ImportBoardRequest.messages:type_name -> hotbed.v1.ImportedBoardMessage
+	696, // 517: hotbed.v1.ImportBoardResponse.id_map:type_name -> hotbed.v1.ImportBoardResponse.IdMapEntry
+	33,  // 518: hotbed.v1.CloudNode.state:type_name -> hotbed.v1.CloudNodeState
+	336, // 519: hotbed.v1.CloudNode.created:type_name -> hotbed.v1.Stamp
+	336, // 520: hotbed.v1.CloudNode.destroyed:type_name -> hotbed.v1.Stamp
+	526, // 521: hotbed.v1.ListCloudOffersResponse.offers:type_name -> hotbed.v1.CloudOffer
+	697, // 522: hotbed.v1.ListCloudOffersResponse.region_names:type_name -> hotbed.v1.ListCloudOffersResponse.RegionNamesEntry
+	698, // 523: hotbed.v1.ListCloudOffersResponse.default_plans:type_name -> hotbed.v1.ListCloudOffersResponse.DefaultPlansEntry
+	525, // 524: hotbed.v1.ListCloudNodesResponse.nodes:type_name -> hotbed.v1.CloudNode
+	534, // 525: hotbed.v1.ListCloudSecretsResponse.secrets:type_name -> hotbed.v1.CloudSecret
+	543, // 526: hotbed.v1.CladefsSecrets.peer_tls:type_name -> hotbed.v1.CladefsPeerTLS
+	48,  // 527: hotbed.v1.EnsureOSBaseImageRequest.publish_cell:type_name -> hotbed.v1.CladefsCell
+	48,  // 528: hotbed.v1.EnsureOSBaseImageResponse.cell:type_name -> hotbed.v1.CladefsCell
+	48,  // 529: hotbed.v1.ImportOSBaseImageResponse.cell:type_name -> hotbed.v1.CladefsCell
+	699, // 530: hotbed.v1.CIJob.matrix:type_name -> hotbed.v1.CIJob.MatrixEntry
+	700, // 531: hotbed.v1.CIJob.outputs:type_name -> hotbed.v1.CIJob.OutputsEntry
+	550, // 532: hotbed.v1.CIJob.steps:type_name -> hotbed.v1.CIStep
+	667, // 533: hotbed.v1.CIJob.merge_group:type_name -> hotbed.v1.CIMergeGroup
+	549, // 534: hotbed.v1.CIRunDetail.run:type_name -> hotbed.v1.CIRun
+	552, // 535: hotbed.v1.CIRunDetail.jobs:type_name -> hotbed.v1.CIJob
+	551, // 536: hotbed.v1.CIRunDetail.annotations:type_name -> hotbed.v1.CIAnnotation
+	553, // 537: hotbed.v1.CIRunDetail.blobs:type_name -> hotbed.v1.CIBlob
+	554, // 538: hotbed.v1.CIRunDetail.perf:type_name -> hotbed.v1.CIPerfSummary
+	566, // 539: hotbed.v1.CIRunDetail.artifacts:type_name -> hotbed.v1.CIArtifact
+	549, // 540: hotbed.v1.ListCIRunsResponse.runs:type_name -> hotbed.v1.CIRun
+	34,  // 541: hotbed.v1.RerunCINodesRequest.mode:type_name -> hotbed.v1.CIRerunMode
+	701, // 542: hotbed.v1.GetCIOutputResponse.outputs:type_name -> hotbed.v1.GetCIOutputResponse.OutputsEntry
+	566, // 543: hotbed.v1.ListCIArtifactsResponse.artifacts:type_name -> hotbed.v1.CIArtifact
+	566, // 544: hotbed.v1.GetCIArtifactResponse.artifact:type_name -> hotbed.v1.CIArtifact
+	570, // 545: hotbed.v1.GetCIArtifactResponse.entries:type_name -> hotbed.v1.CIArtifactEntry
+	702, // 546: hotbed.v1.ReportCIJobResultRequest.outputs:type_name -> hotbed.v1.ReportCIJobResultRequest.OutputsEntry
+	550, // 547: hotbed.v1.ReportCIJobResultRequest.steps:type_name -> hotbed.v1.CIStep
+	551, // 548: hotbed.v1.ReportCIJobResultRequest.annotations:type_name -> hotbed.v1.CIAnnotation
+	553, // 549: hotbed.v1.PutCIBlobResponse.blob:type_name -> hotbed.v1.CIBlob
+	553, // 550: hotbed.v1.GetCIBlobResponse.blob:type_name -> hotbed.v1.CIBlob
+	580, // 551: hotbed.v1.ListCIWorkflowsResponse.workflows:type_name -> hotbed.v1.CIWorkflow
+	587, // 552: hotbed.v1.CreateCIWebhookResponse.webhook:type_name -> hotbed.v1.CIWebhook
+	587, // 553: hotbed.v1.ListCIWebhooksResponse.webhooks:type_name -> hotbed.v1.CIWebhook
+	587, // 554: hotbed.v1.UpdateCIWebhookResponse.webhook:type_name -> hotbed.v1.CIWebhook
+	597, // 555: hotbed.v1.SkipCIJobsResponse.skip:type_name -> hotbed.v1.CIJobSkip
+	597, // 556: hotbed.v1.ListCISkipsResponse.skips:type_name -> hotbed.v1.CIJobSkip
+	703, // 557: hotbed.v1.FindCoveringCIJobsRequest.checkout_workflows:type_name -> hotbed.v1.FindCoveringCIJobsRequest.CheckoutWorkflowsEntry
+	606, // 558: hotbed.v1.FindCoveringCIJobsResponse.jobs:type_name -> hotbed.v1.CoveringCIJob
+	704, // 559: hotbed.v1.CoveringCIJob.matrix:type_name -> hotbed.v1.CoveringCIJob.MatrixEntry
+	607, // 560: hotbed.v1.CoveringCIJob.steps:type_name -> hotbed.v1.CoveredCIStep
+	35,  // 561: hotbed.v1.PersistentAgent.state:type_name -> hotbed.v1.PersistentAgentState
+	336, // 562: hotbed.v1.PersistentAgent.created:type_name -> hotbed.v1.Stamp
+	336, // 563: hotbed.v1.PersistentAgent.edited:type_name -> hotbed.v1.Stamp
+	336, // 564: hotbed.v1.PersistentAgent.archived:type_name -> hotbed.v1.Stamp
+	609, // 565: hotbed.v1.PersistentAgent.history:type_name -> hotbed.v1.AgentChange
+	336, // 566: hotbed.v1.AgentChange.by:type_name -> hotbed.v1.Stamp
+	608, // 567: hotbed.v1.AgentChange.agent:type_name -> hotbed.v1.PersistentAgent
+	610, // 568: hotbed.v1.AgentBriefing.self:type_name -> hotbed.v1.AgentIndexEntry
+	610, // 569: hotbed.v1.AgentBriefing.entries:type_name -> hotbed.v1.AgentIndexEntry
+	610, // 570: hotbed.v1.AgentBridgeNotice.agent:type_name -> hotbed.v1.AgentIndexEntry
+	612, // 571: hotbed.v1.AgentBridgeNotice.targets:type_name -> hotbed.v1.AgentBridgeTarget
+	614, // 572: hotbed.v1.AgentMessageBridgeNotice.message:type_name -> hotbed.v1.PersistentAgentMessage
+	35,  // 573: hotbed.v1.ListAgentsRequest.states:type_name -> hotbed.v1.PersistentAgentState
+	36,  // 574: hotbed.v1.ListAgentsRequest.order:type_name -> hotbed.v1.PersistentAgentOrder
+	608, // 575: hotbed.v1.ListAgentsResponse.agents:type_name -> hotbed.v1.PersistentAgent
+	614, // 576: hotbed.v1.SendAgentMessageResponse.message:type_name -> hotbed.v1.PersistentAgentMessage
+	614, // 577: hotbed.v1.ListAgentMessagesResponse.messages:type_name -> hotbed.v1.PersistentAgentMessage
+	614, // 578: hotbed.v1.AgentMessageUpdate.message:type_name -> hotbed.v1.PersistentAgentMessage
+	13,  // 579: hotbed.v1.BenchmarkSession.actor_kind:type_name -> hotbed.v1.ActorKind
+	37,  // 580: hotbed.v1.BenchmarkMetric.direction:type_name -> hotbed.v1.BenchmarkDirection
+	635, // 581: hotbed.v1.BenchmarkMetric.expected:type_name -> hotbed.v1.BenchmarkExpectation
+	639, // 582: hotbed.v1.BenchmarkHistogram.buckets:type_name -> hotbed.v1.BenchmarkHistogramBucket
+	641, // 583: hotbed.v1.BenchmarkSeries.points:type_name -> hotbed.v1.BenchmarkSeriesPoint
+	634, // 584: hotbed.v1.BenchmarkCase.parameters:type_name -> hotbed.v1.BenchmarkParam
+	636, // 585: hotbed.v1.BenchmarkCase.metrics:type_name -> hotbed.v1.BenchmarkMetric
+	637, // 586: hotbed.v1.BenchmarkCase.breakdown:type_name -> hotbed.v1.BenchmarkPhase
+	638, // 587: hotbed.v1.BenchmarkCase.hotspots:type_name -> hotbed.v1.BenchmarkHotspot
+	640, // 588: hotbed.v1.BenchmarkCase.histograms:type_name -> hotbed.v1.BenchmarkHistogram
+	642, // 589: hotbed.v1.BenchmarkCase.series:type_name -> hotbed.v1.BenchmarkSeries
+	643, // 590: hotbed.v1.BenchmarkCase.counters:type_name -> hotbed.v1.BenchmarkCounter
+	632, // 591: hotbed.v1.BenchmarkData.git:type_name -> hotbed.v1.BenchmarkGit
+	633, // 592: hotbed.v1.BenchmarkData.environment:type_name -> hotbed.v1.BenchmarkEnvironment
+	644, // 593: hotbed.v1.BenchmarkData.cases:type_name -> hotbed.v1.BenchmarkCase
+	336, // 594: hotbed.v1.BenchmarkRun.recorded_by:type_name -> hotbed.v1.Stamp
+	631, // 595: hotbed.v1.BenchmarkRun.session:type_name -> hotbed.v1.BenchmarkSession
+	632, // 596: hotbed.v1.BenchmarkRun.git:type_name -> hotbed.v1.BenchmarkGit
+	633, // 597: hotbed.v1.BenchmarkRun.environment:type_name -> hotbed.v1.BenchmarkEnvironment
+	644, // 598: hotbed.v1.BenchmarkRun.cases:type_name -> hotbed.v1.BenchmarkCase
+	631, // 599: hotbed.v1.BenchmarkSummary.session:type_name -> hotbed.v1.BenchmarkSession
+	632, // 600: hotbed.v1.BenchmarkSummary.git:type_name -> hotbed.v1.BenchmarkGit
+	633, // 601: hotbed.v1.BenchmarkSummary.environment:type_name -> hotbed.v1.BenchmarkEnvironment
+	648, // 602: hotbed.v1.BenchmarkSummary.headline_metrics:type_name -> hotbed.v1.BenchmarkHeadlineMetric
+	37,  // 603: hotbed.v1.BenchmarkHeadlineMetric.direction:type_name -> hotbed.v1.BenchmarkDirection
+	645, // 604: hotbed.v1.RecordBenchmarkRequest.data:type_name -> hotbed.v1.BenchmarkData
+	647, // 605: hotbed.v1.ListBenchmarksResponse.benchmarks:type_name -> hotbed.v1.BenchmarkSummary
+	37,  // 606: hotbed.v1.BenchmarkCompareRow.direction:type_name -> hotbed.v1.BenchmarkDirection
+	38,  // 607: hotbed.v1.BenchmarkCompareRow.verdict:type_name -> hotbed.v1.BenchmarkCompareVerdict
+	37,  // 608: hotbed.v1.BenchmarkUnmatchedMetric.direction:type_name -> hotbed.v1.BenchmarkDirection
+	647, // 609: hotbed.v1.CompareBenchmarksResponse.baseline:type_name -> hotbed.v1.BenchmarkSummary
+	647, // 610: hotbed.v1.CompareBenchmarksResponse.candidate:type_name -> hotbed.v1.BenchmarkSummary
+	654, // 611: hotbed.v1.CompareBenchmarksResponse.rows:type_name -> hotbed.v1.BenchmarkCompareRow
+	655, // 612: hotbed.v1.CompareBenchmarksResponse.baseline_only:type_name -> hotbed.v1.BenchmarkUnmatchedMetric
+	655, // 613: hotbed.v1.CompareBenchmarksResponse.candidate_only:type_name -> hotbed.v1.BenchmarkUnmatchedMetric
+	663, // 614: hotbed.v1.CommandSpec.fixed:type_name -> hotbed.v1.FixedField
+	664, // 615: hotbed.v1.CommandSpec.input:type_name -> hotbed.v1.InputSpec
+	662, // 616: hotbed.v1.CommandSpec.params:type_name -> hotbed.v1.CommandParam
+	705, // 617: hotbed.v1.CIMergeGroup.members:type_name -> hotbed.v1.CIMergeGroup.Member
+	667, // 618: hotbed.v1.CIMergeSpec.group:type_name -> hotbed.v1.CIMergeGroup
+	707, // 619: hotbed.v1.CIMergeSpec.bundles:type_name -> hotbed.v1.CIMergeSpec.BundlesEntry
+	64,  // 620: hotbed.v1.WorkerVMConfig.KernelsEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	64,  // 621: hotbed.v1.WorkerVMConfig.GuestdEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	64,  // 622: hotbed.v1.WorkerSystemConfig.CladefsdEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	64,  // 623: hotbed.v1.WorkerSystemConfig.FirecrackerEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	246, // 624: hotbed.v1.Snapshot.SeriesEntry.value:type_name -> hotbed.v1.Samples
+	250, // 625: hotbed.v1.Snapshot.NodeHourlyEntry.value:type_name -> hotbed.v1.NodeHours
+	706, // 626: hotbed.v1.CIMergeSpec.BundlesEntry.value:type_name -> hotbed.v1.CIMergeSpec.Bundle
+	708, // 627: hotbed.v1.group:extendee -> google.protobuf.ServiceOptions
+	709, // 628: hotbed.v1.command:extendee -> google.protobuf.MethodOptions
+	710, // 629: hotbed.v1.param:extendee -> google.protobuf.FieldOptions
+	660, // 630: hotbed.v1.group:type_name -> hotbed.v1.GroupSpec
+	661, // 631: hotbed.v1.command:type_name -> hotbed.v1.CommandSpec
+	665, // 632: hotbed.v1.param:type_name -> hotbed.v1.ParamSpec
+	60,  // 633: hotbed.v1.ClusterService.Join:input_type -> hotbed.v1.JoinRequest
+	232, // 634: hotbed.v1.ClusterService.PushEvents:input_type -> hotbed.v1.PushEventsRequest
+	237, // 635: hotbed.v1.ClusterService.Heartbeat:input_type -> hotbed.v1.HeartbeatRequest
+	544, // 636: hotbed.v1.ClusterService.GetCladefsSecrets:input_type -> hotbed.v1.GetCladefsSecretsRequest
+	545, // 637: hotbed.v1.ClusterService.EnsureOSBaseImage:input_type -> hotbed.v1.EnsureOSBaseImageRequest
+	62,  // 638: hotbed.v1.ClusterService.ListNodes:input_type -> hotbed.v1.ListNodesRequest
+	76,  // 639: hotbed.v1.ClusterService.GetBuild:input_type -> hotbed.v1.GetBuildRequest
+	91,  // 640: hotbed.v1.ClusterService.ListRepos:input_type -> hotbed.v1.ListReposRequest
+	93,  // 641: hotbed.v1.ClusterService.PutRepo:input_type -> hotbed.v1.PutRepoRequest
+	94,  // 642: hotbed.v1.ClusterService.DeleteRepo:input_type -> hotbed.v1.DeleteRepoRequest
+	96,  // 643: hotbed.v1.ClusterService.RebuildProject:input_type -> hotbed.v1.RebuildProjectRequest
+	97,  // 644: hotbed.v1.ClusterService.SetProjectHosts:input_type -> hotbed.v1.SetProjectHostsRequest
+	85,  // 645: hotbed.v1.ClusterService.PutStep:input_type -> hotbed.v1.PutStepRequest
+	86,  // 646: hotbed.v1.ClusterService.DeleteStep:input_type -> hotbed.v1.DeleteStepRequest
+	87,  // 647: hotbed.v1.ClusterService.ListSteps:input_type -> hotbed.v1.ListStepsRequest
+	193, // 648: hotbed.v1.ClusterService.AddProject:input_type -> hotbed.v1.AddProjectRequest
+	194, // 649: hotbed.v1.ClusterService.RemoveProjectRepos:input_type -> hotbed.v1.RemoveProjectReposRequest
+	196, // 650: hotbed.v1.ClusterService.ListProjects:input_type -> hotbed.v1.ListProjectsRequest
+	195, // 651: hotbed.v1.ClusterService.GetProject:input_type -> hotbed.v1.GetProjectRequest
+	198, // 652: hotbed.v1.ClusterService.ListBases:input_type -> hotbed.v1.ListBasesRequest
+	201, // 653: hotbed.v1.ClusterService.ListFreshens:input_type -> hotbed.v1.ListFreshensRequest
+	203, // 654: hotbed.v1.ClusterService.GetFreshen:input_type -> hotbed.v1.GetFreshenRequest
+	251, // 655: hotbed.v1.ClusterService.GetSnapshot:input_type -> hotbed.v1.GetSnapshotRequest
+	147, // 656: hotbed.v1.ClusterService.GetCommandDiagnostics:input_type -> hotbed.v1.GetCommandDiagnosticsRequest
+	149, // 657: hotbed.v1.ClusterService.SaveCommandDiagnostics:input_type -> hotbed.v1.SaveCommandDiagnosticsRequest
+	152, // 658: hotbed.v1.ClusterService.ListCommandSamples:input_type -> hotbed.v1.ListCommandSamplesRequest
+	154, // 659: hotbed.v1.ClusterService.GetCommandSample:input_type -> hotbed.v1.GetCommandSampleRequest
+	155, // 660: hotbed.v1.ClusterService.SaveCommandSample:input_type -> hotbed.v1.SaveCommandSampleRequest
+	158, // 661: hotbed.v1.ClusterService.PushCommandOutput:input_type -> hotbed.v1.PushCommandOutputRequest
+	284, // 662: hotbed.v1.ClusterService.PushDaemonLogs:input_type -> hotbed.v1.PushDaemonLogsRequest
+	276, // 663: hotbed.v1.ClusterService.GetNode:input_type -> hotbed.v1.GetNodeRequest
+	256, // 664: hotbed.v1.ClusterService.RetireNode:input_type -> hotbed.v1.RetireNodeRequest
+	257, // 665: hotbed.v1.ClusterService.DrainNode:input_type -> hotbed.v1.DrainNodeRequest
+	259, // 666: hotbed.v1.ClusterService.UncordonNode:input_type -> hotbed.v1.UncordonNodeRequest
+	278, // 667: hotbed.v1.ClusterService.ListPlacements:input_type -> hotbed.v1.ListPlacementsRequest
+	280, // 668: hotbed.v1.ClusterService.ListEvents:input_type -> hotbed.v1.ListEventsRequest
+	71,  // 669: hotbed.v1.ClusterService.GetWorkerConfig:input_type -> hotbed.v1.GetWorkerConfigRequest
+	73,  // 670: hotbed.v1.ClusterService.SetWorkerConfig:input_type -> hotbed.v1.SetWorkerConfigRequest
+	74,  // 671: hotbed.v1.ClusterService.DeleteWorkerConfig:input_type -> hotbed.v1.DeleteWorkerConfigRequest
+	77,  // 672: hotbed.v1.ClusterService.UpgradeSystem:input_type -> hotbed.v1.UpgradeSystemRequest
+	186, // 673: hotbed.v1.SessionService.StartSession:input_type -> hotbed.v1.StartSessionRequest
+	210, // 674: hotbed.v1.SessionService.GetSession:input_type -> hotbed.v1.GetSessionRequest
+	187, // 675: hotbed.v1.SessionService.ListSessions:input_type -> hotbed.v1.ListSessionsRequest
+	189, // 676: hotbed.v1.SessionService.SearchSessions:input_type -> hotbed.v1.SearchSessionsRequest
+	212, // 677: hotbed.v1.SessionService.EndSession:input_type -> hotbed.v1.EndSessionRequest
+	213, // 678: hotbed.v1.SessionService.WatchSession:input_type -> hotbed.v1.WatchSessionRequest
+	214, // 679: hotbed.v1.SessionService.Poll:input_type -> hotbed.v1.PollRequest
+	104, // 680: hotbed.v1.WorkspaceService.CreateWorkspace:input_type -> hotbed.v1.CreateWorkspaceRequest
+	106, // 681: hotbed.v1.WorkspaceService.GetWorkspace:input_type -> hotbed.v1.GetWorkspaceRequest
+	107, // 682: hotbed.v1.WorkspaceService.WatchWorkspace:input_type -> hotbed.v1.WatchWorkspaceRequest
+	108, // 683: hotbed.v1.WorkspaceService.ListWorkspaces:input_type -> hotbed.v1.ListWorkspacesRequest
+	110, // 684: hotbed.v1.WorkspaceService.ReleaseWorkspace:input_type -> hotbed.v1.ReleaseWorkspaceRequest
+	112, // 685: hotbed.v1.WorkspaceService.Sync:input_type -> hotbed.v1.SyncRequest
+	117, // 686: hotbed.v1.WorkspaceService.ListFiles:input_type -> hotbed.v1.ListFilesRequest
+	119, // 687: hotbed.v1.WorkspaceService.GetFile:input_type -> hotbed.v1.GetFileRequest
+	121, // 688: hotbed.v1.WorkspaceService.DownloadFiles:input_type -> hotbed.v1.DownloadFilesRequest
+	123, // 689: hotbed.v1.WorkspaceService.PutFile:input_type -> hotbed.v1.PutFileRequest
+	125, // 690: hotbed.v1.WorkspaceService.DeleteFile:input_type -> hotbed.v1.DeleteFileRequest
+	128, // 691: hotbed.v1.WorkspaceService.PrepareSnapshot:input_type -> hotbed.v1.PrepareSnapshotRequest
+	130, // 692: hotbed.v1.WorkspaceService.SnapshotWorkspace:input_type -> hotbed.v1.SnapshotWorkspaceRequest
+	131, // 693: hotbed.v1.WorkspaceService.GetWorkspaceSnapshot:input_type -> hotbed.v1.GetWorkspaceSnapshotRequest
+	132, // 694: hotbed.v1.WorkspaceService.ListWorkspaceSnapshots:input_type -> hotbed.v1.ListWorkspaceSnapshotsRequest
+	134, // 695: hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot:input_type -> hotbed.v1.DeleteWorkspaceSnapshotRequest
+	136, // 696: hotbed.v1.WorkspaceService.CaptureWorkspaceBase:input_type -> hotbed.v1.CaptureWorkspaceBaseRequest
+	139, // 697: hotbed.v1.WorkspaceService.ListWorkspaceCaptures:input_type -> hotbed.v1.ListWorkspaceCapturesRequest
+	141, // 698: hotbed.v1.WorkspaceService.DeleteWorkspaceCapture:input_type -> hotbed.v1.DeleteWorkspaceCaptureRequest
+	260, // 699: hotbed.v1.WorkspaceService.MigrateWorkspace:input_type -> hotbed.v1.MigrateWorkspaceRequest
+	164, // 700: hotbed.v1.WorkspaceService.RunCommand:input_type -> hotbed.v1.RunCommandRequest
+	173, // 701: hotbed.v1.WorkspaceService.OpenShell:input_type -> hotbed.v1.OpenShellRequest
+	175, // 702: hotbed.v1.WorkspaceService.GetCommand:input_type -> hotbed.v1.GetCommandRequest
+	176, // 703: hotbed.v1.WorkspaceService.ListCommands:input_type -> hotbed.v1.ListCommandsRequest
+	178, // 704: hotbed.v1.WorkspaceService.StopCommand:input_type -> hotbed.v1.StopCommandRequest
+	179, // 705: hotbed.v1.WorkspaceService.PauseCommand:input_type -> hotbed.v1.PauseCommandRequest
+	180, // 706: hotbed.v1.WorkspaceService.ResumeCommand:input_type -> hotbed.v1.ResumeCommandRequest
+	181, // 707: hotbed.v1.WorkspaceService.StartCommand:input_type -> hotbed.v1.StartCommandRequest
+	182, // 708: hotbed.v1.WorkspaceService.FollowLog:input_type -> hotbed.v1.FollowLogRequest
+	222, // 709: hotbed.v1.WorkspaceService.GetLogLines:input_type -> hotbed.v1.GetLogLinesRequest
+	167, // 710: hotbed.v1.WorkspaceService.QueryOutput:input_type -> hotbed.v1.QueryOutputRequest
+	170, // 711: hotbed.v1.WorkspaceService.DetachCommand:input_type -> hotbed.v1.DetachCommandRequest
+	171, // 712: hotbed.v1.WorkspaceService.SendInput:input_type -> hotbed.v1.SendInputRequest
+	298, // 713: hotbed.v1.WorkspaceService.InspectCommand:input_type -> hotbed.v1.InspectCommandRequest
+	311, // 714: hotbed.v1.WorkspaceService.TraceCommand:input_type -> hotbed.v1.TraceCommandRequest
+	316, // 715: hotbed.v1.WorkspaceService.SampleCommand:input_type -> hotbed.v1.SampleCommandRequest
+	327, // 716: hotbed.v1.WorkspaceService.GetProfile:input_type -> hotbed.v1.GetProfileRequest
+	282, // 717: hotbed.v1.WorkspaceService.GetDaemonLogs:input_type -> hotbed.v1.GetDaemonLogsRequest
+	78,  // 718: hotbed.v1.WorkspaceService.UpgradeSystem:input_type -> hotbed.v1.WorkerUpgradeSystemRequest
+	44,  // 719: hotbed.v1.WorkspaceService.RelayCloudRequest:input_type -> hotbed.v1.RelayCloudRequestRequest
+	266, // 720: hotbed.v1.WorkspaceService.PrepareWorkspaceMigration:input_type -> hotbed.v1.PrepareWorkspaceMigrationRequest
+	268, // 721: hotbed.v1.WorkspaceService.FreezeWorkspaceMigration:input_type -> hotbed.v1.FreezeWorkspaceMigrationRequest
+	270, // 722: hotbed.v1.WorkspaceService.ImportWorkspaceMigration:input_type -> hotbed.v1.ImportWorkspaceMigrationRequest
+	272, // 723: hotbed.v1.WorkspaceService.FinalizeWorkspaceMigration:input_type -> hotbed.v1.FinalizeWorkspaceMigrationRequest
+	274, // 724: hotbed.v1.WorkspaceService.AbortWorkspaceMigration:input_type -> hotbed.v1.AbortWorkspaceMigrationRequest
+	547, // 725: hotbed.v1.WorkspaceService.ImportOSBaseImage:input_type -> hotbed.v1.ImportOSBaseImageRequest
+	290, // 726: hotbed.v1.ScheduleService.PutSchedule:input_type -> hotbed.v1.PutScheduleRequest
+	291, // 727: hotbed.v1.ScheduleService.ListSchedules:input_type -> hotbed.v1.ListSchedulesRequest
+	293, // 728: hotbed.v1.ScheduleService.GetSchedule:input_type -> hotbed.v1.GetScheduleRequest
+	294, // 729: hotbed.v1.ScheduleService.DeleteSchedule:input_type -> hotbed.v1.DeleteScheduleRequest
+	296, // 730: hotbed.v1.ScheduleService.RunSchedule:input_type -> hotbed.v1.RunScheduleRequest
+	297, // 731: hotbed.v1.ScheduleService.PauseSchedule:input_type -> hotbed.v1.PauseScheduleRequest
+	340, // 732: hotbed.v1.QuestionService.AddQuestions:input_type -> hotbed.v1.AddQuestionsRequest
+	342, // 733: hotbed.v1.QuestionService.EditQuestion:input_type -> hotbed.v1.EditQuestionRequest
+	343, // 734: hotbed.v1.QuestionService.DeleteQuestion:input_type -> hotbed.v1.DeleteQuestionRequest
+	344, // 735: hotbed.v1.QuestionService.ListQuestions:input_type -> hotbed.v1.ListQuestionsRequest
+	347, // 736: hotbed.v1.QuestionService.ListQuestionProjects:input_type -> hotbed.v1.ListQuestionProjectsRequest
+	350, // 737: hotbed.v1.QuestionService.GetQuestion:input_type -> hotbed.v1.GetQuestionRequest
+	351, // 738: hotbed.v1.QuestionService.AnswerQuestion:input_type -> hotbed.v1.AnswerQuestionRequest
+	352, // 739: hotbed.v1.QuestionService.DismissQuestion:input_type -> hotbed.v1.DismissQuestionRequest
+	353, // 740: hotbed.v1.QuestionService.ReviseQuestion:input_type -> hotbed.v1.ReviseQuestionRequest
+	354, // 741: hotbed.v1.QuestionService.ReopenQuestion:input_type -> hotbed.v1.ReopenQuestionRequest
+	355, // 742: hotbed.v1.QuestionService.MoveQuestion:input_type -> hotbed.v1.MoveQuestionRequest
+	356, // 743: hotbed.v1.QuestionService.AckQuestions:input_type -> hotbed.v1.AckQuestionsRequest
+	365, // 744: hotbed.v1.ReviewService.RequestReview:input_type -> hotbed.v1.RequestReviewRequest
+	366, // 745: hotbed.v1.ReviewService.ListReviews:input_type -> hotbed.v1.ListReviewsRequest
+	368, // 746: hotbed.v1.ReviewService.GetReview:input_type -> hotbed.v1.GetReviewRequest
+	369, // 747: hotbed.v1.ReviewService.StartReview:input_type -> hotbed.v1.StartReviewRequest
+	370, // 748: hotbed.v1.ReviewService.AddFindings:input_type -> hotbed.v1.AddFindingsRequest
+	372, // 749: hotbed.v1.ReviewService.FinishReview:input_type -> hotbed.v1.FinishReviewRequest
+	373, // 750: hotbed.v1.ReviewService.CancelReview:input_type -> hotbed.v1.CancelReviewRequest
+	374, // 751: hotbed.v1.ReviewService.CloseReview:input_type -> hotbed.v1.CloseReviewRequest
+	375, // 752: hotbed.v1.ReviewService.DecideFindings:input_type -> hotbed.v1.DecideFindingsRequest
+	377, // 753: hotbed.v1.ReviewService.Respond:input_type -> hotbed.v1.RespondRequest
+	378, // 754: hotbed.v1.ReviewService.ListResponses:input_type -> hotbed.v1.ListResponsesRequest
+	388, // 755: hotbed.v1.ReviewService.SetWalkthrough:input_type -> hotbed.v1.SetWalkthroughRequest
+	389, // 756: hotbed.v1.ReviewService.GetWalkthrough:input_type -> hotbed.v1.GetWalkthroughRequest
+	393, // 757: hotbed.v1.ReviewService.SubmitReviewComments:input_type -> hotbed.v1.SubmitReviewCommentsRequest
+	395, // 758: hotbed.v1.GitAuthService.StartGitHubLogin:input_type -> hotbed.v1.StartGitHubLoginRequest
+	397, // 759: hotbed.v1.GitAuthService.CompleteGitHubLogin:input_type -> hotbed.v1.CompleteGitHubLoginRequest
+	398, // 760: hotbed.v1.GitAuthService.PutGitCredential:input_type -> hotbed.v1.PutGitCredentialRequest
+	399, // 761: hotbed.v1.GitAuthService.ListGitCredentials:input_type -> hotbed.v1.ListGitCredentialsRequest
+	401, // 762: hotbed.v1.GitAuthService.DeleteGitCredential:input_type -> hotbed.v1.DeleteGitCredentialRequest
+	403, // 763: hotbed.v1.GitAuthService.MintGitToken:input_type -> hotbed.v1.MintGitTokenRequest
+	405, // 764: hotbed.v1.GitAuthService.ProxyGitHubAPI:input_type -> hotbed.v1.ProxyGitHubAPIRequest
+	408, // 765: hotbed.v1.CloudflareAuthService.StartCloudflareLogin:input_type -> hotbed.v1.StartCloudflareLoginRequest
+	410, // 766: hotbed.v1.CloudflareAuthService.CompleteCloudflareLogin:input_type -> hotbed.v1.CompleteCloudflareLoginRequest
+	411, // 767: hotbed.v1.CloudflareAuthService.PutCloudflareCredential:input_type -> hotbed.v1.PutCloudflareCredentialRequest
+	412, // 768: hotbed.v1.CloudflareAuthService.ListCloudflareCredentials:input_type -> hotbed.v1.ListCloudflareCredentialsRequest
+	414, // 769: hotbed.v1.CloudflareAuthService.DeleteCloudflareCredential:input_type -> hotbed.v1.DeleteCloudflareCredentialRequest
+	416, // 770: hotbed.v1.CloudflareAuthService.ProxyCloudflareAPI:input_type -> hotbed.v1.ProxyCloudflareAPIRequest
+	418, // 771: hotbed.v1.IssueService.ReportIssue:input_type -> hotbed.v1.ReportIssueRequest
+	427, // 772: hotbed.v1.MemoryService.ProposeMemory:input_type -> hotbed.v1.ProposeMemoryRequest
+	428, // 773: hotbed.v1.MemoryService.ListMemories:input_type -> hotbed.v1.ListMemoriesRequest
+	431, // 774: hotbed.v1.MemoryService.GetMemories:input_type -> hotbed.v1.GetMemoriesRequest
+	433, // 775: hotbed.v1.MemoryService.ShowMemory:input_type -> hotbed.v1.ShowMemoryRequest
+	434, // 776: hotbed.v1.MemoryService.ReviseMemory:input_type -> hotbed.v1.ReviseMemoryRequest
+	435, // 777: hotbed.v1.MemoryService.ArchiveMemory:input_type -> hotbed.v1.ArchiveMemoryRequest
+	436, // 778: hotbed.v1.MemoryService.RestoreMemory:input_type -> hotbed.v1.RestoreMemoryRequest
+	437, // 779: hotbed.v1.MemoryService.DeleteMemory:input_type -> hotbed.v1.DeleteMemoryRequest
+	438, // 780: hotbed.v1.MemoryService.MoveMemory:input_type -> hotbed.v1.MoveMemoryRequest
+	447, // 781: hotbed.v1.SkillService.PutSkill:input_type -> hotbed.v1.PutSkillRequest
+	448, // 782: hotbed.v1.SkillService.ListSkills:input_type -> hotbed.v1.ListSkillsRequest
+	450, // 783: hotbed.v1.SkillService.GetSkill:input_type -> hotbed.v1.GetSkillRequest
+	452, // 784: hotbed.v1.SkillService.ShowSkill:input_type -> hotbed.v1.ShowSkillRequest
+	453, // 785: hotbed.v1.SkillService.ReviseSkill:input_type -> hotbed.v1.ReviseSkillRequest
+	454, // 786: hotbed.v1.SkillService.ArchiveSkill:input_type -> hotbed.v1.ArchiveSkillRequest
+	455, // 787: hotbed.v1.SkillService.RestoreSkill:input_type -> hotbed.v1.RestoreSkillRequest
+	456, // 788: hotbed.v1.SkillService.DeleteSkill:input_type -> hotbed.v1.DeleteSkillRequest
+	457, // 789: hotbed.v1.SkillService.MoveSkill:input_type -> hotbed.v1.MoveSkillRequest
+	477, // 790: hotbed.v1.BoardService.PostBoardMessage:input_type -> hotbed.v1.PostBoardMessageRequest
+	478, // 791: hotbed.v1.BoardService.EditBoardMessage:input_type -> hotbed.v1.EditBoardMessageRequest
+	479, // 792: hotbed.v1.BoardService.DeleteBoardMessage:input_type -> hotbed.v1.DeleteBoardMessageRequest
+	480, // 793: hotbed.v1.BoardService.ReactBoardMessage:input_type -> hotbed.v1.ReactBoardMessageRequest
+	481, // 794: hotbed.v1.BoardService.LabelBoardMessage:input_type -> hotbed.v1.LabelBoardMessageRequest
+	482, // 795: hotbed.v1.BoardService.ListBoardThreads:input_type -> hotbed.v1.ListBoardThreadsRequest
+	484, // 796: hotbed.v1.BoardService.GetBoardThread:input_type -> hotbed.v1.GetBoardThreadRequest
+	486, // 797: hotbed.v1.BoardService.ListBoardEvents:input_type -> hotbed.v1.ListBoardEventsRequest
+	488, // 798: hotbed.v1.BoardService.ListBoardActors:input_type -> hotbed.v1.ListBoardActorsRequest
+	490, // 799: hotbed.v1.BoardService.UploadBoardAttachment:input_type -> hotbed.v1.UploadBoardAttachmentRequest
+	491, // 800: hotbed.v1.BoardService.DownloadBoardAttachment:input_type -> hotbed.v1.DownloadBoardAttachmentRequest
+	493, // 801: hotbed.v1.BoardService.ListBoardSchemas:input_type -> hotbed.v1.ListBoardSchemasRequest
+	495, // 802: hotbed.v1.BoardService.GetBoardSchema:input_type -> hotbed.v1.GetBoardSchemaRequest
+	496, // 803: hotbed.v1.BoardService.CreateBoardSchema:input_type -> hotbed.v1.CreateBoardSchemaRequest
+	498, // 804: hotbed.v1.BoardService.ScheduleBoardMessage:input_type -> hotbed.v1.ScheduleBoardMessageRequest
+	499, // 805: hotbed.v1.BoardService.ListBoardSchedules:input_type -> hotbed.v1.ListBoardSchedulesRequest
+	501, // 806: hotbed.v1.BoardService.CancelBoardSchedule:input_type -> hotbed.v1.CancelBoardScheduleRequest
+	503, // 807: hotbed.v1.BoardService.CreateBoardTask:input_type -> hotbed.v1.CreateBoardTaskRequest
+	506, // 808: hotbed.v1.BoardService.BatchCreateBoardTasks:input_type -> hotbed.v1.BatchCreateBoardTasksRequest
+	508, // 809: hotbed.v1.BoardService.ListBoardTasks:input_type -> hotbed.v1.ListBoardTasksRequest
+	510, // 810: hotbed.v1.BoardService.ClaimBoardTask:input_type -> hotbed.v1.ClaimBoardTaskRequest
+	511, // 811: hotbed.v1.BoardService.RenewBoardTask:input_type -> hotbed.v1.RenewBoardTaskRequest
+	512, // 812: hotbed.v1.BoardService.ReleaseBoardTask:input_type -> hotbed.v1.ReleaseBoardTaskRequest
+	513, // 813: hotbed.v1.BoardService.CompleteBoardTask:input_type -> hotbed.v1.CompleteBoardTaskRequest
+	514, // 814: hotbed.v1.BoardService.FailBoardTask:input_type -> hotbed.v1.FailBoardTaskRequest
+	515, // 815: hotbed.v1.BoardService.BlockBoardTask:input_type -> hotbed.v1.BlockBoardTaskRequest
+	516, // 816: hotbed.v1.BoardService.UnblockBoardTask:input_type -> hotbed.v1.UnblockBoardTaskRequest
+	517, // 817: hotbed.v1.BoardService.ReopenBoardTask:input_type -> hotbed.v1.ReopenBoardTaskRequest
+	518, // 818: hotbed.v1.BoardService.AssignBoardTask:input_type -> hotbed.v1.AssignBoardTaskRequest
+	519, // 819: hotbed.v1.BoardService.SetBoardTaskNeeds:input_type -> hotbed.v1.SetBoardTaskNeedsRequest
+	520, // 820: hotbed.v1.BoardService.CancelBoardTask:input_type -> hotbed.v1.CancelBoardTaskRequest
+	523, // 821: hotbed.v1.BoardService.ImportBoard:input_type -> hotbed.v1.ImportBoardRequest
+	527, // 822: hotbed.v1.CloudService.ListCloudOffers:input_type -> hotbed.v1.ListCloudOffersRequest
+	529, // 823: hotbed.v1.CloudService.CreateCloudNode:input_type -> hotbed.v1.CreateCloudNodeRequest
+	530, // 824: hotbed.v1.CloudService.ListCloudNodes:input_type -> hotbed.v1.ListCloudNodesRequest
+	532, // 825: hotbed.v1.CloudService.UpdateCloudNode:input_type -> hotbed.v1.UpdateCloudNodeRequest
+	533, // 826: hotbed.v1.CloudService.DestroyCloudNode:input_type -> hotbed.v1.DestroyCloudNodeRequest
+	535, // 827: hotbed.v1.CloudService.PutCloudSecret:input_type -> hotbed.v1.PutCloudSecretRequest
+	536, // 828: hotbed.v1.CloudService.ListCloudSecrets:input_type -> hotbed.v1.ListCloudSecretsRequest
+	538, // 829: hotbed.v1.CloudService.DeleteCloudSecret:input_type -> hotbed.v1.DeleteCloudSecretRequest
+	539, // 830: hotbed.v1.CloudService.ReportCloudBoot:input_type -> hotbed.v1.ReportCloudBootRequest
+	541, // 831: hotbed.v1.CloudService.TakeCloudBootSecrets:input_type -> hotbed.v1.TakeCloudBootSecretsRequest
+	556, // 832: hotbed.v1.CIService.StartCIRun:input_type -> hotbed.v1.StartCIRunRequest
+	557, // 833: hotbed.v1.CIService.ListCIRuns:input_type -> hotbed.v1.ListCIRunsRequest
+	559, // 834: hotbed.v1.CIService.GetCIRun:input_type -> hotbed.v1.GetCIRunRequest
+	560, // 835: hotbed.v1.CIService.RerunCINodes:input_type -> hotbed.v1.RerunCINodesRequest
+	561, // 836: hotbed.v1.CIService.CancelCIRun:input_type -> hotbed.v1.CancelCIRunRequest
+	562, // 837: hotbed.v1.CIService.GetCILog:input_type -> hotbed.v1.GetCILogRequest
+	564, // 838: hotbed.v1.CIService.GetCIOutput:input_type -> hotbed.v1.GetCIOutputRequest
+	567, // 839: hotbed.v1.CIService.ListCIArtifacts:input_type -> hotbed.v1.ListCIArtifactsRequest
+	569, // 840: hotbed.v1.CIService.GetCIArtifact:input_type -> hotbed.v1.GetCIArtifactRequest
+	572, // 841: hotbed.v1.CIService.SweepCIObjects:input_type -> hotbed.v1.SweepCIObjectsRequest
+	581, // 842: hotbed.v1.CIService.RegisterCIWorkflow:input_type -> hotbed.v1.RegisterCIWorkflowRequest
+	582, // 843: hotbed.v1.CIService.ListCIWorkflows:input_type -> hotbed.v1.ListCIWorkflowsRequest
+	584, // 844: hotbed.v1.CIService.TriggerCIWorkflow:input_type -> hotbed.v1.TriggerCIWorkflowRequest
+	585, // 845: hotbed.v1.CIService.UnregisterCIWorkflow:input_type -> hotbed.v1.UnregisterCIWorkflowRequest
+	588, // 846: hotbed.v1.CIService.CreateCIWebhook:input_type -> hotbed.v1.CreateCIWebhookRequest
+	590, // 847: hotbed.v1.CIService.ListCIWebhooks:input_type -> hotbed.v1.ListCIWebhooksRequest
+	592, // 848: hotbed.v1.CIService.GetCIWebhook:input_type -> hotbed.v1.GetCIWebhookRequest
+	593, // 849: hotbed.v1.CIService.UpdateCIWebhook:input_type -> hotbed.v1.UpdateCIWebhookRequest
+	595, // 850: hotbed.v1.CIService.DeleteCIWebhook:input_type -> hotbed.v1.DeleteCIWebhookRequest
+	598, // 851: hotbed.v1.CIService.SkipCIJobs:input_type -> hotbed.v1.SkipCIJobsRequest
+	600, // 852: hotbed.v1.CIService.ListCISkips:input_type -> hotbed.v1.ListCISkipsRequest
+	602, // 853: hotbed.v1.CIService.DeleteCISkip:input_type -> hotbed.v1.DeleteCISkipRequest
+	604, // 854: hotbed.v1.CIService.FindCoveringCIJobs:input_type -> hotbed.v1.FindCoveringCIJobsRequest
+	574, // 855: hotbed.v1.CIService.ReportCIJobResult:input_type -> hotbed.v1.ReportCIJobResultRequest
+	576, // 856: hotbed.v1.CIService.PutCIBlob:input_type -> hotbed.v1.PutCIBlobRequest
+	578, // 857: hotbed.v1.CIService.GetCIBlob:input_type -> hotbed.v1.GetCIBlobRequest
+	616, // 858: hotbed.v1.AgentService.SetAgent:input_type -> hotbed.v1.SetAgentRequest
+	617, // 859: hotbed.v1.AgentService.TakeoverAgent:input_type -> hotbed.v1.TakeoverAgentRequest
+	618, // 860: hotbed.v1.AgentService.ListAgents:input_type -> hotbed.v1.ListAgentsRequest
+	620, // 861: hotbed.v1.AgentService.ShowAgent:input_type -> hotbed.v1.ShowAgentRequest
+	621, // 862: hotbed.v1.AgentService.EditAgent:input_type -> hotbed.v1.EditAgentRequest
+	622, // 863: hotbed.v1.AgentService.ArchiveAgent:input_type -> hotbed.v1.ArchiveAgentRequest
+	623, // 864: hotbed.v1.AgentService.RestoreAgent:input_type -> hotbed.v1.RestoreAgentRequest
+	624, // 865: hotbed.v1.AgentService.DeleteAgent:input_type -> hotbed.v1.DeleteAgentRequest
+	625, // 866: hotbed.v1.AgentService.MoveAgent:input_type -> hotbed.v1.MoveAgentRequest
+	626, // 867: hotbed.v1.AgentService.SendAgentMessage:input_type -> hotbed.v1.SendAgentMessageRequest
+	628, // 868: hotbed.v1.AgentService.ListAgentMessages:input_type -> hotbed.v1.ListAgentMessagesRequest
+	649, // 869: hotbed.v1.BenchmarkService.RecordBenchmark:input_type -> hotbed.v1.RecordBenchmarkRequest
+	650, // 870: hotbed.v1.BenchmarkService.ListBenchmarks:input_type -> hotbed.v1.ListBenchmarksRequest
+	652, // 871: hotbed.v1.BenchmarkService.GetBenchmark:input_type -> hotbed.v1.GetBenchmarkRequest
+	653, // 872: hotbed.v1.BenchmarkService.CompareBenchmarks:input_type -> hotbed.v1.CompareBenchmarksRequest
+	657, // 873: hotbed.v1.BenchmarkService.UpdateBenchmark:input_type -> hotbed.v1.UpdateBenchmarkRequest
+	658, // 874: hotbed.v1.BenchmarkService.DeleteBenchmark:input_type -> hotbed.v1.DeleteBenchmarkRequest
+	61,  // 875: hotbed.v1.ClusterService.Join:output_type -> hotbed.v1.JoinResponse
+	233, // 876: hotbed.v1.ClusterService.PushEvents:output_type -> hotbed.v1.PushEventsResponse
+	240, // 877: hotbed.v1.ClusterService.Heartbeat:output_type -> hotbed.v1.HeartbeatResponse
+	542, // 878: hotbed.v1.ClusterService.GetCladefsSecrets:output_type -> hotbed.v1.CladefsSecrets
+	546, // 879: hotbed.v1.ClusterService.EnsureOSBaseImage:output_type -> hotbed.v1.EnsureOSBaseImageResponse
+	63,  // 880: hotbed.v1.ClusterService.ListNodes:output_type -> hotbed.v1.ListNodesResponse
+	65,  // 881: hotbed.v1.ClusterService.GetBuild:output_type -> hotbed.v1.Build
+	92,  // 882: hotbed.v1.ClusterService.ListRepos:output_type -> hotbed.v1.ListReposResponse
+	82,  // 883: hotbed.v1.ClusterService.PutRepo:output_type -> hotbed.v1.Repo
+	95,  // 884: hotbed.v1.ClusterService.DeleteRepo:output_type -> hotbed.v1.DeleteRepoResponse
+	191, // 885: hotbed.v1.ClusterService.RebuildProject:output_type -> hotbed.v1.Project
+	191, // 886: hotbed.v1.ClusterService.SetProjectHosts:output_type -> hotbed.v1.Project
+	191, // 887: hotbed.v1.ClusterService.PutStep:output_type -> hotbed.v1.Project
+	191, // 888: hotbed.v1.ClusterService.DeleteStep:output_type -> hotbed.v1.Project
+	88,  // 889: hotbed.v1.ClusterService.ListSteps:output_type -> hotbed.v1.ListStepsResponse
+	191, // 890: hotbed.v1.ClusterService.AddProject:output_type -> hotbed.v1.Project
+	191, // 891: hotbed.v1.ClusterService.RemoveProjectRepos:output_type -> hotbed.v1.Project
+	197, // 892: hotbed.v1.ClusterService.ListProjects:output_type -> hotbed.v1.ListProjectsResponse
+	191, // 893: hotbed.v1.ClusterService.GetProject:output_type -> hotbed.v1.Project
+	199, // 894: hotbed.v1.ClusterService.ListBases:output_type -> hotbed.v1.ListBasesResponse
+	202, // 895: hotbed.v1.ClusterService.ListFreshens:output_type -> hotbed.v1.ListFreshensResponse
+	204, // 896: hotbed.v1.ClusterService.GetFreshen:output_type -> hotbed.v1.GetFreshenResponse
+	252, // 897: hotbed.v1.ClusterService.GetSnapshot:output_type -> hotbed.v1.Snapshot
+	148, // 898: hotbed.v1.ClusterService.GetCommandDiagnostics:output_type -> hotbed.v1.GetCommandDiagnosticsResponse
+	150, // 899: hotbed.v1.ClusterService.SaveCommandDiagnostics:output_type -> hotbed.v1.SaveCommandDiagnosticsResponse
+	153, // 900: hotbed.v1.ClusterService.ListCommandSamples:output_type -> hotbed.v1.ListCommandSamplesResponse
+	151, // 901: hotbed.v1.ClusterService.GetCommandSample:output_type -> hotbed.v1.CommandSample
+	156, // 902: hotbed.v1.ClusterService.SaveCommandSample:output_type -> hotbed.v1.SaveCommandSampleResponse
+	159, // 903: hotbed.v1.ClusterService.PushCommandOutput:output_type -> hotbed.v1.PushCommandOutputResponse
+	285, // 904: hotbed.v1.ClusterService.PushDaemonLogs:output_type -> hotbed.v1.PushDaemonLogsResponse
+	277, // 905: hotbed.v1.ClusterService.GetNode:output_type -> hotbed.v1.NodeDetail
+	55,  // 906: hotbed.v1.ClusterService.RetireNode:output_type -> hotbed.v1.Node
+	258, // 907: hotbed.v1.ClusterService.DrainNode:output_type -> hotbed.v1.DrainNodeResponse
+	55,  // 908: hotbed.v1.ClusterService.UncordonNode:output_type -> hotbed.v1.Node
+	279, // 909: hotbed.v1.ClusterService.ListPlacements:output_type -> hotbed.v1.ListPlacementsResponse
+	281, // 910: hotbed.v1.ClusterService.ListEvents:output_type -> hotbed.v1.ListEventsResponse
+	72,  // 911: hotbed.v1.ClusterService.GetWorkerConfig:output_type -> hotbed.v1.GetWorkerConfigResponse
+	70,  // 912: hotbed.v1.ClusterService.SetWorkerConfig:output_type -> hotbed.v1.WorkerConfig
+	75,  // 913: hotbed.v1.ClusterService.DeleteWorkerConfig:output_type -> hotbed.v1.DeleteWorkerConfigResponse
+	80,  // 914: hotbed.v1.ClusterService.UpgradeSystem:output_type -> hotbed.v1.UpgradeSystemResponse
+	184, // 915: hotbed.v1.SessionService.StartSession:output_type -> hotbed.v1.Session
+	211, // 916: hotbed.v1.SessionService.GetSession:output_type -> hotbed.v1.GetSessionResponse
+	188, // 917: hotbed.v1.SessionService.ListSessions:output_type -> hotbed.v1.ListSessionsResponse
+	190, // 918: hotbed.v1.SessionService.SearchSessions:output_type -> hotbed.v1.SearchSessionsResponse
+	184, // 919: hotbed.v1.SessionService.EndSession:output_type -> hotbed.v1.Session
+	215, // 920: hotbed.v1.SessionService.WatchSession:output_type -> hotbed.v1.SessionEvents
+	215, // 921: hotbed.v1.SessionService.Poll:output_type -> hotbed.v1.SessionEvents
+	102, // 922: hotbed.v1.WorkspaceService.CreateWorkspace:output_type -> hotbed.v1.Workspace
+	102, // 923: hotbed.v1.WorkspaceService.GetWorkspace:output_type -> hotbed.v1.Workspace
+	102, // 924: hotbed.v1.WorkspaceService.WatchWorkspace:output_type -> hotbed.v1.Workspace
+	109, // 925: hotbed.v1.WorkspaceService.ListWorkspaces:output_type -> hotbed.v1.ListWorkspacesResponse
+	111, // 926: hotbed.v1.WorkspaceService.ReleaseWorkspace:output_type -> hotbed.v1.ReleaseWorkspaceResponse
+	115, // 927: hotbed.v1.WorkspaceService.Sync:output_type -> hotbed.v1.SyncResponse
+	118, // 928: hotbed.v1.WorkspaceService.ListFiles:output_type -> hotbed.v1.ListFilesResponse
+	120, // 929: hotbed.v1.WorkspaceService.GetFile:output_type -> hotbed.v1.FileContent
+	122, // 930: hotbed.v1.WorkspaceService.DownloadFiles:output_type -> hotbed.v1.FileArchiveChunk
+	124, // 931: hotbed.v1.WorkspaceService.PutFile:output_type -> hotbed.v1.PutFileResponse
+	126, // 932: hotbed.v1.WorkspaceService.DeleteFile:output_type -> hotbed.v1.DeleteFileResponse
+	129, // 933: hotbed.v1.WorkspaceService.PrepareSnapshot:output_type -> hotbed.v1.PrepareSnapshotResponse
+	127, // 934: hotbed.v1.WorkspaceService.SnapshotWorkspace:output_type -> hotbed.v1.WorkspaceSnapshot
+	127, // 935: hotbed.v1.WorkspaceService.GetWorkspaceSnapshot:output_type -> hotbed.v1.WorkspaceSnapshot
+	133, // 936: hotbed.v1.WorkspaceService.ListWorkspaceSnapshots:output_type -> hotbed.v1.ListWorkspaceSnapshotsResponse
+	135, // 937: hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot:output_type -> hotbed.v1.DeleteWorkspaceSnapshotResponse
+	50,  // 938: hotbed.v1.WorkspaceService.CaptureWorkspaceBase:output_type -> hotbed.v1.SharedBase
+	140, // 939: hotbed.v1.WorkspaceService.ListWorkspaceCaptures:output_type -> hotbed.v1.ListWorkspaceCapturesResponse
+	142, // 940: hotbed.v1.WorkspaceService.DeleteWorkspaceCapture:output_type -> hotbed.v1.DeleteWorkspaceCaptureResponse
+	261, // 941: hotbed.v1.WorkspaceService.MigrateWorkspace:output_type -> hotbed.v1.MigratedWorkspace
+	162, // 942: hotbed.v1.WorkspaceService.RunCommand:output_type -> hotbed.v1.Command
+	174, // 943: hotbed.v1.WorkspaceService.OpenShell:output_type -> hotbed.v1.OpenShellResponse
+	162, // 944: hotbed.v1.WorkspaceService.GetCommand:output_type -> hotbed.v1.Command
+	177, // 945: hotbed.v1.WorkspaceService.ListCommands:output_type -> hotbed.v1.ListCommandsResponse
+	162, // 946: hotbed.v1.WorkspaceService.StopCommand:output_type -> hotbed.v1.Command
+	162, // 947: hotbed.v1.WorkspaceService.PauseCommand:output_type -> hotbed.v1.Command
+	162, // 948: hotbed.v1.WorkspaceService.ResumeCommand:output_type -> hotbed.v1.Command
+	162, // 949: hotbed.v1.WorkspaceService.StartCommand:output_type -> hotbed.v1.Command
+	183, // 950: hotbed.v1.WorkspaceService.FollowLog:output_type -> hotbed.v1.LogChunk
+	223, // 951: hotbed.v1.WorkspaceService.GetLogLines:output_type -> hotbed.v1.CommandLog
+	169, // 952: hotbed.v1.WorkspaceService.QueryOutput:output_type -> hotbed.v1.OutputQuery
+	162, // 953: hotbed.v1.WorkspaceService.DetachCommand:output_type -> hotbed.v1.Command
+	172, // 954: hotbed.v1.WorkspaceService.SendInput:output_type -> hotbed.v1.SendInputResponse
+	310, // 955: hotbed.v1.WorkspaceService.InspectCommand:output_type -> hotbed.v1.InspectCommandResponse
+	315, // 956: hotbed.v1.WorkspaceService.TraceCommand:output_type -> hotbed.v1.TraceCommandChunk
+	317, // 957: hotbed.v1.WorkspaceService.SampleCommand:output_type -> hotbed.v1.SampleCommandChunk
+	332, // 958: hotbed.v1.WorkspaceService.GetProfile:output_type -> hotbed.v1.CommandProfile
+	287, // 959: hotbed.v1.WorkspaceService.GetDaemonLogs:output_type -> hotbed.v1.GetDaemonLogsResponse
+	79,  // 960: hotbed.v1.WorkspaceService.UpgradeSystem:output_type -> hotbed.v1.NodeSystemUpgrade
+	45,  // 961: hotbed.v1.WorkspaceService.RelayCloudRequest:output_type -> hotbed.v1.RelayCloudRequestResponse
+	267, // 962: hotbed.v1.WorkspaceService.PrepareWorkspaceMigration:output_type -> hotbed.v1.PrepareWorkspaceMigrationResponse
+	269, // 963: hotbed.v1.WorkspaceService.FreezeWorkspaceMigration:output_type -> hotbed.v1.FreezeWorkspaceMigrationResponse
+	271, // 964: hotbed.v1.WorkspaceService.ImportWorkspaceMigration:output_type -> hotbed.v1.ImportWorkspaceMigrationResponse
+	273, // 965: hotbed.v1.WorkspaceService.FinalizeWorkspaceMigration:output_type -> hotbed.v1.FinalizeWorkspaceMigrationResponse
+	275, // 966: hotbed.v1.WorkspaceService.AbortWorkspaceMigration:output_type -> hotbed.v1.AbortWorkspaceMigrationResponse
+	548, // 967: hotbed.v1.WorkspaceService.ImportOSBaseImage:output_type -> hotbed.v1.ImportOSBaseImageResponse
+	288, // 968: hotbed.v1.ScheduleService.PutSchedule:output_type -> hotbed.v1.ScheduledCommand
+	292, // 969: hotbed.v1.ScheduleService.ListSchedules:output_type -> hotbed.v1.ListSchedulesResponse
+	288, // 970: hotbed.v1.ScheduleService.GetSchedule:output_type -> hotbed.v1.ScheduledCommand
+	295, // 971: hotbed.v1.ScheduleService.DeleteSchedule:output_type -> hotbed.v1.DeleteScheduleResponse
+	289, // 972: hotbed.v1.ScheduleService.RunSchedule:output_type -> hotbed.v1.ScheduledRun
+	288, // 973: hotbed.v1.ScheduleService.PauseSchedule:output_type -> hotbed.v1.ScheduledCommand
+	341, // 974: hotbed.v1.QuestionService.AddQuestions:output_type -> hotbed.v1.AddQuestionsResponse
+	338, // 975: hotbed.v1.QuestionService.EditQuestion:output_type -> hotbed.v1.Question
+	338, // 976: hotbed.v1.QuestionService.DeleteQuestion:output_type -> hotbed.v1.Question
+	346, // 977: hotbed.v1.QuestionService.ListQuestions:output_type -> hotbed.v1.ListQuestionsResponse
+	348, // 978: hotbed.v1.QuestionService.ListQuestionProjects:output_type -> hotbed.v1.ListQuestionProjectsResponse
+	338, // 979: hotbed.v1.QuestionService.GetQuestion:output_type -> hotbed.v1.Question
+	338, // 980: hotbed.v1.QuestionService.AnswerQuestion:output_type -> hotbed.v1.Question
+	338, // 981: hotbed.v1.QuestionService.DismissQuestion:output_type -> hotbed.v1.Question
+	338, // 982: hotbed.v1.QuestionService.ReviseQuestion:output_type -> hotbed.v1.Question
+	338, // 983: hotbed.v1.QuestionService.ReopenQuestion:output_type -> hotbed.v1.Question
+	338, // 984: hotbed.v1.QuestionService.MoveQuestion:output_type -> hotbed.v1.Question
+	357, // 985: hotbed.v1.QuestionService.AckQuestions:output_type -> hotbed.v1.AckQuestionsResponse
+	363, // 986: hotbed.v1.ReviewService.RequestReview:output_type -> hotbed.v1.Review
+	367, // 987: hotbed.v1.ReviewService.ListReviews:output_type -> hotbed.v1.ListReviewsResponse
+	363, // 988: hotbed.v1.ReviewService.GetReview:output_type -> hotbed.v1.Review
+	363, // 989: hotbed.v1.ReviewService.StartReview:output_type -> hotbed.v1.Review
+	371, // 990: hotbed.v1.ReviewService.AddFindings:output_type -> hotbed.v1.AddFindingsResponse
+	363, // 991: hotbed.v1.ReviewService.FinishReview:output_type -> hotbed.v1.Review
+	363, // 992: hotbed.v1.ReviewService.CancelReview:output_type -> hotbed.v1.Review
+	363, // 993: hotbed.v1.ReviewService.CloseReview:output_type -> hotbed.v1.Review
+	376, // 994: hotbed.v1.ReviewService.DecideFindings:output_type -> hotbed.v1.DecideFindingsResponse
+	364, // 995: hotbed.v1.ReviewService.Respond:output_type -> hotbed.v1.ReviewEvent
+	379, // 996: hotbed.v1.ReviewService.ListResponses:output_type -> hotbed.v1.ListResponsesResponse
+	387, // 997: hotbed.v1.ReviewService.SetWalkthrough:output_type -> hotbed.v1.ReviewWalkthrough
+	387, // 998: hotbed.v1.ReviewService.GetWalkthrough:output_type -> hotbed.v1.ReviewWalkthrough
+	391, // 999: hotbed.v1.ReviewService.SubmitReviewComments:output_type -> hotbed.v1.ReviewBatch
+	396, // 1000: hotbed.v1.GitAuthService.StartGitHubLogin:output_type -> hotbed.v1.GitHubLoginChallenge
+	394, // 1001: hotbed.v1.GitAuthService.CompleteGitHubLogin:output_type -> hotbed.v1.GitCredential
+	394, // 1002: hotbed.v1.GitAuthService.PutGitCredential:output_type -> hotbed.v1.GitCredential
+	400, // 1003: hotbed.v1.GitAuthService.ListGitCredentials:output_type -> hotbed.v1.ListGitCredentialsResponse
+	402, // 1004: hotbed.v1.GitAuthService.DeleteGitCredential:output_type -> hotbed.v1.DeleteGitCredentialResponse
+	404, // 1005: hotbed.v1.GitAuthService.MintGitToken:output_type -> hotbed.v1.GitToken
+	406, // 1006: hotbed.v1.GitAuthService.ProxyGitHubAPI:output_type -> hotbed.v1.ProxyGitHubAPIResponse
+	409, // 1007: hotbed.v1.CloudflareAuthService.StartCloudflareLogin:output_type -> hotbed.v1.CloudflareLoginChallenge
+	407, // 1008: hotbed.v1.CloudflareAuthService.CompleteCloudflareLogin:output_type -> hotbed.v1.CloudflareCredential
+	407, // 1009: hotbed.v1.CloudflareAuthService.PutCloudflareCredential:output_type -> hotbed.v1.CloudflareCredential
+	413, // 1010: hotbed.v1.CloudflareAuthService.ListCloudflareCredentials:output_type -> hotbed.v1.ListCloudflareCredentialsResponse
+	415, // 1011: hotbed.v1.CloudflareAuthService.DeleteCloudflareCredential:output_type -> hotbed.v1.DeleteCloudflareCredentialResponse
+	417, // 1012: hotbed.v1.CloudflareAuthService.ProxyCloudflareAPI:output_type -> hotbed.v1.ProxyCloudflareAPIResponse
+	475, // 1013: hotbed.v1.IssueService.ReportIssue:output_type -> hotbed.v1.BoardTaskResult
+	421, // 1014: hotbed.v1.MemoryService.ProposeMemory:output_type -> hotbed.v1.Memory
+	430, // 1015: hotbed.v1.MemoryService.ListMemories:output_type -> hotbed.v1.ListMemoriesResponse
+	432, // 1016: hotbed.v1.MemoryService.GetMemories:output_type -> hotbed.v1.GetMemoriesResponse
+	421, // 1017: hotbed.v1.MemoryService.ShowMemory:output_type -> hotbed.v1.Memory
+	421, // 1018: hotbed.v1.MemoryService.ReviseMemory:output_type -> hotbed.v1.Memory
+	421, // 1019: hotbed.v1.MemoryService.ArchiveMemory:output_type -> hotbed.v1.Memory
+	421, // 1020: hotbed.v1.MemoryService.RestoreMemory:output_type -> hotbed.v1.Memory
+	421, // 1021: hotbed.v1.MemoryService.DeleteMemory:output_type -> hotbed.v1.Memory
+	421, // 1022: hotbed.v1.MemoryService.MoveMemory:output_type -> hotbed.v1.Memory
+	443, // 1023: hotbed.v1.SkillService.PutSkill:output_type -> hotbed.v1.Skill
+	449, // 1024: hotbed.v1.SkillService.ListSkills:output_type -> hotbed.v1.ListSkillsResponse
+	451, // 1025: hotbed.v1.SkillService.GetSkill:output_type -> hotbed.v1.GetSkillResponse
+	443, // 1026: hotbed.v1.SkillService.ShowSkill:output_type -> hotbed.v1.Skill
+	443, // 1027: hotbed.v1.SkillService.ReviseSkill:output_type -> hotbed.v1.Skill
+	443, // 1028: hotbed.v1.SkillService.ArchiveSkill:output_type -> hotbed.v1.Skill
+	443, // 1029: hotbed.v1.SkillService.RestoreSkill:output_type -> hotbed.v1.Skill
+	443, // 1030: hotbed.v1.SkillService.DeleteSkill:output_type -> hotbed.v1.Skill
+	443, // 1031: hotbed.v1.SkillService.MoveSkill:output_type -> hotbed.v1.Skill
+	474, // 1032: hotbed.v1.BoardService.PostBoardMessage:output_type -> hotbed.v1.BoardMessageResult
+	474, // 1033: hotbed.v1.BoardService.EditBoardMessage:output_type -> hotbed.v1.BoardMessageResult
+	468, // 1034: hotbed.v1.BoardService.DeleteBoardMessage:output_type -> hotbed.v1.BoardMessage
+	468, // 1035: hotbed.v1.BoardService.ReactBoardMessage:output_type -> hotbed.v1.BoardMessage
+	468, // 1036: hotbed.v1.BoardService.LabelBoardMessage:output_type -> hotbed.v1.BoardMessage
+	483, // 1037: hotbed.v1.BoardService.ListBoardThreads:output_type -> hotbed.v1.ListBoardThreadsResponse
+	485, // 1038: hotbed.v1.BoardService.GetBoardThread:output_type -> hotbed.v1.GetBoardThreadResponse
+	487, // 1039: hotbed.v1.BoardService.ListBoardEvents:output_type -> hotbed.v1.ListBoardEventsResponse
+	489, // 1040: hotbed.v1.BoardService.ListBoardActors:output_type -> hotbed.v1.ListBoardActorsResponse
+	460, // 1041: hotbed.v1.BoardService.UploadBoardAttachment:output_type -> hotbed.v1.BoardAttachment
+	492, // 1042: hotbed.v1.BoardService.DownloadBoardAttachment:output_type -> hotbed.v1.DownloadBoardAttachmentResponse
+	494, // 1043: hotbed.v1.BoardService.ListBoardSchemas:output_type -> hotbed.v1.ListBoardSchemasResponse
+	471, // 1044: hotbed.v1.BoardService.GetBoardSchema:output_type -> hotbed.v1.BoardSchema
+	497, // 1045: hotbed.v1.BoardService.CreateBoardSchema:output_type -> hotbed.v1.CreateBoardSchemaResponse
+	476, // 1046: hotbed.v1.BoardService.ScheduleBoardMessage:output_type -> hotbed.v1.BoardScheduleResult
+	500, // 1047: hotbed.v1.BoardService.ListBoardSchedules:output_type -> hotbed.v1.ListBoardSchedulesResponse
+	502, // 1048: hotbed.v1.BoardService.CancelBoardSchedule:output_type -> hotbed.v1.CancelBoardScheduleResponse
+	475, // 1049: hotbed.v1.BoardService.CreateBoardTask:output_type -> hotbed.v1.BoardTaskResult
+	507, // 1050: hotbed.v1.BoardService.BatchCreateBoardTasks:output_type -> hotbed.v1.BatchCreateBoardTasksResponse
+	509, // 1051: hotbed.v1.BoardService.ListBoardTasks:output_type -> hotbed.v1.ListBoardTasksResponse
+	475, // 1052: hotbed.v1.BoardService.ClaimBoardTask:output_type -> hotbed.v1.BoardTaskResult
+	475, // 1053: hotbed.v1.BoardService.RenewBoardTask:output_type -> hotbed.v1.BoardTaskResult
+	468, // 1054: hotbed.v1.BoardService.ReleaseBoardTask:output_type -> hotbed.v1.BoardMessage
+	468, // 1055: hotbed.v1.BoardService.CompleteBoardTask:output_type -> hotbed.v1.BoardMessage
+	468, // 1056: hotbed.v1.BoardService.FailBoardTask:output_type -> hotbed.v1.BoardMessage
+	468, // 1057: hotbed.v1.BoardService.BlockBoardTask:output_type -> hotbed.v1.BoardMessage
+	468, // 1058: hotbed.v1.BoardService.UnblockBoardTask:output_type -> hotbed.v1.BoardMessage
+	468, // 1059: hotbed.v1.BoardService.ReopenBoardTask:output_type -> hotbed.v1.BoardMessage
+	468, // 1060: hotbed.v1.BoardService.AssignBoardTask:output_type -> hotbed.v1.BoardMessage
+	468, // 1061: hotbed.v1.BoardService.SetBoardTaskNeeds:output_type -> hotbed.v1.BoardMessage
+	468, // 1062: hotbed.v1.BoardService.CancelBoardTask:output_type -> hotbed.v1.BoardMessage
+	524, // 1063: hotbed.v1.BoardService.ImportBoard:output_type -> hotbed.v1.ImportBoardResponse
+	528, // 1064: hotbed.v1.CloudService.ListCloudOffers:output_type -> hotbed.v1.ListCloudOffersResponse
+	525, // 1065: hotbed.v1.CloudService.CreateCloudNode:output_type -> hotbed.v1.CloudNode
+	531, // 1066: hotbed.v1.CloudService.ListCloudNodes:output_type -> hotbed.v1.ListCloudNodesResponse
+	525, // 1067: hotbed.v1.CloudService.UpdateCloudNode:output_type -> hotbed.v1.CloudNode
+	525, // 1068: hotbed.v1.CloudService.DestroyCloudNode:output_type -> hotbed.v1.CloudNode
+	534, // 1069: hotbed.v1.CloudService.PutCloudSecret:output_type -> hotbed.v1.CloudSecret
+	537, // 1070: hotbed.v1.CloudService.ListCloudSecrets:output_type -> hotbed.v1.ListCloudSecretsResponse
+	534, // 1071: hotbed.v1.CloudService.DeleteCloudSecret:output_type -> hotbed.v1.CloudSecret
+	540, // 1072: hotbed.v1.CloudService.ReportCloudBoot:output_type -> hotbed.v1.ReportCloudBootResponse
+	542, // 1073: hotbed.v1.CloudService.TakeCloudBootSecrets:output_type -> hotbed.v1.CladefsSecrets
+	549, // 1074: hotbed.v1.CIService.StartCIRun:output_type -> hotbed.v1.CIRun
+	558, // 1075: hotbed.v1.CIService.ListCIRuns:output_type -> hotbed.v1.ListCIRunsResponse
+	555, // 1076: hotbed.v1.CIService.GetCIRun:output_type -> hotbed.v1.CIRunDetail
+	555, // 1077: hotbed.v1.CIService.RerunCINodes:output_type -> hotbed.v1.CIRunDetail
+	549, // 1078: hotbed.v1.CIService.CancelCIRun:output_type -> hotbed.v1.CIRun
+	563, // 1079: hotbed.v1.CIService.GetCILog:output_type -> hotbed.v1.GetCILogResponse
+	565, // 1080: hotbed.v1.CIService.GetCIOutput:output_type -> hotbed.v1.GetCIOutputResponse
+	568, // 1081: hotbed.v1.CIService.ListCIArtifacts:output_type -> hotbed.v1.ListCIArtifactsResponse
+	571, // 1082: hotbed.v1.CIService.GetCIArtifact:output_type -> hotbed.v1.GetCIArtifactResponse
+	573, // 1083: hotbed.v1.CIService.SweepCIObjects:output_type -> hotbed.v1.SweepCIObjectsResponse
+	580, // 1084: hotbed.v1.CIService.RegisterCIWorkflow:output_type -> hotbed.v1.CIWorkflow
+	583, // 1085: hotbed.v1.CIService.ListCIWorkflows:output_type -> hotbed.v1.ListCIWorkflowsResponse
+	549, // 1086: hotbed.v1.CIService.TriggerCIWorkflow:output_type -> hotbed.v1.CIRun
+	586, // 1087: hotbed.v1.CIService.UnregisterCIWorkflow:output_type -> hotbed.v1.UnregisterCIWorkflowResponse
+	589, // 1088: hotbed.v1.CIService.CreateCIWebhook:output_type -> hotbed.v1.CreateCIWebhookResponse
+	591, // 1089: hotbed.v1.CIService.ListCIWebhooks:output_type -> hotbed.v1.ListCIWebhooksResponse
+	587, // 1090: hotbed.v1.CIService.GetCIWebhook:output_type -> hotbed.v1.CIWebhook
+	594, // 1091: hotbed.v1.CIService.UpdateCIWebhook:output_type -> hotbed.v1.UpdateCIWebhookResponse
+	596, // 1092: hotbed.v1.CIService.DeleteCIWebhook:output_type -> hotbed.v1.DeleteCIWebhookResponse
+	599, // 1093: hotbed.v1.CIService.SkipCIJobs:output_type -> hotbed.v1.SkipCIJobsResponse
+	601, // 1094: hotbed.v1.CIService.ListCISkips:output_type -> hotbed.v1.ListCISkipsResponse
+	603, // 1095: hotbed.v1.CIService.DeleteCISkip:output_type -> hotbed.v1.DeleteCISkipResponse
+	605, // 1096: hotbed.v1.CIService.FindCoveringCIJobs:output_type -> hotbed.v1.FindCoveringCIJobsResponse
+	575, // 1097: hotbed.v1.CIService.ReportCIJobResult:output_type -> hotbed.v1.ReportCIJobResultResponse
+	577, // 1098: hotbed.v1.CIService.PutCIBlob:output_type -> hotbed.v1.PutCIBlobResponse
+	579, // 1099: hotbed.v1.CIService.GetCIBlob:output_type -> hotbed.v1.GetCIBlobResponse
+	608, // 1100: hotbed.v1.AgentService.SetAgent:output_type -> hotbed.v1.PersistentAgent
+	608, // 1101: hotbed.v1.AgentService.TakeoverAgent:output_type -> hotbed.v1.PersistentAgent
+	619, // 1102: hotbed.v1.AgentService.ListAgents:output_type -> hotbed.v1.ListAgentsResponse
+	608, // 1103: hotbed.v1.AgentService.ShowAgent:output_type -> hotbed.v1.PersistentAgent
+	608, // 1104: hotbed.v1.AgentService.EditAgent:output_type -> hotbed.v1.PersistentAgent
+	608, // 1105: hotbed.v1.AgentService.ArchiveAgent:output_type -> hotbed.v1.PersistentAgent
+	608, // 1106: hotbed.v1.AgentService.RestoreAgent:output_type -> hotbed.v1.PersistentAgent
+	608, // 1107: hotbed.v1.AgentService.DeleteAgent:output_type -> hotbed.v1.PersistentAgent
+	608, // 1108: hotbed.v1.AgentService.MoveAgent:output_type -> hotbed.v1.PersistentAgent
+	627, // 1109: hotbed.v1.AgentService.SendAgentMessage:output_type -> hotbed.v1.SendAgentMessageResponse
+	629, // 1110: hotbed.v1.AgentService.ListAgentMessages:output_type -> hotbed.v1.ListAgentMessagesResponse
+	646, // 1111: hotbed.v1.BenchmarkService.RecordBenchmark:output_type -> hotbed.v1.BenchmarkRun
+	651, // 1112: hotbed.v1.BenchmarkService.ListBenchmarks:output_type -> hotbed.v1.ListBenchmarksResponse
+	646, // 1113: hotbed.v1.BenchmarkService.GetBenchmark:output_type -> hotbed.v1.BenchmarkRun
+	656, // 1114: hotbed.v1.BenchmarkService.CompareBenchmarks:output_type -> hotbed.v1.CompareBenchmarksResponse
+	646, // 1115: hotbed.v1.BenchmarkService.UpdateBenchmark:output_type -> hotbed.v1.BenchmarkRun
+	659, // 1116: hotbed.v1.BenchmarkService.DeleteBenchmark:output_type -> hotbed.v1.DeleteBenchmarkResponse
+	875, // [875:1117] is the sub-list for method output_type
+	633, // [633:875] is the sub-list for method input_type
+	630, // [630:633] is the sub-list for extension type_name
+	627, // [627:630] is the sub-list for extension extendee
+	0,   // [0:627] is the sub-list for field type_name
 }
 
 func init() { file_hotbed_v1_hotbed_proto_init() }
@@ -68627,32 +68781,32 @@ func file_hotbed_v1_hotbed_proto_init() {
 	file_hotbed_v1_hotbed_proto_msgTypes[24].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[25].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[26].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[37].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[54].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[38].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[55].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[57].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[67].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[56].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[58].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[68].OneofWrappers = []any{
 		(*SyncRequest_Header)(nil),
 		(*SyncRequest_Chunk)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[92].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[116].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[93].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[117].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[118].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[124].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[131].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[139].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[119].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[125].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[132].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[140].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[142].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[141].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[143].OneofWrappers = []any{
 		(*ListSessionsRequest_Project)(nil),
 		(*ListSessionsRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[144].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[146].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[156].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[160].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[170].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[171].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[145].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[147].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[157].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[161].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[171].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[172].OneofWrappers = []any{
 		(*SessionEvent_Command)(nil),
 		(*SessionEvent_Workspace)(nil),
 		(*SessionEvent_Question)(nil),
@@ -68660,125 +68814,125 @@ func file_hotbed_v1_hotbed_proto_init() {
 		(*SessionEvent_Memory)(nil),
 		(*SessionEvent_AgentMessage)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[172].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[181].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[173].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[182].OneofWrappers = []any{
 		(*Event_Base)(nil),
 		(*Event_Workspace)(nil),
 		(*Event_Command)(nil),
 		(*Event_ProjectSteps)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[192].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[241].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[243].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[193].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[242].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[244].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[246].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[245].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[247].OneofWrappers = []any{
 		(*ListSchedulesRequest_Project)(nil),
 		(*ListSchedulesRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[282].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[283].OneofWrappers = []any{
 		(*GetProfileRequest_CommandId)(nil),
 		(*GetProfileRequest_Node)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[293].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[296].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[299].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[294].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[297].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[300].OneofWrappers = []any{
 		(*ListQuestionsRequest_Project)(nil),
 		(*ListQuestionsRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[301].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[303].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[310].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[302].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[304].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[311].OneofWrappers = []any{
 		(*MoveQuestionRequest_Before)(nil),
 		(*MoveQuestionRequest_First)(nil),
 		(*MoveQuestionRequest_Last)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[312].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[318].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[321].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[313].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[319].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[322].OneofWrappers = []any{
 		(*ListReviewsRequest_Project)(nil),
 		(*ListReviewsRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[331].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[334].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[376].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[383].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[332].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[335].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[377].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[384].OneofWrappers = []any{
 		(*ListMemoriesRequest_Project)(nil),
 		(*ListMemoriesRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[385].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[389].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[393].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[386].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[390].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[394].OneofWrappers = []any{
 		(*MoveMemoryRequest_Before)(nil),
 		(*MoveMemoryRequest_First)(nil),
 		(*MoveMemoryRequest_Last)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[403].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[404].OneofWrappers = []any{
 		(*ListSkillsRequest_Project)(nil),
 		(*ListSkillsRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[408].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[412].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[409].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[413].OneofWrappers = []any{
 		(*MoveSkillRequest_Before)(nil),
 		(*MoveSkillRequest_First)(nil),
 		(*MoveSkillRequest_Last)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[423].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[437].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[424].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[438].OneofWrappers = []any{
 		(*ListBoardThreadsRequest_Project)(nil),
 		(*ListBoardThreadsRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[441].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[442].OneofWrappers = []any{
 		(*ListBoardEventsRequest_Project)(nil),
 		(*ListBoardEventsRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[443].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[444].OneofWrappers = []any{
 		(*ListBoardActorsRequest_Project)(nil),
 		(*ListBoardActorsRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[454].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[455].OneofWrappers = []any{
 		(*ListBoardSchedulesRequest_Project)(nil),
 		(*ListBoardSchedulesRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[459].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[460].OneofWrappers = []any{
 		(*BatchBoardTaskNeed_Id)(nil),
 		(*BatchBoardTaskNeed_Key)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[463].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[464].OneofWrappers = []any{
 		(*ListBoardTasksRequest_Project)(nil),
 		(*ListBoardTasksRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[465].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[466].OneofWrappers = []any{
 		(*ClaimBoardTaskRequest_Project)(nil),
 		(*ClaimBoardTaskRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[477].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[480].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[487].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[548].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[563].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[576].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[580].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[478].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[481].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[488].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[549].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[564].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[577].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[581].OneofWrappers = []any{
 		(*MoveAgentRequest_Before)(nil),
 		(*MoveAgentRequest_First)(nil),
 		(*MoveAgentRequest_Last)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[590].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[592].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[591].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[593].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[594].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[605].OneofWrappers = []any{
+	file_hotbed_v1_hotbed_proto_msgTypes[595].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[606].OneofWrappers = []any{
 		(*ListBenchmarksRequest_Project)(nil),
 		(*ListBenchmarksRequest_AllProjects)(nil),
 	}
-	file_hotbed_v1_hotbed_proto_msgTypes[609].OneofWrappers = []any{}
-	file_hotbed_v1_hotbed_proto_msgTypes[612].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[610].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[613].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hotbed_v1_hotbed_proto_rawDesc), len(file_hotbed_v1_hotbed_proto_rawDesc)),
 			NumEnums:      44,
-			NumMessages:   663,
+			NumMessages:   664,
 			NumExtensions: 3,
 			NumServices:   16,
 		},

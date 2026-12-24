@@ -559,7 +559,7 @@ func (b *VMBackend) AbortWorkspaceDiskPromotion(ctx context.Context, wsID string
 		return nil
 	}
 	if b.takePreparedPromotion(ref.Tenant, ref.Cell) {
-		if err := b.currentStore().AbortEphemeralPromotion(ctx, ref.Tenant, ref.Cell); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		if err := b.currentStore().AbortEphemeralPromotion(ctx, ref.Tenant, ref.Cell); err != nil && !errors.Is(err, storage.ErrNotFound) && !errors.Is(err, storage.ErrExists) {
 			return err
 		}
 	}

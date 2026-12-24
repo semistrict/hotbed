@@ -33,6 +33,7 @@ type workerClients struct {
 	resetStream   func()
 	rideOut       time.Duration
 	stderr        io.Writer
+	cache         string
 	// stageSync uploads a large sync payload to the controller's R2 staging
 	// route (/sync-bundles/{id}) via multipart upload so syncs >50 MiB bypass
 	// Cloudflare Workers' 100 MiB single-request body limit.
@@ -60,6 +61,7 @@ func (f controllerClient) reach(d deps, node string) (workerClients, error) {
 		resetStream: func() { api.ResetClientTransport(d.stream) },
 		rideOut:     d.rideOut,
 		stderr:      d.stderr,
+		cache:       d.cache,
 		stageSync: func(ctx context.Context, payload [][]byte) (string, bool, error) {
 			base, err := api.ControllerBaseURL(f.Controller)
 			if err != nil {

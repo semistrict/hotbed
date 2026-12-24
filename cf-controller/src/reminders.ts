@@ -37,7 +37,7 @@ export function setupStepsReminder(p?: Project | null): string {
 // so the reminders below send a lesson to the place it will be found first
 // (its fix, the repo, a skill) and to memory only when it has no such home.
 const LESSON_HOMES =
-	'fix its cause, or write it where it will be found (the repo\'s AGENTS.md, a comment by the code, the tool\'s skill); save a memory only for what has no such home (a preference, a machine fact, a workaround naming its open bug): `hotbed memory ls -q WORD` for one to update, else `hotbed memory add --slug SLUG --summary "when it applies" --body "..." --rationale "..."` (MCP: `memory_add`).';
+	"fix its cause, or write it where it will be found (the repo's AGENTS.md, a comment by the code, the tool's skill); save a memory only for what has no such home (a preference, a machine fact, a workaround naming its open bug): `hotbed memory ls -q WORD` for one to update, else `hotbed memory add --slug SLUG --summary \"when it applies\" --body \"...\" --rationale \"...\"` (MCP: `memory_add`). Default to project-local scope (omit `--global`); for cross-project language/toolchain quirks use `--global --when-file PATTERN` (e.g. `--when-file '*.blood'`, `--when-file 'Cargo.toml'`); reserve unfiltered `--global` strictly for universal user preferences or fleet-wide machine facts.";
 
 export const MEMORY_FAILURE_REMINDER = `Reminder: if this failure revealed a reusable fix or quirk, ${LESSON_HOMES}`;
 

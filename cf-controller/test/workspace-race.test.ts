@@ -1599,7 +1599,7 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		ubu2Busy = 0.9;
 		vultrBusy = 0.01;
 		rpcLog.length = 0;
-		const origCallUnary = ctrl.tunnel.callUnary;
+		const origCallUnary = ctrl.tunnel.callUnary.bind(ctrl.tunnel);
 		let prepCalls = 0;
 		ctrl.tunnel.callUnary = (async (
 			node: string,

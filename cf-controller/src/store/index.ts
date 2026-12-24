@@ -119,6 +119,9 @@ export class ControllerStore {
 		this.questions = new QuestionStore(sql, this.projects, this.sessions);
 		this.reviews = new ReviewStore(sql, this.projects, this.sessions);
 		this.memories = new MemoryStore(sql, this.projects);
+		this.projects.setOnRepoFingerprintChanged(() => {
+			this.memories.invalidateCaches();
+		});
 		this.skills = new SkillStore(sql, this.projects);
 		this.agents = new AgentStore(sql, this.projects, () => {
 			this.memories.invalidateCaches();

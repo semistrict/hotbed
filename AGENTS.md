@@ -20,11 +20,11 @@ When you resolve a non-obvious bug or tooling quirk, or learn a standing prefere
 
 ```sh
 hotbed memory ls -q WORD                     # one that already covers it? update it (memory edit ID, or add --supersede ID)
-hotbed memory add --slug SHORT-SLUG --summary "When it applies (<= 280 chars)" --body "The memory" --rationale "Why / what triggered it"            # project memory
-hotbed memory add --global --slug SHORT-SLUG --summary "When it applies" --rationale "Why / what triggered it" --body-file - <<'EOF'      # global memory
+hotbed memory add --slug SHORT-SLUG --summary "When it applies (<= 280 chars)" --body "The memory" --rationale "Why / what triggered it"            # project memory (default — preferred)
+hotbed memory add --global --when-file '*.ext' --slug SHORT-SLUG --summary "When it applies" --rationale "Why / what triggered it" --body-file - <<'EOF'   # cross-project toolchain/language memory (only delivered to repos matching --when-file)
 ```
 
-A memory is like a skill: every session start lists its summary, so make that one line saying when it applies, and put the memory itself in the body, which an agent reads with `hotbed memory get` once the summary applies. Keep each memory to one rule, so one can be retired without the others, and archive one once its bug is fixed or it moved into the repo.
+Default to project-local memories; pass `--global --when-file PATTERN` for cross-project language/toolchain rules so unrelated repos never receive them, and reserve unfiltered `--global` strictly for universal user preferences or fleet-wide machine facts. A memory is like a skill: every session start lists its summary, so make that one line saying when it applies, and put the memory itself in the body, which an agent reads with `hotbed memory get` once the summary applies. Keep each memory to one rule, so one can be retired without the others, and archive one once its bug is fixed or it moved into the repo.
 
 ## Every API call has a CLI command
 

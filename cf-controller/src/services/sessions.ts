@@ -170,6 +170,13 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				}
 				const resumed = await resumeSession(req.id, req.project, t3codeThread, model);
 				const proj = ctrl.store.projects.get(resumed.project);
+				if (req.repoFiles) {
+					const remote =
+						canonicalRemote(req.remote) || (proj.repos.length === 1 ? proj.repos[0] : "");
+					if (remote) {
+						ctrl.store.projects.updateRepoFingerprint({ remote }, req.repoFiles);
+					}
+				}
 				const selfAgent = resumed.t3codeThreadId
 					? ctrl.store.agents.findActiveByT3CodeThread(resumed.t3codeThreadId)
 					: null;
@@ -190,6 +197,13 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 			}
 
 			const { project } = sessionProject(ctrl, caller, req.project, canonicalRemote(req.remote));
+			if (req.repoFiles) {
+				const remote =
+					canonicalRemote(req.remote) || (project.repos.length === 1 ? project.repos[0] : "");
+				if (remote) {
+					ctrl.store.projects.updateRepoFingerprint({ remote }, req.repoFiles);
+				}
+			}
 			let sess: Session | null = null;
 			if (req.id) {
 				sess = ctrl.store.sessions.start(

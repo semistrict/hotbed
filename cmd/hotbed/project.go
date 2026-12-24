@@ -74,15 +74,23 @@ func (f projectFlag) resolve(ctx context.Context, d deps, cc controllerClient, s
 // checkoutRemote is the canonical remote of the git checkout this command
 // runs in (origin's, or its first remote's); empty outside one.
 func (h here) checkoutRemote(ctx context.Context) (string, error) {
-	root, err := h.checkoutRoot(ctx)
+	remote, _, err := h.checkoutRemoteAndRoot(ctx)
+	return remote, err
+}
+
+// checkoutRemoteAndRoot returns both the canonical remote and the checkout
+// root in a single `git rev-parse --show-toplevel` call; both are empty outside
+// a checkout.
+func (h here) checkoutRemoteAndRoot(ctx context.Context) (remote, root string, err error) {
+	root, err = h.checkoutRoot(ctx)
 	if err != nil {
-		return "", nil // not in a checkout
+		return "", "", nil // not in a checkout
 	}
 	remotes := gitRemoteURLs(ctx, root)
 	if len(remotes) == 0 {
-		return "", nil
+		return "", root, nil
 	}
-	return gitops.CanonicalRemote(remotes[0]), nil
+	return gitops.CanonicalRemote(remotes[0]), root, nil
 }
 
 // listScope is whose things a listing asks for, which the controller

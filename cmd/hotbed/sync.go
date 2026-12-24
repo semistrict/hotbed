@@ -277,7 +277,15 @@ func syncToPrepared(ctx context.Context, w workerClients, ws *pb.Workspace, repo
 			return nil, err
 		}
 	}
-	header := &pb.SyncHeader{WorkspaceId: ws.Id, Tree: snap.Tree, Repo: repo, Dir: dir, Steps: steps, SetupPlacement: setup}
+	header := &pb.SyncHeader{
+		WorkspaceId:    ws.Id,
+		Tree:           snap.Tree,
+		Repo:           repo,
+		Dir:            dir,
+		Steps:          steps,
+		SetupPlacement: setup,
+		RepoFiles:      cachedRepoFingerprint(ctx, w.cache, snap.Root, snap.Tree),
+	}
 	if snap.Tree == r.Tree {
 		if len(steps) == 0 {
 			return &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}, nil

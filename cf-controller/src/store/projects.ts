@@ -6,11 +6,14 @@ import {
 	type Project,
 	type ProjectChange,
 	type Repo,
+	type RepoFileFingerprint,
 	type Stamp,
 	type Step,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { big, num, str } from "../sql-values.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
+import { canonicalRemote } from "../gitops.ts";
+import { fingerprintsEqual, normalizeRepoFingerprint } from "../memory-filter.ts";
 import { create, clone } from "@bufbuild/protobuf";
 import { marshal, unmarshal, type Row, type SqlKernel } from "./kernel.ts";
 
@@ -27,12 +30,27 @@ export class ProjectStore {
 	private projectsByNameCache: Map<string, Project> | null = null;
 	private projectIdsByNameCache: Map<string, number> | null = null;
 	private projectsByRemoteCache: Map<string, Project[]> | null = null;
+	private onRepoFingerprintChanged?: () => void;
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
 			this.invalidateRepos();
 			this.invalidateProjects();
 		});
+	}
+
+	setOnRepoFingerprintChanged(fn: () => void): void {
+		this.onRepoFingerprintChanged = fn;
+	}
+
+	private loadRepos(): Repo[] {
+		if (this.reposCache === null) {
+			this.reposCache = this.sql
+				.exec("SELECT doc FROM repos ORDER BY id")
+				.toArray()
+				.map((r) => unmarshal(RepoSchema, str(r.doc)));
+		}
+		return this.reposCache;
 	}
 
 	private invalidateRepos(): void {
@@ -111,6 +129,12 @@ export class ProjectStore {
 	putRepo(repo: Repo): void {
 		const copy = clone(RepoSchema, repo);
 		copy.reminder = undefined;
+		if (!copy.fileFingerprint) {
+			const existing = this.loadRepos().find((r) => r.id === repo.id);
+			if (existing?.fileFingerprint) {
+				copy.fileFingerprint = existing.fileFingerprint;
+			}
+		}
 		try {
 			this.sql.exec(
 				"INSERT INTO repos (id, doc) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET doc = excluded.doc",
@@ -132,13 +156,64 @@ export class ProjectStore {
 	}
 
 	listRepos(): Repo[] {
-		if (this.reposCache === null) {
-			this.reposCache = this.sql
-				.exec("SELECT doc FROM repos ORDER BY id")
-				.toArray()
-				.map((r) => unmarshal(RepoSchema, str(r.doc)));
+		return this.loadRepos().map((r) => clone(RepoSchema, r));
+	}
+
+	/**
+	 * Cached file fingerprints of all repos belonging to `projectName`.
+	 * Reads purely from in-memory caches (0 SQLite reads when warm).
+	 */
+	fingerprintsForProject(projectName: string): RepoFileFingerprint[] {
+		if (!projectName) return [];
+		const proj = this.loadProjects().byName.get(projectName);
+		if (!proj || proj.repos.length === 0) return [];
+		const remotes = new Set(proj.repos);
+		const out: RepoFileFingerprint[] = [];
+		for (const r of this.loadRepos()) {
+			if (!r.fileFingerprint) continue;
+			const remote = canonicalRemote(r.url);
+			if (remote && remotes.has(remote)) {
+				out.push(r.fileFingerprint);
+			}
 		}
-		return this.reposCache.map((r) => clone(RepoSchema, r));
+		return out;
+	}
+
+	/**
+	 * Updates a repo's cached file fingerprint if its Git tree or contents changed.
+	 * Returns true iff the fingerprint was updated (0 SQLite writes when unchanged).
+	 */
+	updateRepoFingerprint(
+		target: { repoId?: string; remote?: string },
+		rawFp: RepoFileFingerprint | undefined,
+	): boolean {
+		const fp = normalizeRepoFingerprint(rawFp);
+		if (!fp) return false;
+		const wantId = target.repoId?.trim() ?? "";
+		const wantRemote = target.remote ? canonicalRemote(target.remote) : "";
+		if (!wantId && !wantRemote) return false;
+		const repos = this.loadRepos();
+		const match = repos.find(
+			(r) =>
+				(wantId !== "" && r.id === wantId) ||
+				(wantRemote !== "" && canonicalRemote(r.url) === wantRemote),
+		);
+		if (!match) return false;
+		if (fingerprintsEqual(match.fileFingerprint, fp)) return false;
+		const copy = clone(RepoSchema, match);
+		copy.reminder = undefined;
+		copy.fileFingerprint = fp;
+		try {
+			this.sql.exec(
+				"INSERT INTO repos (id, doc) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET doc = excluded.doc",
+				copy.id,
+				marshal(RepoSchema, copy),
+			);
+		} finally {
+			this.invalidateRepos();
+		}
+		this.onRepoFingerprintChanged?.();
+		return true;
 	}
 
 	// ---- projects -------------------------------------------------------

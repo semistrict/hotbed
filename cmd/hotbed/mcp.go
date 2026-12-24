@@ -92,7 +92,7 @@ func (s *mcpServer) serve(ctx context.Context, t mcp.Transport) error {
 	s.alive = alive
 	// Started now, before the client asks for anything; if the controller
 	// cannot be reached, each tool call tries again.
-	instructions := "hotbed's tools: builds, tests and dev servers on a hotbed cluster, questions for the user, cross-agent memories, persistent agents, and agent skills (MCP Skills Extension `io.modelcontextprotocol/skills` + `resources/read`). How to use hotbed itself is in its built-in skills (`hotbed skills ls`). For long-running commands (builds, large test suites, migrations, benchmarks), report live status and completion percentage via `curl -fsS --max-time 2 \"$HOTBED_PROGRESS_URL\" -d '{\"status\":\"...\",\"percent\":50}' >/dev/null 2>&1 || true` (or `?status=...&percent=50`, zero credentials, auto-scoped per command; displayed in the Cockpit UI, `ps`, `session status`, and `output`). A reusable lesson goes where it will be found: its fix, the repo's AGENTS.md, a comment by the code, or a skill; save a memory (`memory_add`) only for what has none of those (a preference, a machine fact, a workaround naming its open bug), updating one that covers it (`memory_ls`)."
+	instructions := "hotbed's tools: builds, tests and dev servers on a hotbed cluster, questions for the user, cross-agent memories, persistent agents, and agent skills (MCP Skills Extension `io.modelcontextprotocol/skills` + `resources/read`). How to use hotbed itself is in its built-in skills (`hotbed skills ls`). For long-running commands (builds, large test suites, migrations, benchmarks), report live status and completion percentage via `curl -fsS --max-time 2 \"$HOTBED_PROGRESS_URL\" -d '{\"status\":\"...\",\"percent\":50}' >/dev/null 2>&1 || true` (or `?status=...&percent=50`, zero credentials, auto-scoped per command; displayed in the Cockpit UI, `ps`, `session status`, and `output`). A reusable lesson goes where it will be found: its fix, the repo's AGENTS.md, a comment by the code, or a skill; save a memory (`memory_add`) only for what has none of those (a preference, a machine fact, a workaround naming its open bug), updating one that covers it (`memory_ls`). Default to project-local scope (omit `global`); for cross-project language/toolchain quirks use `global: true` WITH `when_files` (e.g. `[\"*.blood\"]`, `[\"Cargo.toml\"]`), and reserve unfiltered global memories strictly for universal user preferences or fleet-wide machine facts."
 	var started *pb.Session
 	if id, err := s.ensure(ctx); err != nil {
 		fmt.Fprintf(s.d.stderr, "hotbed mcp: no session yet: %v\n", toAPIError(err))
@@ -626,9 +626,12 @@ func (s *mcpServer) ensure(ctx context.Context) (string, error) {
 	if found {
 		req.Id, req.Resume = named.ID, true
 	}
-	if req.Remote, err = s.d.checkoutRemote(ctx); err != nil {
+	remote, root, err := s.d.checkoutRemoteAndRoot(ctx)
+	if err != nil {
 		return "", err
 	}
+	req.Remote = remote
+	req.RepoFiles = cachedRepoFingerprint(ctx, s.d.cache, root, "")
 	req.T3CodeThreadUrl = s.d.t3codeThreadURL(ctx, req.T3CodeThreadId)
 	sess, err := cl.sessions.StartSession(ctx, req)
 	if err != nil {

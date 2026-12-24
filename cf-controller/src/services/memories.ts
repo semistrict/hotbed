@@ -26,6 +26,7 @@ import { listedProject } from "../project-scope.ts";
 import { inProject, type ControllerContext } from "../context.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
+import { normalizeWhenFiles } from "../memory-filter.ts";
 import { agentScopeKey } from "../store/memories.ts";
 import { checkRevision, projectRepo } from "./project-items.ts";
 
@@ -127,7 +128,8 @@ function validateContent(c?: MemoryContent): MemoryContent {
 		);
 	}
 	const tags = normalizeTags(c.tags);
-	return create(MemoryContentSchema, { slug, title, summary, body, tags });
+	const whenFiles = normalizeWhenFiles(c.whenFiles);
+	return create(MemoryContentSchema, { slug, title, summary, body, tags, whenFiles });
 }
 
 function mergeContent(
@@ -137,6 +139,7 @@ function mergeContent(
 		replaceContent?: boolean;
 		clearTitle?: boolean;
 		replaceTags?: boolean;
+		replaceWhenFiles?: boolean;
 	},
 ): MemoryContent {
 	if (opts?.replaceContent) {
@@ -149,9 +152,11 @@ function mergeContent(
 		if (patch.summary.trim()) out.summary = patch.summary;
 		if (patch.body.trim()) out.body = patch.body;
 		if (patch.tags.length > 0) out.tags = normalizeTags(patch.tags);
+		if (patch.whenFiles.length > 0) out.whenFiles = normalizeWhenFiles(patch.whenFiles);
 	}
 	if (opts?.clearTitle) out.title = "";
 	if (opts?.replaceTags) out.tags = normalizeTags(patch?.tags ?? []);
+	if (opts?.replaceWhenFiles) out.whenFiles = normalizeWhenFiles(patch?.whenFiles ?? []);
 	return validateContent(out);
 }
 
@@ -761,13 +766,17 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				scope: MemoryScope;
 				project: string;
 				agentId: number;
+				whenFilesKey: string;
 				revokeNotice: MemoryBridgeNotice | null;
 			} = {
 				scope: MemoryScope.UNSPECIFIED,
 				project: "",
 				agentId: 0,
+				whenFilesKey: "",
 				revokeNotice: null,
 			};
+			const mayChangeWhenFiles =
+				req.replaceContent || req.replaceWhenFiles || (req.content?.whenFiles.length ?? 0) > 0;
 			const updated = ctrl.store.memories.change(req.id, "edited", by, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
 					inProject("memory", item.id, item.project, project, by);
@@ -779,7 +788,18 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				before.scope = item.scope;
 				before.project = item.project;
 				before.agentId = item.agentId;
+				before.whenFilesKey = (item.content?.whenFiles ?? []).join("\0");
 				const wasNonGlobal = item.scope !== MemoryScope.GLOBAL;
+
+				if (
+					item.state === MemoryState.APPROVED &&
+					(mayChangeWhenFiles || req.global || Boolean(targetAgent) || Boolean(req.project))
+				) {
+					before.revokeNotice = buildMemoryBridgeNotice(item, "unscoped", {
+						authorThreadId,
+						includeSupersedes: false,
+					});
+				}
 
 				if (req.global) {
 					item.scope = MemoryScope.GLOBAL;
@@ -788,13 +808,6 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					item.agentSlug = "";
 					item.repo = "";
 				} else if (targetAgent) {
-					const agentChanged = item.scope !== MemoryScope.AGENT || item.agentId !== targetAgent.id;
-					if (agentChanged && item.state === MemoryState.APPROVED) {
-						before.revokeNotice = buildMemoryBridgeNotice(item, "unscoped", {
-							authorThreadId,
-							includeSupersedes: false,
-						});
-					}
 					item.scope = MemoryScope.AGENT;
 					item.project = "";
 					item.repo = "";
@@ -804,14 +817,6 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					const targetProj = ctrl.store.projects.get(req.project);
 					const projectChanged =
 						item.scope !== MemoryScope.PROJECT || item.project !== targetProj.name;
-					if (projectChanged && item.state === MemoryState.APPROVED) {
-						// Prepare pre-mutation revocation targets for sessions losing this memory.
-						before.revokeNotice = buildMemoryBridgeNotice(item, "unscoped", {
-							authorThreadId,
-							excludeProject: item.scope === MemoryScope.GLOBAL ? targetProj.name : undefined,
-							includeSupersedes: false,
-						});
-					}
 					item.scope = MemoryScope.PROJECT;
 					item.project = targetProj.name;
 					item.agentId = 0;
@@ -840,6 +845,7 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					replaceContent: req.replaceContent,
 					clearTitle: req.clearTitle,
 					replaceTags: req.replaceTags,
+					replaceWhenFiles: req.replaceWhenFiles,
 				});
 
 				if (req.rationale !== undefined) {
@@ -852,31 +858,44 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					return "promoted";
 				}
 			});
-			if (before.revokeNotice) {
-				if (before.revokeNotice.memory) {
-					before.revokeNotice.memory.revision = updated.revision;
-					before.revokeNotice.memory.updatedAt = updated.updatedAt;
+			const afterWhenFilesKey = (updated.content?.whenFiles ?? []).join("\0");
+			const visibilityChanged =
+				before.scope !== updated.scope ||
+				before.project !== updated.project ||
+				before.agentId !== updated.agentId ||
+				before.whenFilesKey !== afterWhenFilesKey;
+			if (visibilityChanged) {
+				const deliveryEvent: MemoryBridgeEvent =
+					before.scope !== MemoryScope.GLOBAL && updated.scope === MemoryScope.GLOBAL
+						? "promoted"
+						: "moved";
+				const afterNotice =
+					updated.state === MemoryState.APPROVED
+						? buildMemoryBridgeNotice(updated, deliveryEvent, { authorThreadId })
+						: null;
+				const beforeThreads = new Set(
+					(before.revokeNotice?.targets ?? []).map((t) => t.t3codeThreadId),
+				);
+				const afterThreads = new Set((afterNotice?.targets ?? []).map((t) => t.t3codeThreadId));
+				if (before.revokeNotice) {
+					before.revokeNotice.targets = before.revokeNotice.targets.filter(
+						(t) => !afterThreads.has(t.t3codeThreadId),
+					);
+					if (before.revokeNotice.targets.length > 0) {
+						if (before.revokeNotice.memory) {
+							before.revokeNotice.memory.revision = updated.revision;
+							before.revokeNotice.memory.updatedAt = updated.updatedAt;
+						}
+						ctrl.questionBridge?.broadcastMemory(before.revokeNotice);
+					}
 				}
-				ctrl.questionBridge?.broadcastMemory(before.revokeNotice);
-			}
-			if (updated.state === MemoryState.APPROVED) {
-				if (before.scope !== MemoryScope.GLOBAL && updated.scope === MemoryScope.GLOBAL) {
-					notifyLiveT3Sessions(updated, "promoted", {
-						authorThreadId,
-						excludeProject: before.scope === MemoryScope.PROJECT ? before.project : undefined,
-					});
-				} else if (
-					before.scope !== MemoryScope.GLOBAL &&
-					updated.scope === MemoryScope.PROJECT &&
-					(before.scope !== MemoryScope.PROJECT || before.project !== updated.project)
-				) {
-					notifyLiveT3Sessions(updated, "moved", { authorThreadId });
-				} else if (
-					before.scope !== MemoryScope.GLOBAL &&
-					updated.scope === MemoryScope.AGENT &&
-					(before.scope !== MemoryScope.AGENT || before.agentId !== updated.agentId)
-				) {
-					notifyLiveT3Sessions(updated, "moved", { authorThreadId });
+				if (afterNotice) {
+					afterNotice.targets = afterNotice.targets.filter(
+						(t) => !beforeThreads.has(t.t3codeThreadId),
+					);
+					if (afterNotice.targets.length > 0) {
+						ctrl.questionBridge?.broadcastMemory(afterNotice);
+					}
 				}
 			}
 			return updated;

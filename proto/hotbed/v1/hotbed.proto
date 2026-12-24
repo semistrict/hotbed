@@ -1337,6 +1337,23 @@ message UpgradeSystemResponse {
 
 // Where a project's code comes from: one git repo, checked out at
 // /work/<id> in the workspaces of each project that holds its remote.
+// Compact cached summary of the files a repo contains at `tree`, used by
+// controller-side memory `when_files` filtering without scanning checkouts
+// on every session start.
+message RepoFileFingerprint {
+  // Git tree hash this fingerprint was computed from (empty if unknown).
+  string tree = 1;
+  // Lowercase file extensions present anywhere in the repo, including the
+  // leading dot (e.g. ".blood", ".rs", ".go", ".ts"). Sorted and deduplicated.
+  repeated string extensions = 2;
+  // Exact filenames/paths at depth <= 2 (repo root and one directory down),
+  // e.g. "Cargo.toml", "go.mod", "wrangler.jsonc", "cf-controller/package.json".
+  // Sorted and deduplicated (capped at 512 entries).
+  repeated string files = 3;
+  // Top-level directory names (e.g. "fuzz", "cf-controller", "ui").
+  repeated string dirs = 4;
+}
+
 message Repo {
   // Short name, such as ratel: the checkout's directory under /work.
   string id = 1;
@@ -1349,6 +1366,8 @@ message Repo {
   // Reminder for the agent (e.g. to configure setup steps on the repo's
   // project); only set by PutRepo.
   optional string reminder = 9;
+  // Cached file fingerprint from the repo's most recently seen Git tree.
+  RepoFileFingerprint file_fingerprint = 10;
 }
 
 // A setup step: an idempotent bash script, run with -eo pipefail in /work,
@@ -1930,6 +1949,9 @@ message SyncHeader {
   string r2_bundle_id = 12;
   // Only vm_cpus and vm_memory_bytes apply to setup steps this sync starts.
   Placement setup_placement = 13;
+  // Optional cached file fingerprint of the synced repo tree; updated on the
+  // controller only when `tree` changes.
+  RepoFileFingerprint repo_files = 15;
   // True when the caller handles SyncResponse.missing_objects by resending a
   // bundle hydrating those missing promisor objects without treating them as a
   // terminal apply error (#19280).
@@ -3043,6 +3065,10 @@ message StartSessionRequest {
   bool omit_skills = 10;
   // When true, do not include the active persistent agents briefing in the response.
   bool omit_agents = 11;
+  // Optional cached file fingerprint of the local checkout's repo, used by the
+  // controller to seed/refresh the repo's cached fingerprint for `when_files`
+  // memory filtering when its Git tree changed.
+  RepoFileFingerprint repo_files = 12;
 }
 
 message ListSessionsRequest {
@@ -7791,6 +7817,12 @@ message MemoryContent {
   reserved "mode";
   // Short lowercase tags for filtering and search (repeatable).
   repeated string tags = 6 [(param) = {name: "tag"}];
+  // Optional file/glob patterns that restrict delivery of this memory to
+  // projects whose repos match at least one pattern (repeatable, logical OR),
+  // e.g. "*.blood", "Cargo.toml", "wrangler.*", "fuzz/". Strongly recommended
+  // for cross-project language/toolchain --global memories so unrelated repos
+  // never receive or get woken by them.
+  repeated string when_files = 7 [(param) = {name: "when-file"}];
 }
 
 message MemoryProvenance {
@@ -7911,7 +7943,9 @@ message MemoryBridgeNotice {
 
 message ProposeMemoryRequest {
   MemoryContent content = 1 [(param) = {flatten: true}];
-  // Propose as a global memory (applies across all projects and machines).
+  // Propose as a global memory across all projects (default is project-local;
+  // avoid --global unless universal, and pair language/toolchain learnings with
+  // --when-file so unrelated repos are not notified).
   bool global = 2;
   // Project to scope this memory to (default: the active session's project).
   string project = 3 [(param) = {short: "p"}];
@@ -8104,6 +8138,8 @@ message ReviseMemoryRequest {
     hidden: true
     default: "env:T3CODE_THREAD_ID"
   }];
+  // Replace when_files with the provided --when-file list (omit --when-file to clear all filters).
+  bool replace_when_files = 16 [(param) = {name: "replace-when-files"}];
 }
 
 message ArchiveMemoryRequest {

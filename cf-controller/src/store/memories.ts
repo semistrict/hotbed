@@ -33,6 +33,7 @@ import {
 	type Row,
 	type SqlKernel,
 } from "./kernel.ts";
+import { whenFilesMatchProject } from "../memory-filter.ts";
 import type { ProjectStore } from "./projects.ts";
 
 const stateName = (s: MemoryState): string => enumName(MemoryStateSchema, s);
@@ -67,7 +68,10 @@ function scopeLabelOf(m: {
 
 function memorySearchText(c?: MemoryContent): string {
 	if (!c) return "";
-	return [c.slug, c.title, c.summary, ...c.tags, c.body].filter(Boolean).join("\n").toLowerCase();
+	return [c.slug, c.title, c.summary, ...c.tags, ...c.whenFiles, c.body]
+		.filter(Boolean)
+		.join("\n")
+		.toLowerCase();
 }
 
 interface StartupIndexResult {
@@ -462,6 +466,7 @@ export class MemoryStore {
 		approvedRows: Row[],
 		maxCount: number,
 		maxBytes: number,
+		filter?: (m: Memory) => boolean,
 	): {
 		entries: MemoryIndexEntry[];
 		budget: MemoryBudget;
@@ -473,11 +478,14 @@ export class MemoryStore {
 			maxBytes,
 		});
 		const enc = new TextEncoder();
+		let totalApproved = 0;
 
 		for (const r of approvedRows) {
 			const m = this.decodeRow(r);
 			const c = m.content;
 			if (!c) continue;
+			if (filter && !filter(m)) continue;
+			totalApproved++;
 			const entryBytes = enc.encode(`${c.slug}: ${c.summary}`).byteLength;
 			if (
 				budget.count >= budget.maxCount ||
@@ -504,7 +512,7 @@ export class MemoryStore {
 			budget.bytes += entryBytes;
 		}
 
-		return { entries, budget, totalApproved: approvedRows.length };
+		return { entries, budget, totalApproved };
 	}
 
 	/**
@@ -525,10 +533,15 @@ export class MemoryStore {
 				project,
 			)
 			.toArray();
+		// When evaluating a concrete project, filter memories that carry `when_files`
+		// against the project's cached repo fingerprints (0 SQLite reads when warm).
+		// When `project === ""` (global-only budget bar), keep all global memories.
+		const fps = project ? this.projects.fingerprintsForProject(project) : null;
 		const res = this.packStartupRows(
 			approvedRows,
 			MemoryStore.BRIEFING_MAX_COUNT,
 			MemoryStore.BRIEFING_MAX_BYTES,
+			fps !== null ? (m) => whenFilesMatchProject(m.content?.whenFiles, fps) : undefined,
 		);
 		this.startupIndexCache.set(project, res);
 		return cloneStartupIndex(res);

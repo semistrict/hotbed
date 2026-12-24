@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gitops"
 )
 
 func TestMemoryLifecycleAndSessionRecall(t *testing.T) {
@@ -455,5 +457,103 @@ func TestMemorySavingReminders(t *testing.T) {
 	c.ok(acked, "question", "ack", "1", "-s", "bright-jay")
 	if !strings.Contains(acked.GetReminder(), "hotbed memory add") {
 		t.Errorf("question ack reminder = %q, want memory add nudge", acked.GetReminder())
+	}
+}
+
+func TestMemoryWhenFilesFilter(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	c := newControllerOnly(t)
+	c.setenv("HOTBED_PROJECT", "")
+
+	makeRepo := func(name, remoteURL string, files map[string]string) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), name)
+		for rel, body := range files {
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		g := gitops.Git{Dir: dir}
+		if _, err := g.Run(ctx, "init", "-q"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Run(ctx, "config", "user.email", "test@example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Run(ctx, "config", "user.name", "Test"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Run(ctx, "remote", "add", "origin", remoteURL); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Run(ctx, "add", "."); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Run(ctx, "commit", "-q", "-m", "init"); err != nil {
+			t.Fatal(err)
+		}
+		c.ok(&pb.Project{}, "project", "add", name, "--repo", remoteURL)
+		c.ok(&pb.Repo{}, "repo", "add", name, remoteURL)
+		return dir
+	}
+
+	bloodDir := makeRepo("bloodproj", "https://github.com/acme/bloodproj.git", map[string]string{
+		"src/main.blood": "fn main() {}\n",
+		"fuzz/run.sh":    "#!/bin/sh\n",
+	})
+	goDir := makeRepo("goproj", "https://github.com/acme/goproj.git", map[string]string{
+		"go.mod":  "module example.com/goproj\n",
+		"main.go": "package main\n",
+	})
+
+	// Add a global memory filtered to repos containing *.blood files.
+	mem := &pb.Memory{}
+	c.ok(mem, "memory", "add",
+		"--global",
+		"--when-file", "*.blood",
+		"--slug", "blood-test-30s",
+		"--summary", "Blood tests with big fixtures: run with --release.",
+		"--body", "blood test kills a case after 30 s; pass --release.",
+	)
+	if !slices.Equal(mem.GetContent().GetWhenFiles(), []string{"*.blood"}) {
+		t.Fatalf("mem.WhenFiles = %v, want [*.blood]", mem.GetContent().GetWhenFiles())
+	}
+
+	// Invalid --when-file pattern is rejected cleanly.
+	if _, e := c.fails("memory", "add", "--global", "--when-file", "../escape", "--slug", "bad-glob", "--summary", "bad", "--body", "bad"); e.Code != api.CodeInvalidArgs {
+		t.Fatalf("invalid --when-file = %v, want INVALID_ARGS", e)
+	}
+
+	// Session started in bloodproj sends cached fingerprint -> receives blood-test-30s.
+	c.chdir(bloodDir)
+	bloodSess := &pb.Session{}
+	c.ok(bloodSess, "session", "start", "blood-owl")
+	if !slices.ContainsFunc(bloodSess.GetMemories().GetEntries(), func(e *pb.MemoryIndexEntry) bool { return e.Slug == "blood-test-30s" }) {
+		t.Errorf("bloodproj session missing blood-test-30s: %+v", bloodSess.GetMemories().GetEntries())
+	}
+
+	// Session started in goproj sends cached fingerprint -> does NOT receive blood-test-30s.
+	c.chdir(goDir)
+	goSess := &pb.Session{}
+	c.ok(goSess, "session", "start", "go-fox")
+	if slices.ContainsFunc(goSess.GetMemories().GetEntries(), func(e *pb.MemoryIndexEntry) bool { return e.Slug == "blood-test-30s" }) {
+		t.Errorf("goproj session unexpectedly received blood-test-30s: %+v", goSess.GetMemories().GetEntries())
+	}
+
+	// Clearing --when-file via --replace-when-files makes it apply to goproj too.
+	edited := &pb.Memory{}
+	c.ok(edited, "memory", "edit", fmt.Sprint(mem.Id), "--replace-when-files")
+	if len(edited.GetContent().GetWhenFiles()) != 0 {
+		t.Fatalf("after --replace-when-files, WhenFiles = %v, want empty", edited.GetContent().GetWhenFiles())
+	}
+	goSess2 := &pb.Session{}
+	c.ok(goSess2, "session", "start", "go-fox-2", "--replace")
+	if !slices.ContainsFunc(goSess2.GetMemories().GetEntries(), func(e *pb.MemoryIndexEntry) bool { return e.Slug == "blood-test-30s" }) {
+		t.Errorf("goproj session missing blood-test-30s after clearing filter: %+v", goSess2.GetMemories().GetEntries())
 	}
 }

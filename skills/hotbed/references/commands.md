@@ -1238,7 +1238,8 @@ Save a new memory, or supersede/consolidate existing ones (--supersede ID). Appr
 | `--body` |  | The memory itself, in markdown, read with `hotbed memory get` once the summary applies (required; max 64 KiB). |
 | `--body-file` |  | Read `--body` from this file (`-` for stdin). |
 | `--tag` |  | Short lowercase tags for filtering and search (repeatable). |
-| `--global` |  | Propose as a global memory (applies across all projects and machines). |
+| `--when-file` |  | Optional file/glob patterns that restrict delivery of this memory to projects whose repos match at least one pattern (repeatable, logical OR), e.g. "*.blood", "Cargo.toml", "wrangler.*", "fuzz/". Strongly recommended for cross-project language/toolchain --global memories so unrelated repos never receive or get woken by them. |
+| `--global` |  | Propose as a global memory across all projects (default is project-local; avoid --global unless universal, and pair language/toolchain learnings with --when-file so unrelated repos are not notified). |
 | `-p`, `--project` |  | Project to scope this memory to (default: the active session's project). |
 | `--repo` |  | Optional repo within the project (default: this checkout's remote if held by the project). |
 | `--supersede` |  | Existing approved memory IDs this proposal updates or consolidates (repeatable). |
@@ -1260,7 +1261,8 @@ Alias for `hotbed memory add`.
 | `--body` |  | The memory itself, in markdown, read with `hotbed memory get` once the summary applies (required; max 64 KiB). |
 | `--body-file` |  | Read `--body` from this file (`-` for stdin). |
 | `--tag` |  | Short lowercase tags for filtering and search (repeatable). |
-| `--global` |  | Propose as a global memory (applies across all projects and machines). |
+| `--when-file` |  | Optional file/glob patterns that restrict delivery of this memory to projects whose repos match at least one pattern (repeatable, logical OR), e.g. "*.blood", "Cargo.toml", "wrangler.*", "fuzz/". Strongly recommended for cross-project language/toolchain --global memories so unrelated repos never receive or get woken by them. |
+| `--global` |  | Propose as a global memory across all projects (default is project-local; avoid --global unless universal, and pair language/toolchain learnings with --when-file so unrelated repos are not notified). |
 | `-p`, `--project` |  | Project to scope this memory to (default: the active session's project). |
 | `--repo` |  | Optional repo within the project (default: this checkout's remote if held by the project). |
 | `--supersede` |  | Existing approved memory IDs this proposal updates or consolidates (repeatable). |
@@ -1323,6 +1325,7 @@ Edit a memory in any way (slug, title, summary, body, tags, scope, repo, or rati
 | `--body` |  | The memory itself, in markdown, read with `hotbed memory get` once the summary applies (required; max 64 KiB). |
 | `--body-file` |  | Read `--body` from this file (`-` for stdin). |
 | `--tag` |  | Short lowercase tags for filtering and search (repeatable). |
+| `--when-file` |  | Optional file/glob patterns that restrict delivery of this memory to projects whose repos match at least one pattern (repeatable, logical OR), e.g. "*.blood", "Cargo.toml", "wrangler.*", "fuzz/". Strongly recommended for cross-project language/toolchain --global memories so unrelated repos never receive or get woken by them. |
 | `--global` |  | Change scope to global (shared across all projects). |
 | `-p`, `--project` |  | Change scope to this project. |
 | `--if-revision` |  | Refuse with CONFLICT unless the memory is at this revision. |
@@ -1332,6 +1335,7 @@ Edit a memory in any way (slug, title, summary, body, tags, scope, repo, or rati
 | `--repo` |  | Set or clear ("") the optional repo within a project-scoped memory. |
 | `--rationale` |  | Set or clear ("") the provenance rationale. |
 | `-a`, `--agent` |  | Change scope to this persistent agent (ID, slug, T3 thread ID, or `self`). |
+| `--replace-when-files` |  | Replace when_files with the provided --when-file list (omit --when-file to clear all filters). |
 
 ### `hotbed memory promote ID`
 
@@ -1348,12 +1352,14 @@ Promote a project-specific or agent-scoped memory to a global memory shared acro
 | `--body` |  | The memory itself, in markdown, read with `hotbed memory get` once the summary applies (required; max 64 KiB). |
 | `--body-file` |  | Read `--body` from this file (`-` for stdin). |
 | `--tag` |  | Short lowercase tags for filtering and search (repeatable). |
+| `--when-file` |  | Optional file/glob patterns that restrict delivery of this memory to projects whose repos match at least one pattern (repeatable, logical OR), e.g. "*.blood", "Cargo.toml", "wrangler.*", "fuzz/". Strongly recommended for cross-project language/toolchain --global memories so unrelated repos never receive or get woken by them. |
 | `--if-revision` |  | Refuse with CONFLICT unless the memory is at this revision. |
 | `--replace-content` |  | Replace all content fields (slug, title, summary, body, tags) with the provided content instead of merging only non-empty fields. |
 | `--clear-title` |  | Clear the optional title. |
 | `--replace-tags` |  | Replace tags with the provided --tag list (omit --tag to clear all tags). |
 | `--repo` |  | Set or clear ("") the optional repo within a project-scoped memory. |
 | `--rationale` |  | Set or clear ("") the provenance rationale. |
+| `--replace-when-files` |  | Replace when_files with the provided --when-file list (omit --when-file to clear all filters). |
 
 ### `hotbed memory archive ID`
 

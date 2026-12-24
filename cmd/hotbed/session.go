@@ -55,10 +55,11 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 	if err != nil {
 		return nil, err
 	}
-	remote, err := d.checkoutRemote(ctx)
+	remote, root, err := d.checkoutRemoteAndRoot(ctx)
 	if err != nil {
 		return nil, err
 	}
+	repoFiles := cachedRepoFingerprint(ctx, d.cache, root, "")
 	path := sessionsFilePath(d)
 	m, err := loadSessionMap(path)
 	if err != nil {
@@ -103,6 +104,7 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 		Model:           strings.TrimSpace(c.Model),
 		Project:         c.Project,
 		Remote:          remote,
+		RepoFiles:       repoFiles,
 		Resume:          reqResume,
 		T3CodeThreadId:  tid,
 		T3CodeThreadUrl: d.t3codeThreadURL(ctx, tid),

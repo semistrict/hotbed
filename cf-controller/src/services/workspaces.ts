@@ -2550,6 +2550,10 @@ export function createWorkspaceService(
 					}
 				}
 
+				if (header.repoFiles && header.repo) {
+					ctrl.store.projects.updateRepoFingerprint({ repoId: header.repo }, header.repoFiles);
+				}
+
 				// Clear r2BundleId before forwarding so old and new workers alike see a
 				// standard SyncHeader followed by 256 KiB chunk frames.
 				const forwardedHead = stagedId
