@@ -35,11 +35,11 @@ const HOLDING_COST = 1;
 const RECONNECTING_COST = 5;
 const SCARCE_ARCH_COST = 1.5;
 // Mild preference for higher-core nodes when choosing where to place a run
-// across heterogeneous hosts (e.g. 48-CPU vultr at 7% busy beats 8-CPU ubu2 at
-// 1% busy, while staying strictly below MOVE_COST=0.30 so an existing idle
-// workspace on ubu2 still keeps locality, and ubu2 absorbs overflow once the
-// large host exceeds ~25% load).
-const SMALL_NODE_COST = 0.25;
+// across heterogeneous hosts (e.g. 48-CPU vultr at 25% busy beats 8-CPU ubu2
+// at 1% busy, while staying below MOVE_COST=0.30 on mid-size nodes like 16-CPU
+// ubu1 and still letting ubu2 absorb overflow once the large host exceeds ~30%
+// load).
+const SMALL_NODE_COST = 0.35;
 export const FULL_RAM_FRAC = 0.95; // mirrors internal/worker/engine.go fullAt
 export const RACE_COST_MARGIN = 0.35;
 // Baseline memory estimate for a VM workspace/job when the caller omitted
@@ -118,6 +118,15 @@ export interface ReadonlyNodeView extends NodeRow {
 	readonly projectSteps?: readonly ProjectSteps[];
 }
 
+export interface MovableWorkspace {
+	wsId: string;
+	sourceNodeId: string;
+	sourceHost: string;
+	arch: string;
+	os: string;
+	runtime: "vm" | "cladefs";
+}
+
 export interface Candidate {
 	view: ReadonlyNodeView;
 	host: string;
@@ -125,6 +134,12 @@ export interface Candidate {
 	mineState?: WorkspaceState;
 	/** True when this session's workspace on this node already has a live command. */
 	mineBusy?: boolean;
+	/**
+	 * Set when choosing this node will cold-migrate an existing idle CladeFS
+	 * workspace of the session from another same-arch node instead of creating a
+	 * brand-new empty workspace.
+	 */
+	moveFrom?: MovableWorkspace;
 	warm: boolean;
 	/**
 	 * True when this node has an older local warm base but a newer freshen of
@@ -393,26 +408,34 @@ export function candidateParts(
 		);
 	}
 	if (!c.mine) {
-		add("move", MOVE_COST, "the session has no workspace here");
-		if (!c.warm) {
-			add("cold", COLD_COST, "no warm base of the project here");
-		}
-		if (c.freshenFailed) {
+		if (c.moveFrom) {
 			add(
-				"stale-freshen",
-				STALE_FRESHEN_COST,
-				"its newest base freshen of the project failed; its warm base is stale",
+				"move",
+				MOVE_COST,
+				`will move workspace ${c.moveFrom.wsId} from ${c.moveFrom.sourceHost}`,
 			);
-		}
-		if (c.duplicateColdBuild) {
-			add(
-				"duplicate-cold-build",
-				DUPLICATE_COLD_BUILD_COST,
-				"another node of this arch is already running a cold base build of the project",
-			);
-		}
-		if (c.broken) {
-			add("broken", BROKEN_COST, "its newest base of the project failed");
+		} else {
+			add("move", MOVE_COST, "the session has no workspace here");
+			if (!c.warm) {
+				add("cold", COLD_COST, "no warm base of the project here");
+			}
+			if (c.freshenFailed) {
+				add(
+					"stale-freshen",
+					STALE_FRESHEN_COST,
+					"its newest base freshen of the project failed; its warm base is stale",
+				);
+			}
+			if (c.duplicateColdBuild) {
+				add(
+					"duplicate-cold-build",
+					DUPLICATE_COLD_BUILD_COST,
+					"another node of this arch is already running a cold base build of the project",
+				);
+			}
+			if (c.broken) {
+				add("broken", BROKEN_COST, "its newest base of the project failed");
+			}
 		}
 	}
 	const nodeArch = c.view.hb?.resources?.arch ?? "";
@@ -639,6 +662,7 @@ export function buildCandidates(
 	sharedWarm?: (arch: string, runtimes: string[], os: string) => boolean,
 	projectScratchEpoch = 0n,
 	pendingByNode?: ReadonlyMap<string, PendingNodeResources>,
+	movable?: readonly MovableWorkspace[],
 ): Candidate[] {
 	// Track active required base builds (cold or required incremental setup-step
 	// freshens) per (arch, runtime) across healthy online nodes so sibling nodes
@@ -869,12 +893,37 @@ export function buildCandidates(
 					: rawDiskRoom;
 		}
 
+		let moveFrom: MovableWorkspace | undefined;
+		if (
+			!mineId &&
+			movable &&
+			movable.length > 0 &&
+			nv.online &&
+			nv.tunnelConnected !== false &&
+			nv.hb
+		) {
+			const mismatch = nv.hb.cladefsStore?.mismatch ?? "";
+			const caps = res?.capabilities ?? [];
+			const canImport = caps.includes("cold-migrate") || caps.includes("live-migrate");
+			const nodeOS = res?.os ?? "";
+			if (!mismatch && canImport && arch) {
+				moveFrom = movable.find(
+					(m) =>
+						m.sourceNodeId !== nv.node.id &&
+						m.arch === arch &&
+						(!m.os || !nodeOS || m.os === nodeOS) &&
+						nodeRuntimes.includes(m.runtime),
+				);
+			}
+		}
+
 		out.push({
 			view: nv,
 			host: nv.node.hostname,
 			mine: mineId,
 			mineState: held?.state,
 			mineBusy,
+			moveFrom,
 			warm,
 			freshenFailed,
 			coldBuilding,
@@ -1037,9 +1086,10 @@ function hasReadyWorkspace(c: Candidate): boolean {
 	return c.mineState === WorkspaceState.IDLE || c.mineState === WorkspaceState.ACTIVE;
 }
 
-// Reusing a prepared workspace requires no base fork on this node.
+// Reusing a prepared workspace or moving an existing CladeFS workspace requires
+// no base fork on this node.
 function healthyForPlacement(c: Candidate): boolean {
-	return hasReadyWorkspace(c) || (!c.broken && !c.duplicateColdBuild);
+	return hasReadyWorkspace(c) || Boolean(c.moveFrom) || (!c.broken && !c.duplicateColdBuild);
 }
 
 function pickFromFit(
@@ -1085,10 +1135,10 @@ function pickFromFit(
 		}
 		let runnerUp: Candidate | undefined;
 		let raceImmediate = false;
-		if (!pinned && !primary.mine) {
+		if (!pinned && !primary.mine && !primary.moveFrom) {
 			runnerUp = withCap
 				.slice(1)
-				.find((c) => !c.mine && c.tunnelConnected && !c.duplicateColdBuild);
+				.find((c) => !c.mine && !c.moveFrom && c.tunnelConnected && !c.duplicateColdBuild);
 			if (runnerUp) {
 				raceImmediate =
 					candidateCost(runnerUp, p, archPref, maxCpus) -
@@ -1300,8 +1350,9 @@ export function chooseCandidate(
 	const archPref = preferredArchFor(allFit, p);
 	const maxCpus = maxFitCpus(allFit);
 	const held = scope.filter((c) => c.mine !== "");
-	if (!syncs && held.length > 0) {
-		const fit = held.filter(fits);
+	const heldOrMovable = scope.filter((c) => c.mine !== "" || Boolean(c.moveFrom));
+	if (!syncs && heldOrMovable.length > 0) {
+		const fit = heldOrMovable.filter(fits);
 		if (fit.length > 0) {
 			return pickFromFit(
 				fit,
@@ -1507,7 +1558,10 @@ export function migrationTargetUnfit(nv: ReadonlyNodeView, opts: MigrationTarget
 		}
 	}
 	const caps = res?.capabilities ?? [];
-	if (!caps.includes("live-migrate")) {
+	const supportsMigrate = opts.live
+		? caps.includes("live-migrate")
+		: caps.includes("cold-migrate") || caps.includes("live-migrate");
+	if (!supportsMigrate) {
 		return `${host} does not support workspace migration yet (worker upgrade pending)`;
 	}
 	for (const cap of opts.requiredCapabilities ?? []) {

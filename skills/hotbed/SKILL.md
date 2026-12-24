@@ -64,17 +64,18 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   `session start NAME --resume` takes up session NAME again: live again if it ended (with no
   workspaces), as it is if not. It keeps its project (and associates `T3CODE_THREAD_ID` if none was
   set yet).
-- **The controller places every run.** Each `hotbed run` goes to the node it picks by load: it
-  keeps a session where it already has a workspace of the repo unless that node is clearly busier
-  than another, and otherwise takes the least loaded node; a node without the project's base forks
-  the one another node of its arch has, from the shared bucket. Leave the choice to it, so work
-  spreads over the cluster. Narrow it with requirements only when the run needs something:
+- **The controller places every run (with automatic workspace mobility).** Each `hotbed run` goes to
+  the node it picks by load: an idle CladeFS VM workspace has soft locality to its current host, and
+  if another same-arch node is clearly a better fit (or required by `--vm-cpus`, `--vm-mem`, or
+  `--kvm`), the controller automatically cold-migrates that same workspace across nodes — keeping
+  its incremental build caches and files intact. Leave placement to the controller so work spreads
+  over the cluster. Narrow it with requirements only when the run needs something:
   `--arch amd64|arm64` for an architecture, `--runtime vm|host` for a runtime (`host` runs natively on a worker host OS such as macOS), or `--bench`, `--mem`,
   `--vm-cpus`, and `--vm-mem` for resource requirements. **Never pass `--node HOST`** for builds, tests, or to work around a failing node — express requirements and let the controller place work and balance load (reserve `--node` strictly for apples-to-apples `--bench` comparisons on identical hardware). stderr says where it ran.
-  Runs that must share one workspace's files (a test run, then a fetch of its results) pass
-  `-w ID`, the workspace the first one printed: a session with workspaces on several nodes
-  otherwise may send the next run to another.
-- **A workspace per node, of the whole project, made as needed (auto-captured bases).** A workspace
+  Runs that must share one specific workspace's files (e.g. alongside concurrent runs) pass `-w ID`:
+  `-w` selects the workspace without pinning it to its old node, so idle VM workspaces can still
+  move to a better compatible node automatically.
+- **Workspaces hold the whole project (auto-captured bases).** A workspace
   holds every repo of the session's project, each checked out at `/work/REPO`, side by side. The
   first run of a session on a node forks the project's newest warm base immediately without waiting
   for a background freshen, and `hotbed sync` fixes up tracked files (preserving mtimes of unchanged

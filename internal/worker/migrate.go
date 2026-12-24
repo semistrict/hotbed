@@ -47,6 +47,11 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 	case ws.State == preparing || w.forking || w.releasing || w.capturing || w.snapshotting:
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeConflict, "workspace %s is busy (preparing, releasing, capturing, or snapshotting)", wsID)
+	case w.vmRetiring:
+		e.mu.Unlock()
+		err := api.Errorf(api.CodeConflict, "workspace %s is stopping its idle VM; retry shortly", wsID)
+		err.Retryable = true
+		return nil, err
 	case w.migrating:
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeConflict, "workspace %s is already migrating", wsID)
@@ -64,6 +69,7 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		liveCmds++
 		residentBytes += max(c.cmd().MemoryBytes, c.rec.PeakHeldBytes)
 	}
+	shellOpen := e.shellOpenLocked(wsID)
 	w.migrating = true
 	cpuVendor := e.resources.GetCpuVendor()
 	cpuFingerprint := e.resources.GetCpuFingerprint()
@@ -74,6 +80,44 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		w.migrating = false
 		w.migrationFrozen = false
 		e.mu.Unlock()
+	}
+
+	// When no command or interactive shell is using the workspace, stop any warm
+	// idle VM cleanly so the workspace cold-migrates disk-only across any
+	// same-arch node without uploading idle RAM or requiring matching CPUs.
+	if liveCmds == 0 && !shellOpen {
+		w.vm.Lock()
+		e.mu.Lock()
+		for _, c := range e.commands {
+			if c.cmd().WorkspaceId != wsID || !api.Live(c.cmd().State) {
+				continue
+			}
+			if c.cmd().Bench && started(c.cmd().State) {
+				e.mu.Unlock()
+				w.vm.Unlock()
+				rollbackFlag()
+				return nil, api.Errorf(api.CodeConflict, "workspace %s is running an active measurement (%s); wait for it to finish or stop it before migrating", wsID, c.cmd().Id)
+			}
+			liveCmds++
+			residentBytes += max(c.cmd().MemoryBytes, c.rec.PeakHeldBytes)
+		}
+		shellOpen = e.shellOpenLocked(wsID)
+		e.mu.Unlock()
+		if liveCmds == 0 && !shellOpen {
+			if mgr := b.Manager(); mgr != nil && mgr.Get(wsID) != nil {
+				if err := mgr.Stop(ctx, wsID, true); err != nil {
+					w.vm.Unlock()
+					rollbackFlag()
+					return nil, fmt.Errorf("stop idle VM %s before cold migration: %w", wsID, err)
+				}
+				e.mu.Lock()
+				w.vmUsed = false
+				w.vmMeasured = false
+				w.vmBoot = unit.VMBoot{}
+				e.mu.Unlock()
+			}
+		}
+		w.vm.Unlock()
 	}
 
 	hasLiveVM := false

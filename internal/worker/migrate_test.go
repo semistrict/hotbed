@@ -77,30 +77,37 @@ func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
 		t.Fatalf("state = %v, want IDLE", ws.State)
 	}
 
-	// 1b. While a live VM is running on a VMM without live-migration support,
-	// PrepareWorkspaceMigration must refuse (no silent fallback that kills VM state).
+	// 1b. While a live command is running in a VM on a VMM without live-migration
+	// support, PrepareWorkspaceMigration must refuse (no silent fallback that kills live state).
+	srcEng.mu.Lock()
+	srcEng.commands["cmd-live"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{
+		Id: "cmd-live", WorkspaceId: "ws-mig-1", SessionId: "s-mig", State: running,
+	}}}
+	srcEng.mu.Unlock()
 	if _, err := srcEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
 		WorkspaceId:  "ws-mig-1",
 		FencingToken: 9,
 	}); api.CodeOf(err) != api.CodePlatformNotSupported {
-		t.Fatalf("PrepareWorkspaceMigration with unsupported live VM = %v, want PLATFORM_NOT_SUPPORTED", err)
+		t.Fatalf("PrepareWorkspaceMigration with live command on unsupported VMM = %v, want PLATFORM_NOT_SUPPORTED", err)
 	}
+	srcEng.mu.Lock()
+	delete(srcEng.commands, "cmd-live")
+	srcEng.mu.Unlock()
 
-	// Stop the VM so ws-mig-1 is a cold (disk-only) workspace.
-	if err := srcVMB.StopVM(ctx, "ws-mig-1"); err != nil {
-		t.Fatalf("StopVM: %v", err)
-	}
-
-	// 2. Prepare -> Freeze -> Abort leaves workspace healthy and usable on source.
+	// 1c. Once idle (no live command or open shell), PrepareWorkspaceMigration cleanly
+	// stops any warm idle VM and cold-migrates disk-only without live-migration VMM support.
 	prep1, err := srcEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
 		WorkspaceId:  "ws-mig-1",
 		FencingToken: 10,
 	})
 	if err != nil {
-		t.Fatalf("PrepareWorkspaceMigration (abort test): %v", err)
+		t.Fatalf("PrepareWorkspaceMigration (idle warm VM -> cold abort test): %v", err)
 	}
 	if prep1.HasLiveVm {
 		t.Fatalf("HasLiveVm = true for idle workspace, want false")
+	}
+	if srcVMB.Manager().Get("ws-mig-1") != nil {
+		t.Fatalf("expected idle warm VM to be stopped during cold migration prepare")
 	}
 	if _, err := srcEng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{
 		WorkspaceId:  "ws-mig-1",
@@ -188,5 +195,36 @@ func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
 	}
 	if gotDst.SessionId != "s-mig" {
 		t.Fatalf("target SessionId = %q, want s-mig", gotDst.SessionId)
+	}
+
+	// 4. Repeated cold migration back (dst -> src) works seamlessly on the
+	// already-promoted bucket-backed cell.
+	prep2, err := dstEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
+		WorkspaceId:  "ws-mig-1",
+		FencingToken: 30,
+	})
+	if err != nil || prep2.HasLiveVm {
+		t.Fatalf("second PrepareWorkspaceMigration = (%+v, %v), want cold success", prep2, err)
+	}
+	frozen2, err := dstEng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{
+		WorkspaceId:  "ws-mig-1",
+		FencingToken: 31,
+	})
+	if err != nil {
+		t.Fatalf("second FreezeWorkspaceMigration: %v", err)
+	}
+	if _, err := srcEng.ImportWorkspaceMigration(ctx, &pb.ImportWorkspaceMigrationRequest{
+		Payload:      frozen2.Payload,
+		FencingToken: 32,
+	}); err != nil {
+		t.Fatalf("second ImportWorkspaceMigration: %v", err)
+	}
+	if _, err := dstEng.FinalizeWorkspaceMigration(ctx, &pb.FinalizeWorkspaceMigrationRequest{
+		WorkspaceId: "ws-mig-1",
+	}); err != nil {
+		t.Fatalf("second FinalizeWorkspaceMigration: %v", err)
+	}
+	if gotBack, err := srcEng.Workspace("ws-mig-1"); err != nil || gotBack.SessionId != "s-mig" {
+		t.Fatalf("after round-trip srcEng.Workspace = (%+v, %v), want s-mig", gotBack, err)
 	}
 }

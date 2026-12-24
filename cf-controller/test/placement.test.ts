@@ -36,6 +36,7 @@ import {
 	chooseCandidate,
 	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
 	cpuCount,
+	migrationTargetUnfit,
 } from "../src/placement.ts";
 
 // A vm-runtime node with 8 CPUs and 16 GiB of RAM, online and up to date.
@@ -2326,5 +2327,72 @@ describe("syncing workspace placement reservations (#19275)", () => {
 		expect(hydratedCmd.memoryBytes).toBe(12n * GiB);
 		expect(cachedCmd.project).toBe("");
 		expect(cachedCmd.memoryBytes).toBe(0n);
+	});
+
+	it("scores soft-sticky movable workspaces without base penalties and allows --no-sync moves", () => {
+		const ubu2 = mkVmView("n-ubu2", "ubu2", 8, 8n, {
+			workspaces: [
+				create(WorkspaceSchema, {
+					id: "ws-mobile",
+					state: WorkspaceState.IDLE,
+					runtime: "vm",
+				}),
+			],
+		});
+		ubu2.hb!.resources!.capabilities = ["cold-migrate"];
+		ubu2.hb!.usage!.cpuBusy = 0.85;
+
+		// Target node has NO warm base of the project (cold), yet receiving an
+		// existing CladeFS workspace skips COLD_COST and keeps only MOVE_COST.
+		const vultr = mkVmView("n-vultr", "vultr", 48, 168n);
+		vultr.hb!.resources!.capabilities = ["cold-migrate"];
+		vultr.bases = [];
+
+		const movable = [
+			{
+				wsId: "ws-mobile",
+				sourceNodeId: "n-ubu2",
+				sourceHost: "ubu2",
+				arch: "amd64",
+				os: "linux",
+				runtime: "vm" as const,
+			},
+		];
+		const mine = new Map([["n-ubu2", { id: "ws-mobile", state: WorkspaceState.IDLE }]]);
+		const cs = buildCandidates([ubu2, vultr], "cladefs", mine, undefined, 0n, undefined, movable);
+		const vultrCand = cs.find((c) => c.host === "vultr")!;
+		expect(vultrCand.moveFrom?.wsId).toBe("ws-mobile");
+		const parts = candidateParts(vultrCand);
+		expect(
+			parts.some((pt) => pt.name === "move" && pt.detail.includes("will move workspace ws-mobile")),
+		).toBe(true);
+		expect(parts.some((pt) => pt.name === "cold")).toBe(false);
+
+		// Even with syncs=false (--no-sync), a busy source moves the idle workspace
+		// to vultr (and never races a runnerUp for a single movable workspace).
+		const res = chooseCandidate(cs, undefined, [], false, { waitForCapacity: false });
+		expect(res.chosen?.host).toBe("vultr");
+		expect(res.chosen?.moveFrom?.wsId).toBe("ws-mobile");
+		expect(res.runnerUp).toBeUndefined();
+
+		// Cold migration targets accept "cold-migrate" without requiring "live-migrate".
+		expect(
+			migrationTargetUnfit(vultr, {
+				sourceNodeId: "n-ubu2",
+				runtime: "vm",
+				arch: "amd64",
+				os: "linux",
+				live: false,
+			}),
+		).toBe("");
+		expect(
+			migrationTargetUnfit(vultr, {
+				sourceNodeId: "n-ubu2",
+				runtime: "vm",
+				arch: "amd64",
+				os: "linux",
+				live: true,
+			}),
+		).toContain("does not support workspace migration");
 	});
 });

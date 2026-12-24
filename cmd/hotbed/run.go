@@ -131,48 +131,26 @@ type placementFlags struct {
 	Runtime string `enum:",vm,host" default:"" help:"Execution runtime: vm (microVM + cladefs) or host (native worker host OS, e.g. macOS)."`
 }
 
-// workspaceNode is the node and runtime of session's workspace id, which -w
-// runs in: one of its own, live, not a throwaway (which is gone once its
-// command ends).
-func (c *runCmd) workspaceNode(ctx context.Context, d deps, session, id string) (string, string, error) {
-	cl, err := c.clients(d.http)
-	if err != nil {
-		return "", "", err
-	}
-	list, err := cl.workspaces.ListWorkspaces(ctx, &pb.ListWorkspacesRequest{SessionId: session})
-	if err != nil {
-		return "", "", err
-	}
-	for _, ws := range ownWorkspaces(list.Workspaces) {
-		if ws.Id != id {
-			continue
-		}
-		switch {
-		case ws.Throwaway:
-			return "", "", api.Errorf(api.CodeInvalidArgs, "workspace %s is a throwaway (--fork): it goes once its command ends", id).
-				WithSuggestion("run in the session's workspace instead: drop --fork from the first run, then -w its workspace")
-		case ws.State == pb.WorkspaceState_WORKSPACE_STATE_RELEASED || ws.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED:
-			return "", "", api.Errorf(api.CodeNotFound, "workspace %s is %s: %s", id, strings.ToLower(strings.TrimPrefix(ws.State.String(), "WORKSPACE_STATE_")), ws.Reason).
-				WithSuggestion("run again without -w for a new workspace")
-		}
-		return ws.Node, ws.Runtime, nil
-	}
-	return "", "", api.Errorf(api.CodeNotFound, "session %s has no workspace %s", session, id).
-		WithSuggestion("hotbed session status lists the session's workspaces")
-}
-
 func (p placementFlags) warnPinned(stderr io.Writer) {
 	if p.Node != "" {
 		fmt.Fprintf(stderr, "hotbed: warning: pinning --node %s is discouraged; prefer requirements (--arch, --runtime, --bench, --vm-cpus, --vm-mem) so the controller can balance load\n", p.Node)
 	}
 }
 
-// warnCrossNodePlacement warns when a session that already holds a workspace on
-// another node is placed into a fresh workspace elsewhere (e.g. because the
-// original node was busy/held), so callers know untracked/gitignored build
-// artifacts and system-level installs won't be present (#17033).
+// warnCrossNodePlacement reports when placement either migrated the session's
+// workspace onto a new node (preserving all files) or had to place a fresh
+// workspace on another node (e.g. because the original workspace was busy or
+// different-arch), so callers know whether untracked/gitignored build outputs
+// were carried over (#17033).
 func warnCrossNodePlacement(stderr io.Writer, ws *pb.Workspace, explicitFresh bool) {
-	if explicitFresh || ws == nil || ws.GetPlacement() == nil {
+	if ws == nil || ws.GetPlacement() == nil {
+		return
+	}
+	if reason := ws.GetPlacement().GetReason(); strings.HasPrefix(reason, "moved workspace ") {
+		fmt.Fprintf(stderr, "hotbed: %s\n", reason)
+		return
+	}
+	if explicitFresh {
 		return
 	}
 	var chosenMine bool
@@ -332,7 +310,7 @@ type runCmd struct {
 	ResumeCapture string   `name:"resume-capture" help:"Resume an interrupted persistent capture workspace (by its capture ID, as printed on failure or listed by hotbed workspace captures) on any compatible node and capture it as the project's shared warm base once this run succeeds."`
 	Fresh         bool     `help:"Ignore the project's cached warm base and start from the bare OS base image."`
 	FromSnapshot  string   `name:"from-snapshot" help:"Fork a new ephemeral workspace from this durable workspace snapshot ID (hotbed workspace snapshots lists them)."`
-	Workspace     string   `name:"workspace" short:"w" xor:"where" help:"Run in this workspace of the session's (its ID, as hotbed run printed it): for a series of runs that must share one workspace's files, such as a test run then a fetch of its results, which placement might otherwise send to the session's workspace on another node."`
+	Workspace     string   `name:"workspace" short:"w" xor:"where" help:"Run in this workspace of the session's (its ID, as hotbed run printed it): keeps the same workspace and its files, moving it automatically across compatible nodes when idle if another node is a better fit."`
 	Fork          bool     `xor:"where" help:"Run in a throwaway workspace of its own: a new one, forked from the project's base with this checkout synced in, and deleted, with whatever the command left in it, once the command ends. It neither waits for the session's workspace nor changes it."`
 	Detach        bool     `help:"Return once the command is queued; it runs until it ends, hotbed stop, or a time limit given. For dev servers and long jobs: it needs --mem (unless an earlier run of the same command says), and runs in a terminal in a VM; read it with hotbed output."`
 	Port          int      `help:"Port a dev server listens on, for its URL."`
@@ -484,8 +462,8 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		}
 	}
 	// Overlap independent pre-placement work: AnchorCommit (local git),
-	// prepareSync (local read-only snapshot + setup steps), refuseCIStep
-	// (FindCoveringCIJobs RPC), and workspaceNode (ListWorkspaces RPC for -w).
+	// prepareSync (local read-only snapshot + setup steps), and refuseCIStep
+	// (FindCoveringCIJobs RPC).
 	// prepareSync keeps running into workspace placement so its snapshot is
 	// already ready when Sync begins; any error cancels it cleanly.
 	var (
@@ -510,16 +488,6 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			baseCommit, baseCommitTime = gitops.AnchorCommit(anchorCtx, dir)
 		})
 	}
-	var (
-		wsNode    string
-		wsRuntime string
-		wsNodeErr error
-	)
-	if c.Workspace != "" {
-		preWG.Go(func() {
-			wsNode, wsRuntime, wsNodeErr = c.workspaceNode(anchorCtx, d, session, c.Workspace)
-		})
-	}
 	startupPhase(d.stderr, "checking CI coverage for %s", repo)
 	ciErr := c.refuseCIStep(ctx, d, session, repo, dir, req.Args)
 	if ciErr != nil {
@@ -533,26 +501,6 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	pl := c.placement(req)
 	pl.Kvm = c.KVM
 	pl.MemoryEstimateBytes = memEst
-	if c.Workspace != "" {
-		// A session has one workspace per (node, runtime) (throwaways aside):
-		// pinned to its node and runtime, the run gets that workspace, which is
-		// checked below.
-		if wsNodeErr != nil {
-			return 0, false, wsNodeErr
-		}
-		if c.Node != "" && c.Node != wsNode {
-			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s is on %s, not --node %s", c.Workspace, wsNode, c.Node).
-				WithSuggestion("drop --node: -w says where it runs")
-		}
-		if c.Runtime != "" && wsRuntime != "" && c.Runtime != wsRuntime {
-			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s uses runtime %s, not --runtime %s", c.Workspace, wsRuntime, c.Runtime).
-				WithSuggestion("drop --runtime: -w says where it runs")
-		}
-		pl.Node = wsNode
-		if pl.Runtime == "" && wsRuntime != "" {
-			pl.Runtime = wsRuntime
-		}
-	}
 	noCapture := c.NoCapture || c.Bench
 	req.NoCapture = noCapture
 	var queueWait time.Duration
@@ -596,6 +544,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		startupPhase(d.stderr, "waiting for workspace placement for session %s", session)
 		placeStartMs := time.Now().UnixMilli()
 		ws, w, err = c.workspaceForWait(ctx, d, &pb.CreateWorkspaceRequest{
+			Id:              c.Workspace,
 			SessionId:       session,
 			Repo:            repo,
 			Placement:       pl,

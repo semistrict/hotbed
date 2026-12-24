@@ -227,6 +227,8 @@ export class ControllerContext {
 	readonly sessionRaces = new Map<string, Promise<void>>();
 	/** Workspaces currently undergoing a migration (rejects concurrent migrations). */
 	readonly activeMigrations = new Set<string>();
+	/** In-flight migration completion promises so concurrent placement waits cleanly. */
+	readonly activeMigrationPromises = new Map<string, Promise<void>>();
 	/**
 	 * Cutover gates held while a workspace is frozen during migration so
 	 * incoming /proxy and /ws/pipe requests wait for ownership cutover instead

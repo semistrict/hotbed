@@ -3,14 +3,21 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { ControllerContext } from "../src/context.ts";
 import { ErrorCode, hotbedError } from "../src/errors.ts";
 import {
+	AbortWorkspaceMigrationResponseSchema,
 	AdmissionSchema,
 	AdmissionSignalSchema,
+	CladefsCellSchema,
 	CommandSchema,
 	CommandState,
+	FinalizeWorkspaceMigrationResponseSchema,
 	FinishedCommandSchema,
+	FreezeWorkspaceMigrationResponseSchema,
 	GetCommandRequestSchema,
 	GetSessionRequestSchema,
+	ImportWorkspaceMigrationResponseSchema,
 	ListCommandsRequestSchema,
+	MigrationPayloadSchema,
+	PrepareWorkspaceMigrationResponseSchema,
 	RunCommandRequestSchema,
 	CreateWorkspaceRequestSchema,
 	HeartbeatRequestSchema,
@@ -24,6 +31,7 @@ import {
 	SyncHeaderSchema,
 	SyncRequestSchema,
 	SyncResponseSchema,
+	NodeUsageSchema,
 	WorkspaceSchema,
 	WorkspaceState,
 	type Workspace,
@@ -1313,5 +1321,273 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		);
 		expect(liveNodeCommands).toHaveBeenCalledTimes(1);
 		expect([...(liveNodeCommands.mock.calls[0][1] as Set<string>)]).toEqual(["node-live"]);
+	});
+
+	it("automatically cold-migrates an idle workspace on placement and -w without duplicating or pinning", async () => {
+		const GiB = 1024n ** 3n;
+		const wsRow = {
+			id: "ws-mobile",
+			session: "sess-1",
+			node: "n-ubu2",
+			agent: "agent",
+			released: false,
+			releasedReason: "",
+			throwaway: false,
+		};
+		const wsProto = create(WorkspaceSchema, {
+			id: "ws-mobile",
+			sessionId: "sess-1",
+			nodeId: "n-ubu2",
+			runtime: "vm",
+			state: WorkspaceState.IDLE,
+			setupRevision: 0n,
+			cladefsCell: create(CladefsCellSchema, { tenant: 1n, cell: 42n, arch: "amd64" }),
+		});
+		let ubu2Busy = 0.9;
+		let vultrBusy = 0.02;
+		let ubu2HasLiveCmd = false;
+		let prepareReturnsLiveVm = false;
+		const rpcLog: Array<{ node: string; proc: string }> = [];
+
+		const makeView = (
+			id: string,
+			hostname: string,
+			cpus: number,
+			ramGiB: bigint,
+			cpuBusy: number,
+		) => ({
+			node: create(NodeSchema, { id, hostname, online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					os: "linux",
+					arch: "amd64",
+					cpus,
+					memoryBytes: ramGiB * GiB,
+					runtimes: ["vm"],
+					capabilities: ["cold-migrate", "live-migrate"],
+				}),
+				usage: create(NodeUsageSchema, { cpuBusy }),
+			}),
+			bases: [],
+			workspaces: wsRow.node === id ? [wsProto] : [],
+			commands:
+				id === "n-ubu2" && ubu2HasLiveCmd
+					? [
+							create(CommandSchema, {
+								id: "cmd-running",
+								workspaceId: "ws-mobile",
+								state: CommandState.RUNNING,
+							}),
+						]
+					: [],
+		});
+
+		const ctrl = {
+			now: () => 50_000,
+			placementWaitCapMs: 15,
+			maxQueueWaitMs: 60_000,
+			nodeChanges: new Wakeups(),
+			capacityChanges: new Wakeups(),
+			sessionRaces: new Map(),
+			creatingWS: new Map(),
+			activeMigrations: new Set<string>(),
+			activeMigrationPromises: new Map<string, Promise<void>>(),
+			beginMigrationCutover: () => () => {},
+			cladefsTenantId: null,
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			reserveNodeClaim: () => {},
+			releaseNodeClaim: () => {},
+			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({ ...n, online: true }),
+			readonlyViews: () => [
+				makeView("n-ubu2", "ubu2", 8, 8n, ubu2Busy),
+				makeView("n-vultr", "vultr", 48, 168n, vultrBusy),
+			],
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			workers: {
+				appendEvents: async () => {},
+			},
+			tunnel: {
+				isConnected: () => true,
+				callUnary: async (node: string, _host: string, proc: string) => {
+					rpcLog.push({ node, proc });
+					if (proc.endsWith("/PrepareWorkspaceMigration")) {
+						const live = prepareReturnsLiveVm;
+						if (live) {
+							prepareReturnsLiveVm = false;
+							ubu2HasLiveCmd = true;
+							ubu2Busy = 0.01;
+						}
+						return create(PrepareWorkspaceMigrationResponseSchema, {
+							workspaceId: "ws-mobile",
+							hasLiveVm: live,
+						});
+					}
+					if (proc.endsWith("/AbortWorkspaceMigration")) {
+						return create(AbortWorkspaceMigrationResponseSchema, {});
+					}
+					if (proc.endsWith("/FreezeWorkspaceMigration")) {
+						return create(FreezeWorkspaceMigrationResponseSchema, {
+							payload: create(MigrationPayloadSchema, {
+								workspace: wsProto,
+								diskCell: create(CladefsCellSchema, { tenant: 1n, cell: 42n, arch: "amd64" }),
+							}),
+						});
+					}
+					if (proc.endsWith("/ImportWorkspaceMigration")) {
+						return create(ImportWorkspaceMigrationResponseSchema, {
+							workspace: create(WorkspaceSchema, {
+								...wsProto,
+								nodeId: node,
+							}),
+							commands: [],
+						});
+					}
+					if (proc.endsWith("/FinalizeWorkspaceMigration")) {
+						return create(FinalizeWorkspaceMigrationResponseSchema, {});
+					}
+					if (proc.endsWith("/GetWorkspace")) {
+						return create(WorkspaceSchema, {
+							...wsProto,
+							nodeId: wsRow.node,
+							node: wsRow.node === "n-vultr" ? "vultr" : "ubu2",
+						});
+					}
+					throw new Error(`unexpected RPC ${proc}`);
+				},
+			},
+			store: {
+				fleet: {
+					addPlacement: () => {},
+					get: (id: string) => ({
+						node: create(NodeSchema, {
+							id,
+							hostname: id === "n-vultr" ? "vultr" : "ubu2",
+							online: true,
+						}),
+					}),
+					tryGetActive: (id: string) => ({
+						node: create(NodeSchema, {
+							id,
+							hostname: id === "n-vultr" ? "vultr" : "ubu2",
+							online: true,
+						}),
+						hb: create(HeartbeatRequestSchema, {
+							resources: create(ResourcesSchema, {
+								capabilities: ["cold-migrate", "live-migrate"],
+							}),
+						}),
+					}),
+				},
+				sessions: {
+					live: (id: string) => create(SessionSchema, { id, project: "cladefs", agent: "agent" }),
+					touch: () => {},
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/cladefs"] }),
+					listRepos: () => [
+						create(RepoSchema, { id: "cladefs", url: "https://github.com/semistrict/cladefs.git" }),
+					],
+				},
+				workspaces: {
+					get: (id: string) => {
+						if (id !== wsRow.id) throw hotbedError(ErrorCode.NotFound, `no workspace ${id}`);
+						return { ...wsRow };
+					},
+					ofSession: () => [{ ...wsRow }],
+					diskEstimate: () => 0n,
+				},
+				nodeState: {
+					migrateWorkspaceState: (_wsId: string, _from: string, to: string) => {
+						wsRow.node = to;
+						wsProto.nodeId = to;
+					},
+				},
+				cladefs: {
+					hasSharedBase: () => false,
+					nextFencingToken: () => 100n,
+				},
+				workerConfigs: { get: () => null },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const { helpers } = createWorkspaceService(ctrl);
+
+		// 1. Implicit run with busy ubu2 automatically cold-migrates ws-mobile -> vultr.
+		const moved = await helpers.createWhenFree(
+			create(CreateWorkspaceRequestSchema, {
+				sessionId: "sess-1",
+				repo: "cladefs",
+				syncDir: "/repo",
+				waitForCapacity: false,
+			}),
+		);
+		expect(moved.id).toBe("ws-mobile");
+		expect(moved.nodeId).toBe("n-vultr");
+		expect(moved.placement?.reason).toContain("moved workspace ws-mobile from ubu2 to vultr");
+		expect(rpcLog.map((r) => `${r.node}:${r.proc.split("/").pop()}`)).toEqual([
+			"n-ubu2:PrepareWorkspaceMigration",
+			"n-ubu2:FreezeWorkspaceMigration",
+			"n-vultr:ImportWorkspaceMigration",
+			"n-ubu2:FinalizeWorkspaceMigration",
+			"n-vultr:GetWorkspace",
+		]);
+
+		// 2. Move back to ubu2 manually in state, then pass explicit -w ws-mobile with
+		//    --vm-cpus 16 (too big for 8-CPU ubu2): -w moves ws-mobile to vultr cleanly!
+		wsRow.node = "n-ubu2";
+		wsProto.nodeId = "n-ubu2";
+		ubu2Busy = 0.01;
+		rpcLog.length = 0;
+		const movedByFlag = await helpers.createWhenFree(
+			create(CreateWorkspaceRequestSchema, {
+				id: "ws-mobile",
+				sessionId: "sess-1",
+				repo: "cladefs",
+				syncDir: "/repo",
+				placement: create(PlacementSchema, { vmCpus: 16 }),
+				waitForCapacity: false,
+			}),
+		);
+		expect(movedByFlag.id).toBe("ws-mobile");
+		expect(movedByFlag.nodeId).toBe("n-vultr");
+		expect(movedByFlag.placement?.reason).toContain("moved workspace ws-mobile from ubu2 to vultr");
+
+		// 3. TOCTOU race guard: if a command starts on source right before prepare,
+		//    coldOnly aborts migration cleanly and -w reuses ws-mobile on ubu2.
+		wsRow.node = "n-ubu2";
+		wsProto.nodeId = "n-ubu2";
+		ubu2Busy = 0.9;
+		vultrBusy = 0.01;
+		prepareReturnsLiveVm = true;
+		rpcLog.length = 0;
+		const stayed = await helpers.createWhenFree(
+			create(CreateWorkspaceRequestSchema, {
+				id: "ws-mobile",
+				sessionId: "sess-1",
+				repo: "cladefs",
+				syncDir: "/repo",
+				waitForCapacity: false,
+			}),
+		);
+		expect(stayed.id).toBe("ws-mobile");
+		expect(stayed.nodeId).toBe("n-ubu2");
+		expect(rpcLog.some((r) => r.proc.endsWith("/AbortWorkspaceMigration"))).toBe(true);
+		expect(rpcLog.some((r) => r.proc.endsWith("/FreezeWorkspaceMigration"))).toBe(false);
+
+		// 4. Unknown -w ID fails clearly with NotFound.
+		await expect(
+			helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					id: "nope",
+					sessionId: "sess-1",
+				}),
+			),
+		).rejects.toThrow(/session sess-1 has no workspace nope/);
 	});
 });

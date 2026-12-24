@@ -812,9 +812,12 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	if b := e.cladefs(); b != nil {
 		e.resources.Runtimes = b.Runtimes()
 		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume", "base-image", CapOutputFilter}
-		if cfg.VM != nil && cfg.VM.SupportsLiveMigration() {
-			e.resources.Capabilities = append(e.resources.Capabilities, "live-migrate")
-			e.resources.CpuTemplate = cfg.VM.CPUTemplate()
+		if cfg.VM != nil {
+			e.resources.Capabilities = append(e.resources.Capabilities, "cold-migrate")
+			if cfg.VM.SupportsLiveMigration() {
+				e.resources.Capabilities = append(e.resources.Capabilities, "live-migrate")
+				e.resources.CpuTemplate = cfg.VM.CPUTemplate()
+			}
 		}
 	} else if cfg.Runtime != nil {
 		e.resources.Runtimes = []string{cfg.Runtime.Kind()}

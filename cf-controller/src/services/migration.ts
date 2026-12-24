@@ -29,6 +29,12 @@ const MIGRATION_IMPORT_TIMEOUT_MS = 2 * 60_000;
 
 export interface MigrateWorkspaceOptions {
 	targetNode?: string;
+	/**
+	 * When true (used by automatic placement mobility), refuse and abort cleanly
+	 * if the workspace has any live command or live VM instead of live-migrating
+	 * a running workload.
+	 */
+	coldOnly?: boolean;
 	signal?: AbortSignal;
 }
 
@@ -66,6 +72,11 @@ export async function migrateWorkspace(
 	}
 
 	ctrl.activeMigrations.add(workspaceId);
+	let resolveMigrationDone!: () => void;
+	const migrationDone = new Promise<void>((resolve) => {
+		resolveMigrationDone = resolve;
+	});
+	ctrl.activeMigrationPromises?.set(workspaceId, migrationDone);
 	const startedAt = Date.now();
 	try {
 		const wsRow = ctrl.store.workspaces.get(workspaceId);
@@ -89,17 +100,6 @@ export async function migrateWorkspace(
 				{ retryable: true },
 			);
 		}
-		const sourceCaps = sourceView.hb.resources?.capabilities ?? [];
-		if (!sourceCaps.includes("live-migrate")) {
-			throw hotbedError(
-				ErrorCode.PlatformNotSupported,
-				`${sourceHost}'s worker does not support workspace migration yet (upgrade worker)`,
-				{
-					suggestion:
-						"wait for the worker to auto-upgrade to the controller's build (hotbed nodes)",
-				},
-			);
-		}
 		const wsProto = sourceView.workspaces.find((w) => w.id === workspaceId);
 		if (wsProto?.state === WorkspaceState.PREPARING) {
 			throw hotbedError(
@@ -119,8 +119,33 @@ export async function migrateWorkspace(
 		const hasRunningCmd = sourceView.commands.some(
 			(c) =>
 				c.workspaceId === workspaceId &&
-				(c.state === CommandState.RUNNING || c.state === CommandState.PAUSED),
+				(c.state === CommandState.RUNNING ||
+					c.state === CommandState.PAUSED ||
+					c.state === CommandState.QUEUED ||
+					c.state === CommandState.PARKED),
 		);
+		if (opts.coldOnly && hasRunningCmd) {
+			throw hotbedError(
+				ErrorCode.Conflict,
+				`workspace ${workspaceId} became busy on ${sourceHost} before automatic migration`,
+				{ retryable: true },
+			);
+		}
+		const sourceCaps = sourceView.hb.resources?.capabilities ?? [];
+		const liveWanted = hasRunningCmd && (wsProto?.runtime || "vm") === "vm";
+		const sourceSupports = liveWanted
+			? sourceCaps.includes("live-migrate")
+			: sourceCaps.includes("cold-migrate") || sourceCaps.includes("live-migrate");
+		if (!sourceSupports) {
+			throw hotbedError(
+				ErrorCode.PlatformNotSupported,
+				`${sourceHost}'s worker does not support workspace migration yet (upgrade worker)`,
+				{
+					suggestion:
+						"wait for the worker to auto-upgrade to the controller's build (hotbed nodes)",
+				},
+			);
+		}
 		chooseMigrationTarget(views, {
 			sourceNodeId: sourceId,
 			runtime: wsProto?.runtime || "vm",
@@ -129,7 +154,7 @@ export async function migrateWorkspace(
 			cpuVendor: sourceView.hb.resources?.cpuVendor ?? "",
 			cpuFingerprint: sourceView.hb.resources?.cpuFingerprint ?? "",
 			cpuTemplateFingerprint: nodeTemplateFingerprint(sourceView.hb.resources),
-			live: hasRunningCmd && (wsProto?.runtime || "vm") === "vm",
+			live: liveWanted,
 			targetNode: targetArg,
 			requiredCapabilities,
 		});
@@ -177,6 +202,15 @@ export async function migrateWorkspace(
 				);
 			}
 		};
+
+		if (opts.coldOnly && (prep.hasLiveVm || prep.liveCommands > 0)) {
+			await abortSource(false);
+			throw hotbedError(
+				ErrorCode.Conflict,
+				`workspace ${workspaceId} became busy on ${sourceHost} before automatic migration`,
+				{ retryable: true },
+			);
+		}
 
 		let targetView;
 		try {
@@ -339,6 +373,8 @@ export async function migrateWorkspace(
 		});
 	} finally {
 		ctrl.activeMigrations.delete(workspaceId);
+		ctrl.activeMigrationPromises?.delete(workspaceId);
+		resolveMigrationDone();
 	}
 }
 

@@ -110,10 +110,12 @@ import {
 	buildCandidates,
 	buildPlacementDecision,
 	chooseCandidate,
+	isWorkspaceSyncingCheckout,
 	supportsGuestKvm,
 	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
 	type Candidate,
 	type CIPlacementWait,
+	type MovableWorkspace,
 	type ReadonlyNodeView,
 } from "../placement.ts";
 import { isCommandLive } from "../wakeups.ts";
@@ -1219,6 +1221,16 @@ export function createWorkspaceService(
 			ctrl.store.workspaces.diskEstimate(project),
 			mayUseVM ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n,
 		);
+		const explicitWsId = req.id.trim();
+		if (
+			explicitWsId &&
+			(req.throwaway || req.fresh || Boolean(req.fromSnapshot) || Boolean(req.resumeCapture))
+		) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				"-w/--workspace cannot be combined with --fork, --fresh, --from-snapshot, or --resume-capture",
+			);
+		}
 		let reusableCaptureWsId = "";
 		if (req.resumeCapture) {
 			if (req.noCapture || req.fresh || req.fromSnapshot || req.placement?.bench) {
@@ -1378,6 +1390,13 @@ export function createWorkspaceService(
 					if (signal?.aborted) throw hotbedError(ErrorCode.Internal, "placement canceled");
 				}
 			}
+			if (explicitWsId) {
+				const inFlightMig = ctrl.activeMigrationPromises?.get(explicitWsId);
+				if (inFlightMig) {
+					await inFlightMig;
+					if (signal?.aborted) throw hotbedError(ErrorCode.Internal, "placement canceled");
+				}
+			}
 			const claimed = await claim(
 				getSession,
 				ensureSession,
@@ -1471,6 +1490,44 @@ export function createWorkspaceService(
 			const activeSess = ensureSession();
 			if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(activeSess.id);
 			const node = claimed.node!;
+			if (claimed.migrate) {
+				const mig = claimed.migrate;
+				try {
+					await migrateWorkspace(ctrl, mig.wsId, {
+						targetNode: node.view.node.id,
+						coldOnly: true,
+						signal,
+					});
+				} catch (err) {
+					ctrl.releaseNodeClaim?.(mig.wsId);
+					if (signal?.aborted) throw err;
+					// If the workspace became busy, is already migrating, or changed state
+					// between claim() and PrepareWorkspaceMigration, re-enter claim() so
+					// placement sees the updated state instead of failing spuriously.
+					const errCode = codeOf(err);
+					if (errCode === ErrorCode.Conflict && !explicitWsId) {
+						continue;
+					}
+					if (errCode === ErrorCode.Conflict && explicitWsId) {
+						const errMsg = err instanceof Error ? err.message : String(err);
+						if (errMsg.includes("became busy") || errMsg.includes("already being migrated")) {
+							continue;
+						}
+						throw err;
+					}
+					if (!explicitWsId && passOver(err)) {
+						skip.add(node.view.node.id);
+						if (errCode === ErrorCode.NodesBusy) roomless.set(node.view.node.id, node.host);
+						lastErr = err;
+						continue;
+					}
+					throw err;
+				}
+				const ws = await getWorkspaceInternal(mig.wsId);
+				const ready = await catchUpSetup(activeSess, ws, req.placement);
+				ready.placement = claimed.decision;
+				return ready;
+			}
 			if (!claimed.fwd) {
 				const inflight = ctrl.creatingWS.get(node.mine);
 				if (inflight) await inflight.promise;
@@ -1538,6 +1595,60 @@ export function createWorkspaceService(
 		}
 	}
 
+	function isWorkspaceBusyOnView(wsId: string, view: ReadonlyNodeView | undefined): boolean {
+		if (!view) return false;
+		for (const cmd of view.commands) {
+			if (
+				cmd.workspaceId === wsId &&
+				(cmd.state === CommandState.RUNNING ||
+					cmd.state === CommandState.QUEUED ||
+					cmd.state === CommandState.PARKED ||
+					cmd.state === CommandState.PAUSED)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	function canNodeReceiveMove(nv: ReadonlyNodeView, m: MovableWorkspace): boolean {
+		if (nv.node.id === m.sourceNodeId) return false;
+		if (!nv.online || nv.tunnelConnected === false || !nv.hb) return false;
+		if (nv.hb.cladefsStore?.mismatch) return false;
+		const res = nv.hb.resources;
+		if (!res || res.arch !== m.arch) return false;
+		if (m.os && res.os && res.os !== m.os) return false;
+		if (!res.runtimes.includes(m.runtime)) return false;
+		return res.capabilities.includes("cold-migrate") || res.capabilities.includes("live-migrate");
+	}
+
+	function movableWorkspaceOf(
+		w: WorkspaceRow,
+		found: Workspace | undefined,
+		sourceView: ReadonlyNodeView | undefined,
+	): MovableWorkspace | null {
+		if (w.throwaway || !found || !sourceView) return null;
+		if (found.state !== WorkspaceState.IDLE) return null;
+		if (found.runtime !== "vm") return null;
+		if (found.captureBase) return null;
+		if (ctrl.creatingWS.has(w.id) || ctrl.activeMigrations?.has(w.id)) return null;
+		if (isWorkspaceSyncingCheckout(found) || isWorkspaceBusyOnView(w.id, sourceView)) return null;
+		if (!sourceView.online || sourceView.tunnelConnected === false || !sourceView.hb) return null;
+		if (sourceView.hb.cladefsStore?.mismatch) return null;
+		const caps = sourceView.hb.resources?.capabilities ?? [];
+		if (!caps.includes("cold-migrate")) return null;
+		const arch = found.cladefsCell?.arch || sourceView.hb.resources?.arch || "";
+		if (!arch) return null;
+		return {
+			wsId: w.id,
+			sourceNodeId: sourceView.node.id,
+			sourceHost: sourceView.node.hostname || sourceView.node.id,
+			arch,
+			os: sourceView.hb.resources?.os ?? "",
+			runtime: "vm",
+		};
+	}
+
 	async function claim(
 		getSession: () => Session | null,
 		ensureSession: () => Session,
@@ -1552,6 +1663,7 @@ export function createWorkspaceService(
 	): Promise<{
 		node?: Candidate;
 		fwd?: CreateWorkspaceRequest;
+		migrate?: MovableWorkspace;
 		runnerUp?: Candidate;
 		runnerUpFwd?: CreateWorkspaceRequest;
 		decision?: PlacementDecision;
@@ -1593,62 +1705,197 @@ export function createWorkspaceService(
 				const needRelease: Array<{ row: WorkspaceRow; reason: string }> = [];
 				const needProbe: WorkspaceRow[] = [];
 				const mine = new Map<string, Pick<Workspace, "id" | "state">>();
-				for (const w of held) {
-					const found = findWSInViews(nvs, w.id) ?? probed.get(w.id) ?? undefined;
-					if (found?.state === WorkspaceState.FAILED) {
-						needRelease.push({ row: w, reason: "it failed" });
-						continue;
+				const movableWithAge: Array<{ m: MovableWorkspace; lastActiveAt: bigint }> = [];
+				const explicitWsId = req.id.trim();
+				let placementForChoice = req.placement;
+				let eligibleNvs = nvs.filter((nv) => !skip.has(nv.node.id));
+
+				if (explicitWsId) {
+					const sessId = cur?.id || req.sessionId;
+					const targetRow = held.find((w) => w.id === explicitWsId);
+					if (!targetRow) {
+						let stored: WorkspaceRow | null = null;
+						try {
+							stored = ctrl.store.workspaces.get(explicitWsId);
+						} catch {
+							stored = null;
+						}
+						if (stored && stored.session === sessId && stored.released) {
+							throw hotbedError(
+								ErrorCode.NotFound,
+								`workspace ${explicitWsId} is released${stored.releasedReason ? `: ${stored.releasedReason}` : ""}`,
+							).withSuggestion("run again without -w for a new workspace");
+						}
+						throw hotbedError(
+							ErrorCode.NotFound,
+							`session ${sessId} has no workspace ${explicitWsId}`,
+						).withSuggestion("hotbed session status lists the session's workspaces");
 					}
-					if (!found && !ctrl.creatingWS.has(w.id) && !probed.has(w.id)) {
-						needProbe.push(w);
-						continue;
+					if (targetRow.throwaway) {
+						throw hotbedError(
+							ErrorCode.InvalidArgs,
+							`workspace ${explicitWsId} is a throwaway (--fork): it goes once its command ends`,
+						).withSuggestion(
+							"run in the session's workspace instead: drop --fork from the first run, then -w its workspace",
+						);
 					}
-					const wsRuntime = found?.runtime || ctrl.creatingWS.get(w.id)?.runtime || "";
-					if (!runtimeMatches(wsRuntime)) {
-						continue;
+					const found = findWSInViews(nvs, targetRow.id) ?? probed.get(targetRow.id) ?? undefined;
+					if (!found && !ctrl.creatingWS.has(targetRow.id) && !probed.has(targetRow.id)) {
+						return { kind: "reconcile" as const, needRelease: [], needProbe: [targetRow] };
 					}
-					// --fresh, --from-snapshot, --resume-capture, or explicit --capture-base
-					// on an existing non-resumable workspace replaces it so the run starts on
-					// the requested persistent cell.
-					if (
-						!w.throwaway &&
-						w.id !== reusableCaptureWsId &&
-						(req.fresh ||
-							Boolean(req.fromSnapshot) ||
-							Boolean(req.resumeCapture) ||
-							(req.captureBase && (!found?.captureBase || !found?.captureId)))
-					) {
-						// One still being made is another placement's, which
-						// waits on it: replacing it would release it under that
-						// caller (a CI job's launch failed with "workspace X was
-						// released"). Leave it be, and neither reuse it.
-						if (ctrl.creatingWS.has(w.id)) continue;
-						needRelease.push({
-							row: w,
-							reason: `a ${replaceWhy(req)} placement in session ${cur!.id} replaced it`,
-						});
-						continue;
+					if (found?.state === WorkspaceState.FAILED || found?.state === WorkspaceState.RELEASED) {
+						const label = found.state === WorkspaceState.FAILED ? "failed" : "released";
+						throw hotbedError(
+							ErrorCode.NotFound,
+							`workspace ${explicitWsId} is ${label}${found.reason ? `: ${found.reason}` : ""}`,
+						).withSuggestion("run again without -w for a new workspace");
 					}
-					// A throwaway workspace is no one's to run in again, and a
-					// throwaway run gets a new workspace wherever it goes.
-					if (!w.throwaway && !req.throwaway) {
-						mine.set(w.node, {
-							id: w.id,
-							state:
-								found?.state ??
-								(ctrl.creatingWS.has(w.id) ? WorkspaceState.PREPARING : WorkspaceState.UNSPECIFIED),
-						});
+					const wsRuntime = found?.runtime || ctrl.creatingWS.get(targetRow.id)?.runtime || "";
+					if (reqRuntime && wsRuntime && reqRuntime !== wsRuntime) {
+						throw hotbedError(
+							ErrorCode.InvalidArgs,
+							`workspace ${explicitWsId} uses runtime ${wsRuntime}, not --runtime ${reqRuntime}`,
+						).withSuggestion("drop --runtime: -w selects the workspace");
+					}
+					const sourceView = nvs.find((nv) => nv.node.id === targetRow.node);
+					const sourceHost = sourceView?.node.hostname || targetRow.node;
+					const wsArch = found?.cladefsCell?.arch || sourceView?.hb?.resources?.arch || "";
+					if (req.placement?.arch && wsArch && req.placement.arch !== wsArch) {
+						throw hotbedError(
+							ErrorCode.InvalidArgs,
+							`workspace ${explicitWsId} is ${wsArch}, not --arch ${req.placement.arch}`,
+						).withSuggestion("drop --arch: -w selects the workspace");
+					}
+					const movableTarget = movableWorkspaceOf(targetRow, found, sourceView);
+					const eff = req.placement
+						? clone(PlacementSchema, req.placement)
+						: create(PlacementSchema);
+					if (!eff.runtime && wsRuntime) eff.runtime = wsRuntime;
+					if (!eff.arch && wsRuntime !== "host" && wsArch) eff.arch = wsArch;
+					if (eff.node && eff.node !== sourceHost) {
+						const namedView = nvs.find((nv) => nv.node.hostname === eff.node);
+						if (!namedView) {
+							throw hotbedError(
+								ErrorCode.InvalidArgs,
+								`no node is called ${eff.node}`,
+							).withSuggestion(
+								"hotbed nodes lists the nodes; prefer leaving --node unset so the controller picks",
+							);
+						}
+						if (!movableTarget) {
+							throw hotbedError(
+								ErrorCode.InvalidArgs,
+								`workspace ${explicitWsId} is on ${sourceHost}, not --node ${eff.node}`,
+							).withSuggestion("drop --node: -w says where it runs");
+						}
+						if (!canNodeReceiveMove(namedView, movableTarget)) {
+							const namedArch = namedView.hb?.resources?.arch ?? "";
+							if (namedArch && namedArch !== movableTarget.arch) {
+								throw hotbedError(
+									ErrorCode.InvalidArgs,
+									`workspace ${explicitWsId} is ${movableTarget.arch} on ${sourceHost}, not ${namedArch} on --node ${eff.node}`,
+								).withSuggestion("drop --node: -w selects the workspace");
+							}
+							throw hotbedError(
+								ErrorCode.InvalidArgs,
+								`workspace ${explicitWsId} on ${sourceHost} cannot move to --node ${eff.node}`,
+							).withSuggestion("drop --node: -w selects the workspace");
+						}
+					}
+					mine.set(targetRow.node, {
+						id: targetRow.id,
+						state:
+							found?.state ??
+							(ctrl.creatingWS.has(targetRow.id)
+								? WorkspaceState.PREPARING
+								: WorkspaceState.UNSPECIFIED),
+					});
+					if (movableTarget) {
+						movableWithAge.push({ m: movableTarget, lastActiveAt: found?.lastActiveAt ?? 0n });
+						eligibleNvs = eligibleNvs.filter(
+							(nv) => nv.node.id === targetRow.node || canNodeReceiveMove(nv, movableTarget),
+						);
+					} else {
+						if (!eff.node) eff.node = sourceHost;
+						eligibleNvs = eligibleNvs.filter((nv) => nv.node.id === targetRow.node);
+					}
+					placementForChoice = eff;
+				} else {
+					const canAutoMove =
+						!req.throwaway &&
+						!req.fresh &&
+						!req.fromSnapshot &&
+						!req.resumeCapture &&
+						!req.captureBase;
+					for (const w of held) {
+						const found = findWSInViews(nvs, w.id) ?? probed.get(w.id) ?? undefined;
+						if (found?.state === WorkspaceState.FAILED) {
+							needRelease.push({ row: w, reason: "it failed" });
+							continue;
+						}
+						if (!found && !ctrl.creatingWS.has(w.id) && !probed.has(w.id)) {
+							needProbe.push(w);
+							continue;
+						}
+						const wsRuntime = found?.runtime || ctrl.creatingWS.get(w.id)?.runtime || "";
+						if (!runtimeMatches(wsRuntime)) {
+							continue;
+						}
+						// --fresh, --from-snapshot, --resume-capture, or explicit --capture-base
+						// on an existing non-resumable workspace replaces it so the run starts on
+						// the requested persistent cell.
+						if (
+							!w.throwaway &&
+							w.id !== reusableCaptureWsId &&
+							(req.fresh ||
+								Boolean(req.fromSnapshot) ||
+								Boolean(req.resumeCapture) ||
+								(req.captureBase && (!found?.captureBase || !found?.captureId)))
+						) {
+							// One still being made is another placement's, which
+							// waits on it: replacing it would release it under that
+							// caller (a CI job's launch failed with "workspace X was
+							// released"). Leave it be, and neither reuse it.
+							if (ctrl.creatingWS.has(w.id)) continue;
+							needRelease.push({
+								row: w,
+								reason: `a ${replaceWhy(req)} placement in session ${cur!.id} replaced it`,
+							});
+							continue;
+						}
+						// A throwaway workspace is no one's to run in again, and a
+						// throwaway run gets a new workspace wherever it goes.
+						if (!w.throwaway && !req.throwaway) {
+							mine.set(w.node, {
+								id: w.id,
+								state:
+									found?.state ??
+									(ctrl.creatingWS.has(w.id)
+										? WorkspaceState.PREPARING
+										: WorkspaceState.UNSPECIFIED),
+							});
+							if (canAutoMove) {
+								const sourceView = nvs.find((nv) => nv.node.id === w.node);
+								const m = movableWorkspaceOf(w, found, sourceView);
+								if (m) {
+									movableWithAge.push({ m, lastActiveAt: found?.lastActiveAt ?? 0n });
+								}
+							}
+						}
+					}
+					if (needRelease.length > 0 || needProbe.length > 0) {
+						if (needRelease.length) checkKvmReplacement(project, req, requiredCapability);
+						return { kind: "reconcile" as const, needRelease, needProbe };
 					}
 				}
-				if (needRelease.length > 0 || needProbe.length > 0) {
-					if (needRelease.length) checkKvmReplacement(project, req, requiredCapability);
-					return { kind: "reconcile" as const, needRelease, needProbe };
-				}
-				const filtered = nvs.filter((nv) => !skip.has(nv.node.id));
-				const reqRuntimeForWarm = req.placement?.runtime ?? "";
-				const pendingByNode = ctrl.pendingNodeResources?.(filtered, ctrl.now());
+				movableWithAge.sort((a, b) =>
+					b.lastActiveAt > a.lastActiveAt ? 1 : b.lastActiveAt < a.lastActiveAt ? -1 : 0,
+				);
+				const movable = movableWithAge.map((x) => x.m);
+				const reqRuntimeForWarm = placementForChoice?.runtime ?? "";
+				const pendingByNode = ctrl.pendingNodeResources?.(eligibleNvs, ctrl.now());
 				const cs = buildCandidates(
-					filtered,
+					eligibleNvs,
 					p.name,
 					mine,
 					(arch, runtimes) => {
@@ -1669,6 +1916,7 @@ export function createWorkspaceService(
 					},
 					p.scratchEpoch,
 					pendingByNode,
+					movable,
 				);
 				const {
 					chosen,
@@ -1679,7 +1927,7 @@ export function createWorkspaceService(
 					busyReasons,
 					why,
 					err,
-				} = chooseCandidate(cs, req.placement, p.hosts, req.syncDir !== "", {
+				} = chooseCandidate(cs, placementForChoice, p.hosts, req.syncDir !== "", {
 					waitForCapacity: req.waitForCapacity,
 					ciWait,
 					requiredCapability,
@@ -1705,12 +1953,16 @@ export function createWorkspaceService(
 					};
 				}
 				const waitSuffix = formatWaitSuffix(waitStartMs);
+				const moveWhy =
+					chosen?.moveFrom && !err
+						? `moved workspace ${chosen.moveFrom.wsId} from ${chosen.moveFrom.sourceHost} to ${chosen.host} (${why})`
+						: why;
 				const d = buildPlacementDecision(
 					cs,
-					req.placement,
+					placementForChoice,
 					p.hosts,
 					chosen,
-					runnerUp ? why : why + waitSuffix,
+					runnerUp ? moveWhy : moveWhy + waitSuffix,
 					err,
 					{
 						noSync: req.syncDir === "",
@@ -1737,9 +1989,9 @@ export function createWorkspaceService(
 				}
 				if (chosen.mine) {
 					const memClaim =
-						(req.placement?.memoryLowBytes ?? 0n) > 0n
-							? req.placement!.memoryLowBytes
-							: (req.placement?.memoryEstimateBytes ?? 0n);
+						(placementForChoice?.memoryLowBytes ?? 0n) > 0n
+							? placementForChoice!.memoryLowBytes
+							: (placementForChoice?.memoryEstimateBytes ?? 0n);
 					if (memClaim > 0n && !chosen.mineBusy) {
 						ctrl.reserveNodeClaim?.(
 							chosen.mine,
@@ -1751,6 +2003,23 @@ export function createWorkspaceService(
 						);
 					}
 					return { kind: "done" as const, node: chosen, decision: d };
+				}
+				if (chosen.moveFrom) {
+					const memClaim =
+						(placementForChoice?.memoryLowBytes ?? 0n) > 0n
+							? placementForChoice!.memoryLowBytes
+							: (placementForChoice?.memoryEstimateBytes ?? 0n);
+					if (memClaim > 0n) {
+						ctrl.reserveNodeClaim?.(
+							chosen.moveFrom.wsId,
+							chosen.view.node.id,
+							memClaim,
+							0n,
+							ctrl.now(),
+							15_000,
+						);
+					}
+					return { kind: "done" as const, node: chosen, migrate: chosen.moveFrom, decision: d };
 				}
 				const fwd = allocateWorkspaceLocked(activeSess, p.name, hosted, chosen, req, syncHost);
 				let runnerUpFwd: CreateWorkspaceRequest | undefined;

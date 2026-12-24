@@ -187,6 +187,15 @@ func TestWarnCrossNodePlacement(t *testing.T) {
 	if buf.Len() != 0 {
 		t.Fatalf("chosenMine=true should not warn, got %q", buf.String())
 	}
+	// Automatic workspace migration prints an informational move line, never
+	// the fresh-workspace warning (including when -w set explicitFresh=true).
+	ws.Placement.Candidates[1].Mine = false
+	ws.Placement.Reason = "moved workspace j3wuttqh from ubu1 to ubu2 (the least costly node)"
+	buf.Reset()
+	warnCrossNodePlacement(&buf, ws, true)
+	if got := buf.String(); !strings.Contains(got, "hotbed: moved workspace j3wuttqh from ubu1 to ubu2") || strings.Contains(got, "fresh workspace") {
+		t.Fatalf("moved workspace output = %q, want move notice without fresh-workspace warning", got)
+	}
 }
 
 // A filter that cannot be applied is refused before anything runs.
