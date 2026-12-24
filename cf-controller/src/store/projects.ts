@@ -26,6 +26,7 @@ export class ProjectStore {
 	private projectsCache: Project[] | null = null;
 	private projectsByNameCache: Map<string, Project> | null = null;
 	private projectIdsByNameCache: Map<string, number> | null = null;
+	private projectsByRemoteCache: Map<string, Project[]> | null = null;
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
@@ -42,22 +43,26 @@ export class ProjectStore {
 		this.projectsCache = null;
 		this.projectsByNameCache = null;
 		this.projectIdsByNameCache = null;
+		this.projectsByRemoteCache = null;
 	}
 
 	private loadProjects(): {
 		list: Project[];
 		byName: Map<string, Project>;
 		idsByName: Map<string, number>;
+		byRemote: Map<string, Project[]>;
 	} {
 		if (
 			this.projectsCache !== null &&
 			this.projectsByNameCache !== null &&
-			this.projectIdsByNameCache !== null
+			this.projectIdsByNameCache !== null &&
+			this.projectsByRemoteCache !== null
 		) {
 			return {
 				list: this.projectsCache,
 				byName: this.projectsByNameCache,
 				idsByName: this.projectIdsByNameCache,
+				byRemote: this.projectsByRemoteCache,
 			};
 		}
 		const rows = this.sql
@@ -79,17 +84,28 @@ export class ProjectStore {
 		const list: Project[] = [];
 		const byName = new Map<string, Project>();
 		const idsByName = new Map<string, number>();
+		const byRemote = new Map<string, Project[]>();
 		for (const r of rows) {
 			const pid = num(r.id);
-			const p = this.fromRow(r, byPid.get(pid) ?? []);
+			const remotes = byPid.get(pid) ?? [];
+			const p = this.fromRow(r, remotes);
 			list.push(p);
 			byName.set(p.name, p);
 			idsByName.set(p.name, pid);
+			for (const remote of remotes) {
+				let holders = byRemote.get(remote);
+				if (!holders) {
+					holders = [];
+					byRemote.set(remote, holders);
+				}
+				holders.push(p);
+			}
 		}
 		this.projectsCache = list;
 		this.projectsByNameCache = byName;
 		this.projectIdsByNameCache = idsByName;
-		return { list, byName, idsByName };
+		this.projectsByRemoteCache = byRemote;
+		return { list, byName, idsByName, byRemote };
 	}
 
 	putRepo(repo: Repo): void {
@@ -258,6 +274,7 @@ export class ProjectStore {
 	 */
 	stepsSince(p: Project, since: bigint): Step[] | undefined {
 		if (since === 0n) return p.steps;
+		if (since === p.setupRevision) return [];
 		const rows = this.sql
 			.exec(
 				"SELECT setup FROM project_setups WHERE project_id = ? AND revision = ?",
@@ -291,9 +308,8 @@ export class ProjectStore {
 	}
 
 	holding(remote: string): Project[] {
-		return this.loadProjects()
-			.list.filter((p) => p.repos.includes(remote))
-			.map((p) => clone(ProjectSchema, p));
+		const holders = this.loadProjects().byRemote.get(remote);
+		return holders ? holders.map((p) => clone(ProjectSchema, p)) : [];
 	}
 
 	history(name: string): ProjectChange[] {

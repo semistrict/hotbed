@@ -123,19 +123,22 @@ export class FreshenStore {
 			.filter((f) => !isSyntheticWarmBaseFreshen(f));
 	}
 
-	list(sinceMs: number): BaseFreshen[] {
+	/**
+	 * Read-only view of cached freshens since `sinceMs`; callers MUST NOT mutate
+	 * returned elements (used by `withLiveState`, which clones every output item).
+	 */
+	listReadonly(sinceMs: number): readonly BaseFreshen[] {
 		const effectiveSince = sinceMs > 0 ? sinceMs : 0;
 		if (this.listCache !== null && effectiveSince >= this.listCache.sinceMs) {
-			const filtered =
-				effectiveSince === this.listCache.sinceMs
-					? this.listCache.items
-					: this.listCache.items.filter(
-							(f) =>
-								f.endedAt === undefined ||
-								Number(f.createdAt) >= effectiveSince ||
-								Number(f.endedAt) >= effectiveSince,
-						);
-			return filtered.map((f) => clone(BaseFreshenSchema, f));
+			if (effectiveSince === this.listCache.sinceMs) {
+				return this.listCache.items;
+			}
+			return this.listCache.items.filter(
+				(f) =>
+					f.endedAt === undefined ||
+					Number(f.createdAt) >= effectiveSince ||
+					Number(f.endedAt) >= effectiveSince,
+			);
 		}
 		const rows =
 			effectiveSince > 0
@@ -162,7 +165,11 @@ export class FreshenStore {
 			.map((r) => unmarshal(BaseFreshenSchema, str(r.doc)))
 			.filter((f) => !isSyntheticWarmBaseFreshen(f));
 		this.listCache = { sinceMs: effectiveSince, items };
-		return items.map((f) => clone(BaseFreshenSchema, f));
+		return items;
+	}
+
+	list(sinceMs: number): BaseFreshen[] {
+		return this.listReadonly(sinceMs).map((f) => clone(BaseFreshenSchema, f));
 	}
 
 	prune(nowMs: number): void {

@@ -1992,4 +1992,64 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.skipsByTreePrefix).toEqual(["skip-sha-1"]);
 		expect(res.skipsByWildcard).toEqual([]);
 	});
+
+	it("avoids TEMP B-TREE on review_batches replay and serves ProjectStore.holding / stepsSince(current) from cache", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("review-project-opt-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const reviewBatchPlan = store.kernel
+					.rows(
+						`EXPLAIN QUERY PLAN SELECT id, doc FROM review_batches
+						 WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?`,
+						1000,
+						50,
+					)
+					.map((r) => str(r.detail))
+					.join(" | ");
+
+				const now = 1_700_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(now) });
+				store.projects.add("alpha", ["github.com/o/shared", "github.com/o/alpha"], stamp);
+				store.projects.add("beta", ["github.com/o/shared"], stamp);
+				const updated = store.projects.editSetup("alpha", now + 1, (p) => {
+					p.hosts = ["ubu1"];
+				});
+
+				// Warm projects cache, then measure SQLite reads for holding() and stepsSince(current).
+				expect(store.projects.has("alpha")).toBe(true);
+				let reads = 0;
+				const origExec = state.storage.sql.exec.bind(state.storage.sql);
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					const cur = origExec(query, ...bindings);
+					reads += cur.rowsRead;
+					return cur;
+				}) as typeof state.storage.sql.exec;
+				try {
+					const sharedHolders = store.projects.holding("github.com/o/shared").map((p) => p.name);
+					const alphaHolders = store.projects.holding("github.com/o/alpha").map((p) => p.name);
+					const noneHolders = store.projects.holding("github.com/o/missing").map((p) => p.name);
+					const currentDelta = store.projects.stepsSince(updated, updated.setupRevision);
+					return {
+						reviewBatchPlan,
+						reads,
+						sharedHolders,
+						alphaHolders,
+						noneHolders,
+						currentDelta,
+					};
+				} finally {
+					state.storage.sql.exec = origExec;
+				}
+			},
+		);
+
+		expect(res.reviewBatchPlan).toMatch(/USING (COVERING )?INDEX review_batches_created_at/);
+		expect(res.reviewBatchPlan).not.toContain("USE TEMP B-TREE");
+		expect(res.reads).toBe(0);
+		expect(res.sharedHolders).toEqual(["alpha", "beta"]);
+		expect(res.alphaHolders).toEqual(["alpha"]);
+		expect(res.noneHolders).toEqual([]);
+		expect(res.currentDelta).toEqual([]);
+	});
 });

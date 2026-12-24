@@ -198,13 +198,10 @@ export class ReviewStore {
 				if (wt.authored?.session) {
 					sessionCandidates.add(wt.authored.session);
 					if (wt.authored.session !== authorSession) {
-						const liveRow = this.sql
-							.exec(
-								"SELECT id FROM sessions WHERE id = ? AND ended_at IS NULL",
-								wt.authored.session,
-							)
-							.toArray();
-						if (liveRow.length > 0) targets.add(wt.authored.session);
+						const authoredSess = this.sessions.tryGet(wt.authored.session);
+						if (authoredSess && authoredSess.endedAt === undefined) {
+							targets.add(wt.authored.session);
+						}
 					}
 				}
 			} catch {
@@ -212,15 +209,12 @@ export class ReviewStore {
 			}
 		}
 
-		// Fall back to looking up the session's bound T3 Code thread in SQLite when
-		// the stamp itself did not record t3codeThreadId.
+		// Fall back to looking up the session's bound T3 Code thread via SessionStore's
+		// cache when the stamp itself did not record t3codeThreadId.
 		for (const sid of sessionCandidates) {
-			const rows = this.sql
-				.exec("SELECT t3code_thread_id FROM sessions WHERE id = ? AND t3code_thread_id != ''", sid)
-				.toArray();
-			for (const row of rows) {
-				const tid = str(row.t3code_thread_id);
-				if (tid) threadIds.add(tid);
+			const sess = this.sessions.tryGet(sid);
+			if (sess?.t3codeThreadId) {
+				threadIds.add(sess.t3codeThreadId);
 			}
 		}
 
@@ -784,7 +778,7 @@ export class ReviewStore {
 	recentBatchesForBridge(sinceMs: number, limit = 50): ReviewBridgeNotice[] {
 		const rows = this.sql
 			.exec(
-				"SELECT id, doc FROM review_batches WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
+				"SELECT id, doc FROM review_batches WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?",
 				BigInt(Math.max(0, Math.floor(sinceMs))),
 				limit,
 			)

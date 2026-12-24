@@ -503,7 +503,7 @@ export function enrichFreshenLive(
  * command have both left the node marked failed.
  */
 export function withLiveState(
-	stored: BaseFreshen[],
+	stored: readonly BaseFreshen[],
 	views: readonly ReadonlyNodeView[],
 	nowMs: number,
 ): BaseFreshen[] {

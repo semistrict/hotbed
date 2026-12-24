@@ -1226,7 +1226,7 @@ export function createClusterService(
 				nodeId = found.node.id;
 			}
 
-			const all = withLiveState(ctrl.store.freshens.list(sinceMs), nvs, nowMs);
+			const all = withLiveState(ctrl.store.freshens.listReadonly(sinceMs), nvs, nowMs);
 
 			if (target && matchProjects && matchProjects.size === 0) {
 				if (all.some((f) => f.project === target)) {
