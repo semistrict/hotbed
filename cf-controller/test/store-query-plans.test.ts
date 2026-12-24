@@ -2462,4 +2462,138 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.sessAtLimit.value.total).toBe(2);
 		expect(res.sessAtLimit.value.sessions.length).toBe(1);
 	});
+
+	it("pins sessions_ended, reviews_requester, and workspaces_created to avoid historical scans and TEMP B-TREE sorts", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("session-review-fork-plans-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const now = 1_700_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(now) });
+				store.projects.add("planproj", [], stamp);
+
+				const planOf = (sql: string, ...args: unknown[]) =>
+					store.kernel
+						.rows(`EXPLAIN QUERY PLAN ${sql}`, ...args)
+						.map((r) => str(r.detail))
+						.join(" | ");
+
+				const plans = {
+					recentAll: planOf(
+						`SELECT s.id, s.agent, p.name AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
+						 FROM (
+						   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+						   FROM sessions INDEXED BY sessions_ended
+						   WHERE ended_at IS NULL
+						   UNION ALL
+						   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+						   FROM sessions INDEXED BY sessions_ended
+						   WHERE ended_at >= ?
+						 ) s
+						 JOIN projects p ON p.id = s.project_id
+						 ORDER BY s.last_active_at DESC
+						 LIMIT 500`,
+						now - 86_400_000,
+					),
+					liveT3: planOf(
+						`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at, s.last_active_at
+						 FROM sessions s INDEXED BY sessions_ended
+						 JOIN projects p ON p.id = s.project_id
+						 WHERE s.ended_at IS NULL AND s.t3code_thread_id != ''
+						 ORDER BY s.last_active_at DESC, s.id ASC`,
+					),
+					roundNumber: planOf(
+						`SELECT COUNT(*) AS cnt
+						 FROM reviews r INDEXED BY reviews_requester
+						 WHERE r.requested_by = ?
+						   AND r.project_id = (SELECT id FROM projects WHERE name = ?)
+						   AND r.state != ?
+						   AND r.id <= ?
+						   AND COALESCE(json_extract(r.doc, '$.repo'), '') = ?
+						   AND COALESCE(json_extract(r.doc, '$.base'), '') = ?`,
+						"sess-live",
+						"planproj",
+						"REVIEW_STATE_CANCELLED",
+						10,
+						"hotbed",
+						"abc",
+					),
+					forksSince: planOf(
+						"SELECT id, created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at",
+						now - 86_400_000,
+					),
+				};
+
+				// Seed 100 old ended T3 sessions + 1 live T3 session + 1 recently ended session.
+				const oldTime = now - 10 * 86_400_000;
+				for (let i = 0; i < 100; i++) {
+					const sid = `sess-old-${String(i).padStart(3, "0")}`;
+					store.sessions.start(
+						sid,
+						"agent",
+						"planproj",
+						{ id: `t3-old-${i}`, url: "" },
+						oldTime + i,
+					);
+					store.sessions.endAndWorkspaces(sid, "done", oldTime + 1000 + i);
+				}
+				store.sessions.start(
+					"sess-live",
+					"agent",
+					"planproj",
+					{ id: "t3-live", url: "" },
+					now - 100,
+				);
+				store.sessions.start("sess-recent", "agent", "planproj", { id: "", url: "" }, now - 50);
+				store.sessions.endAndWorkspaces("sess-recent", "done", now - 10);
+
+				// Force cold read of recent() and liveT3Sessions() and count rowsRead on sessions.
+				(store.sessions as unknown as { recentCache: unknown; liveT3Cache: unknown }).recentCache =
+					null;
+				(store.sessions as unknown as { recentCache: unknown; liveT3Cache: unknown }).liveT3Cache =
+					null;
+
+				const measureReads = <T>(fn: () => T): { value: T; reads: number } => {
+					let reads = 0;
+					const origExec = state.storage.sql.exec.bind(state.storage.sql);
+					state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+						const cur = origExec(query, ...bindings);
+						reads += cur.rowsRead;
+						return cur;
+					}) as typeof state.storage.sql.exec;
+					try {
+						return { value: fn(), reads };
+					} finally {
+						state.storage.sql.exec = origExec;
+					}
+				};
+
+				const recentRes = measureReads(() => store.sessions.recent(now - 86_400_000, "", ""));
+				const liveT3Res = measureReads(() => store.sessions.liveT3Sessions());
+
+				return {
+					plans,
+					recentIds: recentRes.value.map((s) => s.id),
+					recentReads: recentRes.reads,
+					liveT3Ids: liveT3Res.value.map((s) => s.id),
+					liveT3Reads: liveT3Res.reads,
+				};
+			},
+		);
+
+		expect(res.plans.recentAll).toContain("USING INDEX sessions_ended");
+		expect(res.plans.recentAll).not.toContain("SCAN sessions");
+		expect(res.plans.liveT3).toContain("USING INDEX sessions_ended");
+		expect(res.plans.liveT3).not.toContain("sessions_t3code_thread_id");
+		expect(res.plans.roundNumber).toContain("USING INDEX reviews_requester");
+		expect(res.plans.roundNumber).not.toContain("SCAN reviews");
+		expect(res.plans.forksSince).toContain("USING INDEX workspaces_created");
+		expect(res.plans.forksSince).not.toContain("USE TEMP B-TREE");
+
+		// Must read only the ~2 live/recent sessions, NOT the 100 old ended sessions.
+		expect(res.recentIds.sort()).toEqual(["sess-live", "sess-recent"]);
+		expect(res.recentReads).toBeLessThan(20);
+		expect(res.liveT3Ids).toEqual(["sess-live"]);
+		expect(res.liveT3Reads).toBeLessThan(10);
+	});
 });

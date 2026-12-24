@@ -498,10 +498,22 @@ export class SessionStore {
 			}
 		}
 		if (!project && !t3codeThreadId && sinceMs > 0) {
+			// Split the two disjoint ended_at ranges into UNION ALL so both branches
+			// range-seek on sessions_ended instead of scanning every historical ended
+			// session via projects + sessions_project.
 			const rows = this.sql
 				.exec(
-					`${SESSION_SELECT}
-					 WHERE (s.ended_at IS NULL OR s.ended_at >= ?)
+					`SELECT s.id, s.agent, p.name AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
+					 FROM (
+					   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+					   FROM sessions INDEXED BY sessions_ended
+					   WHERE ended_at IS NULL
+					   UNION ALL
+					   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+					   FROM sessions INDEXED BY sessions_ended
+					   WHERE ended_at >= ?
+					 ) s
+					 JOIN projects p ON p.id = s.project_id
 					 ORDER BY s.last_active_at DESC
 					 LIMIT 500`,
 					sinceMs,
@@ -682,10 +694,13 @@ export class SessionStore {
 		startedAt: bigint;
 	}> {
 		if (this.liveT3Cache === null) {
+			// Pin sessions_ended so SQLite walks only currently live (ended_at IS NULL)
+			// rows instead of scanning all historical T3 sessions via sessions_t3code_thread_id.
 			const rows = this.sql
 				.exec(
 					`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at, s.last_active_at
-					 FROM sessions s JOIN projects p ON p.id = s.project_id
+					 FROM sessions s INDEXED BY sessions_ended
+					 JOIN projects p ON p.id = s.project_id
 					 WHERE s.ended_at IS NULL AND s.t3code_thread_id != ''
 					 ORDER BY s.last_active_at DESC, s.id ASC`,
 				)

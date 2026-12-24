@@ -355,16 +355,15 @@ export class ReviewStore {
 		const row = this.sql
 			.exec(
 				`SELECT COUNT(*) AS cnt
-				 FROM reviews r
-				 JOIN projects p ON p.id = r.project_id
-				 WHERE p.name = ?
-				   AND r.requested_by = ?
+				 FROM reviews r INDEXED BY reviews_requester
+				 WHERE r.requested_by = ?
+				   AND r.project_id = (SELECT id FROM projects WHERE name = ?)
 				   AND r.state != ?
 				   AND r.id <= ?
 				   AND COALESCE(json_extract(r.doc, '$.repo'), '') = ?
 				   AND COALESCE(json_extract(r.doc, '$.base'), '') = ?`,
-				r.project,
 				session,
+				r.project,
 				stateName(ReviewState.CANCELLED),
 				r.id,
 				r.repo,

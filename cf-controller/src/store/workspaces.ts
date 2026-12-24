@@ -597,7 +597,7 @@ export class WorkspaceStore {
 		}
 		const items = this.sql
 			.rows(
-				"SELECT id, created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at, id",
+				"SELECT id, created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at",
 				sinceMs,
 			)
 			.map((r) => ({ id: str(r.id), at: num(r.created_at), millis: num(r.fm) }));
