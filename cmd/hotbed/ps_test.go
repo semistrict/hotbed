@@ -92,10 +92,14 @@ func TestPsSearchesHistory(t *testing.T) {
 		t.Errorf("ps -e recalled %v, want only %s with MemoryBytes %d", ended.Commands, one, 64<<20)
 	}
 
-	// The plain listing says what the limit left out.
+	// The plain listing says what the limit left out, and -a aliases --all.
 	code, stdout, stderr := c.hotbed("ps", "--all", "-e", "-m", "alpha", "-n", "1")
 	if code != 0 || !strings.HasSuffix(stdout, "\n(+1 older ended, not shown: --limit 0 for every one)\n") || strings.Contains(stdout, one) {
 		t.Errorf("ps -n 1: exit %d, stdout %q (stderr %q); want two rows and a line saying 1 more", code, stdout, stderr)
+	}
+	codeShort, stdoutShort, stderrShort := c.hotbed("ps", "-a", "-e", "-m", "alpha", "-n", "1")
+	if codeShort != 0 || stdoutShort != stdout || stderrShort != stderr {
+		t.Errorf("ps -a: exit %d, stdout %q (stderr %q); want match with ps --all (%q)", codeShort, stdoutShort, stderrShort, stdout)
 	}
 
 	if _, err := c.fails("ps", "--all", "-n", "-1"); err == nil || err.Code != api.CodeInvalidArgs {

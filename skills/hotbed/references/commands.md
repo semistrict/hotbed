@@ -423,7 +423,7 @@ List a session's commands, those of hotbed run and hotbed shell alike, live and 
 | `-e`, `--ended` |  | Commands that ended long ago too, as history keeps them (30 days), not only live and just-ended ones. |
 | `-m`, `--match` |  | Only commands whose command line, description or piped-in script holds this text, as written (case-sensitive). |
 | `-n`, `--limit` |  | At most this many of the commands that ended, the newest to end (default 50); 0 for every one. Commands not yet ended are all listed. |
-| `--all` |  | Every session's commands. |
+| `-a`, `--all` |  | Every session's commands. |
 
 ## `output`
 

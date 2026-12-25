@@ -61,7 +61,7 @@ type workspaceLsCmd struct {
 	controllerClient
 	sessionFlag
 	Project string `short:"p" help:"Every live workspace in this project."`
-	All     bool   `help:"Every session's workspaces."`
+	All     bool   `short:"a" help:"Every session's workspaces."`
 }
 
 func (c *workspaceLsCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -508,7 +508,7 @@ type workspaceSnapshotsCmd struct {
 	sessionFlag
 	Project   string `short:"p" help:"Filter snapshots to this project."`
 	Workspace string `short:"w" help:"Filter snapshots to this workspace ID."`
-	All       bool   `help:"List snapshots across every session and project."`
+	All       bool   `short:"a" help:"List snapshots across every session and project."`
 }
 
 func (c *workspaceSnapshotsCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -580,7 +580,7 @@ type workspaceCapturesCmd struct {
 	controllerClient
 	sessionFlag
 	Project string `short:"p" help:"Filter captures to this project."`
-	All     bool   `help:"List captures across every session and project."`
+	All     bool   `short:"a" help:"List captures across every session and project."`
 }
 
 func (c *workspaceCapturesCmd) Exec(ctx context.Context, d deps) (any, error) {

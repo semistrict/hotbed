@@ -2969,7 +2969,10 @@ message ListCommandsRequest {
   // (default 50); 0 for every one. Commands not yet ended are all listed.
   optional int32 limit = 5 [(param) = {short: "n"}];
   // Every session's commands.
-  bool all = 6 [(param) = {local: true}];
+  bool all = 6 [(param) = {
+    short: "a"
+    local: true
+  }];
 }
 
 message ListCommandsResponse {

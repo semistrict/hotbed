@@ -1030,7 +1030,7 @@ type boardScheduleLsCmd struct {
 	AllProjects bool   `name:"all-projects" help:"List schedules across all projects."`
 	Re          int64  `help:"Filter to schedules targeting this thread ID."`
 	By          string `help:"Filter by author handle or actor ID."`
-	All         bool   `name:"all" help:"Include completed and canceled schedules."`
+	All         bool   `short:"a" name:"all" help:"Include completed and canceled schedules."`
 }
 
 func (c *boardScheduleLsCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -1105,7 +1105,7 @@ type boardTaskLsCmd struct {
 	projectFlag
 	AllProjects bool     `name:"all-projects" help:"List tasks across all projects."`
 	State       []string `help:"Filter by state (waiting, ready, claimed, blocked, completed, failed, canceled). Repeatable."`
-	All         bool     `name:"all" help:"Include completed, failed, and canceled tasks."`
+	All         bool     `short:"a" name:"all" help:"Include completed, failed, and canceled tasks."`
 	Label       []string `short:"l" name:"label" help:"Filter by label. Repeatable."`
 	By          string   `help:"Filter by author."`
 	Owner       string   `help:"Filter by task owner."`
