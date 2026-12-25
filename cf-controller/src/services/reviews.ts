@@ -275,7 +275,8 @@ function toFinding(rf: ReportedFinding): Finding {
 		pre_existing: FindingSeverity.PRE_EXISTING,
 		nit: FindingSeverity.NIT,
 	};
-	const severity = sevMap[rf.severity];
+	const sevKey = rf.severity.trim().toLowerCase().replaceAll("-", "_");
+	const severity = sevMap[sevKey];
 	if (severity === undefined) {
 		throw hotbedError(
 			ErrorCode.InvalidArgs,
@@ -284,10 +285,12 @@ function toFinding(rf: ReportedFinding): Finding {
 	}
 	const verdMap: Record<string, FindingVerdict> = {
 		"": FindingVerdict.UNSPECIFIED,
-		CONFIRMED: FindingVerdict.CONFIRMED,
-		PLAUSIBLE: FindingVerdict.PLAUSIBLE,
+		none: FindingVerdict.UNSPECIFIED,
+		confirmed: FindingVerdict.CONFIRMED,
+		plausible: FindingVerdict.PLAUSIBLE,
 	};
-	const verdict = verdMap[rf.verdict];
+	const verdKey = rf.verdict.trim().toLowerCase();
+	const verdict = verdMap[verdKey];
 	if (verdict === undefined) {
 		throw hotbedError(
 			ErrorCode.InvalidArgs,

@@ -5531,6 +5531,63 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		expect(third.reminder ?? "").not.toContain(`review ${rev.id} `);
 	});
 
+	it("accepts case-insensitive finding severity (including pre-existing) and verdict (including none)", async () => {
+		const owner = ownerClients();
+		await owner.cluster.putRepo({
+			repo: create(RepoSchema, {
+				id: "proj-rev-case",
+				url: "https://github.com/example/proj-rev-case.git",
+			}),
+		});
+		const sess = await owner.sessions.startSession({
+			agent: "test",
+			project: "proj-rev-case",
+		});
+		const rev = await owner.reviews.requestReview({
+			sessionId: sess.id,
+			model: "claude-opus-5-5",
+			title: "Case normalization",
+			base: "a".repeat(40),
+			head: "b".repeat(40),
+		});
+		await owner.reviews.startReview({ id: rev.id, sessionId: sess.id, model: "gpt-6.2-astra" });
+		const { findings } = await owner.reviews.addFindings({
+			reviewId: rev.id,
+			sessionId: sess.id,
+			findings: [
+				{
+					shortSummary: "Upper sev lower verd",
+					summary: "defect 1",
+					severity: "IMPORTANT",
+					verdict: "confirmed",
+					file: "a.go",
+					line: 1,
+				},
+				{
+					shortSummary: "Hyphen pre-existing",
+					summary: "defect 2",
+					severity: "pre-existing",
+					verdict: "Plausible",
+					file: "b.go",
+					line: 2,
+				},
+				{
+					shortSummary: "Upper nit none verdict",
+					summary: "defect 3",
+					severity: " NIT ",
+					verdict: "none",
+					file: "c.go",
+					line: 3,
+				},
+			],
+		});
+		expect(findings.map((f) => [f.severity, f.verdict])).toEqual([
+			[FindingSeverity.IMPORTANT, FindingVerdict.CONFIRMED],
+			[FindingSeverity.PRE_EXISTING, FindingVerdict.PLAUSIBLE],
+			[FindingSeverity.NIT, FindingVerdict.UNSPECIFIED],
+		]);
+	});
+
 	it("returns T3 Code orchestrator instructions (default Claude claude-opus-5-5) and 4-round convergence guidance on requestReview and startReview without persisting reminder", async () => {
 		const owner = ownerClients();
 		await owner.cluster.putRepo({
