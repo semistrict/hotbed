@@ -1056,6 +1056,17 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 		});
 		expect(sched.name).toBe("nightly-check");
 		expect(sched.nextAt).toBeDefined();
+		await expect(
+			owner.schedules.putSchedule({
+				schedule: {
+					name: "nightly-check",
+					project: "proj-q",
+					repo: "proj-q",
+					cron: "0 3 * * *",
+					command: { args: ["true"], filter: { exclude: [""] } },
+				},
+			}),
+		).rejects.toThrow(/--exclude is empty/);
 
 		const stub = env.CONTROLLER.getByName("default");
 		const alarmRan = await runDurableObjectAlarm(stub);

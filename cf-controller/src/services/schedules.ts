@@ -39,8 +39,9 @@ const MIN_VM_MEMORY_BYTES = 512n * 1024n * 1024n;
 
 /**
  * Refuses a command that every worker would refuse whatever its node, rather
- * than let each of its schedule's runs fail to start. A filter's patterns are
- * the client's to check (cliHooks.Pattern): there is no RE2 here.
+ * than let each of its schedule's runs fail to start. Whether a filter's
+ * patterns compile is the client's to check (cliHooks.Pattern): there is no
+ * RE2 here.
  */
 function checkEveryRunCouldStart(cmd: RunCommandRequest): void {
 	cmd.description = checkCommandDescription(cmd.description);
@@ -57,7 +58,17 @@ function checkEveryRunCouldStart(cmd: RunCommandRequest): void {
 			`--vm-mem ${cmd.vmMemoryBytes} bytes: a VM takes at least 512M`,
 		);
 	}
-	if (cmd.filter) checkFilterCounts(cmd.filter);
+	if (cmd.filter) {
+		checkFilterCounts(cmd.filter);
+		for (const flag of ["grep", "exclude"] as const) {
+			if (cmd.filter[flag].includes("")) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`--${flag} is empty: an empty pattern matches every line`,
+				);
+			}
+		}
+	}
 }
 
 export interface ScheduleRunner {

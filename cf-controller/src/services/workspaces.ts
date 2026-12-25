@@ -2246,6 +2246,7 @@ export function createWorkspaceService(
 		while (true) {
 			// Before placing, not only once it finds no room: a start resumed
 			// after its limit passed does not run however free the nodes are.
+			// One that waited to its limit still takes room found on its last look.
 			if (Date.now() >= queueDeadline.atMs) throw queueExpiredError(queueDeadline.limitMs);
 			try {
 				return await createWorkspaceInternal(req, "", signal, queueDeadline, ciWait, lazySession);

@@ -73,7 +73,9 @@ func (s *Schema) HostedCatalog() ([]byte, error) {
 				}
 			}
 			desc := fields[name]
-			if p.Text() || p.Hidden {
+			// The hosted API takes the field's own value, not text for a hook
+			// to read as one: text that stays text keeps its description.
+			if p.Hidden || p.Text() && f.Kind() != protoreflect.StringKind {
 				desc = fieldSchema(f, 0)
 			}
 			if name == "session" && e.usesSession {
