@@ -1,12 +1,14 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/unit"
 	"github.com/semistrict/hotbed/internal/vm"
 )
@@ -17,6 +19,11 @@ const (
 	// console.log unless new bytes were written.
 	hungTaskCheckInterval = 10 * time.Second
 	guestHungTaskPrefix   = "warning: guest kernel hung task "
+	// defaultWedgedVMTimeout is how long a running VM's hotbed-guestd must fail
+	// every StatusMany poll continuously (while the Firecracker process stays
+	// alive) before Engine kills the wedged VM (preserving its disk cell) and
+	// fails its commands instead of leaving them RUNNING forever.
+	defaultWedgedVMTimeout = 2 * time.Minute
 )
 
 // checkVMHungTasks scans the serial console logs of VMs currently running
@@ -132,4 +139,106 @@ func formatGuestHungTaskWarning(r vm.HungTask, hostMem unit.MemoryUse, hasHost b
 		fmt.Fprintf(&b, " (host VM swap %s)", shortBytes(uint64(hostMem.Swap)))
 	}
 	return b.String()
+}
+
+// teardownWedgedVM kills wsID's wedged Firecracker VM without waiting for guest
+// SyncFS while preserving its cladefs disk cell so the next command can boot a
+// fresh VM onto the workspace's files.
+func (e *Engine) teardownWedgedVM(ctx context.Context, wsID string) error {
+	if e.cfg.Runtime == nil {
+		return nil
+	}
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	var err error
+	if w, ok := e.cfg.Runtime.(interface {
+		TeardownWedged(context.Context, string) error
+	}); ok {
+		err = w.TeardownWedged(tctx, wsID)
+	} else {
+		err = e.cfg.Runtime.Teardown(tctx, wsID)
+	}
+	if e.guest != nil {
+		e.guest.clearUnreachable(wsID)
+		e.guest.forgetVMCgroup(wsID)
+	}
+	e.mu.Lock()
+	if w, ok := e.workspaces[wsID]; ok {
+		w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
+		w.vmRetryAt = time.Time{}
+	}
+	e.invalidateWorkspaceSyncLocked(wsID, "VM wedged and killed; sync state unknown")
+	e.mu.Unlock()
+	return err
+}
+
+// checkWedgedVMs kills any VM whose hotbed-guestd has stopped answering
+// StatusMany polls continuously past wedgedVMTimeout while Firecracker remains
+// alive, failing its commands cleanly and preserving its workspace disk cell.
+func (e *Engine) checkWedgedVMs(ctx context.Context) {
+	if e.guest == nil || e.cfg.Runtime == nil {
+		return
+	}
+	threshold := cmp.Or(e.wedgedVMTimeout, defaultWedgedVMTimeout)
+	wedged := e.guest.wedgedVMs(threshold)
+	if len(wedged) == 0 {
+		return
+	}
+	now := e.now()
+	for _, wv := range wedged {
+		e.mu.Lock()
+		if e.restarting {
+			e.mu.Unlock()
+			return
+		}
+		if w, ok := e.workspaces[wv.wsID]; ok && (w.migrating || w.migrationFrozen || w.releasing || w.capturing || w.snapshotting) {
+			e.mu.Unlock()
+			continue
+		}
+		var cmds []*command
+		for _, c := range e.commands {
+			if started(c.cmd().State) && !c.stopping && e.runsInGuest(c) && c.runtimeTarget() == wv.wsID {
+				cmds = append(cmds, c)
+			}
+		}
+		e.mu.Unlock()
+		if len(cmds) == 0 {
+			e.guest.clearUnreachable(wv.wsID)
+			continue
+		}
+		dur := now.Sub(wv.since).Round(time.Second)
+		slog.Error("killing wedged VM whose guestd stopped answering",
+			"workspace", wv.wsID, "unreachableFor", dur, "commands", len(cmds), "err", wv.lastErr)
+		if err := e.teardownWedgedVM(ctx, wv.wsID); err != nil {
+			slog.Warn("teardown wedged VM returned error", "workspace", wv.wsID, "err", err)
+		}
+		baseReason := fmt.Sprintf("VM wedged: hotbed-guestd stopped answering for %s (%v); killed VM (workspace disk preserved)", dur, wv.lastErr)
+		e.failCommandsInKilledWedgedVM(cmds, baseReason)
+	}
+}
+
+func (e *Engine) failCommandsInKilledWedgedVM(cmds []*command, baseReason string) {
+	for _, c := range cmds {
+		if e.guest != nil {
+			e.guest.unregister(c.unitName())
+		}
+		// Skip snapshotVMProfile: the wedged VM has already been killed and its
+		// guestd is dead, so calling CommandProfile would just time out.
+		e.compactLog(c)
+		c.out.finish()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, c := range cmds {
+		cmd := c.cmd()
+		if !api.Live(cmd.State) || c.stopping {
+			continue
+		}
+		reason := baseReason
+		if strings.HasPrefix(cmd.Reason, guestHungTaskPrefix) {
+			reason = baseReason + "; prior " + cmd.Reason
+		}
+		c.failure = "vm"
+		e.end(c, failed, nil, reason)
+	}
 }

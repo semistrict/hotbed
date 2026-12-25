@@ -1837,12 +1837,26 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 	defer boot.(*sync.Mutex).Unlock()
 	if c, err := b.mgr.ClientFor(wsID); err == nil {
 		st, serr := b.mgr.Status(ctx, wsID)
+		var healthErr error
+		if serr == nil && st.Running {
+			hctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, healthErr = c.Health(hctx)
+			cancel()
+		}
 		switch {
 		case serr == nil && !st.Running:
 			// Tracked Firecracker process already exited (e.g. exit 158 after
 			// cladefsd restart): clean up its stale state and boot a fresh VM
 			// on the cell.
 			_ = b.mgr.StopForDiscard(ctx, wsID)
+		case healthErr != nil && ctx.Err() == nil:
+			// Firecracker is still alive, but hotbed-guestd inside it stopped
+			// answering (e.g. wedged guest kernel / vsock EOF). Kill the wedged
+			// VM without waiting for SyncFS while preserving the workspace disk
+			// cell, then boot a fresh VM cleanly on it.
+			slog.Warn("warm VM guestd unreachable on EnsureVM; killing wedged VM and rebooting (disk preserved)",
+				"workspace", wsID, "err", healthErr)
+			_ = b.mgr.Stop(ctx, wsID, false)
 		case b.bootDiffers(wsID, want):
 			// Booted otherwise before anything ran in it (to sync a
 			// checkout, say): boot it again as asked.
@@ -1967,6 +1981,16 @@ func (b *VMBackend) StopVM(ctx context.Context, wsID string) error {
 	delete(b.wsCaptureRepoHeads, wsID)
 	b.mu.Unlock()
 	return b.mgr.StopVM(ctx, wsID)
+}
+
+// StopVMNoSync kills wsID's Firecracker VM without waiting for guest SyncFS
+// while keeping its cladefs disk cell intact (used when guestd is wedged).
+func (b *VMBackend) StopVMNoSync(ctx context.Context, wsID string) error {
+	b.mu.Lock()
+	delete(b.wsNormalized, wsID)
+	delete(b.wsCaptureRepoHeads, wsID)
+	b.mu.Unlock()
+	return b.mgr.Stop(ctx, wsID, false)
 }
 
 // StopVMForDiscard stops wsID's VM right before workspace deletion. For a

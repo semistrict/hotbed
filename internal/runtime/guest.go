@@ -81,6 +81,16 @@ func (g *GuestRuntime) TeardownForDiscard(ctx context.Context, wsID string) erro
 	return g.vms.StopVM(ctx, wsID)
 }
 
+// TeardownWedged forcefully terminates a wedged VM whose hotbed-guestd stopped
+// answering without waiting for guest SyncFS, while preserving the workspace's
+// backing cladefs disk cell so the next run can reboot cleanly onto it.
+func (g *GuestRuntime) TeardownWedged(ctx context.Context, wsID string) error {
+	if noSyncStopper, ok := g.vms.(interface{ StopVMNoSync(context.Context, string) error }); ok {
+		return noSyncStopper.StopVMNoSync(ctx, wsID)
+	}
+	return g.vms.StopVM(ctx, wsID)
+}
+
 // IsVMRunning reports whether wsID currently has a live Firecracker VM process
 // attached.
 func (g *GuestRuntime) IsVMRunning(wsID string) bool {

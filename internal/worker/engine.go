@@ -324,6 +324,8 @@ type Engine struct {
 	bgFreshenCancels map[string]*bgFreshenHandle
 	lastUserWorkAt    time.Time
 	lastHungTaskCheck time.Time
+	// wedgedVMTimeout overrides defaultWedgedVMTimeout in tests.
+	wedgedVMTimeout time.Duration
 	// projects is what the controller's last heartbeat said this node keeps
 	// bases of; nil until one has.
 	projects map[string]*pb.HostedProject
@@ -863,6 +865,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		_, uid, gid := e.guestIdentity()
 		e.guest = newGuestExecutor(e.bgCtx, e.cfg.Runtime, cfg.Units, uid, gid)
 		e.guest.isVMQuiescent = e.isVMQuiescent
+		e.guest.now = e.now
 	}
 	if err := e.load(); err != nil {
 		bgCancel(nil)

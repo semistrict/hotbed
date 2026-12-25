@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/runtime"
@@ -234,18 +235,46 @@ type guestExecutor struct {
 	// isVMQuiescent reports whether nothing runs in a VM now, so all its
 	// host memory above vmHostMinResidentBytes may go to swap.
 	isVMQuiescent func(target string) bool
+	now           func() time.Time
 	uid, gid      int
 
 	// pumpCtx bounds every guest log pump, which pumps run on until Close:
 	// a pump stopped then resumes from the host log's end after a restart
 	// (register). pumps counts the pumps running.
-	pumpCtx   context.Context
-	stopPumps context.CancelFunc
-	pumps     sync.WaitGroup
-	mu        sync.Mutex
-	closed    bool              // Close began: no pump starts
-	cmds      map[string]*rtCmd // unit name -> guest command it runs
-	vmCgroups map[string]string // target -> host cgroup of its VM's unit
+	pumpCtx     context.Context
+	stopPumps   context.CancelFunc
+	pumps       sync.WaitGroup
+	mu          sync.Mutex
+	closed      bool                     // Close began: no pump starts
+	cmds        map[string]*rtCmd        // unit name -> guest command it runs
+	vmCgroups   map[string]string        // target -> host cgroup of its VM's unit
+	unreachable map[string]vmUnreachable // target -> continuous guestd poll failure window
+}
+
+type vmUnreachable struct {
+	since   time.Time
+	lastErr error
+}
+
+type wedgedVM struct {
+	wsID    string
+	since   time.Time
+	lastErr error
+}
+
+// isGuestdUnreachable reports whether err from a hotbed-guestd RPC indicates
+// the guest agent itself stopped answering (transport EOF/unavailable or
+// per-RPC deadline exceeded while the caller's ctx is still live), rather than
+// an application error (FailedPrecondition/InvalidArgument) or caller cancel.
+func isGuestdUnreachable(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	code := connect.CodeOf(err)
+	return code == connect.CodeUnavailable || code == connect.CodeDeadlineExceeded
 }
 
 type rtCmd struct {
@@ -271,7 +300,59 @@ func newGuestExecutor(ctx context.Context, rt runtime.WorkspaceRuntime, host Uni
 		stopPumps:          stop,
 		cmds:               map[string]*rtCmd{},
 		vmCgroups:          map[string]string{},
+		unreachable:        map[string]vmUnreachable{},
+		now:                time.Now,
 	}
+}
+
+func (g *guestExecutor) nowTime() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func (g *guestExecutor) noteVMReachable(wsID string) {
+	g.mu.Lock()
+	delete(g.unreachable, wsID)
+	g.mu.Unlock()
+}
+
+func (g *guestExecutor) noteVMUnreachable(wsID string, err error) {
+	now := g.nowTime()
+	g.mu.Lock()
+	if g.unreachable == nil {
+		g.unreachable = map[string]vmUnreachable{}
+	}
+	cur := g.unreachable[wsID]
+	if cur.since.IsZero() {
+		cur.since = now
+	}
+	cur.lastErr = err
+	g.unreachable[wsID] = cur
+	g.mu.Unlock()
+}
+
+func (g *guestExecutor) clearUnreachable(wsID string) {
+	g.mu.Lock()
+	delete(g.unreachable, wsID)
+	g.mu.Unlock()
+}
+
+func (g *guestExecutor) wedgedVMs(threshold time.Duration) []wedgedVM {
+	if threshold <= 0 {
+		return nil
+	}
+	now := g.nowTime()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []wedgedVM
+	for wsID, u := range g.unreachable {
+		if !u.since.IsZero() && now.Sub(u.since) >= threshold {
+			out = append(out, wedgedVM{wsID: wsID, since: u.since, lastErr: u.lastErr})
+		}
+	}
+	return out
 }
 
 // guestPath is the PATH of a guest command or shell: pathPrefix first.
@@ -291,6 +372,7 @@ func (g *guestExecutor) Start(ctx context.Context, l launch) error {
 		return err
 	}
 	g.mu.Lock()
+	delete(g.unreachable, l.ref.target)
 	g.trackLocked(l.ref.unit, l.ref.target, l.ref.id, spec.LogPath)
 	g.mu.Unlock()
 	return nil
@@ -527,11 +609,15 @@ func (g *guestExecutor) StatusMany(ctx context.Context, refs []cmdRef) (map[stri
 			defer cancel()
 			m, err := g.rt.StatusMany(vctx, wsID, ids)
 			if err != nil {
+				if isGuestdUnreachable(ctx, err) {
+					g.noteVMUnreachable(wsID, err)
+				}
 				outMu.Lock()
 				failed = append(failed, vmStatusErr{wsID: wsID, count: len(ids), err: err})
 				outMu.Unlock()
 				return
 			}
+			g.noteVMReachable(wsID)
 			_, hostMem, hasHost := g.vmHostMemory(vctx, wsID)
 			outMu.Lock()
 			defer outMu.Unlock()
@@ -592,6 +678,9 @@ func (g *guestExecutor) Stop(ctx context.Context, r cmdRef) error {
 		return nil
 	}
 	err := g.rt.StopCommand(ctx, rc.wsID, rc.cmdID, 3*time.Second)
+	if isGuestdUnreachable(ctx, err) {
+		rc.cancel()
+	}
 	select {
 	case <-rc.done:
 	case <-time.After(2 * time.Second):

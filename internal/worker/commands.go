@@ -449,13 +449,42 @@ func (e *Engine) stop(ctx context.Context, id, why string, by *byHand) (*pb.Comm
 			slog.Warn("thaw before stop", "command", id, "err", err)
 		}
 	}
+	wedgedKilled := false
 	if err := x.Stop(ctx, r); err != nil {
-		e.mu.Lock()
-		c.stopping = false
-		e.mu.Unlock()
-		return nil, err
+		if e.runsInGuest(c) && isGuestdUnreachable(ctx, err) {
+			wedgedKilled = true
+			wsID := c.runtimeTarget()
+			slog.Warn("stop command found wedged VM guestd; killing VM to complete stop (disk preserved)",
+				"command", id, "workspace", wsID, "err", err)
+			if killErr := e.teardownWedgedVM(ctx, wsID); killErr != nil {
+				slog.Warn("teardown wedged VM on stop returned error", "command", id, "workspace", wsID, "err", killErr)
+			}
+			// Fail any sibling live commands that shared the killed wedged VM.
+			e.mu.Lock()
+			var siblings []*command
+			for _, other := range e.commands {
+				if other != c && started(other.cmd().State) && !other.stopping && e.runsInGuest(other) && other.runtimeTarget() == wsID {
+					siblings = append(siblings, other)
+				}
+			}
+			e.mu.Unlock()
+			if len(siblings) > 0 {
+				e.failCommandsInKilledWedgedVM(siblings, fmt.Sprintf("VM wedged: hotbed-guestd stopped answering (%v); killed VM while stopping %s (workspace disk preserved)", err, id))
+			}
+		} else {
+			e.mu.Lock()
+			c.stopping = false
+			e.mu.Unlock()
+			return nil, err
+		}
 	}
-	e.finishOutput(c)
+	if wedgedKilled {
+		// Skip snapshotVMProfile: the wedged VM was just killed.
+		e.compactLog(c)
+		c.out.finish()
+	} else {
+		e.finishOutput(c)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	c.stopping = false
@@ -668,6 +697,7 @@ func (e *Engine) step(ctx context.Context) {
 	e.limit(ctx)
 	e.stopIdleHogs()
 	e.checkVMHungTasks(ctx)
+	e.checkWedgedVMs(ctx)
 	e.retireVMs(ctx)
 	e.reapStaleMigrations(ctx)
 	e.releaseSpentThrowaways()
