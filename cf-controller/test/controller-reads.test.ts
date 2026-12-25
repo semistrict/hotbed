@@ -1315,7 +1315,7 @@ describe("ControllerDO SQLite writes", () => {
 
 		// Warm all 4 snapshot hot caches once.
 		const warm = await rowsReadBy(stub, (store) => ({
-			history: store.commands.historySince(dayMs),
+			history: store.commands.snapshotHistorySince(dayMs),
 			forks: store.workspaces.forksSince(dayMs),
 			placements: store.fleet.placementsSince(dayMs, 50),
 			logs: store.daemonLogs.summary("ctrl", now),
@@ -1328,7 +1328,7 @@ describe("ControllerDO SQLite writes", () => {
 
 		// Subsequent 1s snapshot poll reads ZERO SQLite rows from all 4 stores.
 		const steady = await rowsReadBy(stub, (store) => ({
-			history: store.commands.historySince(dayMs + 1000),
+			history: store.commands.snapshotHistorySince(dayMs + 1000),
 			forks: store.workspaces.forksSince(dayMs + 1000),
 			placements: store.fleet.placementsSince(dayMs + 1000, 50),
 			logs: store.daemonLogs.summary("ctrl", now + 1000),
@@ -1339,7 +1339,7 @@ describe("ControllerDO SQLite writes", () => {
 		expect(steady.result.placements).toHaveLength(1);
 		expect(steady.result.logs.warns24h).toBe(1);
 
-		// Adding a finished command updates historyCache incrementally (still 0 SQLite reads on historySince!).
+		// Adding a finished command updates snapshotHistoryCache incrementally (still 0 SQLite reads!).
 		await runInDurableObject(stub, (instance: ControllerDO) => {
 			const store = (instance as unknown as { store: ControllerStore }).store;
 			store.commands.addHistory(
@@ -1353,7 +1353,9 @@ describe("ControllerDO SQLite writes", () => {
 				}),
 			);
 		});
-		const afterAdd = await rowsReadBy(stub, (store) => store.commands.historySince(dayMs + 2000));
+		const afterAdd = await rowsReadBy(stub, (store) =>
+			store.commands.snapshotHistorySince(dayMs + 2000),
+		);
 		expect(afterAdd.rowsRead).toBe(0);
 		expect(afterAdd.result.map((h) => [h.id, h.project])).toEqual([
 			["cmd-1", "proj-a"],
@@ -1361,7 +1363,7 @@ describe("ControllerDO SQLite writes", () => {
 		]);
 
 		// Sliding sinceMs past cmd-1 drops it without hitting SQLite.
-		const slid = await rowsReadBy(stub, (store) => store.commands.historySince(now - 3000));
+		const slid = await rowsReadBy(stub, (store) => store.commands.snapshotHistorySince(now - 3000));
 		expect(slid.rowsRead).toBe(0);
 		expect(slid.result.map((h) => h.id)).toEqual(["cmd-2"]);
 	});
@@ -3523,5 +3525,269 @@ describe("ControllerDO SQLite writes", () => {
 		expect(res.hydrated1Size).toBe(999n);
 		expect(res.cached1SizeAfter).toBe(100n);
 		expect(res.hydrated2Reused).toBe(true);
+	});
+
+	it("bounds CommandStore.historyMatching by row and byte caps without .toArray() and reports accurate totals", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("history-matching-caps");
+		const res = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			const now = 1_760_000_000_000;
+			const stamp = create(StampSchema, { at: BigInt(now) });
+			store.projects.add("app", [], stamp);
+			store.sessions.start("s-hist", "agent", "app", { id: "", url: "" }, now);
+			for (let i = 0; i < 12; i++) {
+				store.commands.addHistory(
+					"node-1",
+					create(FinishedCommandSchema, {
+						id: `cmd-${String(i).padStart(2, "0")}`,
+						nodeId: "node-1",
+						workspaceId: "ws-1",
+						sessionId: "s-hist",
+						argv: `sh -c '${"x".repeat(4000)}' # ${i}`,
+						kind: "shell",
+						state: CommandState.SUCCEEDED,
+						endedAt: BigInt(now + i * 1000),
+						seconds: 1,
+					}),
+				);
+			}
+
+			// Verify streaming cursor is used (never .toArray()) and caps apply even when limit=0.
+			let toArrayCalls = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				const origToArray = cur.toArray.bind(cur);
+				cur.toArray = () => {
+					toArrayCalls++;
+					return origToArray();
+				};
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				const byRowCap = store.commands.historyMatching(
+					{ project: "app", session: "", match: "" },
+					0,
+					{ maxRows: 5 },
+				);
+				const byByteCap = store.commands.historyMatching(
+					{ project: "app", session: "", match: "" },
+					0,
+					{ maxRows: 100, maxBytes: 10_000 },
+				);
+				// Always returns at least one row even if a single row exceeds maxBytes.
+				const oversizedSingle = store.commands.historyMatching(
+					{ project: "app", session: "", match: "" },
+					0,
+					{ maxRows: 100, maxBytes: 100 },
+				);
+				const exactFit = store.commands.historyMatching(
+					{ project: "app", session: "", match: "" },
+					12,
+					{ maxRows: 100 },
+				);
+				return {
+					toArrayCalls,
+					rowCapLen: byRowCap.items.length,
+					rowCapTotal: byRowCap.total,
+					rowCapFirst: byRowCap.items[0]?.id,
+					byteCapLen: byByteCap.items.length,
+					byteCapTotal: byByteCap.total,
+					oversizedLen: oversizedSingle.items.length,
+					oversizedTotal: oversizedSingle.total,
+					exactLen: exactFit.items.length,
+					exactTotal: exactFit.total,
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+
+		expect(res.toArrayCalls).toBe(0);
+		expect(res.rowCapLen).toBe(5);
+		expect(res.rowCapTotal).toBe(12);
+		expect(res.rowCapFirst).toBe("cmd-11");
+		expect(res.byteCapLen).toBe(2);
+		expect(res.byteCapTotal).toBe(12);
+		expect(res.oversizedLen).toBe(1);
+		expect(res.oversizedTotal).toBe(12);
+		expect(res.exactLen).toBe(12);
+		expect(res.exactTotal).toBe(12);
+	});
+
+	it("pages SessionStore.eventsPageAfter without .toArray() and truncates huge CommandUpdate argvs", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("session-events-paging");
+		const res = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			const now = 1_760_000_000_000;
+			const stamp = create(StampSchema, { at: BigInt(now) });
+			store.projects.add("app", [], stamp);
+			store.fleet.join("node-1", "host-1", "user", now);
+			store.sessions.start("s-ev", "agent", "app", { id: "", url: "" }, now);
+
+			// Establish node epoch with an empty checkpoint, then push a command exit event carrying a 50 KiB inline script argv.
+			const hugeArgv = `sh -c '${"z".repeat(50_000)}'`;
+			store.nodeState.push(
+				"node-1",
+				create(PushEventsRequestSchema, {
+					epoch: "ep-ev",
+					checkpoint: create(CheckpointSchema, { seq: 0n }),
+				}),
+				now,
+				new Set(),
+			);
+			store.nodeState.push(
+				"node-1",
+				create(PushEventsRequestSchema, {
+					epoch: "ep-ev",
+					events: [
+						create(EventSchema, {
+							seq: 1n,
+							at: BigInt(now + 1000),
+							change: {
+								case: "command",
+								value: {
+									what: "started",
+									command: create(CommandSchema, {
+										id: "cmd-huge",
+										sessionId: "s-ev",
+										workspaceId: "ws-1",
+										argv: hugeArgv,
+										state: CommandState.RUNNING,
+										queuedAt: BigInt(now),
+										startedAt: BigInt(now + 1000),
+									}),
+								},
+							},
+						}),
+						create(EventSchema, {
+							seq: 2n,
+							at: BigInt(now + 2000),
+							change: {
+								case: "command",
+								value: {
+									what: "exited",
+									command: create(CommandSchema, {
+										id: "cmd-huge",
+										sessionId: "s-ev",
+										workspaceId: "ws-1",
+										argv: hugeArgv,
+										state: CommandState.SUCCEEDED,
+										exitCode: 0,
+										queuedAt: BigInt(now),
+										startedAt: BigInt(now + 1000),
+										endedAt: BigInt(now + 2000),
+									}),
+								},
+							},
+						}),
+					],
+				}),
+				now + 2000,
+				new Set(),
+			);
+
+			for (let i = 0; i < 6; i++) {
+				store.sessions.recordEvent(
+					"s-ev",
+					BigInt(now + 3000 + i),
+					create(SessionEventSchema, { detail: `ev-${i}-${"p".repeat(1200)}` }),
+				);
+			}
+
+			let toArrayCalls = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				const origToArray = cur.toArray.bind(cur);
+				cur.toArray = () => {
+					toArrayCalls++;
+					return origToArray();
+				};
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				const page1 = store.sessions.eventsPageAfter("s-ev", 0n, { maxRows: 3 });
+				const lastSeq1 = page1.events[page1.events.length - 1]!.seq;
+				const page2 = store.sessions.eventsPageAfter("s-ev", lastSeq1, {
+					maxRows: 100,
+					maxBytes: 3000,
+				});
+				const lastSeq2 = page2.events[page2.events.length - 1]!.seq;
+				const page3 = store.sessions.eventsPageAfter("s-ev", lastSeq2, { maxRows: 100 });
+				const cmdEv = page1.events.find((e) => e.event.case === "command");
+				const storedArgv = cmdEv?.event.case === "command" ? cmdEv.event.value.argv : "";
+				return {
+					toArrayCalls,
+					storedArgvLen: storedArgv.length,
+					storedArgvEllipsis: storedArgv.endsWith("…"),
+					p1Len: page1.events.length,
+					p1More: page1.hasMore,
+					p2Len: page2.events.length,
+					p2More: page2.hasMore,
+					p3More: page3.hasMore,
+					totalStreamed: page1.events.length + page2.events.length + page3.events.length,
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+
+		expect(res.toArrayCalls).toBe(0);
+		expect(res.storedArgvLen).toBeLessThanOrEqual(2049);
+		expect(res.storedArgvEllipsis).toBe(true);
+		expect(res.p1Len).toBe(3);
+		expect(res.p1More).toBe(true);
+		expect(res.p2Len).toBe(2);
+		expect(res.p2More).toBe(true);
+		expect(res.p3More).toBe(false);
+		expect(res.totalStreamed).toBe(7);
+	});
+
+	it("keeps FreshenStore.listReadonly(0) from pinning unbounded history in cache", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("freshen-unbounded-cache");
+		const res = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			const now = 1_760_000_000_000;
+			state.storage.sql.exec(
+				`INSERT INTO base_freshens (id, base_id, node_id, project, state, created_at, ended_at, doc)
+				 VALUES ('f-old', 'b-old', 'n1', 'app', 'succeeded', ?, ?, '{"id":"f-old","baseId":"b-old","nodeId":"n1","project":"app","createdAt":"1000","endedAt":"2000"}')`,
+				1000,
+				2000,
+			);
+			state.storage.sql.exec(
+				`INSERT INTO base_freshens (id, base_id, node_id, project, state, created_at, ended_at, doc)
+				 VALUES ('f-new', 'b-new', 'n1', 'app', 'succeeded', ?, ?, '{"id":"f-new","baseId":"b-new","nodeId":"n1","project":"app","createdAt":"1760000000000","endedAt":"1760000001000"}')`,
+				now,
+				now + 1000,
+			);
+			// Warm bounded 24h cache first.
+			const recent1 = store.freshens.listReadonly(now - 3600_000);
+			// Unbounded `--since all` read must return everything without replacing the bounded cache.
+			const all = store.freshens.listReadonly(0);
+			let recentReads = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				recentReads += cur.rowsRead;
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				const recent2 = store.freshens.listReadonly(now - 3600_000);
+				return {
+					recent1Ids: recent1.map((f) => f.id),
+					allIds: all.map((f) => f.id),
+					recent2Ids: recent2.map((f) => f.id),
+					recentReads,
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+
+		expect(res.recent1Ids).toEqual(["f-new"]);
+		expect(res.allIds).toEqual(["f-new", "f-old"]);
+		expect(res.recent2Ids).toEqual(["f-new"]);
+		expect(res.recentReads).toBe(0);
 	});
 });

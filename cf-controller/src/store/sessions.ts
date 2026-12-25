@@ -37,6 +37,13 @@ const SESSION_EVENTS_PRUNED_BEFORE_KEY = "session_events_pruned_before";
 /** Safety overlap when seeking newly expired sessions in session_events prune. */
 const SESSION_EVENTS_PRUNE_OVERLAP_MS = 3600_000;
 
+/** Max rows returned by a single `searchByT3CodeThread` call even when `limit === 0`. */
+export const MAX_SESSION_SEARCH_ROWS = 500;
+/** Max session events returned per page by `eventsPageAfter` (Poll / WatchSession). */
+export const MAX_SESSION_EVENTS_PAGE = 500;
+/** Max raw `session_events.doc` JSON bytes streamed per page (always allows >=1 event). */
+export const MAX_SESSION_EVENTS_BYTES = 2 * 1024 * 1024;
+
 /** Agent sessions and the events each is told about. */
 export class SessionStore {
 	private readonly lastTouchedAt = new Map<string, number>();
@@ -633,29 +640,34 @@ export class SessionStore {
 			args.push(project);
 		}
 		const where = clauses.join(" AND ");
-		const lim = limit > 0 ? limit : -1;
-		const rows = this.sql
-			.exec(
-				`${SESSION_SELECT}
-				 WHERE ${where}
-				 ORDER BY (s.ended_at IS NOT NULL) ASC, s.last_active_at DESC, s.started_at DESC, s.id ASC
-				 LIMIT ?`,
-				...args,
-				lim,
-			)
-			.toArray();
-		const total =
-			limit > 0 && rows.length >= limit
-				? num(
-						this.sql
-							.exec(
-								`SELECT COUNT(*) AS cnt FROM sessions s
-								 WHERE ${where}`,
-								...args,
-							)
-							.one().cnt,
-					)
-				: rows.length;
+		const cap = limit > 0 ? Math.min(limit, MAX_SESSION_SEARCH_ROWS) : MAX_SESSION_SEARCH_ROWS;
+		const rows: Row[] = [];
+		let truncated = false;
+		for (const r of this.sql.exec(
+			`${SESSION_SELECT}
+			 WHERE ${where}
+			 ORDER BY (s.ended_at IS NOT NULL) ASC, s.last_active_at DESC, s.started_at DESC, s.id ASC
+			 LIMIT ?`,
+			...args,
+			cap + 1,
+		)) {
+			if (rows.length >= cap) {
+				truncated = true;
+				break;
+			}
+			rows.push(r);
+		}
+		const total = truncated
+			? num(
+					this.sql
+						.exec(
+							`SELECT COUNT(*) AS cnt FROM sessions s
+							 WHERE ${where}`,
+							...args,
+						)
+						.one().cnt,
+				)
+			: rows.length;
 		return { sessions: this.hydrateAll(rows), total };
 	}
 
@@ -790,19 +802,52 @@ export class SessionStore {
 
 	// ---- session_events -------------------------------------------------
 
+	/**
+	 * Streams one bounded page of events for `sessionId` after `afterSeq`
+	 * (capped by row count and raw JSON bytes so a long-lived session with
+	 * thousands of events cannot blow ControllerDO's isolate memory limit).
+	 */
+	eventsPageAfter(
+		sessionId: string,
+		afterSeq: bigint,
+		opts?: { maxRows?: number; maxBytes?: number },
+	): { events: SessionEvent[]; hasMore: boolean } {
+		const maxRows = opts?.maxRows && opts.maxRows > 0 ? opts.maxRows : MAX_SESSION_EVENTS_PAGE;
+		const maxBytes = opts?.maxBytes && opts.maxBytes > 0 ? opts.maxBytes : MAX_SESSION_EVENTS_BYTES;
+		const events: SessionEvent[] = [];
+		let docBytes = 0;
+		let hasMore = false;
+		for (const r of this.sql.exec(
+			"SELECT seq, doc FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+			sessionId,
+			afterSeq,
+			maxRows + 1,
+		)) {
+			const rawDoc = str(r.doc);
+			if (events.length >= maxRows || (events.length > 0 && docBytes + rawDoc.length > maxBytes)) {
+				hasMore = true;
+				break;
+			}
+			docBytes += rawDoc.length;
+			const ev = unmarshal(SessionEventSchema, rawDoc);
+			ev.seq = big(r.seq);
+			events.push(ev);
+		}
+		return { events, hasMore };
+	}
+
 	eventsAfter(sessionId: string, afterSeq: bigint): SessionEvent[] {
-		return this.sql
-			.exec(
-				"SELECT seq, doc FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq",
-				sessionId,
-				afterSeq,
-			)
-			.toArray()
-			.map((r) => {
-				const ev = unmarshal(SessionEventSchema, str(r.doc));
-				ev.seq = big(r.seq);
-				return ev;
-			});
+		const events: SessionEvent[] = [];
+		for (const r of this.sql.exec(
+			"SELECT seq, doc FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq",
+			sessionId,
+			afterSeq,
+		)) {
+			const ev = unmarshal(SessionEventSchema, str(r.doc));
+			ev.seq = big(r.seq);
+			events.push(ev);
+		}
+		return events;
 	}
 
 	recordEvent(sessionId: string, atMs: bigint, ev: SessionEvent): boolean {

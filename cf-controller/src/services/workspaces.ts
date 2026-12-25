@@ -3296,7 +3296,11 @@ export function createWorkspaceService(
 				const seen = new Set(viewIds);
 				for (const h of items) {
 					if (!seen.has(h.id)) {
-						picked.push(commandOfHistory(h));
+						const cmd = commandOfHistory(h);
+						if (cmd.placement && cmd.placement.candidates.length > 0) {
+							cmd.placement.candidates = [];
+						}
+						picked.push(cmd);
 					}
 				}
 			}

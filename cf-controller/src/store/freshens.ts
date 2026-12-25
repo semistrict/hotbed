@@ -140,31 +140,37 @@ export class FreshenStore {
 					Number(f.endedAt) >= effectiveSince,
 			);
 		}
-		const rows =
+		const cursor =
 			effectiveSince > 0
-				? this.sql
-						.exec(
-							`SELECT doc FROM (
-							   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_ended
-							   WHERE ended_at IS NULL
-							   UNION ALL
-							   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_ended
-							   WHERE ended_at >= ?
-							   UNION ALL
-							   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_created
-							   WHERE created_at >= ? AND ended_at IS NOT NULL AND ended_at < ?
-							 )
-							 ORDER BY created_at DESC`,
-							effectiveSince,
-							effectiveSince,
-							effectiveSince,
-						)
-						.toArray()
-				: this.sql.exec("SELECT doc FROM base_freshens ORDER BY created_at DESC").toArray();
-		const items = rows
-			.map((r) => unmarshal(BaseFreshenSchema, str(r.doc)))
-			.filter((f) => !isSyntheticWarmBaseFreshen(f));
-		this.listCache = { sinceMs: effectiveSince, items };
+				? this.sql.exec(
+						`SELECT doc FROM (
+						   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_ended
+						   WHERE ended_at IS NULL
+						   UNION ALL
+						   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_ended
+						   WHERE ended_at >= ?
+						   UNION ALL
+						   SELECT created_at, doc FROM base_freshens INDEXED BY base_freshens_created
+						   WHERE created_at >= ? AND ended_at IS NOT NULL AND ended_at < ?
+						 )
+						 ORDER BY created_at DESC`,
+						effectiveSince,
+						effectiveSince,
+						effectiveSince,
+					)
+				: this.sql.exec("SELECT doc FROM base_freshens ORDER BY created_at DESC");
+		const items: BaseFreshen[] = [];
+		for (const r of cursor) {
+			const f = unmarshal(BaseFreshenSchema, str(r.doc));
+			if (!isSyntheticWarmBaseFreshen(f)) {
+				items.push(f);
+			}
+		}
+		// Only cache bounded time windows so an occasional `--since all` query
+		// does not pin 30 days of freshen rows in ControllerDO isolate RAM.
+		if (effectiveSince > 0) {
+			this.listCache = { sinceMs: effectiveSince, items };
+		}
 		return items;
 	}
 

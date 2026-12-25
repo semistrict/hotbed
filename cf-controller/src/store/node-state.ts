@@ -31,7 +31,7 @@ import { big, num, str } from "../sql-values.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { isCommandLive } from "../wakeups.ts";
 import { create, clone, type DescMessage, type MessageShape } from "@bufbuild/protobuf";
-import { idChunks, marshal, unmarshal, type SqlKernel } from "./kernel.ts";
+import { idChunks, marshal, truncateUtf8, unmarshal, type SqlKernel } from "./kernel.ts";
 import type { CaptureStore } from "./captures.ts";
 import type { CommandStore } from "./commands.ts";
 import type { FreshenStore } from "./freshens.ts";
@@ -39,6 +39,8 @@ import type { SessionStore } from "./sessions.ts";
 import type { WorkspaceStore } from "./workspaces.ts";
 
 export const LOST_DETAIL = "lost: its worker no longer has it (the worker's state was reset)";
+/** Max UTF-8 bytes of `argv` embedded in each CommandUpdate session event. */
+export const SESSION_EVENT_ARGV_MAX_BYTES = 2048;
 
 export interface NodeStateView {
 	bases: Base[];
@@ -136,7 +138,7 @@ function commandUpdateEvent(what: CommandUpdate_What, c: Command, detail: string
 			value: create(CommandUpdateSchema, {
 				what,
 				commandId: c.id,
-				argv: c.argv,
+				argv: truncateUtf8(c.argv, SESSION_EVENT_ARGV_MAX_BYTES),
 				description: c.description,
 				workspaceId: c.workspaceId,
 				state: c.state,
@@ -738,11 +740,11 @@ export class NodeStateStore {
 	private cachedView(nodeId: string): NodeStateView {
 		let v = this.viewCache.get(nodeId);
 		if (v === undefined) {
-			const rows = this.sql
-				.exec("SELECT kind, doc FROM node_state WHERE node_id = ? ORDER BY kind, id", nodeId)
-				.toArray();
 			v = { bases: [], workspaces: [], commands: [], projectSteps: [] };
-			for (const r of rows) {
+			for (const r of this.sql.exec(
+				"SELECT kind, doc FROM node_state WHERE node_id = ? ORDER BY kind, id",
+				nodeId,
+			)) {
 				this.foldRow(v, str(r.kind), str(r.doc));
 			}
 			this.viewCache.set(nodeId, v);
@@ -826,9 +828,9 @@ export class NodeStateStore {
 		if (!this.allViewsLoaded) {
 			this.viewCache.clear();
 			this.dirtyNodes.clear();
-			for (const r of this.sql
-				.exec("SELECT node_id, kind, doc FROM node_state ORDER BY node_id, kind, id")
-				.toArray()) {
+			for (const r of this.sql.exec(
+				"SELECT node_id, kind, doc FROM node_state ORDER BY node_id, kind, id",
+			)) {
 				const nid = str(r.node_id);
 				let v = this.viewCache.get(nid);
 				if (!v) {

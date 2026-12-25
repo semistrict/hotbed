@@ -145,7 +145,7 @@ export class WorkspaceStore {
 		const map = new Map<string, LiveWorkspaceEntry>();
 		let lastCreatedAt = -Infinity;
 		let lastId = "";
-		for (const r of this.sql.rows(
+		for (const r of this.sql.exec(
 			`SELECT ${WORKSPACE_COLUMNS}, created_at, fork_millis, COALESCE(disk_peak_bytes, 0) AS disk_peak_bytes,
 			        (created_seq IS NOT NULL) AS has_created_seq
 			 FROM workspaces
@@ -582,12 +582,14 @@ export class WorkspaceStore {
 
 	forksSince(sinceMs: number): ForkRow[] {
 		if (sinceMs <= 0) {
-			return this.sql
-				.rows(
-					"SELECT created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at",
-					sinceMs,
-				)
-				.map((r) => ({ at: num(r.created_at), millis: num(r.fm) }));
+			const out: ForkRow[] = [];
+			for (const r of this.sql.exec(
+				"SELECT created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at",
+				sinceMs,
+			)) {
+				out.push({ at: num(r.created_at), millis: num(r.fm) });
+			}
+			return out;
 		}
 		if (this.forksCache !== null && sinceMs >= this.forksCache.sinceMs) {
 			const drop = firstForkAtOrAfter(this.forksCache.items, sinceMs);
@@ -595,12 +597,13 @@ export class WorkspaceStore {
 			this.forksCache.sinceMs = sinceMs;
 			return this.forksCache.items.map(({ at, millis }) => ({ at, millis }));
 		}
-		const items = this.sql
-			.rows(
-				"SELECT id, created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at",
-				sinceMs,
-			)
-			.map((r) => ({ id: str(r.id), at: num(r.created_at), millis: num(r.fm) }));
+		const items: CachedForkRow[] = [];
+		for (const r of this.sql.exec(
+			"SELECT id, created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at",
+			sinceMs,
+		)) {
+			items.push({ id: str(r.id), at: num(r.created_at), millis: num(r.fm) });
+		}
 		this.forksCache = { sinceMs, items };
 		return items.map(({ at, millis }) => ({ at, millis }));
 	}

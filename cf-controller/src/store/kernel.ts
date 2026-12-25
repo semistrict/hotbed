@@ -11,7 +11,23 @@ import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import type * as dbSchema from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { StampSchema, type Stamp } from "../gen/hotbed/v1/hotbed_pb.ts";
+import { utf8SafePageLength } from "../settle.ts";
 import { big, num, str } from "../sql-values.ts";
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+/**
+ * Truncates `s` to at most `maxBytes` UTF-8 bytes without splitting a
+ * multi-byte character, appending "…" when truncated.
+ */
+export function truncateUtf8(s: string, maxBytes: number): string {
+	if (s.length * 3 <= maxBytes) return s;
+	const raw = utf8Encoder.encode(s);
+	if (raw.byteLength <= maxBytes) return s;
+	const safe = utf8SafePageLength(raw, maxBytes, false);
+	return `${utf8Decoder.decode(raw.subarray(0, safe))}…`;
+}
 
 export type Row = Record<string, SqlStorageValue>;
 

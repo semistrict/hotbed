@@ -10,11 +10,43 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { num, str } from "../sql-values.ts";
 import type { FreshenStore } from "./freshens.ts";
-import { idChunks, marshal, unmarshal, type Row, type SqlKernel } from "./kernel.ts";
+import { idChunks, marshal, truncateUtf8, unmarshal, type Row, type SqlKernel } from "./kernel.ts";
 import type { NodeStateStore } from "./node-state.ts";
 
 /** How long a finished command (and a finished freshen) is kept. */
 export const KEEP_HISTORY_MS = 30 * 24 * 3600_000;
+
+/**
+ * Hard ceiling on rows returned by `historyMatching` (even when `limit === 0`)
+ * so an unfiltered `hotbed ps -e --limit 0` cannot pull 35k rows / ~100 MiB of
+ * JSON into ControllerDO's 128 MiB isolate.
+ */
+export const MAX_HISTORY_MATCH_ROWS = 1000;
+
+/**
+ * Hard ceiling on raw `history.doc` JSON bytes streamed by `historyMatching`
+ * (always allows at least one matching row so oversized single scripts remain
+ * discoverable).
+ */
+export const MAX_HISTORY_MATCH_BYTES = 4 * 1024 * 1024;
+
+/** Max UTF-8 bytes of `argv` kept in GetSnapshot's history list and 24h cache. */
+export const SNAPSHOT_HISTORY_ARGV_MAX_BYTES = 512;
+
+/**
+ * Slims a FinishedCommand for GetSnapshot and CommandStore's 24h in-memory
+ * snapshot cache: drops heavy `placement.candidates` and truncates inline-script
+ * `argv` values to 512 UTF-8 bytes. Full untruncated records stay in SQLite and
+ * are returned by `finished()` / `GetCommand`.
+ */
+export function slimFinishedCommandForSnapshot(f: FinishedCommand): FinishedCommand {
+	const copy = clone(FinishedCommandSchema, f);
+	if (copy.placement && copy.placement.candidates.length > 0) {
+		copy.placement.candidates = [];
+	}
+	copy.argv = truncateUtf8(copy.argv, SNAPSHOT_HISTORY_ARGV_MAX_BYTES);
+	return copy;
+}
 
 /** Which table CommandStore.lookup found the command in. */
 export type CommandRouteSource = "commands" | "history" | "base" | "freshen";
@@ -49,7 +81,13 @@ function firstHistoryAtOrAfter(items: FinishedCommand[], sinceMs: number): numbe
 
 /** Everything known of a command: its routing row, its node_state view, the base it built, and its history once finished. */
 export class CommandStore {
-	private historyCache: { sinceMs: number; items: FinishedCommand[] } | null = null;
+	/**
+	 * Cached 24h window of slimmed FinishedCommands for GetSnapshot. Storing
+	 * slimmed entries prevents 300+ KiB inline-script argvs and per-node
+	 * placement candidate breakdowns from pinning DO isolate RAM, and avoids
+	 * re-cloning/re-truncating up to 1,000 items on every 3s cockpit poll.
+	 */
+	private snapshotHistoryCache: { sinceMs: number; items: FinishedCommand[] } | null = null;
 	private nodeState?: Pick<NodeStateStore, "commandById" | "baseBuiltBy">;
 
 	constructor(
@@ -57,7 +95,7 @@ export class CommandStore {
 		private readonly freshens: FreshenStore,
 	) {
 		this.sql.onRollback(() => {
-			this.historyCache = null;
+			this.snapshotHistoryCache = null;
 		});
 	}
 
@@ -199,12 +237,12 @@ export class CommandStore {
 			f.endedAt,
 			marshal(FinishedCommandSchema, stored),
 		);
-		if (res.rowsWritten > 0 && this.historyCache !== null) {
+		if (res.rowsWritten > 0 && this.snapshotHistoryCache !== null) {
 			const endedMs = Number(f.endedAt);
-			if (endedMs >= this.historyCache.sinceMs) {
-				const cached = clone(FinishedCommandSchema, stored);
+			if (endedMs >= this.snapshotHistoryCache.sinceMs) {
+				const cached = slimFinishedCommandForSnapshot(stored);
 				cached.project = projectName;
-				const items = this.historyCache.items;
+				const items = this.snapshotHistoryCache.items;
 				if (items.length === 0 || Number(items[items.length - 1].endedAt) <= endedMs) {
 					items.push(cached);
 				} else {
@@ -224,7 +262,7 @@ export class CommandStore {
 		if (ids.length === 0) return out;
 		const unique = [...new Set(ids)];
 		for (const c of idChunks(unique)) {
-			for (const r of this.sql.rows(`${HISTORY_SELECT} WHERE h.id IN (${c.ph})`, ...c.ids)) {
+			for (const r of this.sql.exec(`${HISTORY_SELECT} WHERE h.id IN (${c.ph})`, ...c.ids)) {
 				const f = historyRow(r);
 				out.set(f.id, f);
 			}
@@ -232,28 +270,53 @@ export class CommandStore {
 		return out;
 	}
 
-	historySince(sinceMs: number): FinishedCommand[] {
+	/**
+	 * Cached, already-slimmed history rows since `sinceMs` (oldest first),
+	 * intended for `GetSnapshot`. Callers MUST NOT mutate returned items.
+	 */
+	snapshotHistorySince(sinceMs: number): readonly FinishedCommand[] {
 		if (sinceMs <= 0) {
-			return this.sql
-				.rows(`${HISTORY_SELECT} WHERE h.ended_at >= ? ORDER BY h.ended_at`, sinceMs)
-				.map(historyRow);
+			const items: FinishedCommand[] = [];
+			for (const r of this.sql.exec(
+				`${HISTORY_SELECT} WHERE h.ended_at >= ? ORDER BY h.ended_at`,
+				sinceMs,
+			)) {
+				items.push(slimFinishedCommandForSnapshot(historyRow(r)));
+			}
+			return items;
 		}
-		if (this.historyCache !== null && sinceMs >= this.historyCache.sinceMs) {
-			const drop = firstHistoryAtOrAfter(this.historyCache.items, sinceMs);
-			if (drop > 0) this.historyCache.items.splice(0, drop);
-			this.historyCache.sinceMs = sinceMs;
-			return this.historyCache.items.slice();
+		if (this.snapshotHistoryCache !== null && sinceMs >= this.snapshotHistoryCache.sinceMs) {
+			const drop = firstHistoryAtOrAfter(this.snapshotHistoryCache.items, sinceMs);
+			if (drop > 0) this.snapshotHistoryCache.items.splice(0, drop);
+			this.snapshotHistoryCache.sinceMs = sinceMs;
+			return this.snapshotHistoryCache.items;
 		}
-		const items = this.sql
-			.rows(`${HISTORY_SELECT} WHERE h.ended_at >= ? ORDER BY h.ended_at`, sinceMs)
-			.map(historyRow);
-		this.historyCache = { sinceMs, items };
-		return items.slice();
+		const items: FinishedCommand[] = [];
+		for (const r of this.sql.exec(
+			`${HISTORY_SELECT} WHERE h.ended_at >= ? ORDER BY h.ended_at`,
+			sinceMs,
+		)) {
+			items.push(slimFinishedCommandForSnapshot(historyRow(r)));
+		}
+		this.snapshotHistoryCache = { sinceMs, items };
+		return items;
+	}
+
+	historySince(sinceMs: number): FinishedCommand[] {
+		const items: FinishedCommand[] = [];
+		for (const r of this.sql.exec(
+			`${HISTORY_SELECT} WHERE h.ended_at >= ? ORDER BY h.ended_at`,
+			sinceMs,
+		)) {
+			items.push(historyRow(r));
+		}
+		return items;
 	}
 
 	historyMatching(
 		filter: { project: string; session: string; match: string },
 		limit: number,
+		opts?: { maxRows?: number; maxBytes?: number },
 	): { items: FinishedCommand[]; total: number } {
 		const clauses: string[] = [];
 		const args: unknown[] = [];
@@ -272,24 +335,39 @@ export class CommandStore {
 			args.push(filter.match, filter.match);
 		}
 		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-		const items = this.sql
-			.rows(
-				`${HISTORY_SELECT} ${where} ORDER BY h.ended_at DESC LIMIT ?`,
-				...args,
-				limit > 0 ? limit : -1,
-			)
-			.map(historyRow);
-		const total =
-			limit > 0 && items.length >= limit
-				? num(this.sql.exec(`SELECT COUNT(*) AS cnt FROM history h ${where}`, ...args).one().cnt)
-				: items.length;
+		const maxRows = opts?.maxRows && opts.maxRows > 0 ? opts.maxRows : MAX_HISTORY_MATCH_ROWS;
+		const maxBytes = opts?.maxBytes && opts.maxBytes > 0 ? opts.maxBytes : MAX_HISTORY_MATCH_BYTES;
+		const rowCap = limit > 0 ? Math.min(limit, maxRows) : maxRows;
+		const items: FinishedCommand[] = [];
+		let docBytes = 0;
+		let truncated = false;
+		// Stream via cursor (never .toArray()) and fetch rowCap + 1 so we can
+		// detect truncation without running COUNT(*) when all matches fit.
+		for (const r of this.sql.exec(
+			`${HISTORY_SELECT} ${where} ORDER BY h.ended_at DESC LIMIT ?`,
+			...args,
+			rowCap + 1,
+		)) {
+			const rawDoc = str(r.doc);
+			if (items.length >= rowCap || (items.length > 0 && docBytes + rawDoc.length > maxBytes)) {
+				truncated = true;
+				break;
+			}
+			docBytes += rawDoc.length;
+			const f = unmarshal(FinishedCommandSchema, rawDoc);
+			f.project = str(r.project);
+			items.push(f);
+		}
+		const total = truncated
+			? num(this.sql.exec(`SELECT COUNT(*) AS cnt FROM history h ${where}`, ...args).one().cnt)
+			: items.length;
 		return { items, total };
 	}
 
 	inHistory(ids: string[]): Set<string> {
 		const out = new Set<string>();
 		for (const c of idChunks(ids)) {
-			for (const r of this.sql.rows(`SELECT id FROM history WHERE id IN (${c.ph})`, ...c.ids)) {
+			for (const r of this.sql.exec(`SELECT id FROM history WHERE id IN (${c.ph})`, ...c.ids)) {
 				out.add(str(r.id));
 			}
 		}
@@ -301,7 +379,7 @@ export class CommandStore {
 		const cutoff = nowMs - KEEP_HISTORY_MS;
 		const histRes = this.sql.exec("DELETE FROM history WHERE ended_at < ?", cutoff);
 		if (histRes.rowsWritten > 0) {
-			this.historyCache = null;
+			this.snapshotHistoryCache = null;
 		}
 		this.sql.exec(
 			`DELETE FROM commands WHERE created_at < ?

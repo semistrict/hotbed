@@ -1965,47 +1965,49 @@ export class BoardStore {
 			}
 		}
 
-		let replyRows: Record<string, unknown>[];
+		const replies: BoardMessage[] = [];
 		if (opts.limit > 0) {
 			const lim = Math.min(opts.limit, 500);
 			if (opts.afterId > 0) {
-				replyRows = this.sql
-					.exec(
-						`SELECT doc FROM board_messages WHERE ${where.join(" AND ")} ORDER BY id ASC LIMIT ?`,
-						...vals,
-						lim,
-					)
-					.toArray();
+				for (const r of this.sql.exec(
+					`SELECT doc FROM board_messages WHERE ${where.join(" AND ")} ORDER BY id ASC LIMIT ?`,
+					...vals,
+					lim,
+				)) {
+					replies.push(unmarshalMsg(str(r.doc)));
+				}
 			} else {
-				replyRows = this.sql
-					.exec(
-						`SELECT doc FROM board_messages WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`,
-						...vals,
-						lim,
-					)
-					.toArray()
-					.reverse();
+				for (const r of this.sql.exec(
+					`SELECT doc FROM board_messages WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`,
+					...vals,
+					lim,
+				)) {
+					replies.push(unmarshalMsg(str(r.doc)));
+				}
+				replies.reverse();
 			}
 		} else {
-			replyRows = this.sql
-				.exec(
-					`SELECT doc FROM board_messages WHERE ${where.join(" AND ")} ORDER BY id ASC`,
-					...vals,
-				)
-				.toArray();
+			for (const r of this.sql.exec(
+				`SELECT doc FROM board_messages WHERE ${where.join(" AND ")} ORDER BY id ASC LIMIT ?`,
+				...vals,
+				1000,
+			)) {
+				replies.push(unmarshalMsg(str(r.doc)));
+			}
 		}
 
-		const schedRows = this.sql
-			.exec(
-				"SELECT doc FROM board_schedules WHERE re = ? AND state = 'pending' ORDER BY next_at ASC, id ASC",
-				rootId,
-			)
-			.toArray();
+		const schedules: BoardSchedule[] = [];
+		for (const r of this.sql.exec(
+			"SELECT doc FROM board_schedules WHERE re = ? AND state = 'pending' ORDER BY next_at ASC, id ASC",
+			rootId,
+		)) {
+			schedules.push(unmarshalSchedule(str(r.doc)));
+		}
 
 		return {
 			message: root,
-			replies: replyRows.map((r) => unmarshalMsg(str(r.doc))),
-			schedules: schedRows.map((r) => unmarshalSchedule(str(r.doc))),
+			replies,
+			schedules,
 			cursor: BigInt(this.latestEventCursor()),
 		};
 	}

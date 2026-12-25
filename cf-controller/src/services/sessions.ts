@@ -153,18 +153,21 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 		});
 	}
 
-	function sessionState(id: string, after: bigint): SessionEvents {
+	function sessionState(id: string, after: bigint): { res: SessionEvents; hasMore: boolean } {
 		const sess = ctrl.store.sessions.get(id);
-		const events = ctrl.store.sessions.eventsAfter(id, after);
+		const { events, hasMore } = ctrl.store.sessions.eventsPageAfter(id, after);
 		const cursor = events.length > 0 ? events[events.length - 1].seq : after;
 		const live = ctrl.store.nodeState.liveCommandCountForSession(id);
-		return create(SessionEventsSchema, {
-			events,
-			cursor,
-			live,
-			ended: sess.endedAt !== undefined,
-			endReason: sess.endReason,
-		});
+		return {
+			res: create(SessionEventsSchema, {
+				events,
+				cursor,
+				live,
+				ended: sess.endedAt !== undefined,
+				endReason: sess.endReason,
+			}),
+			hasMore,
+		};
 	}
 
 	return {
@@ -485,12 +488,13 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 			while (!ctx.signal.aborted) {
 				const waiter = ctrl.sessionWakes.wait(req.sessionId);
 				try {
-					const res = sessionState(req.sessionId, after);
+					const { res, hasMore } = sessionState(req.sessionId, after);
 					if (res.events.length > 0 || res.ended || Date.now() - sentAt >= STREAM_KEEPALIVE_MS) {
 						yield res;
 						sentAt = Date.now();
 						after = res.cursor;
 					}
+					if (hasMore) continue;
 					if (res.ended) return;
 					const remaining = deadline - Date.now();
 					if (remaining <= 0) return;
@@ -525,7 +529,7 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 			while (!ctx.signal.aborted) {
 				const waiter = ctrl.sessionWakes.wait(req.sessionId);
 				try {
-					const res = sessionState(req.sessionId, req.after);
+					const { res } = sessionState(req.sessionId, req.after);
 					if (res.events.length > 0 || res.ended || deadline - Date.now() <= 0) {
 						res.reminder = joinReminders(
 							pollBenchReminder(ctrl, res.events),
@@ -540,7 +544,7 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 					waiter.cancel();
 				}
 			}
-			const finalRes = sessionState(req.sessionId, req.after);
+			const { res: finalRes } = sessionState(req.sessionId, req.after);
 			finalRes.reminder = joinReminders(
 				pollBenchReminder(ctrl, finalRes.events),
 				pollMemoryReminder(finalRes.events),

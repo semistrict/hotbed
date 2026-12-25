@@ -119,8 +119,10 @@ export class CloudStore {
 
 	private loadAll(): CloudNode[] {
 		if (this.nodesCache !== null) return this.nodesCache;
-		const rows = this.sql.exec("SELECT doc FROM cloud_nodes ORDER BY created_at DESC").toArray();
-		const nodes = rows.map((r) => unmarshal(CloudNodeSchema, str(r.doc)));
+		const nodes: CloudNode[] = [];
+		for (const r of this.sql.exec("SELECT doc FROM cloud_nodes ORDER BY created_at DESC")) {
+			nodes.push(unmarshal(CloudNodeSchema, str(r.doc)));
+		}
 		this.nodesCache = nodes;
 		return nodes;
 	}
@@ -161,9 +163,9 @@ export class CloudStore {
 	private loadSecrets(): Map<string, CloudSecretRow> {
 		if (this.secretsCache !== null) return this.secretsCache;
 		const map = new Map<string, CloudSecretRow>();
-		for (const r of this.sql
-			.exec("SELECT name, value, updated_at, updated_by FROM cloud_secrets")
-			.toArray()) {
+		for (const r of this.sql.exec(
+			"SELECT name, value, updated_at, updated_by FROM cloud_secrets",
+		)) {
 			const row: CloudSecretRow = {
 				name: str(r.name),
 				value: str(r.value),

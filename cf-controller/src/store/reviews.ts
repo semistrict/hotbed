@@ -860,28 +860,27 @@ export class ReviewStore {
 	}
 
 	eventsAfter(reviewId: number, afterSeq: bigint): ReviewEvent[] {
-		return this.sql
-			.exec(
-				"SELECT seq, finding_id, what, at, session, host, quick, text, by_doc, reviewer_id, walkthrough_step, hunk_id, path, line_side, start_line, end_line FROM review_events WHERE review_id = ? AND seq > ? ORDER BY seq",
-				reviewId,
-				afterSeq,
-			)
-			.toArray()
-			.map((row) => {
-				const byDoc = str(row.by_doc);
-				let by: Stamp;
-				if (byDoc) {
-					by = unmarshal(StampSchema, byDoc);
-				} else {
-					const session = str(row.session);
-					by = create(StampSchema, {
-						at: big(row.at),
-						session,
-						host: str(row.host),
-						actorKind: session ? ActorKind.AGENT : ActorKind.USER,
-					});
-				}
-				return create(ReviewEventSchema, {
+		const out: ReviewEvent[] = [];
+		for (const row of this.sql.exec(
+			"SELECT seq, finding_id, what, at, session, host, quick, text, by_doc, reviewer_id, walkthrough_step, hunk_id, path, line_side, start_line, end_line FROM review_events WHERE review_id = ? AND seq > ? ORDER BY seq",
+			reviewId,
+			afterSeq,
+		)) {
+			const byDoc = str(row.by_doc);
+			let by: Stamp;
+			if (byDoc) {
+				by = unmarshal(StampSchema, byDoc);
+			} else {
+				const session = str(row.session);
+				by = create(StampSchema, {
+					at: big(row.at),
+					session,
+					host: str(row.host),
+					actorKind: session ? ActorKind.AGENT : ActorKind.USER,
+				});
+			}
+			out.push(
+				create(ReviewEventSchema, {
 					seq: big(row.seq),
 					reviewId,
 					findingId: num(row.finding_id),
@@ -896,8 +895,10 @@ export class ReviewStore {
 					lineSide: str(row.line_side),
 					startLine: num(row.start_line),
 					endLine: num(row.end_line),
-				});
-			});
+				}),
+			);
+		}
+		return out;
 	}
 
 	private getFinding(reviewId: number, fid: number): Finding {
@@ -999,9 +1000,6 @@ export class ReviewStore {
 	}
 
 	private attachCountsAndDetails(r: Review, withDetail: boolean): void {
-		const fRows = this.sql
-			.exec("SELECT id, doc FROM review_findings WHERE review_id = ? ORDER BY id", r.id)
-			.toArray();
 		const findings: Finding[] = [];
 		let important = 0;
 		let preExisting = 0;
@@ -1009,7 +1007,10 @@ export class ReviewStore {
 		let open = 0;
 		let accepted = 0;
 		const byReviewer = new Map<number, number>();
-		for (const fr of fRows) {
+		for (const fr of this.sql.exec(
+			"SELECT id, doc FROM review_findings WHERE review_id = ? ORDER BY id",
+			r.id,
+		)) {
 			const f = unmarshal(FindingSchema, str(fr.doc));
 			f.id = num(fr.id);
 			f.reviewId = r.id;
