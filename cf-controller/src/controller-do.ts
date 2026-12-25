@@ -970,7 +970,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		this.ctx.storage.transactionSync(() => {
 			const existing = new Set<string>();
 			const stale: string[] = [];
-			for (const row of sql.exec(`SELECT cell FROM gc_cell_usage`).toArray()) {
+			for (const row of sql.exec(`SELECT cell FROM gc_cell_usage`)) {
 				const id = typeof row.cell === "string" ? row.cell : "";
 				if (!id) continue;
 				existing.add(id);
@@ -1088,19 +1088,17 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				: NaN;
 		const lastSweepStartedMs = Number.isFinite(parsedSweep) ? parsedSweep : null;
 
-		const rows = sql
-			.exec(
-				`SELECT cell, tenant, measured_unix_ms, objects, bytes, kinds_json
-				 FROM gc_cell_usage
-				 ORDER BY cell ASC`,
-			)
-			.toArray();
+		const cursor = sql.exec(
+			`SELECT cell, tenant, measured_unix_ms, objects, bytes, kinds_json
+			 FROM gc_cell_usage
+			 ORDER BY cell ASC`,
+		);
 
 		const usage: CellUsageResult[] = [];
 		let measuredCells = 0;
 		let totalObjects = 0;
 		let totalBytes = 0;
-		for (const r of rows) {
+		for (const r of cursor) {
 			if (typeof r.cell !== "string" || !r.cell) continue;
 			const measuredUnixMs = typeof r.measured_unix_ms === "number" ? r.measured_unix_ms : null;
 			const objects = typeof r.objects === "number" ? r.objects : null;
@@ -1159,39 +1157,37 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			}
 		};
 		const sql = this.ctx.storage.sql;
-		for (const r of sql.exec("SELECT tenant, cell FROM shared_bases").toArray()) {
+		for (const r of sql.exec("SELECT tenant, cell FROM shared_bases")) {
 			add(r.tenant, r.cell);
 		}
-		for (const r of sql.exec("SELECT tenant, cell FROM shared_base_holders").toArray()) {
+		for (const r of sql.exec("SELECT tenant, cell FROM shared_base_holders")) {
 			add(r.tenant, r.cell);
 		}
-		for (const r of sql
-			.exec("SELECT tenant, cell FROM workspace_snapshots WHERE deleted_at IS NULL")
-			.toArray()) {
+		for (const r of sql.exec(
+			"SELECT tenant, cell FROM workspace_snapshots WHERE deleted_at IS NULL",
+		)) {
 			add(r.tenant, r.cell);
 		}
-		for (const r of sql
-			.exec("SELECT tenant, cell FROM workspace_captures WHERE deleted_at IS NULL AND cell != '0'")
-			.toArray()) {
+		for (const r of sql.exec(
+			"SELECT tenant, cell FROM workspace_captures WHERE deleted_at IS NULL AND cell != '0'",
+		)) {
 			add(r.tenant, r.cell);
 		}
-		for (const r of sql
-			.exec(
-				`SELECT json_extract(doc, '$.cladefsCell.tenant') AS tenant,
-				        json_extract(doc, '$.cladefsCell.cell') AS cell
-				 FROM node_state
-				 WHERE kind IN ('base', 'workspace')
-				   AND json_extract(doc, '$.cladefsCell.cell') IS NOT NULL`,
-			)
-			.toArray()) {
+		for (const r of sql.exec(
+			`SELECT json_extract(doc, '$.cladefsCell.tenant') AS tenant,
+			        json_extract(doc, '$.cladefsCell.cell') AS cell
+			 FROM node_state
+			 WHERE kind IN ('base', 'workspace')
+			   AND json_extract(doc, '$.cladefsCell.cell') IS NOT NULL`,
+		)) {
 			// Proto3 JSON omits default uint64 value 0, so cladefsCell.tenant is NULL for tenant 0.
 			add(r.tenant ?? 0, r.cell);
 		}
 		// Use exact ASCII range bounds (`:` = 0x3a, `;` = 0x3b) instead of LIKE so
 		// SQLite seeks kv_meta's primary key B-tree instead of full-scanning kv_meta.
-		for (const r of sql
-			.exec("SELECT value FROM kv_meta WHERE key >= 'os-base-image:' AND key < 'os-base-image;'")
-			.toArray()) {
+		for (const r of sql.exec(
+			"SELECT value FROM kv_meta WHERE key >= 'os-base-image:' AND key < 'os-base-image;'",
+		)) {
 			if (typeof r.value !== "string") continue;
 			try {
 				const parsed = JSON.parse(r.value) as {

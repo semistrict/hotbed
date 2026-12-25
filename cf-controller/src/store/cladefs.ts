@@ -191,9 +191,10 @@ export class CladefsStore {
 				currentKeys = prevKeys;
 			} else {
 				currentKeys = new Set<string>();
-				for (const r of this.sql
-					.exec("SELECT tenant, cell FROM shared_base_holders WHERE node_id = ?", nodeId)
-					.toArray()) {
+				for (const r of this.sql.exec(
+					"SELECT tenant, cell FROM shared_base_holders WHERE node_id = ?",
+					nodeId,
+				)) {
 					currentKeys.add(`${str(r.tenant)}\0${str(r.cell)}`);
 				}
 			}
