@@ -437,8 +437,11 @@ system processes while sharing spare CPU among commands. Output goes to a log fi
 state directory (and is cached to `CommandDO` on exit). There is no hard time limit on user
 commands: dev servers run until stopped or their workspace is released; attached `hotbed run` uses a
 soft limit (default 10 m) that pauses the command for inspection unless `--soft-limit` is adjusted.
-An attached `hotbed run` stops its command if the client goes away (unless detached with `hotbed
-detach`); `--detach` leaves it running (`hotbed output`, `hotbed logs`, `hotbed stop`). `hotbed
+An attached `hotbed run` follows its command's output without tying the remote job's lifetime to
+the local client: only an explicit interactive Ctrl-C (`SIGINT` on a terminal), `hotbed stop`, or a
+time limit stops it. If the local client receives `SIGTERM`/`SIGHUP`, loses connectivity, or dies,
+the command keeps running on the node (re-attach with `hotbed logs -f`, read with `hotbed output`,
+or stop with `hotbed stop`); `--detach` returns immediately after queueing. `hotbed
 run` exits with the command's status (124 when paused); its own failures print an error (or JSON
 envelope with `--json`) and exit 1 or 2.
 

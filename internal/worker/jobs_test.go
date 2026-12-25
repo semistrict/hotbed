@@ -168,14 +168,6 @@ func TestDetach(t *testing.T) {
 		t.Fatalf("detached = attached %v, soft %d, hard %d, last event %q; want detached, no soft limit, the hard one kept, said so",
 			got.Attached, got.Limits.SoftLimitSeconds, got.Limits.HardLimitSeconds, last.What)
 	}
-	// No one following it no longer stops it.
-	e.mu.Lock()
-	e.commands["c-d"].lastFollow = e.now().Add(-time.Hour)
-	e.mu.Unlock()
-	e.reap(t.Context())
-	if c, _ := e.Command("c-d"); c.State != running {
-		t.Fatalf("after the reaper: %v, want it still running", c.State)
-	}
 	if again, err := e.Detach("c-d"); err != nil || again.Attached {
 		t.Fatalf("detaching again: %v, %v; want it as it is", again, err)
 	}

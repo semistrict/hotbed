@@ -341,7 +341,7 @@ func (s *Service) streamsDone() <-chan struct{} {
 
 // FollowLog streams a command's output from an offset. Following, it keeps
 // the stream open until the command ends, which is how an attached exec
-// shows output and keeps its command from counting as orphaned, and sends an
+// shows output and keeps its session alive, and sends an
 // empty chunk when it has sent nothing for a keepalive (api.HearKeepalives).
 // It keeps the log file descriptor open across iterations and, on Linux,
 // waits on inotify write events with a coarse fallback timer instead of

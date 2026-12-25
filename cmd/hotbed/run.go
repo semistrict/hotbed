@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"slices"
@@ -670,12 +671,15 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	out := &outputBudget{w: d.stdout, stderr: d.stderr, cmdID: cmd.Id, limit: maxOutput}
 	var sink io.Writer = out
 	if req.Filter != nil {
-		// Followed all the same: an attached command stops when no one does.
+		// Follow until the command ends, pauses, or detaches, then print the filtered result.
 		sink = io.Discard
 		fmt.Fprintf(d.stderr, "hotbed: %s's output is filtered (%s): what the filter shows prints as it ends, pauses or detaches; all of it is kept (hotbed output %s --unfiltered)\n",
 			cmd.Id, outq.DescribeFilter(req.Filter), cmd.Id)
 	}
-	code, detached, err := attachFor(ctx, w, cmd.Id, session, wait, sink, d.stderr)
+	code, detached, err := attachFor(ctx, w, cmd.Id, session, d.interactive(), wait, sink, d.stderr)
+	if ctx.Err() != nil {
+		return code, true, nil
+	}
 	if err == nil || detached {
 		tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
@@ -1006,19 +1010,60 @@ func (c *runCmd) discard(ctx context.Context, d deps, ws *pb.Workspace) {
 }
 
 // attach prints an attached command's output to w until it ends or is
-// paused, and returns its exit status (follow). Interrupted, it stops the
-// command, which ends with its client, and returns 130 as a shell would.
-func attach(ctx context.Context, wk workerClients, id string, w, stderr io.Writer) (int, error) {
+// paused, and returns its exit status (follow). When ctx is cancelled, only an
+// interactive Ctrl-C (SIGINT on a terminal) stops the remote command; SIGTERM,
+// SIGHUP, non-TTY SIGINT, or a vanished client leaves the job running on the
+// node and prints how to re-attach or stop it.
+func attach(ctx context.Context, wk workerClients, id, session string, interactive bool, w, stderr io.Writer) (int, error) {
 	code, err := follow(ctx, wk, id, w, stderr)
 	if ctx.Err() != nil {
-		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if _, err := wk.calls.StopCommand(stopCtx, &pb.StopCommandRequest{Id: id}); err != nil {
-			fmt.Fprintf(stderr, "hotbed: could not stop %s: %v\n", id, api.FromConnect(err))
-		}
-		return 130, nil
+		return handleAttachCancel(ctx, wk, id, session, interactive, stderr), nil
 	}
 	return code, err
+}
+
+// handleAttachCancel decides whether a cancelled attach stops the remote
+// command or leaves it running. Only an explicit interactive Ctrl-C (SIGINT at
+// a TTY) stops the command; SIGTERM, SIGHUP, non-TTY SIGINT, or a generic
+// cancellation detaches best-effort and leaves the job running.
+func handleAttachCancel(ctx context.Context, wk workerClients, id, session string, interactive bool, stderr io.Writer) int {
+	sig := cancelSignal(ctx)
+	if interactive && sig == os.Interrupt {
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if _, err := wk.calls.StopCommand(stopCtx, &pb.StopCommandRequest{
+			Id:        id,
+			SessionId: session,
+			Comment:   "interrupted by Ctrl-C",
+		}); err != nil {
+			fmt.Fprintf(stderr, "hotbed: could not stop %s: %v\n", id, api.FromConnect(err))
+		}
+		return exitInterrupted
+	}
+	// Best-effort detach: harmless on current workers (which never reap
+	// unwatched commands), protects the command on older workers during a
+	// rolling upgrade, and clears the attached soft-limit pause so the
+	// unattended job runs to completion.
+	detachCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if _, err := wk.calls.DetachCommand(detachCtx, &pb.DetachCommandRequest{
+		Id:        id,
+		SessionId: session,
+	}); err != nil && api.CodeOf(err) != api.CodeConflict {
+		slog.Debug("detach on client signal failed", "command", id, "err", err)
+	}
+	why := "client cancelled"
+	if sig != nil {
+		why = fmt.Sprintf("local client received %s", sig)
+	}
+	if session != "" {
+		fmt.Fprintf(stderr, "hotbed: %s; leaving %s running on the node. Re-attach: hotbed logs -f -s %s %s (or hotbed output %s --wait); stop: hotbed stop -s %s %s\n",
+			why, id, session, id, id, session, id)
+	} else {
+		fmt.Fprintf(stderr, "hotbed: %s; leaving %s running on the node. Re-attach: hotbed logs -f %s (or hotbed output %s --wait); stop: hotbed stop %s\n",
+			why, id, id, id, id)
+	}
+	return signalExitCode(sig)
 }
 
 func (c *runCmd) Exec(context.Context, deps) (any, error) { return nil, errors.New("run is raw") }

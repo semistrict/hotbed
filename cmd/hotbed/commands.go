@@ -65,6 +65,15 @@ type deps struct {
 	// localWorker finds the worker on this machine that serves its clients
 	// on a Unix socket; nil for setup.LocalWorker's.
 	localWorker func() (setup.LocalWorkerSocket, error)
+	// isTTY reports whether r is an interactive terminal; nil for isTerminal.
+	isTTY func(io.Reader) bool
+}
+
+func (d deps) interactive() bool {
+	if d.isTTY != nil {
+		return d.isTTY(d.stdin)
+	}
+	return isTerminal(d.stdin)
 }
 
 // dashDashCommand accepts passthrough arguments after "--", parsed before kong
@@ -126,7 +135,7 @@ type cli struct {
 	Run       runCmd       `cmd:"" help:"Run a command on a cluster node (--arch, --runtime narrow placement), syncing local checkout edits first."`
 	Shell     shellCmd     `cmd:"" help:"Open an interactive shell over SSH in the session's workspace."`
 	Sync      syncCmd      `cmd:"" help:"Sync local checkout edits to the session's workspaces."`
-	Logs      logsCmd      `cmd:"" help:"Print or follow a command's raw output."`
+	Logs      logsCmd      `cmd:"" help:"Print or follow a command's raw output (-f re-attaches until it ends and exits with its status)."`
 	Stop      stopCmd      `cmd:"" help:"Stop a running or queued command."`
 	Pause     pauseCmd     `cmd:"" help:"Pause a running command until resumed."`
 	Resume    resumeCmd    `cmd:"" help:"Resume a paused command."`

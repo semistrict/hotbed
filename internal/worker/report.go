@@ -174,12 +174,10 @@ func (e *Engine) Follow(id string) (string, func(), error) {
 	defer e.mu.Unlock()
 	if c, ok := e.commands[id]; ok {
 		c.followers++
-		c.lastFollow = e.now()
 		return path, func() {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			c.followers--
-			c.lastFollow = e.now()
 		}, nil
 	}
 	if _, err := os.Stat(path); err != nil {

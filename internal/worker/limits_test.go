@@ -99,9 +99,22 @@ func TestSoftLimitCountsFromTheLastWait(t *testing.T) {
 	}
 }
 
-// A paused attached command, which no one follows any more, is not stopped
-// as an orphan: its agent may come back for it until its hard limit, which
-// then stops it.
+// A running attached command whose client disappears (zero followers) keeps
+// running: a remote job's life does not depend on the local client that
+// started it, only on explicit stops and time limits.
+func TestUnwatchedAttachedCommandKeepsRunning(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now)
+	now = now.Add(5 * time.Minute)
+	e.step(t.Context())
+	if c := e.commands["c-1"].cmd(); c.State != running {
+		t.Fatalf("5 minutes with zero followers, c-1 is %v (%q), want running", c.State, c.Reason)
+	}
+}
+
+// A paused attached command, which no one follows any more, waits until its
+// hard limit, which then stops it.
 func TestAPausedCommandWaitsForItsHardLimit(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1795300000, 0)
@@ -109,7 +122,7 @@ func TestAPausedCommandWaitsForItsHardLimit(t *testing.T) {
 	now = now.Add(11 * time.Minute)
 	e.limit(t.Context())
 	now = now.Add(time.Hour)
-	e.reap(t.Context())
+	e.limit(t.Context())
 	if s := e.state("c-1"); s != paused {
 		t.Fatalf("an hour after it paused, with no one following it, c-1 is %v, want paused", s)
 	}
@@ -139,10 +152,9 @@ func TestAPausedCommandReservesNoMemory(t *testing.T) {
 	}
 }
 
-// A command resumed by an agent waiting on it is no longer its first
-// client's: it is left to its limits, and not stopped when the agent now
-// waiting on it goes.
-func TestAResumedCommandIsNotReaped(t *testing.T) {
+// A command resumed by an agent waiting on it is detached and left to its
+// limits, whatever becomes of the agent now waiting on it.
+func TestAResumedCommandIsDetached(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1795300000, 0)
 	e := limited(t, &now)
@@ -152,7 +164,7 @@ func TestAResumedCommandIsNotReaped(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(5 * time.Minute)
-	e.reap(t.Context())
+	e.step(t.Context())
 	if c := e.commands["c-1"].cmd(); c.State != running || c.Attached {
 		t.Errorf("resumed and then left, c-1 is %v, attached %v; want running, detached", c.State, c.Attached)
 	}

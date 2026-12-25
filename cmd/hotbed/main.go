@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -28,7 +29,7 @@ func main() {
 	// Internal worker subcommands (e.g. __sync-apply) exit here before anything else.
 	worker.Main(os.Args[1:])
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	h := processHere()
 	code := run(ctx, os.Args[1:], deps{
 		here:          h,
@@ -97,7 +98,7 @@ func run(ctx context.Context, args []string, d deps) int {
 		code, printed, err := raw.Raw(ctx, d)
 		if err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
-				return exitInterrupted
+				return signalExitCode(cancelSignal(ctx))
 			}
 			if printed {
 				// The command's output is already on stdout; say what went
@@ -113,7 +114,7 @@ func run(ctx context.Context, args []string, d deps) int {
 	data, err := cmd.Exec(ctx, d)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
-			return exitInterrupted
+			return signalExitCode(cancelSignal(ctx))
 		}
 		writeFailure(d.stdout, d.stderr, name, toAPIError(err), opts)
 		return exitError
@@ -160,4 +161,58 @@ func localControllerIn(getenv func(string) string, workerDir string, authDir fun
 	}
 	return "", api.Errorf(api.CodeNotInitialized, "this machine has no controller").
 		WithSuggestion("run `hotbed login https://...`, `hotbed worker init CONTROLLER`, or set HOTBED_CONTROLLER")
+}
+
+// signalCancelError is the context cause set by signalContext when an OS
+// signal terminates the CLI. Its Unwrap returns context.Canceled so callers
+// checking errors.Is(err, context.Canceled) keep working.
+type signalCancelError struct {
+	sig os.Signal
+}
+
+func (e *signalCancelError) Error() string { return fmt.Sprintf("received signal %s", e.sig) }
+func (e *signalCancelError) Unwrap() error { return context.Canceled }
+
+// signalContext returns a copy of parent that is cancelled with a
+// *signalCancelError cause when any of sigs arrives. Calling the returned stop
+// function unregisters the signal handler and releases resources.
+func signalContext(parent context.Context, sigs ...os.Signal) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(parent)
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, sigs...)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-ch:
+			cancel(&signalCancelError{sig: sig})
+		case <-done:
+		case <-parent.Done():
+		}
+	}()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			signal.Stop(ch)
+			close(done)
+			cancel(nil)
+		})
+	}
+}
+
+// cancelSignal returns the OS signal recorded in context.Cause(ctx), if any.
+func cancelSignal(ctx context.Context) os.Signal {
+	var se *signalCancelError
+	if errors.As(context.Cause(ctx), &se) {
+		return se.sig
+	}
+	return nil
+}
+
+// signalExitCode maps a terminating signal to the conventional shell exit
+// status (128 + signal number), defaulting to exitInterrupted (130).
+func signalExitCode(sig os.Signal) int {
+	if s, ok := sig.(syscall.Signal); ok && s > 0 {
+		return 128 + int(s)
+	}
+	return exitInterrupted
 }

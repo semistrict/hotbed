@@ -115,8 +115,7 @@ func (s *silencer) followed() int {
 // a controller deploy, follows its command again on a new stream: it
 // prints the command's output and exits with its status, whether the
 // command ends while the stream is dead (issue #21) or goes on past it
-// (issue #20, where the worker then stopped it as orphaned), rather than
-// wait on the dead stream forever.
+// (issue #20), rather than wait on the dead stream forever.
 func TestAttachRunOutlivesAStreamThatDiesSilently(t *testing.T) {
 	for _, tc := range []struct {
 		name string

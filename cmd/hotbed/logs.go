@@ -555,7 +555,7 @@ func (c *logsCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			code, err = follow(ctx, w, c.Command, d.stdout, d.stderr)
 		}
 		if ctx.Err() != nil {
-			return 130, true, nil
+			return signalExitCode(cancelSignal(ctx)), true, nil
 		}
 		if (err != nil || (code != exitOK && code != exitPaused)) && cmd.WorkspaceId != "" {
 			qctx, qcancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -602,7 +602,7 @@ func (c *logsCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}
 	if err := drainLog(ctx, w, c.Command, 0, c.Timestamps, false, writeChunk, wait); err != nil {
 		if ctx.Err() != nil {
-			return 130, true, nil
+			return signalExitCode(cancelSignal(ctx)), true, nil
 		}
 		return 0, true, err
 	}

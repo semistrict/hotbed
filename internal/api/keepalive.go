@@ -16,10 +16,8 @@ const (
 	// is then told apart from a dead one.
 	StreamKeepalive = 5 * time.Second
 	// StreamSilence is how long HearKeepalives lets such a stream say
-	// nothing, three keepalives missed, before taking it for dead. A client
-	// following an attached command must be back on a new stream within the
-	// worker's orphanAfter (30s) of losing the old one, or the command is
-	// stopped as orphaned: this leaves it half of that to get there.
+	// nothing, three keepalives missed, before taking it for dead and
+	// reconnecting.
 	StreamSilence = 3 * StreamKeepalive
 )
 

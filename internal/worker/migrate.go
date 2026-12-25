@@ -575,7 +575,6 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 				UncountedWaitSince: mc.GetUncountedWaitSince(),
 				ProgressToken:      mc.GetProgressToken(),
 			},
-			lastFollow: e.now(),
 		}
 		if e.progress != nil && c.rec.ProgressToken != "" {
 			e.registerProgress(c)

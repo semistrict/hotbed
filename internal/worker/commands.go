@@ -659,7 +659,6 @@ func (e *Engine) step(ctx context.Context) {
 	e.retireVMs(ctx)
 	e.releaseSpentThrowaways()
 	e.maybeStartPendingFreshens(ctx)
-	e.reap(ctx)
 	e.forget()
 }
 
@@ -2208,28 +2207,6 @@ func (e *Engine) reconcileInactiveUnit(ctx context.Context, c *command) bool {
 	return true
 }
 
-// reap stops attached commands whose client went away: no one has followed
-// their output for orphanAfter. A paused one is left to its hard limit: its
-// client went because it was paused, and may wait on it again.
-func (e *Engine) reap(ctx context.Context) {
-	e.mu.Lock()
-	var orphans []string
-	for _, c := range e.commands {
-		if w := e.workspaces[c.cmd().WorkspaceId]; w != nil && w.migrating {
-			continue
-		}
-		if c.cmd().Attached && api.Live(c.cmd().State) && c.cmd().State != paused && !c.intervening && c.followers == 0 && e.now().Sub(c.lastFollow) > orphanAfter {
-			orphans = append(orphans, c.cmd().Id)
-		}
-	}
-	e.mu.Unlock()
-	for _, id := range orphans {
-		if _, err := e.Stop(ctx, id, "its client went away"); err != nil {
-			slog.Warn("stop orphaned command", "command", id, "err", err)
-		}
-	}
-}
-
 // uncountedWait reports whether queued c, blocked as kind, waits on
 // something whose own time limit bounds the wait, so that it does not count
 // against maxQueueWait: a measurement, its workspace's setup command, or an
@@ -2494,10 +2471,7 @@ func (e *Engine) pauseUnit(ctx context.Context, c *command, still func(was pb.Co
 
 // WaitOn notes that an agent waits on command id (FollowLog with wait): its
 // soft time limit counts from now, and if that limit paused it, it resumes.
-// One paused by hand stays paused until resumed by hand (Resume). A resumed
-// command is no longer its first client's, who went when it paused: it is
-// left to its limits, as a detached one is, whatever becomes of the agent
-// now waiting on it.
+// One paused by hand stays paused until resumed by hand (Resume).
 func (e *Engine) WaitOn(ctx context.Context, id string) error {
 	if err := validateID(id); err != nil {
 		return err
@@ -2509,7 +2483,6 @@ func (e *Engine) WaitOn(ctx context.Context, id string) error {
 		return nil
 	}
 	c.rec.WaitedAt = e.nowMs()
-	c.lastFollow = e.now()
 	cmd := c.cmd()
 	if cmd.State != paused || c.stopping || c.intervening || api.PausedByHand(cmd) {
 		e.saveCommand(c, change{what: "waited"})

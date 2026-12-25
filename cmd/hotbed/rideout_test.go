@@ -408,8 +408,7 @@ func TestFollowLogStreamExitsWhenCommandFinishedOnWedgedStream(t *testing.T) {
 
 // Regression test for issue #20: when a FollowLog stream for a queued command
 // goes silently dead (missing keepalives, e.g. DO restart behind Cloudflare
-// edge), api.HearKeepalives ends it and followLogStream reconnects before
-// orphanAfter cancels the command.
+// edge), api.HearKeepalives ends it and followLogStream reconnects promptly.
 func TestFollowLogStreamReconnectsWedgedSilentStream(t *testing.T) {
 	t.Parallel()
 	var followCalls, resets atomic.Int64

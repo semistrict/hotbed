@@ -68,7 +68,6 @@ const (
 	quickReservation int64 = 512 << 20
 	// maxQueueWait caps how long anything may stay queued before it is cancelled.
 	maxQueueWait = 15 * time.Minute
-	orphanAfter  = 30 * time.Second
 	keepEnded    = 2 * time.Minute
 	keepReleased = 10 * time.Minute
 	// keepProfiles is how long a command's profile file stays when the
@@ -591,9 +590,8 @@ type command struct {
 	cpuSamples []cpuSample
 	// idle is what is seen of it while it holds much of the node's memory,
 	// to stop it should it sit idle on it (stopIdleHogs). Guarded by e.mu.
-	idle       idleWatch
-	followers  int
-	lastFollow time.Time
+	idle      idleWatch
+	followers int
 	// profileSeq is the event that carries the command's profile to the
 	// controller, once it ended with one (0 if not known).
 	profileSeq int64
@@ -678,16 +676,16 @@ func (e *Engine) newCommand(rec *pb.CommandRecord) *command {
 	if err != nil {
 		slog.Error("invalid command ID for log path", "command", rec.Command.Id, "err", err)
 	}
-	return &command{rec: rec, lastFollow: e.now(), out: newOutput(logPath)}
+	return &command{rec: rec, out: newOutput(logPath)}
 }
 
 func (c *command) cmd() *pb.Command { return c.rec.Command }
 
 // interrupted says whether c, ended, was stopped before it finished through
 // no fault of its own: by hand, by the node (idle on much memory, queued too
-// long, its base superseded), by its caller going away, or by the worker
-// restarting. One stopped by its hard time limit ran too long, which it
-// would again; one that ended failed (its exit, a signal, OOM, its VM
+// long, its base superseded), or by the worker restarting. One stopped by its
+// hard time limit ran too long, which it would again; one that ended failed
+// (its exit, a signal, OOM, its VM
 // ending) failed. A base's freshen interrupted is no failure of the base's
 // steps: the next run builds it again (issue 49). Call with e.mu held.
 func (c *command) interrupted() bool {

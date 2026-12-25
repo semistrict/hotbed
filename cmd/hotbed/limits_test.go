@@ -222,7 +222,7 @@ func TestHardLimitStopsAPausedCommand(t *testing.T) {
 		t.Fatal("timed out waiting for command output")
 	}
 
-	// Past the 10s soft limit (and under orphanAfter=30s and hard limit=10m).
+	// Past the 10s soft limit (and under hard limit=10m).
 	workerClock.advance(11 * time.Second)
 	var r runResult
 	select {

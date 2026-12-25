@@ -87,12 +87,12 @@ func TestFollowLogSendsKeepalivesWhileItsWaitResumes(t *testing.T) {
 	c.freezeMu.Unlock()
 }
 
-// A client takes a stream silent for api.StreamSilence for dead and follows
-// again: it must be back before the worker stops its attached command as
-// orphaned, with room for a controller deploy's reconnect (issue #20).
-func TestStreamSilenceLeavesRoomBeforeOrphanAfter(t *testing.T) {
+// StreamSilence must allow multiple missed keepalives before treating a
+// stream as dead, while still recovering promptly after a controller deploy
+// drops a relayed stream silently (issue #20).
+func TestStreamSilenceAllowsMissedKeepalives(t *testing.T) {
 	t.Parallel()
-	if room := orphanAfter - api.StreamSilence; room < 10*time.Second {
-		t.Errorf("orphanAfter %s leaves %s past api.StreamSilence %s to follow again, want at least 10s", orphanAfter, room, api.StreamSilence)
+	if api.StreamSilence < 3*api.StreamKeepalive {
+		t.Errorf("StreamSilence %s < 3 * StreamKeepalive (%s)", api.StreamSilence, 3*api.StreamKeepalive)
 	}
 }

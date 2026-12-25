@@ -190,7 +190,7 @@ Everything that happens in your session later reaches you through **one call, `h
 your commands admitted, parked, paused or ended, your workspaces ready or failed, the user's
 answers to your questions, your reviews finished or failed, and responses to them. Attached
 `hotbed run` is for short work only (a build, a quick test); anything long, `--detach` it and poll.
-An attached `run` killed locally (a tool timeout, Ctrl-C) stops its command on the node too.
+An attached `run` only stops its remote command on an interactive Ctrl-C at a terminal; if the local client is killed (`SIGTERM`, `SIGHUP`, a shell timeout, or a server restart) or disconnects, the remote job keeps running on the node (re-attach with `hotbed logs -f CMD`, wait with `hotbed output CMD --wait`, or stop with `hotbed stop CMD`).
 
 - `poll` returns at once with what happened since the session's last poll, or waits up to two
   minutes for something to happen. Nothing after two minutes means nothing happened yet: carry
@@ -224,7 +224,7 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
 `hotbed run [flags] -- CMD...` (session defaults from `HOTBED_SESSION` / `T3CODE_THREAD_ID` / git worktree; repo defaults from `HOTBED_REPO` / current git checkout; override with `-s` / `-r`)
 
 - Attached (the default) is for **quick** work: it prints the command's output as it runs and exits
-  with its status. Ctrl-C or killing `hotbed run` stops the command. It waits at most `--wait`
+  with its status. Interactive Ctrl-C at a terminal stops the command; `SIGTERM`, `SIGHUP`, a tool timeout, or losing the local client leaves it running on the node (re-attach with `hotbed logs -f CMD` or stop with `hotbed stop CMD`). It waits at most `--wait`
   (default **2m**; `0` for until it ends; with `--soft-limit` alone, until that pauses it, exiting 124): a command
   still running then is **left running, detached**, and `run` exits **125**, saying how to read
   it. Past `--max-output` (default **32K** to a terminal; all of it when stdout is a pipe or file;

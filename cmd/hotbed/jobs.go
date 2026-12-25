@@ -136,9 +136,9 @@ func (c *runCmd) estimate(ctx context.Context, d deps, project, repo string, arg
 // attachFor is attach, waiting at most wait from the command's start (0
 // for until it ends): time queued is the node's, not the command's. A
 // command that outlasts it is left running, detached, and detached says so.
-func attachFor(ctx context.Context, wk workerClients, id, session string, wait time.Duration, w, stderr io.Writer) (code int, detached bool, err error) {
+func attachFor(ctx context.Context, wk workerClients, id, session string, interactive bool, wait time.Duration, w, stderr io.Writer) (code int, detached bool, err error) {
 	if wait <= 0 {
-		code, err = attach(ctx, wk, id, w, stderr)
+		code, err = attach(ctx, wk, id, session, interactive, w, stderr)
 		return code, false, err
 	}
 	fctx, cancel := context.WithCancel(ctx)
@@ -165,9 +165,7 @@ func attachFor(ctx context.Context, wk workerClients, id, session string, wait t
 	code, err = follow(fctx, wk, id, w, stderr)
 	switch {
 	case ctx.Err() != nil:
-		// Interrupted: stop it, as attach does.
-		code, err = attach(ctx, wk, id, w, stderr)
-		return code, false, err
+		return handleAttachCancel(ctx, wk, id, session, interactive, stderr), false, nil
 	case !waited.Load():
 		return code, false, err
 	}
@@ -302,9 +300,10 @@ func printFiltered(ctx context.Context, wk workerClients, id string, w io.Writer
 // detachedHelp is what a run says when it left its command running.
 func detachedHelp(id string, wait time.Duration) string {
 	return fmt.Sprintf("hotbed: %s still runs after %s, detached: its output is kept whole. "+
-		"Read it: hotbed output %s (--grep PATTERN, --tail N); wait for a line: hotbed output %s --until PATTERN --timeout 600; "+
+		"Re-attach: hotbed logs -f %s; read it: hotbed output %s (--grep PATTERN, --tail N); "+
+		"wait for a line: hotbed output %s --until PATTERN --timeout 600; "+
 		"its end: hotbed output %s --wait --timeout 600, or hotbed poll. Stop it: hotbed stop %s",
-		id, wait, id, id, id, id)
+		id, wait, id, id, id, id, id)
 }
 
 var (
