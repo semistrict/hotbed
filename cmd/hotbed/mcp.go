@@ -610,9 +610,11 @@ func (s *mcpServer) run(ctx context.Context, d deps, cmd *apicmd.Command, argume
 	if err != nil {
 		return nil, err
 	}
-	if err := sendEarlierCalls(s.alive, d, s.Controller, cmd.Name()); err != nil {
+	stopSend, err := sendEarlierCalls(s.alive, d, s.Controller, cmd.Name())
+	if err != nil {
 		return nil, err
 	}
+	defer stopSend()
 	return s.runAPI(ctx, d, mcpSessions{s}, cmd, args)
 }
 

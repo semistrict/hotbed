@@ -104,9 +104,11 @@ func execute(ctx context.Context, inv invocation, d deps) (int, error) {
 		if d.cockpit, err = newCockpit(addr); err != nil {
 			return fail(exitError, err)
 		}
-		if err := sendEarlierCalls(ctx, d, addr, name); err != nil {
+		stopSend, err := sendEarlierCalls(ctx, d, addr, name)
+		if err != nil {
 			return fail(exitError, err)
 		}
+		defer stopSend()
 		d = watchProgress(d)
 		if name != "upgrade" {
 			var seen atomic.Int64

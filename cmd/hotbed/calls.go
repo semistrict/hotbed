@@ -180,13 +180,23 @@ func callsDir(d deps) (string, error) {
 
 // sendEarlierCalls sends the calls noted before command name's own beside it,
 // which waits for them only if it is to show calls. What is not sent by the
-// time the process exits is left for the next one.
-func sendEarlierCalls(ctx context.Context, d deps, addr, name string) error {
+// time the process exits is left for the next one. The returned stop function
+// cancels and joins any background send before the command ends so in-process
+// callers (tests) cannot leak a send goroutine into subsequent commands.
+func sendEarlierCalls(ctx context.Context, d deps, addr, name string) (func(), error) {
 	if strings.HasPrefix(name, "call ") {
-		return sendCalls(ctx, d, addr)
+		return func() {}, sendCalls(ctx, d, addr)
 	}
-	go func() { _ = sendCalls(ctx, d, addr) }()
-	return nil
+	sendCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = sendCalls(sendCtx, d, addr)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}, nil
 }
 
 // sendCalls sends the controller at addr the calls noted on this machine that
