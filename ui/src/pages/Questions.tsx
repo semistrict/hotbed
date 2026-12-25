@@ -4,6 +4,7 @@ import { ChevronRightIcon } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   QUESTION_TABS,
+  useQuestionActions,
   useQuestionDetailViewModel,
   useQuestionsViewModel,
 } from "@hotbed/core/viewmodels";
@@ -29,7 +30,7 @@ import { SortableList } from "../components/SortableList";
 import { FromLine, StampLine } from "../components/StampLine";
 import { useProject } from "../lib/project";
 import { remoteName } from "../lib/projects";
-import { chooseOption, chooseOwnWords, draftAnswer, draftOf, draftReady, EMPTY_DRAFT, responseLine, type Draft, type QuestionTab } from "../lib/questions";
+import { responseLine, type QuestionTab } from "../lib/questions";
 import { who } from "../lib/stamps";
 import { PageTitle } from "../components/PageTitle";
 import { T3ThreadTag } from "../components/T3ThreadTag";
@@ -142,7 +143,7 @@ export function QuestionDetailPage() {
 const STATE_TAG: Record<QuestionState, { text: string; className: string }> = {
   [QuestionState.UNSPECIFIED]: { text: "● waiting for you", className: "text-primary" },
   [QuestionState.OPEN]: { text: "● waiting for you", className: "text-primary" },
-  [QuestionState.ANSWERED]: { text: "↗ in the outbox", className: "text-frost" },
+  [QuestionState.ANSWERED]: { text: "↗ answered, in the outbox", className: "text-frost" },
   [QuestionState.DISMISSED]: { text: "↗ dismissed, in the outbox", className: "text-frost" },
   [QuestionState.HANDLED]: { text: "✓ handled", className: "text-good-ink" },
   [QuestionState.DELETED]: { text: "⊘ deleted", className: "text-faint" },
@@ -178,8 +179,7 @@ function QuestionCard({
   }, [q.id, editing, onEditingChange]);
   const showProject = project === null;
   const prompt = q.prompt;
-  // The user still responds while no agent has acted on the response: open, or in the outbox.
-  const answerable = q.state === QuestionState.OPEN || q.state === QuestionState.ANSWERED || q.state === QuestionState.DISMISSED;
+  const actions = useQuestionActions(q);
   return (
     <Card delay={delay} className={q.state === QuestionState.DELETED ? "opacity-70" : ""}>
       <div className="flex gap-2 sm:gap-3">
@@ -217,14 +217,8 @@ function QuestionCard({
             </>
           )}
           <AskedFromLine q={q} />
-          {answerable ? (
-            <>
-              {q.state !== QuestionState.OPEN && <OutboxLine q={q} now={now} />}
-              <AnswerForm q={q} />
-            </>
-          ) : (
-            <Response q={q} now={now} />
-          )}
+          {actions.canAnswer ? <AnswerForm q={q} actions={actions} /> : <Response q={q} now={now} actions={actions} />}
+          {actions.error && <div className="font-mono text-[11px] text-critical">{String(actions.error)}</div>}
           <History q={q} now={now} />
         </div>
       </div>
@@ -295,72 +289,19 @@ function MarkTag({ o }: { o: PromptOption }) {
 
 const OWN_WORDS = "In my own words";
 
-function draftsEqual(a: Draft, b: Draft): boolean {
-  return (
-    a.ownWords === b.ownWords &&
-    a.other === b.other &&
-    a.notes === b.notes &&
-    a.picked.length === b.picked.length &&
-    a.picked.every((p, i) => p === b.picked[i])
-  );
-}
+type QuestionActions = ReturnType<typeof useQuestionActions>;
 
-/** Answering an open question: its options, words of the user's own, a note; or dismissing it. */
-function AnswerForm({ q }: { q: Question }) {
-  const settle = useSettle();
+/** Answering an open question, or changing a response in the outbox: its options, words of the user's own, a note; or dismissing it. */
+function AnswerForm({ q, actions }: { q: Question; actions: QuestionActions }) {
+  const { draft, setDraft, busy, editingAnswer, dismissOpen } = actions;
   const multi = q.prompt?.multiSelect ?? false;
   const options = q.prompt?.options ?? [];
-  const serverDraft = useMemo(() => (q.answer ? draftOf(q.answer) : EMPTY_DRAFT), [q.answer]);
-  const [baseline, setBaseline] = useState<Draft>(serverDraft);
-  const [draft, setDraft] = useState<Draft>(serverDraft);
   const [focused, setFocused] = useState<string | null>(null);
-  const [noting, setNoting] = useState(serverDraft.notes !== "");
-  const [dismissing, setDismissing] = useState(false);
-  const [reason, setReason] = useState("");
-  const dirty = !draftsEqual(draft, baseline);
-
-  useEffect(() => {
-    if (draftsEqual(serverDraft, baseline)) return;
-    setBaseline(serverDraft);
-    if (!dirty) {
-      setDraft(serverDraft);
-      if (serverDraft.notes !== "") setNoting(true);
-    }
-  }, [serverDraft, baseline, dirty]);
-
-  const send = useMutation({
-    mutationFn: (d: Draft) => clients.questions.answerQuestion({ id: q.id, answer: draftAnswer(d) }),
-    onSuccess: (_data, d) => {
-      const saved: Draft = {
-        picked: d.picked,
-        ownWords: d.ownWords,
-        other: d.ownWords ? d.other : "",
-        notes: d.notes,
-      };
-      setBaseline(saved);
-      setDraft(saved);
-    },
-    onSettled: settle,
-  });
-  const dismiss = useMutation({
-    mutationFn: () => clients.questions.dismissQuestion({ id: q.id, reason }),
-    onSuccess: () => {
-      setDismissing(false);
-      setReason("");
-    },
-    onSettled: settle,
-  });
-  const busy = send.isPending || dismiss.isPending;
-  const choose = (label: string) => {
-    if (busy) return;
-    const next = chooseOption(draft, label, multi);
-    setDraft(next.draft);
-    if (next.submit) send.mutate(next.draft);
-  };
+  const [noting, setNoting] = useState(draft.notes !== "");
   const withPreview = options.filter((o) => o.preview);
   const shown = options.find((o) => o.label === focused && o.preview) ?? options.find((o) => draft.picked.includes(o.label) && o.preview) ?? withPreview[0];
-  // A single choice is sent by clicking it; show the button for multi-select, own words, or any unsaved edits (e.g. a note on an answered question).
-  const needsButton = multi || draft.ownWords || dirty;
+  // An open single choice is sent by clicking it. The button is for the rest, and for a draft not sent: a note written first, or a send that failed.
+  const needsButton = multi || editingAnswer || draft.ownWords || draft.notes !== "" || draft.picked.length > 0;
   // Dismiss… and the Dismiss it becomes are one width, so the second click lands where the first did.
   const dismissWidth = "min-w-[5.75rem] text-left";
 
@@ -369,13 +310,13 @@ function AnswerForm({ q }: { q: Question }) {
       className="space-y-3"
       onSubmit={(e) => {
         e.preventDefault();
-        if (draftReady(draft) && !busy) send.mutate(draft);
+        if (!busy) actions.submitDraft();
       }}
     >
       <div className={withPreview.length > 0 ? "grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]" : ""}>
         <div role={multi ? "group" : "radiogroup"} aria-label={q.prompt?.question ?? ""} className="space-y-1.5">
           {options.map((o) => (
-            <Choice key={o.label} multi={multi} on={draft.picked.includes(o.label)} busy={busy} mark={markOf(o)} onChoose={() => choose(o.label)} onFocus={() => setFocused(o.label)}>
+            <Choice key={o.label} multi={multi} on={draft.picked.includes(o.label)} busy={busy} mark={markOf(o)} onChoose={() => !busy && actions.pickOption(o.label)} onFocus={() => setFocused(o.label)}>
               <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                 <span className="text-[13px] font-medium text-foreground">
                   <InlineMarkdown>{o.label}</InlineMarkdown>
@@ -385,7 +326,7 @@ function AnswerForm({ q }: { q: Question }) {
               <Markdown className="text-[12px] text-muted-foreground">{o.description}</Markdown>
             </Choice>
           ))}
-          <Choice multi={multi} on={draft.ownWords} busy={busy} mark={null} onChoose={() => !busy && setDraft(chooseOwnWords(draft, multi))} onFocus={() => setFocused(null)}>
+          <Choice multi={multi} on={draft.ownWords} busy={busy} mark={null} onChoose={() => !busy && actions.toggleOwnWords()} onFocus={() => setFocused(null)}>
             <span className="block text-[13px] font-medium text-foreground">{OWN_WORDS}</span>
             <span className="block text-[12px] text-muted-foreground">{multi ? "Add an answer of your own." : "None of these: write the answer yourself."}</span>
           </Choice>
@@ -422,26 +363,30 @@ function AnswerForm({ q }: { q: Question }) {
       )}
       <div className="flex flex-wrap items-start gap-2">
         {needsButton && (
-          <Button type="submit" size="sm" disabled={!draftReady(draft) || busy} className="text-[12.5px]">
-            {q.answer ? (send.isPending ? "Saving…" : "Save") : send.isPending ? "Sending…" : "Answer"}
+          <Button type="submit" size="sm" disabled={!actions.ready || busy} className="text-[12.5px]">
+            {editingAnswer ? (actions.answer.isPending ? "Saving…" : "Save") : actions.answer.isPending ? "Sending…" : "Answer"}
           </Button>
         )}
-        {q.state === QuestionState.DISMISSED ? null : dismissing ? (
+        {editingAnswer && !dismissOpen && (
+          <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={actions.cancelEditingAnswer} className="text-[12px] text-muted-foreground">
+            cancel
+          </Button>
+        )}
+        {!actions.canDismiss ? null : dismissOpen ? (
           <>
-            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => dismiss.mutate()} className={`${dismissWidth} justify-start border-border-strong text-[12.5px]`}>
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => actions.dismiss.mutate(undefined)} className={`${dismissWidth} justify-start border-border-strong text-[12.5px]`}>
               Dismiss
             </Button>
-            <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Why not (optional)" className="w-full bg-background/60 text-[12.5px] sm:max-w-xs" aria-label="Why you dismiss it" />
-            <Button type="button" variant="ghost" size="sm" onClick={() => setDismissing(false)} className="text-[12px] text-muted-foreground">
+            <Input value={actions.dismissReason} onChange={(e) => actions.setDismissReason(e.target.value)} placeholder="Why not (optional)" className="w-full bg-background/60 text-[12.5px] sm:max-w-xs" aria-label="Why you dismiss it" />
+            <Button type="button" variant="ghost" size="sm" onClick={() => actions.setDismissOpen(false)} className="text-[12px] text-muted-foreground">
               cancel
             </Button>
           </>
         ) : (
-          <Button type="button" variant="ghost" size="sm" onClick={() => setDismissing(true)} className={`${dismissWidth} justify-start text-[12.5px] text-muted-foreground`}>
+          <Button type="button" variant="ghost" size="sm" onClick={() => actions.setDismissOpen(true)} className={`${dismissWidth} justify-start text-[12.5px] text-muted-foreground`}>
             Dismiss…
           </Button>
         )}
-        {(send.error || dismiss.error) && <span className="font-mono text-[11px] text-critical">{String(send.error ?? dismiss.error)}</span>}
       </div>
     </form>
   );
@@ -525,34 +470,19 @@ function PromptEditor({ q, onDone }: { q: Question; onDone: () => void }) {
 }
 
 /** Returning a question to the inbox, its response cleared. */
-function ReopenButton({ q }: { q: Question }) {
-  const settle = useSettle();
-  const reopen = useMutation({ mutationFn: () => clients.questions.reopenQuestion({ id: q.id }), onSettled: settle });
+function ReopenButton({ actions }: { actions: QuestionActions }) {
   return (
-    <>
-      <button type="button" disabled={reopen.isPending} onClick={() => reopen.mutate()} className={LINK}>
-        ↩ return to inbox
-      </button>
-      {reopen.error && <span className="font-mono text-[11px] text-critical">{String(reopen.error)}</span>}
-    </>
+    <button type="button" disabled={actions.busy} onClick={() => actions.reopen.mutate()} className={LINK}>
+      ↩ return to inbox
+    </button>
   );
 }
 
-/** A response in the outbox: who gave it, that no agent has read it yet, and the way back to the inbox. */
-function OutboxLine({ q, now }: { q: Question; now: number }) {
-  const responded = q.answered ?? q.dismissed;
-  return (
-    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-      {responded && <StampLine st={responded} now={now} verb={q.dismissed ? "dismissed" : "answered"} />}
-      {q.dismissed?.reason && <span className="text-foreground">{q.dismissed.reason}</span>}
-      <span className="font-mono text-frost">waiting for an agent to read it; change it until then</span>
-      <ReopenButton q={q} />
-    </div>
-  );
-}
-
-/** What became of a handled or deleted question: the user's response, and who acted on it or deleted it. */
-function Response({ q, now }: { q: Question; now: number }) {
+/**
+ * What became of a question that asks nothing more: the user's response, and
+ * whether it still waits for an agent, was acted on, or the question was deleted.
+ */
+function Response({ q, now, actions }: { q: Question; now: number; actions: QuestionActions }) {
   const responded = q.answered ?? q.dismissed;
   return (
     <div className="space-y-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-[12.5px]">
@@ -579,10 +509,19 @@ function Response({ q, now }: { q: Question; now: number }) {
           {q.answer?.notes && <div className="text-muted-foreground">Note: {q.answer.notes}</div>}
         </div>
       )}
+      {actions.canChange && (
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[11px]">
+          <span className="font-mono text-frost">sent; waiting for an agent to read it</span>
+          <button type="button" disabled={actions.busy} onClick={actions.startEditingAnswer} className={LINK}>
+            {q.answer ? "change answer" : "answer instead"}
+          </button>
+          <ReopenButton actions={actions} />
+        </div>
+      )}
       {q.handled && (
         <div className="flex flex-wrap items-baseline gap-x-3 text-[11px] text-good-ink">
           <StampLine st={q.handled} now={now} verb="handled" />
-          <ReopenButton q={q} />
+          <ReopenButton actions={actions} />
         </div>
       )}
       {q.deleted && (

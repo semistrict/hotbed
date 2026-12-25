@@ -216,8 +216,8 @@ export function QuestionCard({
         {vm.canDismiss && !vm.dismissOpen ? (
           <Button label="Dismiss" variant="ghost" disabled={vm.busy} onPress={() => vm.setDismissOpen(true)} />
         ) : null}
-        {question.state === QuestionState.ANSWERED && !vm.editingAnswer ? (
-          <Button label="Change answer" variant="secondary" disabled={vm.busy} onPress={vm.startEditingAnswer} />
+        {vm.canChange ? (
+          <Button label={question.answer ? "Change answer" : "Answer instead"} variant="secondary" disabled={vm.busy} onPress={vm.startEditingAnswer} />
         ) : null}
         {vm.canReopen ? (
           <Button

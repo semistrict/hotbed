@@ -45,6 +45,20 @@ export function chooseOwnWords(d: Draft, multi: boolean): Draft {
   return { ...d, ownWords: !d.ownWords };
 }
 
+/** Whether a question has a response no agent has acknowledged yet, which the user may still change. */
+export function inOutbox(state: QuestionState): boolean {
+  return TAB_STATES.outbox.includes(state);
+}
+
+/**
+ * Whether a question shows its answer form. A response replaces the form, so
+ * that sending one visibly ends the asking; the form comes back only when the
+ * user asks to change a response still in the outbox.
+ */
+export function takesAnswer(state: QuestionState, changing: boolean): boolean {
+  return state === QuestionState.OPEN || (changing && inOutbox(state));
+}
+
 /** The user's response in a line: `SQLite; and a note`, or `dismissed: not now`. */
 export function responseLine(q: Question): string {
   if (q.dismissed) return q.dismissed.reason ? `dismissed: ${q.dismissed.reason}` : "dismissed";

@@ -18,7 +18,9 @@ import {
   draftOf,
   draftReady,
   EMPTY_DRAFT,
+  inOutbox,
   TAB_STATES,
+  takesAnswer,
   type Draft,
   type QuestionTab,
 } from "../lib/questions";
@@ -164,41 +166,54 @@ export function useQuestionActions(q: Question) {
   const clients = useHotbedClients();
   const qc = useQueryClient();
 
-  const [draft, setDraft] = useState<Draft>(() => (q.answer ? draftOf(q.answer) : EMPTY_DRAFT));
-  const [editingAnswer, setEditingAnswer] = useState(false);
+  // Empty except while the form shows: changing an answer loads it, sending one clears it.
+  const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
+  const [changing, setChanging] = useState(false);
   const [dismissOpen, setDismissOpen] = useState(false);
   const [dismissReason, setDismissReason] = useState("");
 
-  const settle = () => {
-    void qc.invalidateQueries({ queryKey: ["questions"] });
-    void qc.invalidateQueries({ queryKey: ["snapshot"] });
+  const settle = () =>
+    Promise.all([
+      qc.invalidateQueries({ queryKey: ["questions"] }),
+      qc.invalidateQueries({ queryKey: ["snapshot"] }),
+    ]);
+
+  const closeForm = () => {
+    setChanging(false);
+    setDraft(EMPTY_DRAFT);
+    setDismissOpen(false);
+    setDismissReason("");
+  };
+
+  // Refetch before closing the form, so it gives way to the question as changed, never as it was.
+  const finish = async () => {
+    await settle();
+    closeForm();
   };
 
   const answerMut = useMutation({
     mutationFn: (d: Draft) => clients.questions.answerQuestion({ id: q.id, answer: draftAnswer(d) }),
-    onSuccess: () => {
-      setEditingAnswer(false);
-    },
-    onSettled: settle,
+    onSuccess: finish,
+    onError: settle,
   });
 
   const dismissMut = useMutation({
     mutationFn: (reason?: string) =>
       clients.questions.dismissQuestion({ id: q.id, reason: (reason ?? dismissReason).trim() }),
-    onSuccess: () => {
-      setDismissOpen(false);
-      setDismissReason("");
-    },
-    onSettled: settle,
+    onSuccess: finish,
+    onError: settle,
   });
 
   const reopenMut = useMutation({
     mutationFn: () => clients.questions.reopenQuestion({ id: q.id }),
-    onSettled: settle,
+    onSuccess: finish,
+    onError: settle,
   });
 
-  const canAnswer = q.state === QuestionState.OPEN || (editingAnswer && q.state === QuestionState.ANSWERED);
-  const canDismiss = q.state === QuestionState.OPEN;
+  const canAnswer = takesAnswer(q.state, changing);
+  const editingAnswer = canAnswer && q.state !== QuestionState.OPEN;
+  const canChange = inOutbox(q.state) && !changing;
+  const canDismiss = canAnswer && q.state !== QuestionState.DISMISSED;
   const canReopen =
     q.state === QuestionState.ANSWERED ||
     q.state === QuestionState.DISMISSED ||
@@ -226,15 +241,12 @@ export function useQuestionActions(q: Question) {
 
   const startEditingAnswer = () => {
     setDraft(q.answer ? draftOf(q.answer) : EMPTY_DRAFT);
-    setEditingAnswer(true);
+    setChanging(true);
   };
 
-  const cancelEditingAnswer = () => {
-    setEditingAnswer(false);
-    setDraft(q.answer ? draftOf(q.answer) : EMPTY_DRAFT);
-  };
-
-  const error = answerMut.error ?? dismissMut.error ?? reopenMut.error;
+  // Only the last thing tried may show its error: one that worked since makes an older failure moot.
+  const latest = [answerMut, dismissMut, reopenMut].reduce((a, b) => (b.submittedAt > a.submittedAt ? b : a));
+  const error = latest.error;
   const busy = answerMut.isPending || dismissMut.isPending || reopenMut.isPending;
 
   return {
@@ -243,6 +255,7 @@ export function useQuestionActions(q: Question) {
     ready: draftReady(draft),
     editingAnswer,
     canAnswer,
+    canChange,
     canDismiss,
     canReopen,
     dismissOpen,
@@ -253,7 +266,7 @@ export function useQuestionActions(q: Question) {
     toggleOwnWords,
     submitDraft,
     startEditingAnswer,
-    cancelEditingAnswer,
+    cancelEditingAnswer: closeForm,
     answer: answerMut,
     dismiss: dismissMut,
     reopen: reopenMut,
