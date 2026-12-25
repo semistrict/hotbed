@@ -81,6 +81,21 @@ export function commandProgressReminder(): string {
 	return 'Live progress: for long-running commands (builds, large test suites, migrations, benchmarks), report live status and percent complete via `curl -fsS --max-time 2 "$HOTBED_PROGRESS_URL" -d \'{"status":"...","percent":50}\' >/dev/null 2>&1 || true` (or `?status=...&percent=50`, zero credentials, auto-scoped per command; displayed in the Cockpit UI, `hotbed ps`, `hotbed session status`, and `hotbed output`).';
 }
 
+export function benchmarksReminder(): string {
+	return "Benchmarks: whenever you run a benchmark, A/B perf test, or profiling measurement, record it with `hotbed bench record` (including `--command-id CMD`, `--description`, `--expectations`, and `--interpretation`; `--file profiles/runs/<slug>.json` imports cladefs runs verbatim), and compare before/after runs with `hotbed bench compare` (see `hotbed skills get hotbed-benchmarks`).";
+}
+
+export function benchCommandCompletedReminder(commandIds: string[]): string | undefined {
+	if (commandIds.length === 0) return undefined;
+	const cmdFlag =
+		commandIds.length === 1
+			? ` --command-id ${commandIds[0]}`
+			: ` --command-id <${commandIds.join("|")}>`;
+	const noun =
+		commandIds.length === 1 ? "this isolated measurement" : "these isolated measurements";
+	return `Reminder: record ${noun} with \`hotbed bench record${cmdFlag} --description "..." --expectations "..." --interpretation "..."\` (or \`--file run.json\`; see \`hotbed skills get hotbed-benchmarks\`).`;
+}
+
 export function ciReminder(): string {
 	return "CI (don't run its checks by hand, skip unnecessary jobs, source reuse & mid-run reruns): Never run by hand (`hotbed run`) the checks a repo's CI runs anyway on your push or PR (`hotbed ci workflows`): push and let CI run them, or, for CI's result before pushing, `hotbed ci trigger NAME --job KEY --event pull_request` from a clean commit; `hotbed run` is for what CI does not run (one failing test, a seed loop, a measurement), and refuses a command that is a CI job's step word for word (`hotbed ci covers -- CMD`; `--allow-ci-step` when your run must differ from CI's). Actively skip unnecessary CI jobs whenever submitting a PR, pushing updates, or rebasing — do NOT waste CI time running jobs that cannot be affected: (1) docs/comments/non-code changes, (2) a rebase/merge where CI already passed beforehand and conflict resolution was trivial, or (3) a code change that obviously cannot affect a job or test suite. After committing (before pushing, or right after while runs are active), run `hotbed ci skip --all --reason \"...\"` or `hotbed ci skip --job NAME --reason \"...\"` (repeatable; matches job keys, matrix display names, or `*` globs). It binds to the exact commit & Git tree (automatically stopping matching active jobs and reporting `skipped` to GitHub without booting VMs, and never carries over to later code edits). Also: Hotbed CI tracks passing jobs by Git tree and job spec hash across squash merges and rebases (`hotbed ci trigger NAME` before pushing bundles clean commits and reuses passes; `--fresh` bypasses reuse & skips). While a run is active, `hotbed ci rerun-node RUN_ID --mode failed|single|downstream` safely reruns failed/targeted jobs or matrix cells without disturbing sibling jobs still running.";
 }
@@ -90,6 +105,7 @@ export function sessionStartReminder(p?: Project | null, persistentAgentSlug?: s
 		setupStepsReminder(p),
 		compilerCacheReminder(),
 		commandProgressReminder(),
+		benchmarksReminder(),
 		ciReminder(),
 	];
 	if (persistentAgentSlug) {

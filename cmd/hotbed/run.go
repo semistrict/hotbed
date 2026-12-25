@@ -701,6 +701,9 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if err != nil || (code != exitOK && code != exitPaused) {
 		c.maybePrintCaptureResume(d.stderr, ws, req.Args)
 	}
+	if c.Bench && err == nil && code == exitOK {
+		fmt.Fprintf(d.stderr, "hotbed: measurement %s finished; record it with `hotbed bench record --command-id %s --description \"...\" --expectations \"...\" --interpretation \"...\"` (or `--file run.json`; see `hotbed skills get hotbed-benchmarks`)\n", cmd.Id, cmd.Id)
+	}
 	return code, true, err
 }
 

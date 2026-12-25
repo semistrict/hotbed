@@ -2,6 +2,11 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { INTERNAL_AUTH_HEADER, INTERNAL_ORG_HEADER, type CallerIdentity } from "../src/auth.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
+import {
+	benchCommandCompletedReminder,
+	benchmarksReminder,
+	sessionStartReminder,
+} from "../src/reminders.ts";
 
 function callerWithRole(
 	orgRole: "admin" | "member" | "viewer",
@@ -437,5 +442,150 @@ describe("BenchmarkService", () => {
 			);
 			expect(res.status).toBe(400);
 		}
+	});
+
+	it("advertises benchmark recording in session-start and on --bench command completion in poll", async () => {
+		expect(benchmarksReminder()).toContain("hotbed bench record");
+		expect(benchmarksReminder()).toContain("hotbed-benchmarks");
+		expect(sessionStartReminder()).toContain("hotbed bench record");
+		expect(benchCommandCompletedReminder([])).toBeUndefined();
+		expect(benchCommandCompletedReminder(["cmd-bench-1"])).toContain(
+			"hotbed bench record --command-id cmd-bench-1",
+		);
+		expect(benchCommandCompletedReminder(["cmd-bench-1", "cmd-bench-2"])).toContain(
+			"--command-id <cmd-bench-1|cmd-bench-2>",
+		);
+
+		const doName = `bench-remind-${crypto.randomUUID()}`;
+		const admin = callerWithRole("admin");
+
+		expect(
+			(
+				await rpc(doName, "/hotbed.v1.ClusterService/AddProject", {
+					name: "proj",
+					repos: ["https://github.com/semistrict/proj.git"],
+				})
+			).status,
+		).toBe(200);
+
+		const sessRes = await rpc<{ id: string; reminder?: string }>(
+			doName,
+			"/hotbed.v1.SessionService/StartSession",
+			{ project: "proj", id: "bench-nudge" },
+			admin,
+		);
+		expect(sessRes.status).toBe(200);
+		expect(sessRes.data.reminder).toContain("hotbed bench record");
+		expect(sessRes.data.reminder).toContain("hotbed-benchmarks");
+
+		// Join a worker node and emit three command completions:
+		// 1) isolated --bench exit 0 -> should trigger bench record reminder
+		// 2) normal non-bench exit 0 -> should NOT trigger bench record reminder
+		// 3) isolated --bench exit 1 -> should trigger failure memory reminder, not bench record
+		const nodeCaller: CallerIdentity = {
+			...admin,
+			nodeId: "node-bench-1",
+			hostname: "ubu-bench",
+		};
+		const joinRes = await rpc<{ clusterId: string }>(
+			doName,
+			"/hotbed.v1.ClusterService/Join",
+			{},
+			nodeCaller,
+		);
+		expect(joinRes.status).toBe(200);
+		const clusterId = joinRes.data.clusterId;
+
+		expect(
+			(
+				await rpc(
+					doName,
+					"/hotbed.v1.ClusterService/Heartbeat",
+					{
+						clusterId,
+						resources: { arch: "amd64", cpus: 8, benchCpus: "4-7" },
+					},
+					nodeCaller,
+				)
+			).status,
+		).toBe(200);
+
+		// Establish the worker's event stream epoch with an initial empty checkpoint.
+		expect(
+			(
+				await rpc(
+					doName,
+					"/hotbed.v1.ClusterService/PushEvents",
+					{ clusterId, epoch: "e1", checkpoint: { seq: "0" } },
+					nodeCaller,
+				)
+			).status,
+		).toBe(200);
+
+		const pushCommandExited = async (seq: string, id: string, bench: boolean, exitCode: number) => {
+			const res = await rpc(
+				doName,
+				"/hotbed.v1.ClusterService/PushEvents",
+				{
+					clusterId,
+					epoch: "e1",
+					events: [
+						{
+							seq,
+							at: String(Date.now()),
+							command: {
+								what: "exited",
+								command: {
+									id,
+									workspaceId: "ws-1",
+									sessionId: "bench-nudge",
+									argv: "cargo bench",
+									args: ["cargo", "bench"],
+									state: exitCode === 0 ? "COMMAND_STATE_SUCCEEDED" : "COMMAND_STATE_FAILED",
+									exitCode,
+									bench,
+								},
+							},
+						},
+					],
+				},
+				nodeCaller,
+			);
+			expect(res.status).toBe(200);
+		};
+
+		// 1) Successful --bench command triggers bench recording reminder.
+		await pushCommandExited("1", "cmd-bench-ok", true, 0);
+		const poll1 = await rpc<{ cursor: string; reminder?: string }>(
+			doName,
+			"/hotbed.v1.SessionService/Poll",
+			{ sessionId: "bench-nudge", timeoutSeconds: 1 },
+			admin,
+		);
+		expect(poll1.status).toBe(200);
+		expect(poll1.data.reminder).toContain("hotbed bench record --command-id cmd-bench-ok");
+
+		// 2) Successful non-bench command does NOT trigger bench recording reminder.
+		await pushCommandExited("2", "cmd-normal-ok", false, 0);
+		const poll2 = await rpc<{ cursor: string; reminder?: string }>(
+			doName,
+			"/hotbed.v1.SessionService/Poll",
+			{ sessionId: "bench-nudge", after: poll1.data.cursor, timeoutSeconds: 1 },
+			admin,
+		);
+		expect(poll2.status).toBe(200);
+		expect(poll2.data.reminder ?? "").not.toContain("hotbed bench record");
+
+		// 3) Failed --bench command triggers failure reminder, not bench recording reminder.
+		await pushCommandExited("3", "cmd-bench-fail", true, 1);
+		const poll3 = await rpc<{ cursor: string; reminder?: string }>(
+			doName,
+			"/hotbed.v1.SessionService/Poll",
+			{ sessionId: "bench-nudge", after: poll2.data.cursor, timeoutSeconds: 1 },
+			admin,
+		);
+		expect(poll3.status).toBe(200);
+		expect(poll3.data.reminder ?? "").not.toContain("hotbed bench record");
+		expect(poll3.data.reminder).toContain("hotbed memory add");
 	});
 });

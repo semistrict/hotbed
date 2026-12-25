@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -127,6 +128,9 @@ func TestBenchRunsIsolated(t *testing.T) {
 	if spec.Slice != "hotbed_bench.slice" || !spec.NoSwap || !slices.Equal(spec.Properties, []string{"DeviceAllow=/dev/kvm rw"}) {
 		t.Errorf("the measurement's unit: slice %q, no swap %v, properties %q", spec.Slice, spec.NoSwap, spec.Properties)
 	}
+	if !strings.Contains(stderr, "hotbed bench record --command-id "+cmd.Id) {
+		t.Errorf("expected bench record reminder on stderr, got %q", stderr)
+	}
 }
 
 // Normal (non-measurement) commands default to low CPU and IO priority so
@@ -141,6 +145,9 @@ func TestNormalWorkRunsAtLowPriority(t *testing.T) {
 	code, out, stderr := c.hotbed("run", "-s", "tidy-owl", "-r", "app", "--", "sh", "-c", "echo normal")
 	if code != 0 || out != "normal\n" {
 		t.Fatalf("run: exit %d, %q, stderr %q", code, out, stderr)
+	}
+	if strings.Contains(stderr, "hotbed bench record") {
+		t.Errorf("normal run should not emit bench record reminder, stderr %q", stderr)
 	}
 	var ls pb.ListCommandsResponse
 	c.ok(&ls, "ps", "-s", "tidy-owl")

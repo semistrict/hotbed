@@ -24,6 +24,7 @@ the rest; a session start lists them, and `hotbed skills get NAME` reads one:
 | `hotbed-skills` | Adding, installing or reading Agent Skills stored in hotbed |
 | `hotbed-board` | Coordinating with other agents through threads or a task queue |
 | `hotbed-schedules` | Work should recur on a cron schedule |
+| `hotbed-benchmarks` | Recording, inspecting, or comparing benchmark and profiling measurements |
 | `hotbed-ci` | Running or debugging CI, and before a PR or push: what CI runs, let it run |
 
 ## The loop
@@ -353,6 +354,9 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   Measurements take turns with that work: what one held back runs, and ends, before the next
   starts, and time queued waiting on a measurement does not count against the 15-minute queue
   limit, so work queued behind a series of measurements waits its turn instead of being cancelled.
+  After a measurement finishes, record its metrics, description, expectations, and result
+  interpretation with `hotbed bench record --command-id CMD` (or `--file run.json`; see
+  `hotbed skills get hotbed-benchmarks`), and compare before/after runs with `hotbed bench compare`.
 - Toolchains and caches (`RUSTUP_HOME`, `CARGO_HOME`, `GOMODCACHE`, `GOCACHE`, `XDG_*`) live
   inside the workspace, so the base's downloads and builds are already there.
 

@@ -31,6 +31,7 @@ import {
 } from "../context.ts";
 import type { T3CodeThread } from "../store/sessions.ts";
 import {
+	benchCommandCompletedReminder,
 	MEMORY_FAILURE_REMINDER,
 	MEMORY_FEEDBACK_REMINDER,
 	MEMORY_SESSION_END_REMINDER,
@@ -92,6 +93,26 @@ function pollMemoryReminder(events: SessionEvent[]): string | undefined {
 	if (sawFailure) return MEMORY_FAILURE_REMINDER;
 	if (sawFeedback) return MEMORY_FEEDBACK_REMINDER;
 	return undefined;
+}
+
+function pollBenchReminder(ctrl: ControllerContext, events: SessionEvent[]): string | undefined {
+	const seen = new Set<string>();
+	const ids: string[] = [];
+	for (const ev of events) {
+		if (ev.event.case !== "command") continue;
+		const c = ev.event.value;
+		if (c.what !== CommandUpdate_What.EXITED || c.exitCode !== 0 || !c.commandId) continue;
+		if (seen.has(c.commandId)) continue;
+		seen.add(c.commandId);
+		const live = ctrl.store.commands.view(c.commandId);
+		const isBench = live
+			? live.cmd.bench
+			: (ctrl.store.commands.finished(c.commandId)?.bench ?? false);
+		if (isBench) {
+			ids.push(c.commandId);
+		}
+	}
+	return benchCommandCompletedReminder(ids);
 }
 
 export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeof SessionService> {
@@ -506,7 +527,11 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				try {
 					const res = sessionState(req.sessionId, req.after);
 					if (res.events.length > 0 || res.ended || deadline - Date.now() <= 0) {
-						res.reminder = joinReminders(pollMemoryReminder(res.events), reviewsDue());
+						res.reminder = joinReminders(
+							pollBenchReminder(ctrl, res.events),
+							pollMemoryReminder(res.events),
+							reviewsDue(),
+						);
 						return res;
 					}
 					const remaining = deadline - Date.now();
@@ -516,7 +541,11 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				}
 			}
 			const finalRes = sessionState(req.sessionId, req.after);
-			finalRes.reminder = joinReminders(pollMemoryReminder(finalRes.events), reviewsDue());
+			finalRes.reminder = joinReminders(
+				pollBenchReminder(ctrl, finalRes.events),
+				pollMemoryReminder(finalRes.events),
+				reviewsDue(),
+			);
 			return finalRes;
 		},
 	};
