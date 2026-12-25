@@ -2244,6 +2244,9 @@ export function createWorkspaceService(
 			limitMs: queue?.limitMs ?? DEFAULT_QUEUE_LIMIT_MS,
 		};
 		while (true) {
+			// Before placing, not only once it finds no room: a start resumed
+			// after its limit passed does not run however free the nodes are.
+			if (Date.now() >= queueDeadline.atMs) throw queueExpiredError(queueDeadline.limitMs);
 			try {
 				return await createWorkspaceInternal(req, "", signal, queueDeadline, ciWait, lazySession);
 			} catch (err) {
@@ -2253,9 +2256,6 @@ export function createWorkspaceService(
 				// and starving smaller queued jobs behind them (board #17013).
 				if (!req.waitForCapacity || signal?.aborted || codeOf(err) !== ErrorCode.NodesBusy) {
 					throw err;
-				}
-				if (Date.now() >= queueDeadline.atMs) {
-					throw queueExpiredError(queueDeadline.limitMs);
 				}
 			}
 		}

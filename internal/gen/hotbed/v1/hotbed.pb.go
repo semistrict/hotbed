@@ -61207,10 +61207,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"no-captureR\tnoCapture\x126\n" +
 	"\vdescription\x18\x11 \x01(\tB\x14\x82\xb5\x18\x10\n" +
 	"\vdescription\x12\x01dR\vdescription\x127\n" +
-	"\x06filter\x18\x12 \x01(\v2\x17.hotbed.v1.OutputFilterB\x06\x82\xb5\x18\x02@\x01R\x06filter\"\xb2\x01\n" +
-	"\fOutputFilter\x12\x12\n" +
-	"\x04grep\x18\x01 \x03(\tR\x04grep\x12\x18\n" +
-	"\aexclude\x18\x02 \x03(\tR\aexclude\x122\n" +
+	"\x06filter\x18\x12 \x01(\v2\x17.hotbed.v1.OutputFilterB\x06\x82\xb5\x18\x02@\x01R\x06filter\"\xd0\x01\n" +
+	"\fOutputFilter\x12!\n" +
+	"\x04grep\x18\x01 \x03(\tB\r\x82\xb5\x18\tr\aPatternR\x04grep\x12'\n" +
+	"\aexclude\x18\x02 \x03(\tB\r\x82\xb5\x18\tr\aPatternR\aexclude\x122\n" +
 	"\vignore_case\x18\x03 \x01(\bB\x11\x82\xb5\x18\r\n" +
 	"\vignore-caseR\n" +
 	"ignoreCase\x12\x18\n" +

@@ -2659,10 +2659,10 @@ message RunCommandRequest {
 message OutputFilter {
   // Only lines matching one of these RE2 regular expressions, with
   // --context lines around each. Repeatable.
-  repeated string grep = 1;
+  repeated string grep = 1 [(param) = {parse: "Pattern"}];
   // Not lines matching one of these RE2 regular expressions, as grep -v:
   // never shown, as matches or as context. Repeatable.
-  repeated string exclude = 2;
+  repeated string exclude = 2 [(param) = {parse: "Pattern"}];
   // Match grep and exclude ignoring case.
   bool ignore_case = 3 [(param) = {name: "ignore-case"}];
   // Lines of context around each grep match.

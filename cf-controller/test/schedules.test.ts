@@ -28,8 +28,9 @@ const GiB = 1024n ** 3n;
  * The scheduler over the real placement, on a cluster whose only measurement
  * node never has the memory a 10 GiB run needs.
  */
-function fullCluster(schedules: ScheduledCommand[]) {
+function fullCluster(schedules: ScheduledCommand[], opts: { clockAheadMs?: number } = {}) {
 	const runs: ScheduledRun[] = [];
+	let claims = 0;
 	const fullNode = {
 		node: create(NodeSchema, { id: "n1", hostname: "ubu1", online: true }),
 		online: true,
@@ -54,7 +55,7 @@ function fullCluster(schedules: ScheduledCommand[]) {
 		workspaces: [],
 	};
 	const ctrl = {
-		now: () => Date.now(),
+		now: () => Date.now() + (opts.clockAheadMs ?? 0),
 		waitUntil: () => {},
 		endSession: async () => {},
 		startingRuns: new Map(),
@@ -66,7 +67,10 @@ function fullCluster(schedules: ScheduledCommand[]) {
 		follows: () => 0,
 		noteSessionWork: () => {},
 		beginActiveSessionWork: () => () => {},
-		readonlyViews: () => [fullNode],
+		readonlyViews: () => {
+			claims++;
+			return [fullNode];
+		},
 		withPlacementLock: async <T>(fn: () => T) => fn(),
 		store: {
 			fleet: { addPlacement: () => {} },
@@ -102,7 +106,7 @@ function fullCluster(schedules: ScheduledCommand[]) {
 	} as unknown as ControllerContext;
 	const { helpers } = createWorkspaceService(ctrl);
 	const { runner } = createScheduleService(ctrl, helpers);
-	return { runner, helpers, runs };
+	return { runner, helpers, runs, claims: () => claims };
 }
 
 describe("a scheduled run while every node is full", () => {
@@ -148,6 +152,21 @@ describe("a scheduled run while every node is full", () => {
 			outcome: RunOutcome.NOT_STARTED,
 			reason: `cancelled: nothing can queue for more than ${says}`,
 		});
+	});
+
+	it("does not place a run whose limit passed before it was resumed", async () => {
+		const clockAheadMs = 3 * HOUR;
+		const { helpers, claims } = fullCluster([], { clockAheadMs });
+		await expect(
+			helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					sessionId: "perf-nightly-20261222-0730",
+					waitForCapacity: true,
+				}),
+				{ queue: { limitMs: 6 * HOUR, sinceMs: Date.now() + clockAheadMs - 7 * HOUR } },
+			),
+		).rejects.toThrow(/nothing can queue for more than 6h/);
+		expect(claims()).toBe(0);
 	});
 
 	it("counts the wait from when the run began, not from the placement", async () => {

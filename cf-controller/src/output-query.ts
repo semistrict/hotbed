@@ -25,6 +25,19 @@ interface StoredLine {
 	receivedAt: number;
 }
 
+/** Refuses counts no filter can apply (outq.Query.Check). */
+export function checkFilterCounts(f: { head: number; tail: number; context: number }): void {
+	if (f.head > 0 && f.tail > 0) {
+		throw hotbedError(ErrorCode.InvalidArgs, "--head and --tail ask for both ends: take one");
+	}
+	if (f.head < 0 || f.tail < 0 || f.context < 0) {
+		throw hotbedError(ErrorCode.InvalidArgs, "counts and line numbers may not be negative");
+	}
+	if (f.context > MAX_CONTEXT) {
+		throw hotbedError(ErrorCode.InvalidArgs, `--context ${f.context}: at most ${MAX_CONTEXT}`);
+	}
+}
+
 function compilePatterns(
 	patterns: readonly string[],
 	ignoreCase: boolean,
@@ -455,25 +468,12 @@ class StoredOutputQueryState {
 				`--timeout ${req.timeoutSeconds}s may not be negative`,
 			);
 		}
-		if (req.head > 0 && req.tail > 0) {
-			throw hotbedError(ErrorCode.InvalidArgs, "--head and --tail ask for both ends: take one");
-		}
-		if (
-			req.head < 0 ||
-			req.tail < 0 ||
-			req.context < 0 ||
-			req.maxLines < 0 ||
-			req.from < 0n ||
-			req.to < 0n ||
-			req.after < 0n
-		) {
+		checkFilterCounts(req);
+		if (req.maxLines < 0 || req.from < 0n || req.to < 0n || req.after < 0n) {
 			throw hotbedError(ErrorCode.InvalidArgs, "counts and line numbers may not be negative");
 		}
 		if (req.to > 0n && req.from > req.to) {
 			throw hotbedError(ErrorCode.InvalidArgs, `--from ${req.from} is past --to ${req.to}`);
-		}
-		if (req.context > MAX_CONTEXT) {
-			throw hotbedError(ErrorCode.InvalidArgs, `--context ${req.context}: at most ${MAX_CONTEXT}`);
 		}
 
 		this.filter = requestFilter(req);

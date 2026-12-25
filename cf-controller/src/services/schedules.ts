@@ -12,6 +12,7 @@ import {
 	ScheduledRunSchema,
 	ScheduleService,
 	StopCommandRequestSchema,
+	type RunCommandRequest,
 	type ScheduledCommand,
 	type ScheduledRun,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
@@ -23,6 +24,7 @@ import { formatInTimeZone, parseCron } from "../cron.ts";
 import { ErrorCode, codeOf, fromUnknownError, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { checkCommandDescription } from "../ids.ts";
+import { checkFilterCounts } from "../output-query.ts";
 import { queueLimitMs } from "../queue-limit.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
 
@@ -31,6 +33,32 @@ const RUNS_LISTED = 10;
 const RUNS_SHOWN = 50;
 const MAX_SCHEDULE_NAME = 30;
 const SCHEDULE_NAME_RE = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+
+/** The least memory a run may ask its VM's guest to see (the worker's minVMMemory). */
+const MIN_VM_MEMORY_BYTES = 512n * 1024n * 1024n;
+
+/**
+ * Refuses a command that every worker would refuse whatever its node, rather
+ * than let each of its schedule's runs fail to start. A filter's patterns are
+ * the client's to check (cliHooks.Pattern): there is no RE2 here.
+ */
+function checkEveryRunCouldStart(cmd: RunCommandRequest): void {
+	cmd.description = checkCommandDescription(cmd.description);
+	const priority = cmd.limits?.priority ?? 0;
+	if (priority < -100 || priority > 100) {
+		throw hotbedError(ErrorCode.InvalidArgs, `priority ${priority} out of range [-100, 100]`);
+	}
+	if (cmd.vmCpus < 0) {
+		throw hotbedError(ErrorCode.InvalidArgs, `--vm-cpus ${cmd.vmCpus} must not be negative`);
+	}
+	if (cmd.vmMemoryBytes !== 0n && cmd.vmMemoryBytes < MIN_VM_MEMORY_BYTES) {
+		throw hotbedError(
+			ErrorCode.InvalidArgs,
+			`--vm-mem ${cmd.vmMemoryBytes} bytes: a VM takes at least 512M`,
+		);
+	}
+	if (cmd.filter) checkFilterCounts(cmd.filter);
+}
 
 export interface ScheduleRunner {
 	tickSchedules(): Promise<void>;
@@ -362,12 +390,7 @@ export function createScheduleService(
 					throw hotbedError(ErrorCode.InvalidArgs, `env "${kv}" is not KEY=VALUE`);
 				}
 			}
-			// What every run would refuse is refused now.
-			sc.command.description = checkCommandDescription(sc.command.description);
-			const priority = sc.command.limits?.priority ?? 0;
-			if (priority < -100 || priority > 100) {
-				throw hotbedError(ErrorCode.InvalidArgs, `priority ${priority} out of range [-100, 100]`);
-			}
+			checkEveryRunCouldStart(sc.command);
 			sc.command.workspaceId = "";
 			sc.command.id = "";
 			sc.command.attached = false;
