@@ -26,6 +26,7 @@ import (
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1cli"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/outq"
 )
 
 // The commands hotbed.proto declares (see "commands and tools" there) are
@@ -363,6 +364,16 @@ func (cliHooks) Seconds(_ context.Context, _ *apicmd.Call, text string) (int64, 
 }
 
 // Priority reads a scheduling priority: a word or an integer.
+// Pattern reads an output filter's pattern, refusing one the worker could not
+// compile. The controller cannot: it has no RE2.
+func (cliHooks) Pattern(_ context.Context, _ *apicmd.Call, text string) (string, error) {
+	err := outq.CheckFilter(&pb.OutputFilter{Grep: []string{text}})
+	if pe, ok := errors.AsType[*outq.PatternError](err); ok {
+		return "", pe.Err
+	}
+	return text, err
+}
+
 func (cliHooks) Priority(_ context.Context, _ *apicmd.Call, text string) (int32, error) {
 	return parsePriority(text)
 }

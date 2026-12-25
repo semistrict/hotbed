@@ -306,6 +306,24 @@ func TestScheduleRefusesWhatItsRunsWould(t *testing.T) {
 			}
 		}
 	}
+	for _, tt := range []struct {
+		flags []string
+		want  string
+	}{
+		{[]string{"--grep", "["}, `--grep "["`},
+		{[]string{"--exclude", ""}, "an empty pattern matches every line"},
+		{[]string{"--head", "1", "--tail", "1"}, "--head and --tail ask for both ends"},
+		{[]string{"--context", "51"}, "--context 51: at most 50"},
+		{[]string{"--vm-mem", "128M"}, "a VM takes at least 512M"},
+		{[]string{"--vm-cpus=-1"}, "--vm-cpus -1 must not be negative"},
+	} {
+		args := append([]string{"schedule", "add", "new", "-r", "app", "--cron", nightly}, tt.flags...)
+		if _, e := c.fails(append(args, "--", "true")...); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, tt.want) {
+			t.Errorf("schedule add %q = %+v, want %q", tt.flags, e, tt.want)
+		}
+	}
+	// RE2 syntax JavaScript has not is no reason to refuse a filter.
+	c.ok(nil, "schedule", "add", "filtered", "-r", "app", "--cron", nightly, "--grep", `(?i)\Qa(b\E`, "--", "true")
 	if _, e := c.fails("schedule", "show", "new"); e.Code != api.CodeNotFound {
 		t.Errorf("show of the refused schedule: %+v", e)
 	}
