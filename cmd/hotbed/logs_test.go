@@ -268,9 +268,12 @@ func TestLogsReadableAfterControllerAndWorkerRestartWithLostDB(t *testing.T) {
 	if _, ok := c.engine().Command(cmd.Id); ok {
 		t.Fatalf("expected worker to have lost %s after DB wipe", cmd.Id)
 	}
-	if f, ok, err := c.store.Finished(t.Context(), cmd.Id); err != nil || !ok || f.Failure != "lost" || f.SessionId != "crab-log" {
-		t.Fatalf("history of %s = %v (ok=%v err=%v), want it lost, in crab-log", cmd.Id, f, ok, err)
-	}
+	// The controller learns so from the worker's events, which may come after
+	// the heartbeat that has it online.
+	c.eventually("history to have it lost, in crab-log", func() bool {
+		f, ok, err := c.store.Finished(t.Context(), cmd.Id)
+		return err == nil && ok && f.Failure == "lost" && f.SessionId == "crab-log"
+	})
 
 	for _, args := range [][]string{
 		{"logs", cmd.Id},
