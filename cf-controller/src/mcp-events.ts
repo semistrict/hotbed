@@ -6,7 +6,7 @@ import {
 	type ServerExtension,
 } from "@modelcontextprotocol/server";
 import { skillExtension } from "./mcp-skills.ts";
-import { registerTools, type Call } from "./mcp-tools.ts";
+import { registerTools, type Call, type RecordCall } from "./mcp-tools.ts";
 import { z } from "zod";
 import type { QuestionStore } from "./store/questions.ts";
 
@@ -117,6 +117,7 @@ export async function handleMcp(
 	org: string,
 	now: () => number,
 	call: Call,
+	record: RecordCall,
 ): Promise<Response> {
 	if (
 		request.headers.has("Origin") &&
@@ -151,7 +152,7 @@ export async function handleMcp(
 				{ name: "hotbed", version: "1.0.0" },
 				{ extensions: [events, skills] },
 			);
-			registerTools(server, call, project);
+			registerTools(server, call, project, now, record);
 			return server;
 		},
 		{ legacy: "stateless", maxRequestBodySize: 24 * 1024 * 1024 },

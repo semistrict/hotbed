@@ -358,6 +358,41 @@ Wait, two minutes at most, for what happens in the session: its commands admitte
 | `--after` |  | Return events after this cursor (default: after the last ones a poll of this session on this machine returned; 0 for all of them). |
 | `--timeout` |  | Seconds to wait for an event: at most and by default 120. |
 
+## `call`
+
+See how sessions use hotbed itself: each hotbed command and MCP tool call, how long it took and how it ended.
+
+### `hotbed call ls`
+
+List the hotbed commands and MCP tool calls sessions made, newest first: which command, with which flags (never their values), when, for how long, and how it ended. What ran in a workspace is hotbed ps -e.
+
+*MCP tool: `call_ls` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Only this project's sessions' (default: HOTBED_PROJECT, else the session's project, else the one holding this checkout's repo). |
+| `--all-projects` |  | Every project's. |
+| `--by-session` |  | Only this session's. |
+| `--command` |  | Only this command's, such as "output" or "board task claim". |
+| `--outcome` |  | Only those that ended so. |
+| `--since` |  | How far back, such as 1h, 24h or 7d (default 24h); "all" for every one kept, 30 days. |
+| `-n`, `--limit` |  | At most this many (default 50, at most 1000). |
+
+### `hotbed call stats`
+
+Count sessions' hotbed commands and MCP tool calls, by command or by who made them: how many, how each ended, and how long they took. The most called first.
+
+*MCP tool: `call_stats` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Only this project's sessions' (default: HOTBED_PROJECT, else the session's project, else the one holding this checkout's repo). |
+| `--all-projects` |  | Every project's. |
+| `--by` |  | Count by command (the default), session, model, project, build or error. |
+| `--by-session` |  | Only this session's. |
+| `--command` |  | Only this command's, such as "output" or "board task claim". |
+| `--since` |  | How far back, such as 1h, 24h or 7d (default 7d); "all" for every one kept, 30 days. |
+
 ## `ps`
 
 ### `hotbed ps`

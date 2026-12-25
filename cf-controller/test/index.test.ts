@@ -22,6 +22,8 @@ import {
 	BaseState,
 	BoardService,
 	BoardTaskState,
+	CallClient,
+	CallOutcome,
 	CheckpointSchema,
 	CIService,
 	CladefsCellSchema,
@@ -3693,6 +3695,20 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		const id = (added.structuredContent as { questions: { id: number }[] }).questions[0].id;
 		expect(await call("question_show", { id })).toMatchObject({ structuredContent: { id } });
 		expect(await call("question_show", {})).toMatchObject({ isError: true });
+		// The tool calls are kept for the session: which and how each ended.
+		await call("question_ls", { session, project: "no-such-project" });
+		const { calls } = await owner.sessions.listCalls({ bySession: session });
+		expect(calls.map((c) => [c.command, c.flags, c.client, c.outcome, c.errorCode])).toEqual([
+			["question ls", ["session", "project"], CallClient.MCP, CallOutcome.ERROR, "NOT_FOUND"],
+			[
+				"question add",
+				["session", "no_answer_wake", "questions"],
+				CallClient.MCP,
+				CallOutcome.OK,
+				"",
+			],
+			["session start", [], CallClient.MCP, CallOutcome.OK, ""],
+		]);
 		const poll = { name: "question.answered", arguments: { questionId: id } };
 		const { cursor } = await request("events/poll", poll);
 		expect(await call("question_answer", { id, pick: ["B"] })).toMatchObject({

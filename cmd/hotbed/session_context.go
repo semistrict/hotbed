@@ -238,6 +238,7 @@ func unbindSession(d deps, sessionID string) error {
 //  2. T3CODE_THREAD_ID mapping in ~/.hotbed/sessions.json
 //  3. current git worktree mapping in ~/.hotbed/sessions.json
 func (f sessionFlag) lookupBinding(ctx context.Context, d deps) (b sessionBinding, found bool, err error) {
+	defer func() { d.call.inSession(b.ID) }()
 	if s := strings.TrimSpace(f.Session); s != "" {
 		if d.env("HOTBED_SESSION") == s {
 			return sessionBinding{ID: s, Source: "env", Key: "HOTBED_SESSION"}, true, nil

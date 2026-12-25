@@ -491,6 +491,13 @@
 			"when": 1798193028167,
 			"tag": "0069_nostalgic_polaris",
 			"breakpoints": true
+		},
+		{
+			"idx": 70,
+			"version": "6",
+			"when": 1798197309574,
+			"tag": "0070_fair_gressill",
+			"breakpoints": true
 		}
 	]
 }

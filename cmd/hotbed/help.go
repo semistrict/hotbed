@@ -26,7 +26,7 @@ var topLevelSections = []commandSection{
 	},
 	{
 		title:    "Debugging & profiling",
-		commands: []string{"inspect", "sample", "samples", "trace", "profile", "bench", "diagnostics"},
+		commands: []string{"inspect", "sample", "samples", "trace", "profile", "bench", "diagnostics", "call"},
 	},
 	{
 		title:    "Projects, bases & CI",

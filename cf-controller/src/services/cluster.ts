@@ -91,7 +91,7 @@ import {
 } from "../context.ts";
 import { setupStepsReminder } from "../reminders.ts";
 import { ErrorCode, codeOf, hotbedError } from "../errors.ts";
-import { parseDurationMs } from "../durations.ts";
+import { parseSinceMs } from "../durations.ts";
 import { buildFreshenSummary, isFreshenActive, quantile, withLiveState } from "../freshens.ts";
 import { canonicalRemote, validateRepoURL } from "../gitops.ts";
 import { parseBuildNumber } from "../version.ts";
@@ -226,13 +226,6 @@ const SHARED_BASE_RETIRE_GRACE_MS = 15 * 60_000;
 export function reportsHeldBases(req: HeartbeatRequest, wantBuild: number): boolean {
 	if (!(req.resources?.runtimes ?? []).some((r) => r === "vm" || r === "cladefs")) return false;
 	return wantBuild === 0 || parseBuildNumber(req.resources?.version ?? "") >= wantBuild;
-}
-
-function parseFreshenSinceMs(raw: string, nowMs: number): number {
-	const s = raw.trim().toLowerCase();
-	if (!s) return nowMs - DEFAULT_FRESHEN_WINDOW_MS;
-	if (s === "all" || s === "0") return 0;
-	return Math.max(0, nowMs - parseDurationMs(s, "--since duration", '"1h", "24h", "7d", or "all"'));
 }
 
 function checkProjectName(name: string): void {
@@ -1157,7 +1150,7 @@ export function createClusterService(
 
 		listFreshens(req) {
 			const nowMs = ctrl.now();
-			const sinceMs = parseFreshenSinceMs(req.since, nowMs);
+			const sinceMs = parseSinceMs(req.since, nowMs, DEFAULT_FRESHEN_WINDOW_MS);
 			const validStates = new Set<FreshenState>([
 				FreshenState.UNSPECIFIED,
 				FreshenState.QUEUED,

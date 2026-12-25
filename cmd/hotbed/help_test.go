@@ -135,12 +135,12 @@ func TestCLIHelpDoesNotLeakInternalRPCNames(t *testing.T) {
 func TestBoardLsAliasAndActionableParseErrorSuggestions(t *testing.T) {
 	t.Parallel()
 	for _, alias := range []string{"ls", "list"} {
-		cmd, _, _, _, err := parse([]string{"board", alias, "-p", "hotbed"}, &bytes.Buffer{}, noEnv)
+		inv, err := parse([]string{"board", alias, "-p", "hotbed"}, &bytes.Buffer{}, noEnv)
 		if err != nil {
 			t.Fatalf("parse board %s: %v", alias, err)
 		}
-		if _, ok := cmd.(*boardReadCmd); !ok {
-			t.Fatalf("board %s parsed as %T, want *boardReadCmd", alias, cmd)
+		if _, ok := inv.cmd.(*boardReadCmd); !ok {
+			t.Fatalf("board %s parsed as %T, want *boardReadCmd", alias, inv.cmd)
 		}
 	}
 
@@ -194,7 +194,7 @@ func TestLimitFlagShortAliasConsistent(t *testing.T) {
 		{"admin", "discover", "-n", "5"},
 	}
 	for _, args := range cases {
-		if _, _, _, _, err := parse(args, &bytes.Buffer{}, noEnv); err != nil {
+		if _, err := parse(args, &bytes.Buffer{}, noEnv); err != nil {
 			t.Errorf("parse %v failed: %v", args, err)
 		}
 	}

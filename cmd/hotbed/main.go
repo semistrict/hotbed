@@ -20,6 +20,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cliauth"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/setup"
 	"github.com/semistrict/hotbed/internal/version"
 	"github.com/semistrict/hotbed/internal/worker"
@@ -55,20 +56,38 @@ func main() {
 }
 
 // run parses args, runs the command they name, and prints its output to
-// stdout. It returns the exit status.
+// stdout, recording the call for its session. It returns the exit status.
 func run(ctx context.Context, args []string, d deps) int {
-	cmd, name, opts, exitCode, err := parse(args, d.stdout, d.getenv)
-	if exitCode != nil {
-		return *exitCode
+	started := time.Now()
+	inv, err := parse(args, d.stdout, d.getenv)
+	if recordsItsCall(inv.cmd) {
+		d.call = beginCall(ctx, d, started, pb.CallClient_CALL_CLIENT_CLI, inv.name, inv.flags)
 	}
-	if err != nil {
-		writeFailure(d.stdout, d.stderr, name, invalidArgs(name, err), opts)
-		return exitInvalidArgs
+	code := exitInvalidArgs
+	switch {
+	case err != nil:
+		err = invalidArgs(inv.name, err)
+		writeFailure(d.stdout, d.stderr, inv.name, toAPIError(err), inv.opts)
+	case inv.exitCode != nil:
+		code = *inv.exitCode
+	default:
+		code, err = execute(ctx, inv, d)
+	}
+	d.call.end(ctx, code, err)
+	return code
+}
+
+// execute runs the command inv names, printing its output or why it failed,
+// and returns its exit status and that failure.
+func execute(ctx context.Context, inv invocation, d deps) (int, error) {
+	cmd, name, opts := inv.cmd, inv.name, inv.opts
+	fail := func(code int, err error) (int, error) {
+		writeFailure(d.stdout, d.stderr, name, toAPIError(err), opts)
+		return code, err
 	}
 	if opts.JQ != "" {
 		if _, err := gojq.Parse(opts.JQ); err != nil {
-			writeFailure(d.stdout, d.stderr, name, api.Errorf(api.CodeInvalidArgs, "invalid --jq expression: %v", err), opts)
-			return exitInvalidArgs
+			return fail(exitInvalidArgs, api.Errorf(api.CodeInvalidArgs, "invalid --jq expression: %v", err))
 		}
 	}
 	d.output = opts
@@ -79,13 +98,14 @@ func run(ctx context.Context, args []string, d deps) int {
 	if c, ok := cmd.(interface{ callController(addr string, d deps) }); ok {
 		addr, err := d.controller()
 		if err != nil {
-			writeFailure(d.stdout, d.stderr, name, toAPIError(err), opts)
-			return exitError
+			return fail(exitError, err)
 		}
 		c.callController(addr, d)
 		if d.cockpit, err = newCockpit(addr); err != nil {
-			writeFailure(d.stdout, d.stderr, name, toAPIError(err), opts)
-			return exitError
+			return fail(exitError, err)
+		}
+		if err := sendEarlierCalls(ctx, d, addr, name); err != nil {
+			return fail(exitError, err)
 		}
 		d = watchProgress(d)
 		if name != "upgrade" {
@@ -98,33 +118,30 @@ func run(ctx context.Context, args []string, d deps) int {
 		code, printed, err := raw.Raw(ctx, d)
 		if err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
-				return signalExitCode(cancelSignal(ctx))
+				return signalExitCode(cancelSignal(ctx)), err
 			}
 			if printed {
 				// The command's output is already on stdout; say what went
 				// wrong where it cannot be mistaken for that output.
 				fmt.Fprintf(d.stderr, "hotbed: %v\n", toAPIError(err))
-				return exitError
+				return exitError, err
 			}
-			writeFailure(d.stdout, d.stderr, name, toAPIError(err), opts)
-			return exitError
+			return fail(exitError, err)
 		}
-		return code
+		return code, nil
 	}
 	data, err := cmd.Exec(ctx, d)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
-			return signalExitCode(cancelSignal(ctx))
+			return signalExitCode(cancelSignal(ctx)), err
 		}
-		writeFailure(d.stdout, d.stderr, name, toAPIError(err), opts)
-		return exitError
+		return fail(exitError, err)
 	}
 	d.cockpit.fill(data)
 	if err := writeOutput(d.stdout, name, cmd, data, opts); err != nil {
-		writeFailure(d.stdout, d.stderr, name, toAPIError(err), opts)
-		return exitError
+		return fail(exitError, err)
 	}
-	return exitOK
+	return exitOK, nil
 }
 
 // cacheDir is where the CLI keeps per-session state, such as wait cursors.

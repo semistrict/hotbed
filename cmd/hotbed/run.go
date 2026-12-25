@@ -632,6 +632,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if progress != nil {
 		progress.stop()
 	}
+	d.call.ran(cmd.Id)
 	if cmd.Project == "" {
 		cmd.Project = ws.Project
 	}

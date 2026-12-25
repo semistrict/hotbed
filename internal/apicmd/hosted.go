@@ -110,6 +110,7 @@ func (s *Schema) HostedCatalog() ([]byte, error) {
 			delete(t.InputSchema, "required")
 		}
 		catalog = append(catalog, map[string]any{
+			"command":   c.Name(),
 			"procedure": "/" + string(c.Method.Parent().FullName()) + "/" + string(c.Method.Name()),
 			"bindings":  bindings,
 			"fixed":     fixed,

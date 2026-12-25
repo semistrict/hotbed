@@ -1494,6 +1494,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				this.ctx.id.toString(),
 				() => this.ctrl.now(),
 				controllerCall(request, this.dispatcher, caller, this.builds.currentBuildNumber()),
+				(made) => this.store.calls.add([made]),
 			);
 		}
 

@@ -370,6 +370,10 @@ service ClusterService {
 // any repos on any nodes, and an agent waits on everything that happens to
 // the commands it runs in them.
 service SessionService {
+  option (group) = {
+    name: "call"
+    help: "See how sessions use hotbed itself: each hotbed command and MCP tool call, how long it took and how it ended."
+  };
   // StartSession starts a session in a project: the one named, or else the
   // one project that holds the caller's checkout's repo. A repo no project
   // holds is a project of its own, made for it.
@@ -420,6 +424,36 @@ service SessionService {
       read_only: true
       after: ["SavePollCursor"]
       format: "{{range .events}}{{template \"event\" .}}\n{{else}}{{if not .ended}}nothing yet ({{.live}} live)\n{{end}}{{end}}{{if .ended}}session ended: {{.endReason}}\n{{end}}{{with .reminder}}{{.}}\n{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}"
+    };
+  }
+  // RecordCalls keeps what sessions called hotbed for: the CLI, and hotbed
+  // mcp, note each call on their machine and send it with a later one. A call
+  // already kept is left as it is, so it can be sent again.
+  rpc RecordCalls(RecordCallsRequest) returns (RecordCallsResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // List the hotbed commands and MCP tool calls sessions made, newest first:
+  // which command, with which flags (never their values), when, for how long,
+  // and how it ended. What ran in a workspace is hotbed ps -e.
+  rpc ListCalls(ListCallsRequest) returns (ListCallsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "call ls"
+      session: true
+      read_only: true
+      format: "{{callList .}}"
+    };
+  }
+  // Count sessions' hotbed commands and MCP tool calls, by command or by who
+  // made them: how many, how each ended, and how long they took. The most
+  // called first.
+  rpc SummarizeCalls(SummarizeCallsRequest) returns (SummarizeCallsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "call stats"
+      session: true
+      read_only: true
+      format: "{{callStats .}}"
     };
   }
 }
@@ -3509,6 +3543,170 @@ message SessionEvents {
   // Contextual reminder for the agent when events include failures, user
   // decisions, or review feedback worth saving as a memory.
   optional string reminder = 6;
+}
+
+// How a call of hotbed ended.
+enum CallOutcome {
+  CALL_OUTCOME_UNSPECIFIED = 0;
+  // hotbed did what it was asked.
+  CALL_OUTCOME_OK = 1;
+  // hotbed did what it was asked, and the command it ran for the caller
+  // failed: SessionCall.exit_code is that command's.
+  CALL_OUTCOME_COMMAND_FAILED = 2;
+  // hotbed refused or failed: error_code and error say why.
+  CALL_OUTCOME_ERROR = 3;
+  // A signal stopped it, such as its caller's own time limit.
+  CALL_OUTCOME_INTERRUPTED = 4;
+  // It was killed: when it ended is not known.
+  CALL_OUTCOME_KILLED = 5;
+}
+
+// What a call of hotbed came through.
+enum CallClient {
+  CALL_CLIENT_UNSPECIFIED = 0;
+  // The hotbed command line.
+  CALL_CLIENT_CLI = 1;
+  // An MCP tool: hotbed mcp's, or the controller's own.
+  CALL_CLIENT_MCP = 2;
+}
+
+// One hotbed command or MCP tool call a session made. It holds no argument's
+// value and nothing that was printed but an error's message.
+message SessionCall {
+  // Chosen by the client, so that sending a call twice keeps it once.
+  string id = 1;
+  string session_id = 2;
+  // Which one, as the command line names it, such as "board task claim";
+  // empty when what was given names none.
+  string command = 3;
+  // The flags given, by name; an MCP tool's arguments.
+  repeated string flags = 4;
+  CallClient client = 5;
+  int64 started_at = 6;
+  // Unset when it was killed.
+  optional int64 ended_at = 7;
+  CallOutcome outcome = 8;
+  int32 exit_code = 9;
+  // The error's code, such as INVALID_ARGS, and its message, cut to 300
+  // bytes.
+  string error_code = 10;
+  string error = 11;
+  // The command it ran in a workspace, for one that did (hotbed run).
+  string command_id = 12;
+  // The client's build, 0 for a dev build.
+  int64 build = 13;
+  // The session's project; the controller fills it in.
+  string project = 14;
+}
+
+message RecordCallsRequest {
+  repeated SessionCall calls = 1;
+}
+
+message RecordCallsResponse {}
+
+message ListCallsRequest {
+  oneof scope {
+    // Only this project's sessions' (default: HOTBED_PROJECT, else the
+    // session's project, else the one holding this checkout's repo).
+    string project = 1 [(param) = {
+      short: "p"
+      default: "env:HOTBED_PROJECT"
+    }];
+    // Every project's.
+    bool all_projects = 2;
+  }
+  // Only this session's.
+  string by_session = 3;
+  // Only this command's, such as "output" or "board task claim".
+  string command = 4;
+  // Only those that ended so.
+  CallOutcome outcome = 5;
+  // How far back, such as 1h, 24h or 7d (default 24h); "all" for every one kept, 30 days.
+  string since = 6;
+  // At most this many (default 50, at most 1000).
+  int32 limit = 7 [(param) = {short: "n"}];
+  string session_id = 8 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string remote = 9 [(param) = {
+    hidden: true
+    default: "checkout_remote"
+  }];
+}
+
+message ListCallsResponse {
+  repeated SessionCall calls = 1;
+  // How many older ones match, beyond limit.
+  int32 more = 2;
+}
+
+// What calls are counted by.
+enum CallGrouping {
+  CALL_GROUPING_UNSPECIFIED = 0;
+  CALL_GROUPING_COMMAND = 1;
+  CALL_GROUPING_SESSION = 2;
+  // The model the session declared.
+  CALL_GROUPING_MODEL = 3;
+  CALL_GROUPING_PROJECT = 4;
+  // The client's build: how a release changed things.
+  CALL_GROUPING_BUILD = 5;
+  // The error's code; only calls that ended in one.
+  CALL_GROUPING_ERROR = 6;
+}
+
+message SummarizeCallsRequest {
+  oneof scope {
+    // Only this project's sessions' (default: HOTBED_PROJECT, else the
+    // session's project, else the one holding this checkout's repo).
+    string project = 1 [(param) = {
+      short: "p"
+      default: "env:HOTBED_PROJECT"
+    }];
+    // Every project's.
+    bool all_projects = 2;
+  }
+  // Count by command (the default), session, model, project, build or error.
+  CallGrouping by = 3;
+  // Only this session's.
+  string by_session = 4;
+  // Only this command's, such as "output" or "board task claim".
+  string command = 5;
+  // How far back, such as 1h, 24h or 7d (default 7d); "all" for every one kept, 30 days.
+  string since = 6;
+  string session_id = 7 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string remote = 8 [(param) = {
+    hidden: true
+    default: "checkout_remote"
+  }];
+}
+
+message SummarizeCallsResponse {
+  // The most calls first.
+  repeated CallSummary groups = 1;
+  // Every call counted, together.
+  CallSummary total = 2;
+}
+
+message CallSummary {
+  // What its calls have in common: a command, session, model, project, build
+  // or error code, as asked; empty where they have none.
+  string key = 1;
+  int32 calls = 2;
+  // The sessions that made them.
+  int32 sessions = 3;
+  // How they ended (CallOutcome).
+  int32 ok = 4;
+  int32 command_failed = 5;
+  int32 errors = 6;
+  int32 interrupted = 7;
+  int32 killed = 8;
+  // How long they took; the killed are left out.
+  DurationStats duration = 9;
 }
 
 // Something that happened in a session: to one of its commands or

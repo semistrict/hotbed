@@ -179,6 +179,13 @@ const (
 	SessionServiceWatchSessionProcedure = "/hotbed.v1.SessionService/WatchSession"
 	// SessionServicePollProcedure is the procedure name of the SessionService's Poll RPC.
 	SessionServicePollProcedure = "/hotbed.v1.SessionService/Poll"
+	// SessionServiceRecordCallsProcedure is the procedure name of the SessionService's RecordCalls RPC.
+	SessionServiceRecordCallsProcedure = "/hotbed.v1.SessionService/RecordCalls"
+	// SessionServiceListCallsProcedure is the procedure name of the SessionService's ListCalls RPC.
+	SessionServiceListCallsProcedure = "/hotbed.v1.SessionService/ListCalls"
+	// SessionServiceSummarizeCallsProcedure is the procedure name of the SessionService's
+	// SummarizeCalls RPC.
+	SessionServiceSummarizeCallsProcedure = "/hotbed.v1.SessionService/SummarizeCalls"
 	// WorkspaceServiceCreateWorkspaceProcedure is the procedure name of the WorkspaceService's
 	// CreateWorkspace RPC.
 	WorkspaceServiceCreateWorkspaceProcedure = "/hotbed.v1.WorkspaceService/CreateWorkspace"
@@ -2395,6 +2402,30 @@ var (
 			IdempotencyLevel: connect.IdempotencyIdempotent,
 		}
 	})
+	sessionServiceRecordCallsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("SessionService").Methods().ByName("RecordCalls"),
+			Procedure:        SessionServiceRecordCallsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	sessionServiceListCallsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("SessionService").Methods().ByName("ListCalls"),
+			Procedure:        SessionServiceListCallsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	sessionServiceSummarizeCallsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("SessionService").Methods().ByName("SummarizeCalls"),
+			Procedure:        SessionServiceSummarizeCallsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
 )
 
 // SessionServiceClient is a client for the hotbed.v1.SessionService service.
@@ -2433,6 +2464,18 @@ type SessionServiceClient interface {
 	// machine's last poll of the session left off, so each event comes once.
 	// Nothing after two minutes: nothing happened yet; poll again.
 	Poll(context.Context, *v1.PollRequest) (*v1.SessionEvents, error)
+	// RecordCalls keeps what sessions called hotbed for: the CLI, and hotbed
+	// mcp, note each call on their machine and send it with a later one. A call
+	// already kept is left as it is, so it can be sent again.
+	RecordCalls(context.Context, *v1.RecordCallsRequest) (*v1.RecordCallsResponse, error)
+	// List the hotbed commands and MCP tool calls sessions made, newest first:
+	// which command, with which flags (never their values), when, for how long,
+	// and how it ended. What ran in a workspace is hotbed ps -e.
+	ListCalls(context.Context, *v1.ListCallsRequest) (*v1.ListCallsResponse, error)
+	// Count sessions' hotbed commands and MCP tool calls, by command or by who
+	// made them: how many, how each ended, and how long they took. The most
+	// called first.
+	SummarizeCalls(context.Context, *v1.SummarizeCallsRequest) (*v1.SummarizeCallsResponse, error)
 }
 
 // NewSessionServiceClient constructs a client for the hotbed.v1.SessionService service. Multiple
@@ -2498,6 +2541,18 @@ type SessionServiceHandler interface {
 	// machine's last poll of the session left off, so each event comes once.
 	// Nothing after two minutes: nothing happened yet; poll again.
 	Poll(context.Context, *v1.PollRequest) (*v1.SessionEvents, error)
+	// RecordCalls keeps what sessions called hotbed for: the CLI, and hotbed
+	// mcp, note each call on their machine and send it with a later one. A call
+	// already kept is left as it is, so it can be sent again.
+	RecordCalls(context.Context, *v1.RecordCallsRequest) (*v1.RecordCallsResponse, error)
+	// List the hotbed commands and MCP tool calls sessions made, newest first:
+	// which command, with which flags (never their values), when, for how long,
+	// and how it ended. What ran in a workspace is hotbed ps -e.
+	ListCalls(context.Context, *v1.ListCallsRequest) (*v1.ListCallsResponse, error)
+	// Count sessions' hotbed commands and MCP tool calls, by command or by who
+	// made them: how many, how each ended, and how long they took. The most
+	// called first.
+	SummarizeCalls(context.Context, *v1.SummarizeCallsRequest) (*v1.SummarizeCallsResponse, error)
 }
 
 // RegisterSessionServiceHandler registers svc as the hotbed.v1.SessionService implementation on
@@ -2512,6 +2567,9 @@ func RegisterSessionServiceHandler(server *connect.Server, svc SessionServiceHan
 		connect.Method{Spec: sessionServiceEndSessionSpec(), Handler: adapter.endSession},
 		connect.Method{Spec: sessionServiceWatchSessionSpec(), Handler: adapter.watchSession},
 		connect.Method{Spec: sessionServicePollSpec(), Handler: adapter.poll},
+		connect.Method{Spec: sessionServiceRecordCallsSpec(), Handler: adapter.recordCalls},
+		connect.Method{Spec: sessionServiceListCallsSpec(), Handler: adapter.listCalls},
+		connect.Method{Spec: sessionServiceSummarizeCallsSpec(), Handler: adapter.summarizeCalls},
 	)
 }
 
@@ -2560,6 +2618,18 @@ func (UnimplementedSessionServiceHandler) WatchSession(context.Context, *v1.Watc
 
 func (UnimplementedSessionServiceHandler) Poll(context.Context, *v1.PollRequest) (*v1.SessionEvents, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.SessionService.Poll is not implemented")
+}
+
+func (UnimplementedSessionServiceHandler) RecordCalls(context.Context, *v1.RecordCallsRequest) (*v1.RecordCallsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.SessionService.RecordCalls is not implemented")
+}
+
+func (UnimplementedSessionServiceHandler) ListCalls(context.Context, *v1.ListCallsRequest) (*v1.ListCallsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.SessionService.ListCalls is not implemented")
+}
+
+func (UnimplementedSessionServiceHandler) SummarizeCalls(context.Context, *v1.SummarizeCallsRequest) (*v1.SummarizeCallsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.SessionService.SummarizeCalls is not implemented")
 }
 
 type sessionServiceClient struct {
@@ -2617,6 +2687,30 @@ func (c *sessionServiceClient) WatchSession(ctx context.Context, req *v1.WatchSe
 func (c *sessionServiceClient) Poll(ctx context.Context, req *v1.PollRequest) (*v1.SessionEvents, error) {
 	var res v1.SessionEvents
 	if err := c.client.CallUnary(ctx, sessionServicePollSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *sessionServiceClient) RecordCalls(ctx context.Context, req *v1.RecordCallsRequest) (*v1.RecordCallsResponse, error) {
+	var res v1.RecordCallsResponse
+	if err := c.client.CallUnary(ctx, sessionServiceRecordCallsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *sessionServiceClient) ListCalls(ctx context.Context, req *v1.ListCallsRequest) (*v1.ListCallsResponse, error) {
+	var res v1.ListCallsResponse
+	if err := c.client.CallUnary(ctx, sessionServiceListCallsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *sessionServiceClient) SummarizeCalls(ctx context.Context, req *v1.SummarizeCallsRequest) (*v1.SummarizeCallsResponse, error) {
+	var res v1.SummarizeCallsResponse
+	if err := c.client.CallUnary(ctx, sessionServiceSummarizeCallsSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -2698,6 +2792,42 @@ func (h sessionServiceHandler) poll(ctx context.Context, _ connect.Spec, stream 
 		return err
 	}
 	res, err := h.svc.Poll(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h sessionServiceHandler) recordCalls(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.RecordCallsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.RecordCalls(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h sessionServiceHandler) listCalls(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCallsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCalls(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h sessionServiceHandler) summarizeCalls(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.SummarizeCallsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.SummarizeCalls(ctx, &req)
 	if err != nil {
 		return err
 	}

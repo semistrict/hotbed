@@ -8,6 +8,7 @@ import type * as dbSchema from "../db/schema.ts";
 import { ciRunFailure, scheduledRunFailure } from "../job-failures.ts";
 import { AgentStore } from "./agents.ts";
 import { BenchmarkStore } from "./benchmarks.ts";
+import { CallStore } from "./calls.ts";
 import { CaptureStore } from "./captures.ts";
 import { CIStore } from "./ci.ts";
 import { CladefsStore } from "./cladefs.ts";
@@ -71,6 +72,7 @@ export class ControllerStore {
 	readonly skills: SkillStore;
 	readonly agents: AgentStore;
 	readonly benchmarks: BenchmarkStore;
+	readonly calls: CallStore;
 	readonly snapshots: SnapshotStore;
 	readonly captures: CaptureStore;
 	readonly ci: CIStore;
@@ -130,6 +132,7 @@ export class ControllerStore {
 			this.memories.invalidateCaches();
 		});
 		this.benchmarks = new BenchmarkStore(sql, this.projects);
+		this.calls = new CallStore(sql);
 		this.snapshots = new SnapshotStore(sql);
 		this.ci = new CIStore(sql);
 		this.failureWatches = new FailureWatchStore(sql);
@@ -176,6 +179,7 @@ export class ControllerStore {
 		this.fleet.prune(nowMs);
 		this.freshens.prune(nowMs);
 		this.commands.prune(nowMs);
+		this.calls.prune(nowMs);
 		this.schedules.prune();
 		this.daemonLogs.prune(nowMs);
 		this.sessions.prune(nowMs);

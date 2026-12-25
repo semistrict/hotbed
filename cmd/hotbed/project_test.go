@@ -319,6 +319,8 @@ func TestListingsScopeAlike(t *testing.T) {
 		"hotbed.v1.ListMemoriesRequest":       {"memory", "ls"},
 		"hotbed.v1.ListSkillsRequest":         {"skills", "ls"},
 		"hotbed.v1.ListSessionsRequest":       {"session", "ls"},
+		"hotbed.v1.ListCallsRequest":          {"call", "ls"},
+		"hotbed.v1.SummarizeCallsRequest":     {"call", "stats"},
 		"hotbed.v1.ListSchedulesRequest":      {"schedule", "ls"},
 		"hotbed.v1.ListReviewsRequest":        {"review", "ls"},
 		"hotbed.v1.ListBenchmarksRequest":     {"bench", "ls"},

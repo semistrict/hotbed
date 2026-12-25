@@ -114,6 +114,7 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 	if err != nil {
 		return nil, err
 	}
+	d.call.inSession(sess.Id)
 	if binds {
 		for {
 			var winner string

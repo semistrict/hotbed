@@ -566,7 +566,7 @@ func skillFileToResourceResult(uri, mimeType string, content []byte, binary bool
 // call runs a tool's command; what fails is the tool's error, for the
 // agent to read.
 func (s *mcpServer) call(ctx context.Context, cmd *apicmd.Command, arguments json.RawMessage) *mcp.CallToolResult {
-	res, err := s.run(ctx, cmd, arguments)
+	res, err := s.recorded(ctx, cmd, arguments)
 	if err != nil {
 		b, merr := json.Marshal(toAPIError(err))
 		if merr != nil {
@@ -582,12 +582,38 @@ func (s *mcpServer) call(ctx context.Context, cmd *apicmd.Command, arguments jso
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}, StructuredContent: json.RawMessage(b)}
 }
 
-func (s *mcpServer) run(ctx context.Context, cmd *apicmd.Command, arguments json.RawMessage) (proto.Message, error) {
+// recorded runs cmd, recording the call for the server's session.
+func (s *mcpServer) recorded(ctx context.Context, cmd *apicmd.Command, arguments json.RawMessage) (proto.Message, error) {
+	d := s.d
+	d.call = beginCall(ctx, d, time.Now(), pb.CallClient_CALL_CLIENT_MCP, cmd.Name(), argumentNames(arguments))
+	if id, err := s.ensure(ctx); err == nil {
+		d.call.inSession(id)
+	}
+	res, err := s.run(ctx, d, cmd, arguments)
+	code := exitOK
+	if err != nil {
+		code = exitError
+	}
+	d.call.end(ctx, code, err)
+	return res, err
+}
+
+// argumentNames is the names of a tool call's arguments.
+func argumentNames(arguments json.RawMessage) []string {
+	var given map[string]json.RawMessage
+	_ = json.Unmarshal(arguments, &given) // MCPArgs refuses what is no object
+	return slices.Sorted(maps.Keys(given))
+}
+
+func (s *mcpServer) run(ctx context.Context, d deps, cmd *apicmd.Command, arguments json.RawMessage) (proto.Message, error) {
 	args, err := cmd.MCPArgs(arguments)
 	if err != nil {
 		return nil, err
 	}
-	return s.runAPI(ctx, s.d, mcpSessions{s}, cmd, args)
+	if err := sendEarlierCalls(s.alive, d, s.Controller, cmd.Name()); err != nil {
+		return nil, err
+	}
+	return s.runAPI(ctx, d, mcpSessions{s}, cmd, args)
 }
 
 // mcpSessions is the server's session, whatever a tool was given.

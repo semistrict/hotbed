@@ -100,6 +100,8 @@ export const VIEWER_ALLOWED_PROCEDURES = new Set([
 	"/hotbed.v1.SessionService/SearchSessions",
 	"/hotbed.v1.SessionService/WatchSession",
 	"/hotbed.v1.SessionService/Poll",
+	"/hotbed.v1.SessionService/ListCalls",
+	"/hotbed.v1.SessionService/SummarizeCalls",
 	// WorkspaceService (read-only)
 	"/hotbed.v1.WorkspaceService/GetWorkspace",
 	"/hotbed.v1.WorkspaceService/WatchWorkspace",

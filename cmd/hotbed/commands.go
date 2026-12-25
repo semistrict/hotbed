@@ -60,6 +60,9 @@ type deps struct {
 	// output controls how a command prints structured output (--json, --jq,
 	// or plain text); run sets it from the parsed global flags.
 	output outputOpts
+	// call is the record of this call of hotbed, for its session's history;
+	// nil for none.
+	call *callRecord
 	// execve replaces the process with another program (syscall.Exec).
 	execve func(path string, argv, env []string) error
 	// localWorker finds the worker on this machine that serves its clients
@@ -173,27 +176,54 @@ type exited struct{ code int }
 // what the command line does not give, the variables its env tags name in
 // getenv do. When kong handled args itself (--help), cmd is nil and exitCode
 // is set.
-func parse(args []string, stdout io.Writer, getenv func(string) string) (cmd command, name string, opts outputOpts, exitCode *int, err error) {
+func parse(args []string, stdout io.Writer, getenv func(string) string) (invocation, error) {
 	if len(args) == 0 {
 		args = []string{"--help"}
 	}
 	if sep := slices.Index(args, "--"); sep >= 0 {
-		cmd, name, opts, exitCode, err = parseOnce(args[:sep], stdout, getenv)
-		if err == nil && exitCode == nil {
-			if dd, ok := takesDashArgs(cmd); ok {
+		inv, err := parseOnce(args[:sep], stdout, getenv)
+		if err == nil && inv.exitCode == nil {
+			if dd, ok := takesDashArgs(inv.cmd); ok {
 				if before := dd.SetDashArgs(args[sep+1:]); len(before) > 0 {
 					what := "unexpected argument"
 					if strings.HasPrefix(before[0], "-") {
 						what = "unknown flag"
 					}
-					return nil, "", outputOpts{}, nil, api.Errorf(api.CodeInvalidArgs, "%s %s of hotbed %s (before --)", what, before[0], name).
-						WithSuggestion(fmt.Sprintf("hotbed %s --help lists its flags; the command goes after --", name))
+					inv.cmd = nil
+					return inv, api.Errorf(api.CodeInvalidArgs, "%s %s of hotbed %s (before --)", what, before[0], inv.name).
+						WithSuggestion(fmt.Sprintf("hotbed %s --help lists its flags; the command goes after --", inv.name))
 				}
-				return cmd, name, opts, nil, nil
+				return inv, nil
 			}
 		}
 	}
 	return parseOnce(args, stdout, getenv)
+}
+
+// invocation is what a command line says to run.
+type invocation struct {
+	cmd  command // nil when nothing is to run
+	name string  // such as "board task claim"; empty when args name none
+	opts outputOpts
+	// flags is the names of those given.
+	flags []string
+	// exitCode is set when parsing was all there was to do: it printed help,
+	// or the version.
+	exitCode *int
+}
+
+// flagsGiven is the names of the flags kctx's command line gave.
+func flagsGiven(kctx *kong.Context) []string {
+	if kctx == nil {
+		return nil
+	}
+	var names []string
+	for _, p := range kctx.Path {
+		if p.Flag != nil && !slices.Contains(names, p.Flag.Name) {
+			names = append(names, p.Flag.Name)
+		}
+	}
+	return names
 }
 
 // cliParser holds a built *kong.Kong grammar and its backing cli struct so
@@ -210,6 +240,7 @@ type cliParser struct {
 	flags     []*kong.Flag
 	values    []*kong.Value
 	required  []bool
+	printed   invocation // what printing help or the version, which ends parsing, was
 }
 
 // Bounded free list of built parsers so GC cycles under heavy load (such as
@@ -247,7 +278,10 @@ func newCLIParser() (*cliParser, error) {
 		kong.Writers(io.Discard, io.Discard),
 		kong.Exit(func(code int) { panic(exited{code}) }),
 		kong.ValueFormatter(p.valueFmt),
-		kong.Help(helpPrinter),
+		kong.Help(func(o kong.HelpOptions, ctx *kong.Context) error {
+			p.printed = invocation{name: commandName(ctx.Selected()), flags: []string{"help"}}
+			return helpPrinter(o, ctx)
+		}),
 		kong.PostBuild(wholeListValues),
 	}, generated.Options()...)...)
 	if err != nil {
@@ -271,6 +305,7 @@ func newCLIParser() (*cliParser, error) {
 }
 
 func (p *cliParser) reset() {
+	p.printed = invocation{}
 	for _, n := range p.nodes {
 		n.Active = false
 	}
@@ -289,10 +324,10 @@ func (p *cliParser) reset() {
 	p.parser.Stderr = io.Discard
 }
 
-func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd command, name string, opts outputOpts, exitCode *int, err error) {
+func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (inv invocation, err error) {
 	p, err := acquireCLIParser()
 	if err != nil {
-		return nil, "", outputOpts{}, nil, err
+		return invocation{}, err
 	}
 	reusable := false
 	defer func() {
@@ -308,7 +343,8 @@ func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd
 			if !ok {
 				panic(r)
 			}
-			cmd, exitCode, err = nil, &e.code, nil
+			inv, err = p.printed, nil
+			inv.exitCode = &e.code
 			reusable = true
 		}
 	}()
@@ -316,21 +352,26 @@ func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd
 	if perr == nil {
 		perr = p.envs.fill(kctx, getenv)
 	}
-	opts = outputOpts{JSON: p.c.JSON, JQ: p.c.JQ}
-	if perr != nil && !opts.JSON {
-		opts.JSON = slices.Contains(args, "--json")
+	inv.opts = outputOpts{JSON: p.c.JSON, JQ: p.c.JQ}
+	if perr != nil && !inv.opts.JSON {
+		inv.opts.JSON = slices.Contains(args, "--json")
 	}
 	var pe *kong.ParseError
-	if perr != nil && !opts.machine() && errors.As(perr, &pe) && isMissingSubcommand(pe.Context, perr) {
+	if perr != nil && !inv.opts.machine() && errors.As(perr, &pe) && isMissingSubcommand(pe.Context, perr) {
 		if herr := helpPrinter(kong.HelpOptions{ValueFormatter: p.valueFmt}, pe.Context); herr == nil {
 			code := exitOK
 			reusable = true
-			return nil, "", opts, &code, nil
+			inv.name, inv.exitCode = commandName(pe.Context.Selected()), &code
+			return inv, nil
 		}
 	}
-	cmd, name, err = selected(p.generated, kctx, perr)
+	if kctx == nil && pe != nil {
+		kctx = pe.Context // as far as it was parsed, which names the command
+	}
+	inv.flags = flagsGiven(kctx)
+	inv.cmd, inv.name, err = selected(p.generated, kctx, perr)
 	reusable = true
-	return cmd, name, opts, nil, err
+	return inv, err
 }
 
 // wholeListValues takes each value of a repeatable flag or argument whole:
@@ -360,11 +401,6 @@ func wholeListValues(k *kong.Kong) error {
 }
 
 func selected(generated *apicmd.Kong, kctx *kong.Context, err error) (command, string, error) {
-	// A parse error carries the context parsed so far, which names the command.
-	var pe *kong.ParseError
-	if kctx == nil && errors.As(err, &pe) {
-		kctx = pe.Context
-	}
 	name := ""
 	if kctx != nil && kctx.Selected() != nil {
 		name = commandName(kctx.Selected())

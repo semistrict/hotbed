@@ -284,6 +284,27 @@ export const history = sqliteTable(
 	],
 );
 
+/** The hotbed commands and MCP tool calls sessions made (SessionCall). */
+export const sessionCalls = sqliteTable(
+	"session_calls",
+	{
+		id: text("id").primaryKey(),
+		sessionId: text("session_id").notNull(),
+		startedAt: integer("started_at").notNull(),
+		/** NULL when it was killed. */
+		endedAt: integer("ended_at"),
+		command: text("command").notNull(),
+		outcome: integer("outcome").notNull(),
+		errorCode: text("error_code").notNull(),
+		build: integer("build").notNull(),
+		doc: text("doc").notNull(),
+	},
+	(t) => [
+		index("session_calls_started").on(t.startedAt),
+		index("session_calls_session").on(t.sessionId, t.startedAt),
+	],
+);
+
 export const placements = sqliteTable(
 	"placements",
 	{

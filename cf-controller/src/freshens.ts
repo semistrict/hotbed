@@ -568,7 +568,8 @@ export function quantile(xs: number[], p: number): number {
 	return sorted[Math.round(p * (sorted.length - 1))];
 }
 
-function durationStats(values: number[]): DurationStats {
+/** How long things took, in seconds; what took no time is left out. */
+export function durationStats(values: number[]): DurationStats {
 	const pos = values.filter((v) => v > 0);
 	if (pos.length === 0) return create(DurationStatsSchema);
 	let sum = 0;

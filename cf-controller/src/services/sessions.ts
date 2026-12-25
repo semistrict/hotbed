@@ -1,10 +1,14 @@
 import type { ServiceImpl } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 import {
+	CallGrouping,
+	CallOutcome,
 	CommandUpdate_What,
 	GetSessionResponseSchema,
+	ListCallsResponseSchema,
 	ListSessionsResponseSchema,
 	QuestionUpdate_What,
+	RecordCallsResponseSchema,
 	ReviewUpdate_What,
 	SearchSessionsResponseSchema,
 	SessionEventsSchema,
@@ -12,12 +16,15 @@ import {
 	WorkspaceState,
 	WorkspaceUpdate_What,
 	type Command,
+	type ListCallsRequest,
 	type Session,
 	type SessionEvent,
 	type SessionEvents,
+	type SummarizeCallsRequest,
 	type Workspace,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { getCaller } from "../connect-adapter.ts";
+import { parseSinceMs } from "../durations.ts";
 import { listedProject, sessionProject } from "../project-scope.ts";
 import {
 	MAX_WAIT_MS,
@@ -57,6 +64,9 @@ function joinReminders(...parts: (string | undefined)[]): string | undefined {
 
 const SESSION_NAME_RE = /^[a-z][a-z0-9]*(-[a-z0-9]+)+$/;
 const DEFAULT_SESSION_SEARCH_LIMIT = 50;
+const DEFAULT_CALLS_LISTED = 50;
+const MAX_CALLS_LISTED = 1000;
+const DAY_MS = 24 * 3600_000;
 
 function pollMemoryReminder(events: SessionEvent[]): string | undefined {
 	let sawFailure = false;
@@ -125,6 +135,19 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 		return unresolvedReviewsReminder(
 			ctrl.store.reviews.unresolvedFor(ids, UNRESOLVED_REVIEWS_SHOWN),
 		);
+	}
+
+	/** The calls a request means; `windowMs` is how far back when it does not say. */
+	function callFilter(req: ListCallsRequest | SummarizeCallsRequest, windowMs: number) {
+		if (req.bySession) ctrl.store.sessions.get(req.bySession);
+		// A session named is of one project, whichever it is.
+		const anyProject = req.bySession && req.scope.case !== "project";
+		return {
+			project: anyProject ? "" : listedProject(ctrl, req),
+			session: req.bySession,
+			command: req.command.trim(),
+			sinceMs: parseSinceMs(req.since, ctrl.now(), windowMs),
+		};
 	}
 
 	async function resumeSession(
@@ -459,6 +482,37 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				sessions,
 				more: Math.max(0, total - sessions.length),
 			});
+		},
+
+		recordCalls(req) {
+			for (const c of req.calls) {
+				if (!c.id || !c.sessionId || c.startedAt <= 0n || !c.outcome) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						"a call needs an id, a session, when it started and how it ended",
+					);
+				}
+			}
+			ctrl.store.calls.add(req.calls);
+			return create(RecordCallsResponseSchema);
+		},
+
+		listCalls(req) {
+			if (req.limit < 0) throw hotbedError(ErrorCode.InvalidArgs, "limit must be non-negative");
+			return create(
+				ListCallsResponseSchema,
+				ctrl.store.calls.list(
+					{ ...callFilter(req, DAY_MS), outcome: req.outcome },
+					Math.min(req.limit || DEFAULT_CALLS_LISTED, MAX_CALLS_LISTED),
+				),
+			);
+		},
+
+		summarizeCalls(req) {
+			const by = req.by || CallGrouping.COMMAND;
+			// Only a call that ended in an error has one to be counted by.
+			const outcome = by === CallGrouping.ERROR ? CallOutcome.ERROR : CallOutcome.UNSPECIFIED;
+			return ctrl.store.calls.summarize({ ...callFilter(req, 7 * DAY_MS), outcome }, by);
 		},
 
 		async endSession(req) {

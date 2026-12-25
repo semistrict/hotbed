@@ -26,21 +26,21 @@ func TestUnknownFlagBeforeDashDashIsRefused(t *testing.T) {
 		{"run", "--no-such-flag", "--mem", "8G", "--", "true"},
 		{"shell", "--no-such-flag", "--", "true"},
 	} {
-		_, _, _, _, err := parse(args, io.Discard, noEnv)
+		_, err := parse(args, io.Discard, noEnv)
 		want := "INVALID_ARGS: unknown flag --no-such-flag of hotbed " + args[0] + " (before --)"
 		if err == nil || err.Error() != want {
 			t.Errorf("parse %q: err %v, want %q", args, err, want)
 		}
 	}
-	if _, _, _, _, err := parse([]string{"run", "make", "--", "-j8"}, io.Discard, noEnv); err == nil || err.Error() != "INVALID_ARGS: unexpected argument make of hotbed run (before --)" {
+	if _, err := parse([]string{"run", "make", "--", "-j8"}, io.Discard, noEnv); err == nil || err.Error() != "INVALID_ARGS: unexpected argument make of hotbed run (before --)" {
 		t.Errorf("parse run make -- -j8: err %v", err)
 	}
 
-	cmd, _, _, _, err := parse([]string{"run", "--keep-idle", "--mem", "8G", "--", "make", "test"}, io.Discard, noEnv)
+	inv, err := parse([]string{"run", "--keep-idle", "--mem", "8G", "--", "make", "test"}, io.Discard, noEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := cmd.(*runCmd)
+	run := inv.cmd.(*runCmd)
 	if !run.KeepIdle || run.Mem != "8G" || !slices.Equal(run.Args, []string{"make", "test"}) {
 		t.Errorf("run --keep-idle --mem 8G -- make test = keepIdle %v, mem %q, args %q", run.KeepIdle, run.Mem, run.Args)
 	}
@@ -57,17 +57,17 @@ func TestEnvTagsReadTheCommandsEnvironment(t *testing.T) {
 
 	session := func(getenv func(string) string, args ...string) string {
 		t.Helper()
-		cmd, _, _, _, err := parse(args, io.Discard, getenv)
+		inv, err := parse(args, io.Discard, getenv)
 		if err != nil {
 			t.Fatalf("parse %q: %v", args, err)
 		}
-		switch c := cmd.(type) {
+		switch c := inv.cmd.(type) {
 		case *runCmd:
 			return c.Session
 		case *apiCommand:
 			return c.Args.Session
 		}
-		t.Fatalf("parse %q gave a %T", args, cmd)
+		t.Fatalf("parse %q gave a %T", args, inv.cmd)
 		return ""
 	}
 	for _, tc := range []struct{ args, given []string }{
@@ -86,16 +86,16 @@ func TestEnvTagsReadTheCommandsEnvironment(t *testing.T) {
 	}
 
 	// A positional argument's too.
-	cmd, _, _, _, err := parse([]string{"login"}, io.Discard, env.getenv)
+	login, err := parse([]string{"login"}, io.Discard, env.getenv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cmd.(*loginCmd).Controller; got != "https://from-here.example" {
+	if got := login.cmd.(*loginCmd).Controller; got != "https://from-here.example" {
 		t.Errorf("login's controller = %q, want https://from-here.example", got)
 	}
 
 	var help bytes.Buffer
-	if _, _, _, code, _ := parse([]string{"run", "--help"}, &help, noEnv); code == nil {
+	if inv, _ := parse([]string{"run", "--help"}, &help, noEnv); inv.exitCode == nil {
 		t.Fatal("run --help did not exit")
 	}
 	if !strings.Contains(help.String(), "($HOTBED_SESSION)") {
@@ -109,24 +109,24 @@ func TestPooledParserResetsStateAcrossCalls(t *testing.T) {
 	t.Parallel()
 
 	// 1. Hand-written command with flags, slices, and global --json.
-	cmd1, _, opts1, _, err := parse([]string{"--json", "run", "--keep-idle", "--mem", "8G", "--env", "A=1", "--env", "B=2", "--", "echo", "hi"}, io.Discard, noEnv)
+	inv1, err := parse([]string{"--json", "run", "--keep-idle", "--mem", "8G", "--env", "A=1", "--env", "B=2", "--", "echo", "hi"}, io.Discard, noEnv)
 	if err != nil {
 		t.Fatalf("first run parse: %v", err)
 	}
-	r1 := cmd1.(*runCmd)
-	if !opts1.JSON || !r1.KeepIdle || r1.Mem != "8G" || !slices.Equal(r1.Env, []string{"A=1", "B=2"}) || !slices.Equal(r1.Args, []string{"echo", "hi"}) {
-		t.Fatalf("first run parse mismatch: opts=%+v cmd=%+v", opts1, r1)
+	r1 := inv1.cmd.(*runCmd)
+	if !inv1.opts.JSON || !r1.KeepIdle || r1.Mem != "8G" || !slices.Equal(r1.Env, []string{"A=1", "B=2"}) || !slices.Equal(r1.Args, []string{"echo", "hi"}) {
+		t.Fatalf("first run parse mismatch: opts=%+v cmd=%+v", inv1.opts, r1)
 	}
 
 	// 2. Subsequent minimal parse of the same command must see clean defaults and
 	//    must NOT mutate r1's struct fields or slices.
-	cmd2, _, opts2, _, err := parse([]string{"run", "--", "true"}, io.Discard, noEnv)
+	inv2, err := parse([]string{"run", "--", "true"}, io.Discard, noEnv)
 	if err != nil {
 		t.Fatalf("second run parse: %v", err)
 	}
-	r2 := cmd2.(*runCmd)
-	if opts2.JSON || r2.KeepIdle || r2.Mem != "" || len(r2.Env) != 0 || !slices.Equal(r2.Args, []string{"true"}) {
-		t.Fatalf("second run parse leaked prior state: opts=%+v cmd=%+v", opts2, r2)
+	r2 := inv2.cmd.(*runCmd)
+	if inv2.opts.JSON || r2.KeepIdle || r2.Mem != "" || len(r2.Env) != 0 || !slices.Equal(r2.Args, []string{"true"}) {
+		t.Fatalf("second run parse leaked prior state: opts=%+v cmd=%+v", inv2.opts, r2)
 	}
 	if !r1.KeepIdle || r1.Mem != "8G" || !slices.Equal(r1.Env, []string{"A=1", "B=2"}) {
 		t.Fatalf("second run parse mutated first parsed command: %+v", r1)
@@ -134,27 +134,27 @@ func TestPooledParserResetsStateAcrossCalls(t *testing.T) {
 
 	// 3. --help / --version exit panics must still reset and return cleanly.
 	var helpBuf bytes.Buffer
-	if _, _, _, code, err := parse([]string{"--help"}, &helpBuf, noEnv); err != nil || code == nil || *code != 0 {
-		t.Fatalf("--help: code=%v err=%v", code, err)
+	if inv, err := parse([]string{"--help"}, &helpBuf, noEnv); err != nil || inv.exitCode == nil || *inv.exitCode != 0 {
+		t.Fatalf("--help: %+v err=%v", inv, err)
 	}
 	var verBuf bytes.Buffer
-	if _, _, _, code, err := parse([]string{"-V"}, &verBuf, noEnv); err != nil || code == nil || *code != 0 {
-		t.Fatalf("-V: code=%v err=%v", code, err)
+	if inv, err := parse([]string{"-V"}, &verBuf, noEnv); err != nil || inv.exitCode == nil || *inv.exitCode != 0 {
+		t.Fatalf("-V: %+v err=%v", inv, err)
 	}
 
 	// 4. Generated API command after a flag-heavy parse must not leak prior Set flags.
-	c3, _, _, _, err := parse([]string{"ci", "ls", "-a", "-n", "7", "--sha", "abc123"}, io.Discard, noEnv)
+	inv3, err := parse([]string{"ci", "ls", "-a", "-n", "7", "--sha", "abc123"}, io.Discard, noEnv)
 	if err != nil {
 		t.Fatalf("ci ls (flags): %v", err)
 	}
-	if len(c3.(*apiCommand).Args.Given) < 3 {
-		t.Fatalf("ci ls expected >=3 given params, got %d", len(c3.(*apiCommand).Args.Given))
+	if len(inv3.cmd.(*apiCommand).Args.Given) < 3 {
+		t.Fatalf("ci ls expected >=3 given params, got %d", len(inv3.cmd.(*apiCommand).Args.Given))
 	}
-	c4, _, _, _, err := parse([]string{"ci", "ls"}, io.Discard, noEnv)
+	inv4, err := parse([]string{"ci", "ls"}, io.Discard, noEnv)
 	if err != nil {
 		t.Fatalf("ci ls (bare): %v", err)
 	}
-	for p := range c4.(*apiCommand).Args.Given {
+	for p := range inv4.cmd.(*apiCommand).Args.Given {
 		if p.Name == "all" || p.Name == "sha" {
 			t.Fatalf("bare ci ls leaked flag %q from previous parse", p.Name)
 		}
