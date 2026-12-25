@@ -1391,6 +1391,126 @@ describe("WorkerTunnelClient DO transport error mapping", () => {
 			code: ErrorCode.InvalidArgs,
 		});
 	});
+
+	it("preserves a newer connId on stale noActiveTunnel and self-heals presence on success or reconcile", async () => {
+		const connected = new Map<string, string>();
+		const presence = {
+			isConnected: (id: string) => connected.has(id),
+			connIdOf: (id: string) => connected.get(id),
+			connectedNodeIds: () => new Set(connected.keys()),
+			markConnected: (id: string, connId: string) => {
+				connected.set(id, connId);
+			},
+			markDisconnected: (id: string, connId?: string) => {
+				const cur = connected.get(id);
+				if (cur === undefined) return;
+				if (connId && cur !== connId) return;
+				connected.delete(id);
+			},
+		};
+
+		// 1. Stale noActiveTunnel arriving AFTER a newer connId connected must NOT erase it.
+		connected.set("n1", "old-conn");
+		let finishStale!: () => void;
+		const staleClient = new WorkerTunnelClient({
+			ns: {
+				getByName: () => ({
+					rpcCancel: () => {},
+					rpcUnary: async () => {
+						await new Promise<void>((r) => {
+							finishStale = r;
+						});
+						return {
+							ok: false as const,
+							code: ErrorCode.WorkerUnreachable,
+							message: "vultr: has no active controller WebSocket tunnel",
+							retryable: true,
+							noActiveTunnel: true,
+						};
+					},
+				}),
+			} as unknown as DurableObjectNamespace<WorkerTunnelDO>,
+			clusterId: "c1",
+			presence,
+			waitUntil: () => {},
+		});
+
+		const inFlight = staleClient.callUnary(
+			"n1",
+			"vultr",
+			"/hotbed.v1.WorkspaceService/GetCommand",
+			GetCommandRequestSchema,
+			create(GetCommandRequestSchema, { id: "c1" }),
+			CommandSchema,
+		);
+		// Worker reconnects with a fresh connId while the stale RPC is still in flight.
+		connected.set("n1", "new-conn");
+		finishStale();
+		await expect(inFlight).rejects.toMatchObject({ code: ErrorCode.WorkerUnreachable });
+		expect(connected.get("n1")).toBe("new-conn");
+
+		// 2. When the connId has NOT changed, noActiveTunnel DOES clear it.
+		const unchangedClient = new WorkerTunnelClient({
+			ns: {
+				getByName: () => ({
+					rpcCancel: () => {},
+					rpcUnary: async () => ({
+						ok: false as const,
+						code: ErrorCode.WorkerUnreachable,
+						message: "vultr: has no active controller WebSocket tunnel",
+						retryable: true,
+						noActiveTunnel: true,
+					}),
+				}),
+			} as unknown as DurableObjectNamespace<WorkerTunnelDO>,
+			clusterId: "c1",
+			presence,
+			waitUntil: () => {},
+		});
+		await expect(
+			unchangedClient.callUnary(
+				"n1",
+				"vultr",
+				"/hotbed.v1.WorkspaceService/GetCommand",
+				GetCommandRequestSchema,
+				create(GetCommandRequestSchema, { id: "c1" }),
+				CommandSchema,
+			),
+		).rejects.toMatchObject({ code: ErrorCode.WorkerUnreachable });
+		expect(connected.has("n1")).toBe(false);
+
+		// 3. A successful RPC carrying connId immediately self-heals missing presence.
+		const healClient = new WorkerTunnelClient({
+			ns: {
+				getByName: () => ({
+					rpcCancel: () => {},
+					rpcUnary: async () => ({
+						ok: true as const,
+						body: new Uint8Array(),
+						connId: "healed-conn",
+					}),
+					getConnectionState: async () => ({ connected: true, connId: "probe-conn" }),
+				}),
+			} as unknown as DurableObjectNamespace<WorkerTunnelDO>,
+			clusterId: "c1",
+			presence,
+			waitUntil: () => {},
+		});
+		await healClient.callUnary(
+			"n1",
+			"vultr",
+			"/hotbed.v1.WorkspaceService/GetCommand",
+			GetCommandRequestSchema,
+			create(GetCommandRequestSchema, { id: "c1" }),
+			CommandSchema,
+		);
+		expect(connected.get("n1")).toBe("healed-conn");
+
+		// 4. reconcileConnected(extraNodeIds) heals online nodes missing from connectedNodeIds().
+		connected.clear();
+		await healClient.reconcileConnected(["n1"]);
+		expect(connected.get("n1")).toBe("probe-conn");
+	});
 });
 
 describe("session and command listing skip tunnel polls for released workspaces and terminal commands", () => {

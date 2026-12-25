@@ -635,6 +635,9 @@ export function createClusterService(
 			}
 			ctrl.nodeChanges.wake(caller.hostname);
 			ctrl.capacityChanges.wake("*");
+			if (!ctrl.tunnel.isConnected(caller.nodeId) && ctrl.tunnel.reconcileNode) {
+				ctrl.waitUntil(ctrl.tunnel.reconcileNode(caller.nodeId));
+			}
 			const { projects, release } = hostingFor(ctrl, caller.nodeId, caller.hostname);
 			if (ctrl.builds.needsImmediateRefresh(nowMs)) {
 				try {

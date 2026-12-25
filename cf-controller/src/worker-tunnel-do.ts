@@ -43,10 +43,12 @@ export interface TunnelRpcErrorDTO {
 	noActiveTunnel?: boolean;
 }
 
-export type TunnelRpcUnaryResult = { ok: true; body: Uint8Array } | TunnelRpcErrorDTO;
+export type TunnelRpcUnaryResult =
+	| { ok: true; body: Uint8Array; connId?: string }
+	| TunnelRpcErrorDTO;
 
 export type TunnelRpcStreamStartResult =
-	| { ok: true; stream: ReadableStream<Uint8Array> }
+	| { ok: true; stream: ReadableStream<Uint8Array>; connId?: string }
 	| TunnelRpcErrorDTO;
 
 function serializeTunnelError(err: unknown): TunnelRpcErrorDTO {
@@ -301,7 +303,8 @@ export class WorkerTunnelDO extends DurableObject<ControllerEnv> {
 	}): Promise<TunnelRpcUnaryResult> {
 		try {
 			const body = await this.hub.callUnaryRaw(params);
-			return { ok: true, body };
+			const connId = this.hub.activeConnection(params.nodeId).connId || undefined;
+			return { ok: true, body, connId };
 		} catch (err) {
 			return serializeTunnelError(err);
 		}
@@ -317,7 +320,8 @@ export class WorkerTunnelDO extends DurableObject<ControllerEnv> {
 	}): Promise<TunnelRpcStreamStartResult> {
 		try {
 			const stream = await this.hub.openServerStreamRaw(params);
-			return { ok: true, stream };
+			const connId = this.hub.activeConnection(params.nodeId).connId || undefined;
+			return { ok: true, stream, connId };
 		} catch (err) {
 			return serializeTunnelError(err);
 		}
@@ -334,7 +338,8 @@ export class WorkerTunnelDO extends DurableObject<ControllerEnv> {
 	}): Promise<TunnelRpcUnaryResult> {
 		try {
 			const body = await this.hub.callClientStreamRaw(params);
-			return { ok: true, body };
+			const connId = this.hub.activeConnection(params.nodeId).connId || undefined;
+			return { ok: true, body, connId };
 		} catch (err) {
 			return serializeTunnelError(err);
 		}
@@ -347,6 +352,7 @@ export class WorkerTunnelDO extends DurableObject<ControllerEnv> {
 
 export interface TunnelPresenceRegistry {
 	isConnected(nodeId: string): boolean;
+	connIdOf?(nodeId: string): string | undefined;
 	connectedNodeIds(): Set<string>;
 	markDisconnected(nodeId: string, connId?: string): void;
 	markConnected(nodeId: string, connId: string): void;
@@ -363,6 +369,7 @@ export class WorkerTunnelClient implements WorkerTunnel {
 	private readonly clusterId: string;
 	private readonly presence: TunnelPresenceRegistry;
 	private readonly waitUntil: (p: Promise<unknown>) => void;
+	private readonly reconciling = new Map<string, Promise<void>>();
 	reconnectWaitMs: number;
 
 	constructor(opts: {
@@ -391,24 +398,60 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		return this.presence.connectedNodeIds();
 	}
 
-	/** Reconciles ControllerDO's cached connected-worker set against each WorkerTunnelDO. */
-	async reconcileConnected(): Promise<void> {
-		const ids = [...this.presence.connectedNodeIds()];
-		if (ids.length === 0) return;
-		await Promise.all(
-			ids.map(async (nodeId) => {
-				try {
-					const st = await this.stub(nodeId).getConnectionState(nodeId);
-					if (st.connected && st.connId) {
-						this.presence.markConnected(nodeId, st.connId);
-					} else if (!st.connected) {
-						this.presence.markDisconnected(nodeId);
-					}
-				} catch {
-					// Transient DO error; keep current state until next probe or disconnect.
+	private markDisconnectedIfUnchanged(nodeId: string, beforeConnId: string | undefined): void {
+		if (this.presence.connIdOf) {
+			// Only clear the connection that was active when this RPC started so a
+			// stale noActiveTunnel error can never erase a newer live WebSocket.
+			if (beforeConnId !== undefined) {
+				this.presence.markDisconnected(nodeId, beforeConnId);
+			}
+			return;
+		}
+		this.presence.markDisconnected(nodeId);
+	}
+
+	private markConnectedIfKnown(nodeId: string, connId: string | undefined): void {
+		if (connId && !this.presence.isConnected(nodeId)) {
+			this.presence.markConnected(nodeId, connId);
+		}
+	}
+
+	/** Probes nodeId's WorkerTunnelDO to reconcile ControllerDO's cached tunnel presence. */
+	reconcileNode(nodeId: string): Promise<void> {
+		const existing = this.reconciling.get(nodeId);
+		if (existing) return existing;
+		const beforeConnId = this.presence.connIdOf?.(nodeId);
+		let p!: Promise<void>;
+		p = (async () => {
+			try {
+				const st = await this.stub(nodeId).getConnectionState(nodeId);
+				if (st.connected && st.connId) {
+					this.presence.markConnected(nodeId, st.connId);
+				} else if (!st.connected) {
+					this.markDisconnectedIfUnchanged(nodeId, beforeConnId);
 				}
-			}),
-		);
+			} catch {
+				// Transient DO error; keep current state until next probe or disconnect.
+			} finally {
+				if (this.reconciling.get(nodeId) === p) {
+					this.reconciling.delete(nodeId);
+				}
+			}
+		})();
+		this.reconciling.set(nodeId, p);
+		return p;
+	}
+
+	/** Reconciles ControllerDO's cached connected-worker set against each WorkerTunnelDO. */
+	async reconcileConnected(extraNodeIds?: Iterable<string>): Promise<void> {
+		const idSet = this.presence.connectedNodeIds();
+		if (extraNodeIds) {
+			for (const id of extraNodeIds) {
+				if (id) idSet.add(id);
+			}
+		}
+		if (idSet.size === 0) return;
+		await Promise.all([...idSet].map((nodeId) => this.reconcileNode(nodeId)));
 	}
 
 	private fireCancel(nodeId: string, id: string): void {
@@ -434,6 +477,7 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		}
 		const id = randomHex(8);
 		const reqBytes = toBinary(reqSchema, reqMsg);
+		const beforeConnId = this.presence.connIdOf?.(nodeId);
 
 		let res: TunnelRpcUnaryResult;
 		try {
@@ -474,10 +518,11 @@ export class WorkerTunnelClient implements WorkerTunnel {
 
 		if (!res.ok) {
 			if (res.noActiveTunnel) {
-				this.presence.markDisconnected(nodeId);
+				this.markDisconnectedIfUnchanged(nodeId, beforeConnId);
 			}
 			throw deserializeTunnelError(res);
 		}
+		this.markConnectedIfKnown(nodeId, res.connId);
 		return fromBinary(resSchema, res.body);
 	}
 
@@ -494,6 +539,7 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		if (signal?.aborted) return;
 		const id = randomHex(8);
 		const reqBytes = toBinary(reqSchema, reqMsg);
+		const beforeConnId = this.presence.connIdOf?.(nodeId);
 		let start: TunnelRpcStreamStartResult;
 		try {
 			start = await this.stub(nodeId).rpcServerStream({
@@ -509,10 +555,11 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		}
 		if (!start.ok) {
 			if (start.noActiveTunnel) {
-				this.presence.markDisconnected(nodeId);
+				this.markDisconnectedIfUnchanged(nodeId, beforeConnId);
 			}
 			throw deserializeTunnelError(start);
 		}
+		this.markConnectedIfKnown(nodeId, start.connId);
 		if (signal?.aborted) {
 			try {
 				await start.stream.cancel();
@@ -606,6 +653,7 @@ export class WorkerTunnelClient implements WorkerTunnel {
 			throw abortError(host, procedure, signal);
 		}
 		const id = randomHex(8);
+		const beforeConnId = this.presence.connIdOf?.(nodeId);
 		const iterator = reqs[Symbol.asyncIterator]();
 		let reqStreamErr: unknown = null;
 		const reqStream = new ReadableStream<Uint8Array>({
@@ -674,10 +722,11 @@ export class WorkerTunnelClient implements WorkerTunnel {
 
 		if (!res.ok) {
 			if (res.noActiveTunnel) {
-				this.presence.markDisconnected(nodeId);
+				this.markDisconnectedIfUnchanged(nodeId, beforeConnId);
 			}
 			throw deserializeTunnelError(res);
 		}
+		this.markConnectedIfKnown(nodeId, res.connId);
 		return fromBinary(resSchema, res.body);
 	}
 }

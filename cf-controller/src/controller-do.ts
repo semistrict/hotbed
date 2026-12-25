@@ -293,7 +293,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	constructor(ctx: DurableObjectState, env: ControllerEnv) {
 		super(ctx, env);
-		let needsReconcile = false;
+		let reconcileIds: string[] = [];
 		void this.ctx
 			.blockConcurrencyWhile(async () => {
 				// Auto-run bundled Drizzle Kit migrations before any request or alarm is delivered.
@@ -305,7 +305,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				this.store.ci.reconcileOrphanedJobs(Date.now());
 				this.questionBridge = new QuestionBridgeHub(this.ctx);
 				this.loadConnectedTunnels();
-				needsReconcile = this.connectedTunnels.size > 0;
+				reconcileIds = this.store.fleet.list().map((n) => n.node.id);
 				// Auto-reply to question-bridge keepalive pings without waking ControllerDO.
 				this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
 				// Close any legacy hibernated /ws/worker sockets left on ControllerDO from
@@ -322,8 +322,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				this.initRuntime();
 			})
 			.then(() => {
-				if (needsReconcile) {
-					this.ctx.waitUntil(this.tunnel.reconcileConnected());
+				if (this.connectedTunnels.size > 0 || reconcileIds.length > 0) {
+					this.ctx.waitUntil(this.tunnel.reconcileConnected(reconcileIds));
 				}
 			});
 	}
@@ -357,11 +357,16 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private tunnelPresenceRegistry(): TunnelPresenceRegistry {
 		return {
 			isConnected: (nodeId) => this.connectedTunnels.has(nodeId),
+			connIdOf: (nodeId) => this.connectedTunnels.get(nodeId),
 			connectedNodeIds: () => new Set(this.connectedTunnels.keys()),
 			markConnected: (nodeId, connId) => {
+				const wasConnected = this.connectedTunnels.has(nodeId);
 				if (this.connectedTunnels.get(nodeId) === connId) return;
 				this.connectedTunnels.set(nodeId, connId);
 				this.persistConnectedTunnels();
+				if (!wasConnected) {
+					this.ctrl?.capacityChanges.wake("*");
+				}
 			},
 			markDisconnected: (nodeId, connId) => {
 				const cur = this.connectedTunnels.get(nodeId);

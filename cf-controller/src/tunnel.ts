@@ -485,6 +485,8 @@ export interface WorkerTunnel {
 	reconnectWaitMs: number;
 	isConnected(nodeId: string): boolean;
 	connectedNodeIds(): Set<string>;
+	/** Best-effort probe of WorkerTunnelDO to heal stale presence cache entries. */
+	reconcileNode?(nodeId: string): Promise<void>;
 	callUnary<Req extends DescMessage, Res extends DescMessage>(
 		nodeId: string,
 		host: string,
