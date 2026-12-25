@@ -372,7 +372,6 @@ export interface WorkspaceHelpers {
 /** Which of a placement's options made it replace the session's workspace. */
 function replaceWhy(req: CreateWorkspaceRequest): string {
 	if (req.fresh) return "--fresh";
-	if (req.fromSnapshot) return "--from-snapshot";
 	if (req.resumeCapture) return "--resume-capture";
 	return "--capture-base";
 }
@@ -1756,6 +1755,22 @@ export function createWorkspaceService(
 		return false;
 	}
 
+	function isWorkspaceBusy(
+		wsId: string,
+		found: Workspace | undefined,
+		sourceView: ReadonlyNodeView | undefined,
+	): boolean {
+		return (
+			ctrl.creatingWS.has(wsId) ||
+			(ctrl.activeMigrations?.has(wsId) ?? false) ||
+			found?.state === WorkspaceState.PREPARING ||
+			found?.state === WorkspaceState.ACTIVE ||
+			(found ? isWorkspaceSyncingCheckout(found) : false) ||
+			isWorkspaceBusyOnView(wsId, sourceView) ||
+			(ctrl.isWorkspaceBusyInController?.(wsId, sourceView, ctrl.now()) ?? false)
+		);
+	}
+
 	function canNodeReceiveMove(nv: ReadonlyNodeView, m: MovableWorkspace): boolean {
 		if (nv.node.id === m.sourceNodeId) return false;
 		if (!nv.online || nv.tunnelConnected === false || !nv.hb) return false;
@@ -1778,12 +1793,7 @@ export function createWorkspaceService(
 		if (found.state !== WorkspaceState.IDLE) return null;
 		if (found.runtime !== "vm") return null;
 		if (found.captureBase) return null;
-		if (ctrl.creatingWS.has(w.id) || ctrl.activeMigrations?.has(w.id)) return null;
-		if (
-			isWorkspaceSyncingCheckout(found) ||
-			isWorkspaceBusyOnView(w.id, sourceView) ||
-			ctrl.isWorkspaceBusyInController?.(w.id, sourceView, ctrl.now())
-		) {
+		if (isWorkspaceBusy(w.id, found, sourceView)) {
 			return null;
 		}
 		if (!sourceView.online || sourceView.tunnelConnected === false || !sourceView.hb) return null;
@@ -1981,13 +1991,11 @@ export function createWorkspaceService(
 						eligibleNvs = eligibleNvs.filter((nv) => nv.node.id === targetRow.node);
 					}
 					placementForChoice = eff;
-				} else {
-					const canAutoMove =
-						!req.throwaway &&
-						!req.fresh &&
-						!req.fromSnapshot &&
-						!req.resumeCapture &&
-						!req.captureBase;
+				} else if (!req.throwaway && !req.fromSnapshot) {
+					// A throwaway run (--fork) or snapshot fork (--from-snapshot) always
+					// creates a new workspace alongside any existing session workspaces
+					// without reusing, moving, or releasing them.
+					const canAutoMove = !req.fresh && !req.resumeCapture && !req.captureBase;
 					for (const w of held) {
 						const found = findWSInViews(nvs, w.id) ?? probed.get(w.id) ?? undefined;
 						if (found?.state === WorkspaceState.FAILED) {
@@ -2002,31 +2010,28 @@ export function createWorkspaceService(
 						if (!runtimeMatches(wsRuntime)) {
 							continue;
 						}
-						// --fresh, --from-snapshot, --resume-capture, or explicit --capture-base
-						// on an existing non-resumable workspace replaces it so the run starts on
-						// the requested persistent cell.
+						// --fresh, --resume-capture, or explicit --capture-base on an existing
+						// non-resumable workspace replaces an idle one so the run starts on the
+						// requested cell. Never release a busy workspace out from under live
+						// commands, syncs, migrations, or another concurrent placement: leave it
+						// running and create the new workspace beside it.
 						if (
 							!w.throwaway &&
 							w.id !== reusableCaptureWsId &&
 							(req.fresh ||
-								Boolean(req.fromSnapshot) ||
 								Boolean(req.resumeCapture) ||
 								(req.captureBase && (!found?.captureBase || !found?.captureId)))
 						) {
-							// One still being made is another placement's, which
-							// waits on it: replacing it would release it under that
-							// caller (a CI job's launch failed with "workspace X was
-							// released"). Leave it be, and neither reuse it.
-							if (ctrl.creatingWS.has(w.id)) continue;
+							const sourceView = nvs.find((nv) => nv.node.id === w.node);
+							if (isWorkspaceBusy(w.id, found, sourceView)) continue;
 							needRelease.push({
 								row: w,
 								reason: `a ${replaceWhy(req)} placement in session ${cur!.id} replaced it`,
 							});
 							continue;
 						}
-						// A throwaway workspace is no one's to run in again, and a
-						// throwaway run gets a new workspace wherever it goes.
-						if (!w.throwaway && !req.throwaway) {
+						// A throwaway workspace is no one's to run in again.
+						if (!w.throwaway) {
 							mine.set(w.node, {
 								id: w.id,
 								state:

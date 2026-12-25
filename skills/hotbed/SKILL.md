@@ -309,7 +309,9 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   resumable captures; `hotbed workspace capture-rm ID` discards one). `--fresh` starts from the bare
   OS base image instead of the project's cached warm base. `--from-snapshot ID` forks a new
   ephemeral workspace from a durable workspace snapshot (`hotbed workspace snapshots` lists them) on
-  any fit node of matching arch and runtime.
+  any fit node of matching arch and runtime, alongside any existing workspace(s) in the session
+  without releasing them (use `-w ID` to target a specific workspace when a session holds more than
+  one).
 - **Port proxy (HTTP + WebSocket)**: any declared server port (`--port N`) is also reachable over
   the controller at `ALL /proxy/{workspace}/{port}[/...]` for both HTTP requests (including
   streaming/SSE) and WebSocket upgrades, authenticated with Hotbed's normal auth (or

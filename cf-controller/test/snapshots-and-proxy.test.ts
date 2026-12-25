@@ -7,20 +7,27 @@ import { describe, expect, it } from "vite-plus/test";
 import { getBearerToken } from "../src/auth.ts";
 import {
 	CaptureWorkspaceBaseRequestSchema,
+	CheckpointSchema,
 	CladefsCellSchema,
 	ClusterService,
+	CommandSchema,
+	CommandState,
 	CreateWorkspaceRequestSchema,
 	DeleteFileResponseSchema,
 	DeleteWorkspaceCaptureRequestSchema,
 	DeleteWorkspaceCaptureResponseSchema,
 	DeleteWorkspaceSnapshotRequestSchema,
 	DeleteWorkspaceSnapshotResponseSchema,
+	GetWorkspaceRequestSchema,
 	HeartbeatRequestSchema,
 	PrepareSnapshotResponseSchema,
+	PushEventsRequestSchema,
 	PutFileRequestSchema,
 	PutFileResponseSchema,
+	ReleaseWorkspaceRequestSchema,
 	ReleaseWorkspaceResponseSchema,
 	ResourcesSchema,
+	RunCommandRequestSchema,
 	SessionService,
 	SharedBaseSchema,
 	WorkspaceCaptureMetaSchema,
@@ -133,6 +140,7 @@ async function joinAndConnectWorker(
 	});
 	return {
 		nodeId,
+		clusterId: joined.clusterId,
 		token: workerToken,
 		ws,
 		workerCluster,
@@ -775,6 +783,201 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			expect(deletedCapCells[0].cell).toBe(501n);
 			const listedAfterDel = await clients.workspaces.listWorkspaceCaptures({ project });
 			expect(listedAfterDel.captures.map((c) => c.id)).not.toContain(capId2);
+		} finally {
+			await closeSocket(w1.ws);
+		}
+	});
+
+	it("keeps existing session workspaces on --from-snapshot, --fork, and busy --fresh placements", async () => {
+		const clients = ownerClients();
+		const project = `snap-coexist-${Date.now()}`;
+		await clients.cluster.addProject({ name: project, repos: [] });
+
+		const liveWorkspaces = new Map<string, ReturnType<typeof create<typeof WorkspaceSchema>>>();
+		const liveCommands = new Map<string, ReturnType<typeof create<typeof CommandSchema>>>();
+		const releasedWS: string[] = [];
+
+		const w1 = await joinAndConnectWorker("snap-coexist-worker", {
+			capabilities: ["snapshots", "capture-base"],
+			onFrame(msg, send) {
+				if (msg.type !== "rpc_req") return;
+				const body = decodeBase64(msg.body ?? "");
+				const ok = (bytes: Uint8Array) =>
+					send({ type: "rpc_msg", id: msg.id, body: encodeBase64(bytes) });
+
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/CreateWorkspace") {
+					const req = fromBinary(CreateWorkspaceRequestSchema, body);
+					const ws = create(WorkspaceSchema, {
+						id: req.id,
+						sessionId: req.sessionId,
+						project,
+						nodeId: w1.nodeId,
+						runtime: "vm",
+						state: WorkspaceState.IDLE,
+						baseId: req.fromSnapshot || "baseimage-1",
+						throwaway: req.throwaway,
+						cladefsCell: create(CladefsCellSchema, {
+							tenant: 1n,
+							cell: 900n,
+							version: 0n,
+							arch: "amd64",
+						}),
+					});
+					liveWorkspaces.set(ws.id, ws);
+					ok(toBinary(WorkspaceSchema, ws));
+					return;
+				}
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/GetWorkspace") {
+					const req = fromBinary(GetWorkspaceRequestSchema, body);
+					const ws = liveWorkspaces.get(req.id);
+					if (ws) {
+						ok(toBinary(WorkspaceSchema, ws));
+					} else {
+						send({
+							type: "rpc_err",
+							id: msg.id,
+							code: "not_found",
+							message: `no workspace ${req.id}`,
+						});
+					}
+					return;
+				}
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/SnapshotWorkspace") {
+					ok(
+						toBinary(
+							WorkspaceSnapshotSchema,
+							create(WorkspaceSnapshotSchema, {
+								id: "snap-keep-orig",
+								project,
+								name: "pair",
+								cell: create(CladefsCellSchema, {
+									tenant: 1n,
+									cell: 901n,
+									version: 1n,
+									arch: "amd64",
+								}),
+							}),
+						),
+					);
+					return;
+				}
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/RunCommand") {
+					const req = fromBinary(RunCommandRequestSchema, body);
+					const ownerWs = liveWorkspaces.get(req.workspaceId);
+					const cmd = create(CommandSchema, {
+						id: req.id || "cmd-live-1",
+						workspaceId: req.workspaceId,
+						sessionId: ownerWs?.sessionId ?? "",
+						state: CommandState.QUEUED,
+					});
+					liveCommands.set(cmd.id, cmd);
+					ok(toBinary(CommandSchema, cmd));
+					return;
+				}
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/ReleaseWorkspace") {
+					const req = fromBinary(ReleaseWorkspaceRequestSchema, body);
+					releasedWS.push(req.id);
+					liveWorkspaces.delete(req.id);
+					ok(toBinary(ReleaseWorkspaceResponseSchema, create(ReleaseWorkspaceResponseSchema, {})));
+					return;
+				}
+				ok(new Uint8Array(0));
+			},
+		});
+
+		let cpSeq = 0n;
+		const sendState = async () => {
+			await w1.workerCluster.heartbeat(
+				create(HeartbeatRequestSchema, {
+					clusterId: w1.clusterId,
+					resources: create(ResourcesSchema, {
+						arch: "amd64",
+						os: "linux",
+						cpus: 16,
+						memoryBytes: 64n * 1024n * 1024n * 1024n,
+						runtimes: ["vm"],
+						capabilities: ["snapshots", "capture-base"],
+					}),
+				}),
+			);
+			cpSeq += 1n;
+			await w1.workerCluster.pushEvents(
+				create(PushEventsRequestSchema, {
+					clusterId: w1.clusterId,
+					epoch: "snap-coexist-epoch",
+					checkpoint: create(CheckpointSchema, {
+						seq: cpSeq,
+						workspaces: [...liveWorkspaces.values()],
+						commands: [...liveCommands.values()],
+					}),
+				}),
+			);
+		};
+
+		try {
+			await sendState();
+			const sess = await clients.sessions.startSession({ project, agent: "pair-runner" });
+
+			// 1. Create ws1 and snapshot it without --release.
+			const ws1 = await clients.workspaces.createWorkspace({ sessionId: sess.id });
+			await sendState();
+			const snap = await clients.workspaces.snapshotWorkspace({
+				workspaceId: ws1.id,
+				name: "pair",
+				release: false,
+			});
+
+			// 2. --from-snapshot while ws1 is idle creates ws2 beside ws1 without releasing ws1.
+			const ws2 = await clients.workspaces.createWorkspace({
+				sessionId: sess.id,
+				fromSnapshot: snap.id,
+			});
+			expect(ws2.id).not.toBe(ws1.id);
+			expect(releasedWS).toEqual([]);
+			await sendState();
+
+			// 3. Queue a command on ws1 (WITHOUT pushing a checkpoint yet, exercising the
+			// controller's pre-heartbeat busy window), then --from-snapshot creates ws3 beside ws1.
+			await clients.workspaces.runCommand({
+				id: "cmd-pair-a",
+				workspaceId: ws1.id,
+				args: ["sleep", "60"],
+			});
+			const ws3 = await clients.workspaces.createWorkspace({
+				sessionId: sess.id,
+				fromSnapshot: snap.id,
+			});
+			expect(ws3.id).not.toBe(ws1.id);
+			expect(releasedWS).toEqual([]);
+
+			// 4. --fork --fresh (throwaway=true, fresh=true) never releases existing workspaces.
+			const wsFork = await clients.workspaces.createWorkspace({
+				sessionId: sess.id,
+				throwaway: true,
+				fresh: true,
+			});
+			expect(wsFork.throwaway).toBe(true);
+			expect(releasedWS).toEqual([]);
+
+			// 5. --fresh while ws1 has a just-sent command (before checkpoint) replaces idle ws2/ws3
+			// but leaves busy ws1 intact; same after checkpoint reports cmd-pair-a in view.commands.
+			const wsFresh1 = await clients.workspaces.createWorkspace({
+				sessionId: sess.id,
+				fresh: true,
+			});
+			expect(wsFresh1.id).not.toBe(ws1.id);
+			expect(releasedWS).not.toContain(ws1.id);
+			expect(releasedWS).toContain(ws2.id);
+			expect(releasedWS).toContain(ws3.id);
+
+			await sendState();
+			const wsFresh2 = await clients.workspaces.createWorkspace({
+				sessionId: sess.id,
+				fresh: true,
+			});
+			expect(wsFresh2.id).not.toBe(ws1.id);
+			expect(releasedWS).not.toContain(ws1.id);
+			expect(releasedWS).toContain(wsFresh1.id);
 		} finally {
 			await closeSocket(w1.ws);
 		}
