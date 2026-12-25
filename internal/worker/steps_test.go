@@ -207,6 +207,26 @@ func TestFreshenScriptIncrementalPartialCloneUsesExplicitFetch(t *testing.T) {
 	if got := runGitTest(t, filepath.Join(work, "app"), "rev-parse", "HEAD"); got != c2 {
 		t.Fatalf("HEAD = %s, want %s", got, c2)
 	}
+
+	// Regression test: an auto-captured workspace base whose checkout lacks an
+	// origin remote (e.g. created via git-init sync) must restore origin from
+	// the repo URL instead of failing git fetch with exit 128.
+	runGitTest(t, filepath.Join(work, "app"), "remote", "remove", "origin")
+	if err := os.WriteFile(filepath.Join(src, "f.txt"), []byte("v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, src, "add", ".")
+	runGitTest(t, src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "v3")
+	c3 := runGitTest(t, src, "rev-parse", "HEAD")
+	runGitTest(t, src, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	out3 := run(c3)
+	if !strings.Contains(out3, "::hotbed-head:: app "+c3+"\n") {
+		t.Fatalf("incremental freshen after missing origin did not check out %s:\n%s", c3, out3)
+	}
+	if got := runGitTest(t, filepath.Join(work, "app"), "rev-parse", "HEAD"); got != c3 {
+		t.Fatalf("app HEAD = %s, want %s", got, c3)
+	}
 }
 
 func TestSettleStepsFromALogThatFailed(t *testing.T) {

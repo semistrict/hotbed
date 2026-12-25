@@ -614,6 +614,12 @@ func freshenScript(repos []*pb.Repo, h heads, had []string, run []*pb.Step) stri
 		// status and Cockpit show progress on huge monorepos (board 16940).
 		fmt.Fprintf(&b, "if [ ! -d %s/.git ]; then printf '::hotbed:: git-phase %%s\\n' %s; git clone --progress --filter=blob:none --no-checkout -- %s %s; fi\n", id, q("cloning "+r.GetId()), q(r.GetUrl()), id)
 		fmt.Fprintf(&b, "cd %s\n", id)
+		if u := r.GetUrl(); u != "" {
+			// An incremental freshen forked from an auto-captured workspace base
+			// (e.g. one initialized by sync without cloning) may lack an origin
+			// remote or point it elsewhere; ensure origin targets the repo URL.
+			fmt.Fprintf(&b, "git remote set-url origin %s 2>/dev/null || git remote add origin %s\n", q(u), q(u))
+		}
 		// --no-lazy-fetch keeps cat-file -e strictly local: on a blobless partial
 		// clone, plain `git cat-file -e <missing-sha>^{commit}` silently runs an
 		// unfiltered promisor fetch from origin (downloading blobs without
