@@ -266,6 +266,9 @@ func (s *testStore) AddRun(ctx context.Context, run *pb.ScheduledRun) error {
 		"startedAt": run.StartedAt,
 		"outcome":   int32(run.Outcome),
 	}
+	if run.SlotAt != nil {
+		r["slotAt"] = run.GetSlotAt()
+	}
 	return s.h.DoJSON(ctx, s.doName, http.MethodPost, "/__test/seed", map[string]any{"run": r}, nil)
 }
 

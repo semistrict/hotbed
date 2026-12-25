@@ -1028,7 +1028,9 @@ export class ControllerContext {
 		const set = new Set(commandIds);
 		const ended = BigInt(this.now());
 		for (const run of this.store.schedules.allLiveRuns()) {
-			if (!run.commandId || !set.has(run.commandId)) continue;
+			// One still starting may have a command its worker had and lost.
+			const id = run.commandId || run.startingCommandId;
+			if (!id || !set.has(id)) continue;
 			run.outcome = RunOutcome.CANCELLED;
 			run.reason = LOST_DETAIL;
 			run.endedAt = ended;

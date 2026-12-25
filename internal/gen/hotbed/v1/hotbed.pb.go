@@ -24572,9 +24572,14 @@ type ScheduledRun struct {
 	NodeId      string     `protobuf:"bytes,10,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	ExitCode    *int32     `protobuf:"varint,11,opt,name=exit_code,json=exitCode,proto3,oneof" json:"exit_code,omitempty"`
 	// Why it failed, was skipped or missed, or did not start.
-	Reason        string `protobuf:"bytes,12,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Reason string `protobuf:"bytes,12,opt,name=reason,proto3" json:"reason,omitempty"`
+	// While it starts: the ID its command will have, recorded with
+	// workspace_id before the command is sent there. A controller that stopped
+	// in between sends it again under this ID, which a worker takes only once.
+	// command_id replaces it once the worker has the command.
+	StartingCommandId string `protobuf:"bytes,13,opt,name=starting_command_id,json=startingCommandId,proto3" json:"starting_command_id,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ScheduledRun) Reset() {
@@ -24687,6 +24692,13 @@ func (x *ScheduledRun) GetExitCode() int32 {
 func (x *ScheduledRun) GetReason() string {
 	if x != nil {
 		return x.Reason
+	}
+	return ""
+}
+
+func (x *ScheduledRun) GetStartingCommandId() string {
+	if x != nil {
+		return x.StartingCommandId
 	}
 	return ""
 }
@@ -62313,7 +62325,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\breminder\x18\r \x01(\tH\x01R\breminder\x88\x01\x01B\n" +
 	"\n" +
 	"\b_next_atB\v\n" +
-	"\t_reminder\"\xa3\x03\n" +
+	"\t_reminder\"\xd3\x03\n" +
 	"\fScheduledRun\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x1a\n" +
 	"\bschedule\x18\x02 \x01(\tR\bschedule\x12\x1c\n" +
@@ -62330,7 +62342,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\anode_id\x18\n" +
 	" \x01(\tR\x06nodeId\x12 \n" +
 	"\texit_code\x18\v \x01(\x05H\x02R\bexitCode\x88\x01\x01\x12\x16\n" +
-	"\x06reason\x18\f \x01(\tR\x06reasonB\n" +
+	"\x06reason\x18\f \x01(\tR\x06reason\x12.\n" +
+	"\x13starting_command_id\x18\r \x01(\tR\x11startingCommandIdB\n" +
 	"\n" +
 	"\b_slot_atB\v\n" +
 	"\t_ended_atB\f\n" +
@@ -66505,12 +66518,12 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x18ImportWorkspaceMigration\x12*.hotbed.v1.ImportWorkspaceMigrationRequest\x1a+.hotbed.v1.ImportWorkspaceMigrationResponse\x12y\n" +
 	"\x1aFinalizeWorkspaceMigration\x12,.hotbed.v1.FinalizeWorkspaceMigrationRequest\x1a-.hotbed.v1.FinalizeWorkspaceMigrationResponse\x12p\n" +
 	"\x17AbortWorkspaceMigration\x12).hotbed.v1.AbortWorkspaceMigrationRequest\x1a*.hotbed.v1.AbortWorkspaceMigrationResponse\x12^\n" +
-	"\x11ImportOSBaseImage\x12#.hotbed.v1.ImportOSBaseImageRequest\x1a$.hotbed.v1.ImportOSBaseImageResponse2\x95\x12\n" +
-	"\x0fScheduleService\x12\xa0\t\n" +
-	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xd4\b\x82\xb5\x18\xcf\b\n" +
+	"\x11ImportOSBaseImage\x12#.hotbed.v1.ImportOSBaseImageRequest\x1a$.hotbed.v1.ImportOSBaseImageResponse2\xc9\x12\n" +
+	"\x0fScheduleService\x12\xd4\t\n" +
+	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\x88\t\x82\xb5\x18\x83\t\n" +
 	"\fschedule addb\xa6\x01{{.name}}  {{.cron}}  {{.repo}}{{if .project}}  project={{.project}}{{end}}{{if .paused}}  paused{{else}}  next={{time .nextAt}}{{end}}{{with .reminder}}\n" +
-	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj!schedule.command.estimate.secondsj schedule.command.estimate.sourcej\x1aschedule.command.placementj\"schedule.command.limits.cpu_weightj(schedule.command.limits.memory_low_bytesj)schedule.command.limits.memory_high_bytesr\xcb\x02\n" +
-	"\rschedule.cron\x1a\xb7\x02When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late, and a slot that comes while the previous run is in progress is skipped. \x01rZ\n" +
+	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj!schedule.command.estimate.secondsj schedule.command.estimate.sourcej\x1aschedule.command.placementj\"schedule.command.limits.cpu_weightj(schedule.command.limits.memory_low_bytesj)schedule.command.limits.memory_high_bytesr\xff\x02\n" +
+	"\rschedule.cron\x1a\xeb\x02When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late (a run that was already starting is taken up again), and a slot that comes while the previous run is in progress is skipped. \x01rZ\n" +
 	"\x15schedule.command.args\x1aAThe command, after --; it runs at /work/REPO, as with hotbed run.r!\n" +
 	"\x0fschedule.paused\x1a\x0eAdd it paused.\x12\xb1\x02\n" +
 	"\rListSchedules\x12\x1f.hotbed.v1.ListSchedulesRequest\x1a .hotbed.v1.ListSchedulesResponse\"\xdc\x01\x82\xb5\x18\xd4\x01\n" +

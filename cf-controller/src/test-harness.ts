@@ -1,7 +1,7 @@
 // The /__test/* control plane: endpoints the local test harnesses
 // (cmd/hotbed's cfharness, internal/cfbundle, cmd/dev-cockpit) drive the
 // controller with. ControllerDO serves them only when TEST_HARNESS is "1".
-import { create, toJson } from "@bufbuild/protobuf";
+import { create, toJson, type DescMessage, type MessageShape } from "@bufbuild/protobuf";
 import type { BuildDistributor, TestBuildConfig } from "./builds.ts";
 import type { ControllerContext } from "./context.ts";
 import {
@@ -23,6 +23,7 @@ import type { CloudServiceBundle } from "./services/cloud.ts";
 import type { ScheduleRunner } from "./services/schedules.ts";
 import type { ControllerStore } from "./store/index.ts";
 import type { WorkerTunnel } from "./tunnel.ts";
+import { WorkerTunnelClient } from "./worker-tunnel-do.ts";
 
 /** What /__test/* changed, which ControllerDO keeps across restarts of its runtime. */
 export class TestOverrides {
@@ -42,6 +43,50 @@ export class TestOverrides {
 	maintenancePaused = false;
 	/** Where cloud nodes' Vultr calls go: a test's fake Vultr. */
 	vultrApiBase?: string;
+}
+
+/**
+ * The tunnel of a runtime that restart() can kill: a call it was waiting for,
+ * or makes later, then never returns, so its code goes no further, as when the
+ * real controller stops. Without this the old runtime would live on beside the
+ * new one, writing to the same store.
+ */
+export class MortalTunnelClient extends WorkerTunnelClient {
+	private dead = false;
+
+	kill(): void {
+		this.dead = true;
+	}
+
+	override async callUnary<Req extends DescMessage, Res extends DescMessage>(
+		nodeId: string,
+		host: string,
+		procedure: string,
+		reqSchema: Req,
+		reqMsg: MessageShape<Req>,
+		resSchema: Res,
+		timeoutMs?: number,
+		signal?: AbortSignal,
+	): Promise<MessageShape<Res>> {
+		const never = () => new Promise<never>(() => {});
+		if (this.dead) return never();
+		try {
+			const res = await super.callUnary(
+				nodeId,
+				host,
+				procedure,
+				reqSchema,
+				reqMsg,
+				resSchema,
+				timeoutMs,
+				signal,
+			);
+			return this.dead ? await never() : res;
+		} catch (err) {
+			if (this.dead) return never();
+			throw err;
+		}
+	}
 }
 
 /** ControllerDO's parts as of now: restart() replaces the runtime ones. */
@@ -198,7 +243,13 @@ interface SeedBody {
 	project?: { name: string; remotes?: string[]; at?: number; reason?: string };
 	session?: { id: string; agent: string; project: string; t3codeThreadId?: string; at?: number };
 	workspace?: { id: string; sessionId: string; nodeId: string; agent: string; at?: number };
-	run?: { schedule: string; sessionId: string; startedAt?: number; outcome?: number };
+	run?: {
+		schedule: string;
+		sessionId: string;
+		slotAt?: number;
+		startedAt?: number;
+		outcome?: number;
+	};
 }
 
 function seed(host: TestHarnessHost, b: SeedBody): void {
@@ -234,6 +285,7 @@ function seed(host: TestHarnessHost, b: SeedBody): void {
 			create(ScheduledRunSchema, {
 				schedule: b.run.schedule,
 				sessionId: b.run.sessionId,
+				slotAt: b.run.slotAt !== undefined ? BigInt(b.run.slotAt) : undefined,
 				startedAt: BigInt(b.run.startedAt ?? now),
 				outcome: (b.run.outcome ?? RunOutcome.RUNNING) as RunOutcome,
 			}),
