@@ -22,6 +22,8 @@ import { setupStepsReminder } from "../reminders.ts";
 import { formatInTimeZone, parseCron } from "../cron.ts";
 import { ErrorCode, codeOf, fromUnknownError, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
+import { checkCommandDescription } from "../ids.ts";
+import { queueLimitMs } from "../queue-limit.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
 
 const SLOT_GRACE_MS = 5 * 60_000;
@@ -170,7 +172,16 @@ export function createScheduleService(
 						vmMemoryBytes: sc.command?.vmMemoryBytes ?? 0n,
 					}),
 				}),
-				abort.signal,
+				{
+					signal: abort.signal,
+					// While every node is full the run waits here, with no command
+					// yet whose own limit could count. Once placed, the command
+					// queues on its node under that limit, as with hotbed run --wait.
+					queue: {
+						limitMs: queueLimitMs(sc.command?.limits),
+						sinceMs: Number(run.startedAt),
+					},
+				},
 			);
 			run.workspaceId = w.id;
 			run.nodeId = w.nodeId;
@@ -350,6 +361,12 @@ export function createScheduleService(
 				if (eq <= 0) {
 					throw hotbedError(ErrorCode.InvalidArgs, `env "${kv}" is not KEY=VALUE`);
 				}
+			}
+			// What every run would refuse is refused now.
+			sc.command.description = checkCommandDescription(sc.command.description);
+			const priority = sc.command.limits?.priority ?? 0;
+			if (priority < -100 || priority > 100) {
+				throw hotbedError(ErrorCode.InvalidArgs, `priority ${priority} out of range [-100, 100]`);
 			}
 			sc.command.workspaceId = "";
 			sc.command.id = "";

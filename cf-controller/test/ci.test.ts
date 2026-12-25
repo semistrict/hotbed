@@ -3500,9 +3500,7 @@ describe("CI job whose workspace is released under it before it starts", () => {
 		const ws = {
 			createWhenFree: async (
 				req: { sessionId: string },
-				_signal?: AbortSignal,
-				_ciWait?: unknown,
-				lazySession?: { ensure: () => unknown },
+				{ lazySession }: { lazySession?: { ensure: () => unknown } } = {},
 			) => {
 				launches++;
 				lazySession?.ensure();

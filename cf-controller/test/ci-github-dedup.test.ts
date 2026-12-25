@@ -252,7 +252,7 @@ function makeDedupHarness(opts?: { onCreateWhenFree?: (signal?: AbortSignal) => 
 	} as unknown as ControllerContext;
 
 	const ws = {
-		createWhenFree: async (_req: unknown, signal?: AbortSignal) => {
+		createWhenFree: async (_req: unknown, { signal }: { signal?: AbortSignal } = {}) => {
 			createWhenFreeCalls++;
 			if (opts?.onCreateWhenFree) {
 				await opts.onCreateWhenFree(signal);

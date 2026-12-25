@@ -257,7 +257,7 @@ describe("createWhenFree max queue wait", () => {
 					waitForCapacity: false,
 					placement: create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 10n * GiB }),
 				}),
-				AbortSignal.timeout(5_000),
+				{ signal: AbortSignal.timeout(5_000) },
 			),
 		).rejects.toThrow(/all eligible nodes are currently full/);
 	});
@@ -395,9 +395,7 @@ describe("createWhenFree max queue wait", () => {
 					waitForCapacity: false,
 					placement: create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 10n * GiB }),
 				}),
-				AbortSignal.timeout(5_000),
-				undefined,
-				lazySession,
+				{ signal: AbortSignal.timeout(5_000), lazySession },
 			),
 		).rejects.toThrow(/all eligible nodes are currently full/);
 		expect(ensureCalls).toBe(0);
@@ -411,9 +409,7 @@ describe("createWhenFree max queue wait", () => {
 					waitForCapacity: false,
 					placement: create(PlacementSchema, { arch: "arm64" }),
 				}),
-				AbortSignal.timeout(5_000),
-				undefined,
-				lazySession,
+				{ signal: AbortSignal.timeout(5_000), lazySession },
 			),
 		).rejects.toThrow(/arm64/);
 		expect(ensureCalls).toBe(0);
@@ -426,9 +422,7 @@ describe("createWhenFree max queue wait", () => {
 				waitForCapacity: false,
 				placement: create(PlacementSchema, { arch: "amd64", runtime: "vm" }),
 			}),
-			AbortSignal.timeout(5_000),
-			undefined,
-			lazySession,
+			{ signal: AbortSignal.timeout(5_000), lazySession },
 		);
 		expect(ensureCalls).toBe(1);
 		expect(liveCalls).toBe(0);
@@ -524,7 +518,7 @@ describe("a --fresh placement and a workspace its session is still making", () =
 					waitForCapacity: false,
 					placement: create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 10n * GiB }),
 				}),
-				AbortSignal.timeout(5_000),
+				{ signal: AbortSignal.timeout(5_000) },
 			),
 		).rejects.toThrow(/all eligible nodes are currently full/);
 		expect(released).toEqual([]);
@@ -545,7 +539,7 @@ describe("a --fresh placement and a workspace its session is still making", () =
 					fresh: true,
 					placement: create(PlacementSchema, { runtime: "vm", kvm: true }),
 				}),
-				AbortSignal.timeout(5000),
+				{ signal: AbortSignal.timeout(5000) },
 			),
 		).rejects.toThrow(/--kvm/);
 		expect(released).toEqual([]);

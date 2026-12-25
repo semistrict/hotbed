@@ -106,7 +106,8 @@ import { parseDurationMs } from "../durations.ts";
 import { waitAtMost } from "../waits.ts";
 import { ErrorCode, codeOf, fromWorkerError, hotbedError } from "../errors.ts";
 import { SAFE_SYNC_BUNDLE_ID_RE, syncBundleR2Key } from "../sync-bundles-route.ts";
-import { commandSlug, MAX_COMMAND_DESCRIPTION_LEN, newCommandId, newId } from "../ids.ts";
+import { checkCommandDescription, newCommandId, newId } from "../ids.ts";
+import { DEFAULT_QUEUE_LIMIT_MS, queueExpiredError } from "../queue-limit.ts";
 import {
 	buildCandidates,
 	buildPlacementDecision,
@@ -209,8 +210,6 @@ const DAEMON_LOG_WORKER_TIMEOUT_MS = 5_000;
 const DEFAULT_DAEMON_LOG_LIMIT = 200;
 const MAX_DAEMON_LOG_LIMIT = 1000;
 const CAPACITY_WAIT_MS = 5_000;
-export const MAX_QUEUE_WAIT_MS = 15 * 60_000;
-const MAX_QUEUE_WAIT_ERROR = "cancelled: nothing can queue for more than 15m";
 const WORKSPACE_RACE_HEDGE_MS = 2_000;
 const WORKSPACE_RACE_PREPARE_WAIT_MS = 1_500;
 
@@ -317,6 +316,23 @@ export interface LazyWorkspaceSession {
 	ensure: () => Session;
 }
 
+export interface CreateWhenFreeOptions {
+	signal?: AbortSignal;
+	ciWait?: CIPlacementWait;
+	lazySession?: LazyWorkspaceSession;
+	/**
+	 * How long it may queue for capacity (queueLimitMs), counted from sinceMs
+	 * (ctrl.now()); by default DEFAULT_QUEUE_LIMIT_MS from the call.
+	 */
+	queue?: { limitMs: number; sinceMs: number };
+}
+
+/** When a placement stops queueing for capacity (wall clock), and the limit that set it. */
+interface QueueDeadline {
+	atMs: number;
+	limitMs: number;
+}
+
 export interface WorkspaceHelpers {
 	createWorkspaceInternal(
 		req: CreateWorkspaceRequest,
@@ -324,12 +340,7 @@ export interface WorkspaceHelpers {
 		signal?: AbortSignal,
 	): Promise<Workspace>;
 	/** createWorkspaceInternal, placing again for as long as every fit node is full. */
-	createWhenFree(
-		req: CreateWorkspaceRequest,
-		signal?: AbortSignal,
-		ciWait?: CIPlacementWait,
-		lazySession?: LazyWorkspaceSession,
-	): Promise<Workspace>;
+	createWhenFree(req: CreateWorkspaceRequest, opts?: CreateWhenFreeOptions): Promise<Workspace>;
 	runCommandInternal(req: RunCommandRequest): Promise<Command>;
 	viewCommandById(id: string): Command | null;
 	stopCommandInternal(req: StopCommandRequest): Promise<Command>;
@@ -1120,7 +1131,7 @@ export function createWorkspaceService(
 		reqIn: CreateWorkspaceRequest,
 		syncHost: string,
 		signal?: AbortSignal,
-		queueDeadlineMs?: number,
+		queueDeadline?: QueueDeadline,
 		ciWait?: CIPlacementWait,
 		lazySession?: LazyWorkspaceSession,
 	): Promise<Workspace> {
@@ -1179,7 +1190,7 @@ export function createWorkspaceService(
 				reqIn,
 				syncHost,
 				signal,
-				queueDeadlineMs,
+				queueDeadline,
 				ciWait,
 			);
 		} finally {
@@ -1210,7 +1221,7 @@ export function createWorkspaceService(
 		reqIn: CreateWorkspaceRequest,
 		syncHost: string,
 		signal?: AbortSignal,
-		queueDeadlineMs?: number,
+		queueDeadline?: QueueDeadline,
 		ciWait?: CIPlacementWait,
 	): Promise<Workspace> {
 		const requestedRt = reqIn.placement?.runtime || reqIn.runtime || "";
@@ -1389,7 +1400,7 @@ export function createWorkspaceService(
 		let lastErr: unknown = null;
 		let capacityWaitStartedAt = 0;
 		let capacityDeadline = 0;
-		let effectiveQueueDeadline = queueDeadlineMs ?? 0;
+		let effectiveQueueDeadline = queueDeadline?.atMs ?? 0;
 
 		while (true) {
 			const curSess = getSession();
@@ -1463,7 +1474,7 @@ export function createWorkspaceService(
 					capacityWaitStartedAt = nowMs;
 					if (effectiveQueueDeadline === 0) {
 						effectiveQueueDeadline =
-							capacityWaitStartedAt + (ctrl.maxQueueWaitMs || MAX_QUEUE_WAIT_MS);
+							capacityWaitStartedAt + (ctrl.maxQueueWaitMs || DEFAULT_QUEUE_LIMIT_MS);
 					}
 					capacityDeadline = Math.min(
 						capacityWaitStartedAt +
@@ -1481,7 +1492,7 @@ export function createWorkspaceService(
 					if (claimed.transientOfflineErr) {
 						throw claimed.transientOfflineErr;
 					}
-					throw hotbedError(ErrorCode.Internal, MAX_QUEUE_WAIT_ERROR);
+					throw queueExpiredError(queueDeadline?.limitMs ?? DEFAULT_QUEUE_LIMIT_MS);
 				}
 				if (nowMs >= capacityDeadline) {
 					if (!ciWait && waiterSess) {
@@ -2223,11 +2234,15 @@ export function createWorkspaceService(
 
 	async function createWhenFree(
 		req: CreateWorkspaceRequest,
-		signal?: AbortSignal,
-		ciWait?: CIPlacementWait,
-		lazySession?: LazyWorkspaceSession,
+		{ signal, ciWait, lazySession, queue }: CreateWhenFreeOptions = {},
 	): Promise<Workspace> {
-		const queueDeadline = Date.now() + (ctrl.maxQueueWaitMs || MAX_QUEUE_WAIT_MS);
+		const waitMs = queue
+			? queue.sinceMs + queue.limitMs - ctrl.now()
+			: ctrl.maxQueueWaitMs || DEFAULT_QUEUE_LIMIT_MS;
+		const queueDeadline: QueueDeadline = {
+			atMs: Date.now() + waitMs,
+			limitMs: queue?.limitMs ?? DEFAULT_QUEUE_LIMIT_MS,
+		};
 		while (true) {
 			try {
 				return await createWorkspaceInternal(req, "", signal, queueDeadline, ciWait, lazySession);
@@ -2239,8 +2254,8 @@ export function createWorkspaceService(
 				if (!req.waitForCapacity || signal?.aborted || codeOf(err) !== ErrorCode.NodesBusy) {
 					throw err;
 				}
-				if (Date.now() >= queueDeadline) {
-					throw hotbedError(ErrorCode.Internal, MAX_QUEUE_WAIT_ERROR);
+				if (Date.now() >= queueDeadline.atMs) {
+					throw queueExpiredError(queueDeadline.limitMs);
 				}
 			}
 		}
@@ -2257,25 +2272,7 @@ export function createWorkspaceService(
 			);
 		}
 		const fwd = clone(RunCommandRequestSchema, req);
-		const desc = fwd.description.trim();
-		if (desc) {
-			if (desc.includes("\n") || desc.includes("\r")) {
-				throw hotbedError(ErrorCode.InvalidArgs, "--description must be a single line");
-			}
-			const runeLen = Array.from(desc).length;
-			if (runeLen > MAX_COMMAND_DESCRIPTION_LEN) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`--description is ${runeLen} characters (max ${MAX_COMMAND_DESCRIPTION_LEN}): keep it short`,
-				);
-			}
-			if (!commandSlug(desc)) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`--description ${JSON.stringify(desc)} has no letters or digits to build a command ID slug from`,
-				);
-			}
-		}
+		const desc = checkCommandDescription(fwd.description);
 		fwd.description = desc;
 		if (!fwd.id) fwd.id = newCommandId(desc);
 		// Only publish confirmed commands. A worker event may register a command
