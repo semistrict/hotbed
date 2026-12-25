@@ -198,6 +198,7 @@ export function createBoardService(
 	storage: DurableObjectStorage,
 ): BoardServiceBundle {
 	const store = new BoardStore(storage, ctrl.store.projects);
+	ctrl.store.onCacheInvalidate(() => store.invalidateCaches());
 
 	function wakeProjects(projects: string[]): void {
 		ctrl.boardWakes.wake("*");

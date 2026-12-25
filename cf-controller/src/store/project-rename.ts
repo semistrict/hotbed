@@ -4,6 +4,8 @@ import {
 	BaseSchema,
 	BenchmarkRunSchema,
 	BenchmarkSummarySchema,
+	BoardEventSchema,
+	BoardMessageSchema,
 	FailureWatchSchema,
 	FinishedCommandSchema,
 	MemorySchema,
@@ -71,10 +73,17 @@ function targetProjectNonEmptyReasons(
 		targetPid,
 	);
 	if (boardMsgs > 0) reasons.push(`${boardMsgs} board message(s)`);
-	const scopeKey = `project:${targetProj.name}`;
-	const mems = countQuery(sql, "SELECT COUNT(*) AS c FROM memories WHERE scope_key = ?", scopeKey);
+	const mems = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM memories WHERE project_id = ?",
+		targetPid,
+	);
 	if (mems > 0) reasons.push(`${mems} memory(ies)`);
-	const skills = countQuery(sql, "SELECT COUNT(*) AS c FROM skills WHERE scope_key = ?", scopeKey);
+	const skills = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM skills WHERE project_id = ?",
+		targetPid,
+	);
 	if (skills > 0) reasons.push(`${skills} skill(s)`);
 	const questions = countQuery(
 		sql,
@@ -612,6 +621,39 @@ export function renameProjectTx(
 						"UPDATE persistent_agents SET doc = ? WHERE id = ?",
 						marshal(PersistentAgentSchema, ag),
 						num(r.id),
+					);
+				}
+			}
+		}
+
+		if (projectRenamed) {
+			for (const r of sql.exec("SELECT id, doc FROM board_messages WHERE project_id = ?", pid)) {
+				const msg = unmarshal(BoardMessageSchema, str(r.doc));
+				if (msg.project === oldName) {
+					msg.project = newName;
+					sql.exec(
+						"UPDATE board_messages SET doc = ? WHERE id = ?",
+						marshal(BoardMessageSchema, msg),
+						num(r.id),
+					);
+				}
+			}
+			for (const r of sql.exec("SELECT seq, doc FROM board_events WHERE project_id = ?", pid)) {
+				const ev = unmarshal(BoardEventSchema, str(r.doc));
+				let dirty = false;
+				if (ev.project === oldName) {
+					ev.project = newName;
+					dirty = true;
+				}
+				if (ev.message && ev.message.project === oldName) {
+					ev.message.project = newName;
+					dirty = true;
+				}
+				if (dirty) {
+					sql.exec(
+						"UPDATE board_events SET doc = ? WHERE seq = ?",
+						marshal(BoardEventSchema, ev),
+						num(r.seq),
 					);
 				}
 			}

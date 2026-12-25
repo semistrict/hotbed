@@ -229,7 +229,7 @@ describe("ClusterService.RenameProject", () => {
 		expect(viaAlias.status).toBe(200);
 		expect(viaAlias.data.name).toBe("falsim");
 
-		const boardNew = await rpc<{ threads?: unknown[] }>(
+		const boardNew = await rpc<{ threads?: Array<{ message?: { project: string } }> }>(
 			doName,
 			"/hotbed.v1.BoardService/ListBoardThreads",
 			{ project: "falsim" },
@@ -237,8 +237,9 @@ describe("ClusterService.RenameProject", () => {
 		);
 		expect(boardNew.status).toBe(200);
 		expect(boardNew.data.threads).toHaveLength(1);
+		expect(boardNew.data.threads?.[0]?.message?.project).toBe("falsim");
 
-		const boardAlias = await rpc<{ threads?: unknown[] }>(
+		const boardAlias = await rpc<{ threads?: Array<{ message?: { project: string } }> }>(
 			doName,
 			"/hotbed.v1.BoardService/ListBoardThreads",
 			{ project: "falsum" },
@@ -246,6 +247,7 @@ describe("ClusterService.RenameProject", () => {
 		);
 		expect(boardAlias.status).toBe(200);
 		expect(boardAlias.data.threads).toHaveLength(1);
+		expect(boardAlias.data.threads?.[0]?.message?.project).toBe("falsim");
 
 		const memsNew = await rpc<{ memories?: Array<{ content?: { slug: string } }> }>(
 			doName,

@@ -180,6 +180,10 @@ export class ControllerStore {
 		});
 	}
 
+	onCacheInvalidate(fn: () => void): void {
+		this.kernel.onRollback(fn);
+	}
+
 	/**
 	 * Drops what each domain keeps only for a while. Freshens go before
 	 * commands: a command row is kept while a freshen still names it.

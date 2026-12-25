@@ -419,10 +419,6 @@ function marshalMsg(msg: BoardMessage): string {
 	return toJsonString(BoardMessageSchema, msg);
 }
 
-function unmarshalMsg(doc: string): BoardMessage {
-	return fromJsonString(BoardMessageSchema, doc || "{}", { ignoreUnknownFields: true });
-}
-
 function marshalActor(actor: BoardActor): string {
 	return toJsonString(BoardActorSchema, actor);
 }
@@ -441,10 +437,6 @@ function unmarshalSchedule(doc: string): BoardSchedule {
 
 function marshalEvent(ev: BoardEvent): string {
 	return toJsonString(BoardEventSchema, ev);
-}
-
-function unmarshalEvent(doc: string): BoardEvent {
-	return fromJsonString(BoardEventSchema, doc || "{}", { ignoreUnknownFields: true });
 }
 
 function actorKindWord(k: BoardActorKind): string {
@@ -477,6 +469,24 @@ export class BoardStore {
 		this.storage = storage;
 		this.sql = storage.sql;
 		this.projects = projects;
+	}
+
+	private canonicalProjectName(name: string): string {
+		if (!name) return name;
+		return this.projects.find(name)?.name ?? name;
+	}
+
+	private unmarshalMsg(doc: string): BoardMessage {
+		const msg = fromJsonString(BoardMessageSchema, doc || "{}", { ignoreUnknownFields: true });
+		if (msg.project) msg.project = this.canonicalProjectName(msg.project);
+		return msg;
+	}
+
+	private unmarshalEvent(doc: string): BoardEvent {
+		const ev = fromJsonString(BoardEventSchema, doc || "{}", { ignoreUnknownFields: true });
+		if (ev.project) ev.project = this.canonicalProjectName(ev.project);
+		if (ev.message?.project) ev.message.project = this.canonicalProjectName(ev.message.project);
+		return ev;
 	}
 
 	/** Clears all in-memory read caches (for tests that mutate SQLite directly). */
@@ -1212,7 +1222,7 @@ export class BoardStore {
 			id: num(r.id),
 			projectId: num(r.project_id),
 			re: r.re === null || r.re === undefined ? null : num(r.re),
-			msg: unmarshalMsg(str(r.doc)),
+			msg: this.unmarshalMsg(str(r.doc)),
 		};
 	}
 
@@ -1356,7 +1366,7 @@ export class BoardStore {
 					)
 					.toArray();
 				if (existingRows.length > 0) {
-					const existing = unmarshalMsg(str(existingRows[0].doc));
+					const existing = this.unmarshalMsg(str(existingRows[0].doc));
 					if (
 						existing.project === projectName &&
 						Number(existing.re) === (rootId ?? 0) &&
@@ -1921,9 +1931,9 @@ export class BoardStore {
 
 		const threads = shown.map((r) =>
 			create(BoardThreadSummarySchema, {
-				message: unmarshalMsg(str(r.doc)),
+				message: this.unmarshalMsg(str(r.doc)),
 				replies: num(r.replies_count),
-				last: r.last_doc ? unmarshalMsg(str(r.last_doc)) : undefined,
+				last: r.last_doc ? this.unmarshalMsg(str(r.last_doc)) : undefined,
 			}),
 		);
 		return { threads, cursor, older };
@@ -1974,7 +1984,7 @@ export class BoardStore {
 					...vals,
 					lim,
 				)) {
-					replies.push(unmarshalMsg(str(r.doc)));
+					replies.push(this.unmarshalMsg(str(r.doc)));
 				}
 			} else {
 				for (const r of this.sql.exec(
@@ -1982,7 +1992,7 @@ export class BoardStore {
 					...vals,
 					lim,
 				)) {
-					replies.push(unmarshalMsg(str(r.doc)));
+					replies.push(this.unmarshalMsg(str(r.doc)));
 				}
 				replies.reverse();
 			}
@@ -1992,7 +2002,7 @@ export class BoardStore {
 				...vals,
 				1000,
 			)) {
-				replies.push(unmarshalMsg(str(r.doc)));
+				replies.push(this.unmarshalMsg(str(r.doc)));
 			}
 		}
 
@@ -2128,7 +2138,7 @@ export class BoardStore {
 						.exec(`SELECT id, doc FROM board_messages WHERE id IN (${c.ph})`, ...c.ids)
 						.toArray();
 					for (const fr of found) {
-						rootCache.set(num(fr.id), unmarshalMsg(str(fr.doc)));
+						rootCache.set(num(fr.id), this.unmarshalMsg(str(fr.doc)));
 					}
 				}
 			}
@@ -2138,7 +2148,7 @@ export class BoardStore {
 			const found = this.sql
 				.exec("SELECT doc FROM board_messages WHERE id = ?", threadId)
 				.toArray();
-			const m = found.length > 0 ? unmarshalMsg(str(found[0].doc)) : null;
+			const m = found.length > 0 ? this.unmarshalMsg(str(found[0].doc)) : null;
 			rootCache.set(threadId, m);
 			return m;
 		};
@@ -2151,8 +2161,8 @@ export class BoardStore {
 			const type = str(r.type);
 			if (!opts.includeAll && BOOKKEEPING_EVENTS.has(type)) continue;
 			if (hasMsgFilters) {
-				const beforeMsg = r.before_doc ? unmarshalMsg(str(r.before_doc)) : null;
-				const afterMsg = r.after_doc ? unmarshalMsg(str(r.after_doc)) : null;
+				const beforeMsg = r.before_doc ? this.unmarshalMsg(str(r.before_doc)) : null;
+				const afterMsg = r.after_doc ? this.unmarshalMsg(str(r.after_doc)) : null;
 				const threadId = num(r.thread_id);
 				const rootMsg =
 					(afterMsg && afterMsg.re === 0n ? afterMsg : null) ??
@@ -2163,7 +2173,7 @@ export class BoardStore {
 					this.messageMatchesFilters(afterMsg, rootMsg, filterObj);
 				if (!hit) continue;
 			}
-			matched.push(unmarshalEvent(str(r.doc)));
+			matched.push(this.unmarshalEvent(str(r.doc)));
 			if (opts.after > 0 && matched.length >= limit) break;
 		}
 
@@ -2344,7 +2354,7 @@ export class BoardStore {
 			.toArray();
 		const wokenProjects: string[] = [];
 		for (const r of depRows) {
-			const depMsg = unmarshalMsg(str(r.doc));
+			const depMsg = this.unmarshalMsg(str(r.doc));
 			if (!depMsg.task || depMsg.task.state !== BoardTaskState.WAITING) continue;
 			if (!this.allNeedsCompleted(depMsg.task.needs, completedId)) continue;
 			const before = clone(BoardMessageSchema, depMsg);
@@ -2992,7 +3002,7 @@ export class BoardStore {
 		const kept: BoardThreadSummary[] = [];
 		let lastId = 0;
 		for (const r of rows) {
-			const msg = unmarshalMsg(str(r.doc));
+			const msg = this.unmarshalMsg(str(r.doc));
 			if (!msg.task) continue;
 			const eff = effectiveState(msg.task, nowMs);
 			if (wantedStates !== null && !wantedStates.has(eff)) continue;
@@ -3007,7 +3017,7 @@ export class BoardStore {
 				create(BoardThreadSummarySchema, {
 					message: msg,
 					replies: num(r.replies_count),
-					last: r.last_doc ? unmarshalMsg(str(r.last_doc)) : undefined,
+					last: r.last_doc ? this.unmarshalMsg(str(r.last_doc)) : undefined,
 				}),
 			);
 			if (kept.length >= limit) break;
@@ -3131,7 +3141,7 @@ export class BoardStore {
 			let mine: { id: number; projectId: number; msg: BoardMessage } | null = null;
 			let pool: { id: number; projectId: number; msg: BoardMessage } | null = null;
 			for (const r of rows) {
-				const msg = unmarshalMsg(str(r.doc));
+				const msg = this.unmarshalMsg(str(r.doc));
 				if (!msg.task) continue;
 				if (effectiveState(msg.task, opts.nowMs) !== BoardTaskState.READY) continue;
 				const candidate = { id: num(r.id), projectId: num(r.project_id), msg };
@@ -3615,7 +3625,7 @@ export class BoardStore {
 
 		const dueIds: number[] = [];
 		for (const r of candidates) {
-			const msg = unmarshalMsg(str(r.doc));
+			const msg = this.unmarshalMsg(str(r.doc));
 			const task = msg.task;
 			const claim = task?.claim;
 			if (!task || task.state !== BoardTaskState.CLAIMED || !claim || !claim.sessionId) continue;
