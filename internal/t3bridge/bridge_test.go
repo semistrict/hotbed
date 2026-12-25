@@ -222,226 +222,236 @@ func startTestBridge(t *testing.T, cfg Config) (*Bridge, context.Context, func()
 }
 
 func TestBridgeDebounceCoalescesMultipleAnswers(t *testing.T) {
-	t3 := newFakeT3()
-	t3.setState("t-1", ThreadState{Exists: true, Status: "completed"})
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		t3.setState("t-1", ThreadState{Exists: true, Status: "completed"})
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
 
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:           t3,
-		State:        store,
-		Debounce:     80 * time.Millisecond,
-		PollInterval: 20 * time.Millisecond,
-	})
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:           t3,
+			State:        store,
+			Debounce:     80 * time.Millisecond,
+			PollInterval: 20 * time.Millisecond,
+		})
 
-	b.Enqueue(ctx, Event{Kind: EventSnapshot})
-	q1 := answeredQ(10, 2, "t-1", "Store", "Which DB?", []string{"SQLite"}, "", "fast")
-	q2 := dismissedQ(11, 2, "t-1", "Cache", "Add Redis?", "not needed")
+		b.Enqueue(ctx, Event{Kind: EventSnapshot})
+		q1 := answeredQ(10, 2, "t-1", "Store", "Which DB?", []string{"SQLite"}, "", "fast")
+		q2 := dismissedQ(11, 2, "t-1", "Cache", "Add Redis?", "not needed")
 
-	b.Enqueue(ctx, Event{Kind: EventUpdate, EventName: "answered", Questions: []*pb.Question{q1}})
-	time.Sleep(35 * time.Millisecond)
-	// Second answer arrives before debounce expires -> extends window and coalesces.
-	b.Enqueue(ctx, Event{Kind: EventUpdate, EventName: "dismissed", Questions: []*pb.Question{q2}})
+		b.Enqueue(ctx, Event{Kind: EventUpdate, EventName: "answered", Questions: []*pb.Question{q1}})
+		time.Sleep(35 * time.Millisecond)
+		// Second answer arrives before debounce expires -> extends window and coalesces.
+		b.Enqueue(ctx, Event{Kind: EventUpdate, EventName: "dismissed", Questions: []*pb.Question{q2}})
 
-	w := waitSent(t, t3, 2*time.Second)
-	if w.ThreadID != "t-1" {
-		t.Fatalf("thread = %q, want t-1", w.ThreadID)
-	}
-	for _, want := range []string{
-		"#10 (Store)",
-		"SQLite",
-		"fast",
-		"#11 (Cache)",
-		"Dismissed:",
-		"not needed",
-		"hotbed question ack 10 11",
-	} {
-		if !strings.Contains(w.Message, want) {
-			t.Errorf("wake message missing %q:\n%s", want, w.Message)
+		w := waitSent(t, t3, 2*time.Second)
+		if w.ThreadID != "t-1" {
+			t.Fatalf("thread = %q, want t-1", w.ThreadID)
 		}
-	}
-	// Only one coalesced message was sent.
-	assertNoSent(t, t3, 120*time.Millisecond)
-	if calls := t3.statusCount("t-1"); calls != 1 {
-		t.Fatalf("expected exactly 1 status check (no polling after notify), got %d", calls)
-	}
+		for _, want := range []string{
+			"#10 (Store)",
+			"SQLite",
+			"fast",
+			"#11 (Cache)",
+			"Dismissed:",
+			"not needed",
+			"hotbed question ack 10 11",
+		} {
+			if !strings.Contains(w.Message, want) {
+				t.Errorf("wake message missing %q:\n%s", want, w.Message)
+			}
+		}
+		// Only one coalesced message was sent.
+		assertNoSent(t, t3, 120*time.Millisecond)
+		if calls := t3.statusCount("t-1"); calls != 1 {
+			t.Fatalf("expected exactly 1 status check (no polling after notify), got %d", calls)
+		}
+	})
 }
 
 func TestBridgeWaitsUntilIdleAndStopsPolling(t *testing.T) {
-	t3 := newFakeT3()
-	t3.setState("t-busy", ThreadState{Exists: true, Status: "running"})
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		t3.setState("t-busy", ThreadState{Exists: true, Status: "running"})
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
 
-	busyTransitions := []ThreadState{
-		{Exists: true, Status: "running"},
-		{Exists: true, Status: "preparing"},
-		{Exists: true, Status: "starting"},
-		{Exists: true, Status: "queued"},
-		{Exists: true, Status: "waiting"},
-		{Exists: true, Status: "idle", PendingRequestCount: 1},
-		{Exists: true, Status: "completed", ActiveRunID: "run-99"},
-		{Exists: true, Status: "completed", PendingRequestCount: 0},
-	}
-	t3.onStatusCall = func(tid string, callNum int) {
-		if tid != "t-busy" {
-			return
+		busyTransitions := []ThreadState{
+			{Exists: true, Status: "running"},
+			{Exists: true, Status: "preparing"},
+			{Exists: true, Status: "starting"},
+			{Exists: true, Status: "queued"},
+			{Exists: true, Status: "waiting"},
+			{Exists: true, Status: "idle", PendingRequestCount: 1},
+			{Exists: true, Status: "completed", ActiveRunID: "run-99"},
+			{Exists: true, Status: "completed", PendingRequestCount: 0},
 		}
-		if callNum < len(busyTransitions) {
-			t3.setState("t-busy", busyTransitions[callNum])
+		t3.onStatusCall = func(tid string, callNum int) {
+			if tid != "t-busy" {
+				return
+			}
+			if callNum < len(busyTransitions) {
+				t3.setState("t-busy", busyTransitions[callNum])
+			}
 		}
-	}
 
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:           t3,
-		State:        store,
-		Debounce:     20 * time.Millisecond,
-		PollInterval: 15 * time.Millisecond,
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:           t3,
+			State:        store,
+			Debounce:     20 * time.Millisecond,
+			PollInterval: 15 * time.Millisecond,
+		})
+
+		b.Enqueue(ctx, Event{
+			Kind: EventSnapshot,
+			Questions: []*pb.Question{
+				answeredQ(1, 2, "t-busy", "API", "Use Connect?", []string{"Yes"}, "", ""),
+			},
+		})
+
+		w := waitSent(t, t3, 2*time.Second)
+		if w.ThreadID != "t-busy" || !strings.Contains(w.Message, "hotbed question ack 1") {
+			t.Fatalf("unexpected wake: %+v", w)
+		}
+		gotCalls := t3.statusCount("t-busy")
+		if gotCalls < len(busyTransitions) {
+			t.Fatalf("expected at least %d status polls through busy states, got %d", len(busyTransitions), gotCalls)
+		}
+		// Verify zero polling after notification completes.
+		time.Sleep(80 * time.Millisecond)
+		synctest.Wait()
+		if after := t3.statusCount("t-busy"); after != gotCalls {
+			t.Fatalf("continued polling after notification: before=%d after=%d", gotCalls, after)
+		}
 	})
-
-	b.Enqueue(ctx, Event{
-		Kind: EventSnapshot,
-		Questions: []*pb.Question{
-			answeredQ(1, 2, "t-busy", "API", "Use Connect?", []string{"Yes"}, "", ""),
-		},
-	})
-
-	w := waitSent(t, t3, 2*time.Second)
-	if w.ThreadID != "t-busy" || !strings.Contains(w.Message, "hotbed question ack 1") {
-		t.Fatalf("unexpected wake: %+v", w)
-	}
-	gotCalls := t3.statusCount("t-busy")
-	if gotCalls < len(busyTransitions) {
-		t.Fatalf("expected at least %d status polls through busy states, got %d", len(busyTransitions), gotCalls)
-	}
-	// Verify zero polling after notification completes.
-	time.Sleep(80 * time.Millisecond)
-	if after := t3.statusCount("t-busy"); after != gotCalls {
-		t.Fatalf("continued polling after notification: before=%d after=%d", gotCalls, after)
-	}
 }
 
 func TestBridgeSuppressesWhenAckedWhileBusy(t *testing.T) {
-	t3 := newFakeT3()
-	t3.setState("t-ack", ThreadState{Exists: true, Status: "running"})
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		t3.setState("t-ack", ThreadState{Exists: true, Status: "running"})
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
 
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:           t3,
-		State:        store,
-		Debounce:     20 * time.Millisecond,
-		PollInterval: 15 * time.Millisecond,
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:           t3,
+			State:        store,
+			Debounce:     20 * time.Millisecond,
+			PollInterval: 15 * time.Millisecond,
+		})
+
+		b.Enqueue(ctx, Event{
+			Kind: EventSnapshot,
+			Questions: []*pb.Question{
+				answeredQ(20, 2, "t-ack", "Port", "Which port?", []string{"8080"}, "", ""),
+			},
+		})
+
+		// Advance fake clock past debounce so at least one busy status check occurs.
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if t3.statusCount("t-ack") == 0 {
+			t.Fatal("expected at least one busy status check before ack")
+		}
+
+		// Agent polls & acks question 20 during its busy turn, then thread becomes idle.
+		b.Enqueue(ctx, Event{
+			Kind:      EventUpdate,
+			EventName: "handled",
+			Questions: []*pb.Question{stateQ(20, 3, "t-ack", pb.QuestionState_QUESTION_STATE_HANDLED)},
+		})
+		synctest.Wait()
+		t3.setState("t-ack", ThreadState{Exists: true, Status: "completed"})
+
+		assertNoSent(t, t3, 120*time.Millisecond)
+		callsAfterAck := t3.statusCount("t-ack")
+		time.Sleep(80 * time.Millisecond)
+		synctest.Wait()
+		if t3.statusCount("t-ack") != callsAfterAck {
+			t.Fatalf("expected zero polling after ack, got %d -> %d", callsAfterAck, t3.statusCount("t-ack"))
+		}
 	})
-
-	b.Enqueue(ctx, Event{
-		Kind: EventSnapshot,
-		Questions: []*pb.Question{
-			answeredQ(20, 2, "t-ack", "Port", "Which port?", []string{"8080"}, "", ""),
-		},
-	})
-
-	// Wait until at least one busy status check occurred.
-	deadline := time.Now().Add(time.Second)
-	for t3.statusCount("t-ack") == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if t3.statusCount("t-ack") == 0 {
-		t.Fatal("expected at least one busy status check before ack")
-	}
-
-	// Agent polls & acks question 20 during its busy turn, then thread becomes idle.
-	b.Enqueue(ctx, Event{
-		Kind:      EventUpdate,
-		EventName: "handled",
-		Questions: []*pb.Question{stateQ(20, 3, "t-ack", pb.QuestionState_QUESTION_STATE_HANDLED)},
-	})
-	time.Sleep(15 * time.Millisecond)
-	t3.setState("t-ack", ThreadState{Exists: true, Status: "completed"})
-
-	assertNoSent(t, t3, 120*time.Millisecond)
-	callsAfterAck := t3.statusCount("t-ack")
-	time.Sleep(80 * time.Millisecond)
-	if t3.statusCount("t-ack") != callsAfterAck {
-		t.Fatalf("expected zero polling after ack, got %d -> %d", callsAfterAck, t3.statusCount("t-ack"))
-	}
 }
 
 func TestBridgeSuppressesWhenAckedInFlightDuringStatusCheck(t *testing.T) {
-	t3 := newFakeT3()
-	t3.setState("t-race", ThreadState{Exists: true, Status: "completed"})
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		t3.setState("t-race", ThreadState{Exists: true, Status: "completed"})
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
 
-	inStatus := make(chan struct{}, 1)
-	releaseStatus := make(chan struct{})
-	t3.onStatusCall = func(tid string, _ int) {
-		if tid == "t-race" {
-			inStatus <- struct{}{}
-			<-releaseStatus
+		inStatus := make(chan struct{}, 1)
+		releaseStatus := make(chan struct{})
+		t3.onStatusCall = func(tid string, _ int) {
+			if tid == "t-race" {
+				inStatus <- struct{}{}
+				<-releaseStatus
+			}
 		}
-	}
 
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:           t3,
-		State:        store,
-		Debounce:     15 * time.Millisecond,
-		PollInterval: 15 * time.Millisecond,
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:           t3,
+			State:        store,
+			Debounce:     15 * time.Millisecond,
+			PollInterval: 15 * time.Millisecond,
+		})
+
+		b.Enqueue(ctx, Event{
+			Kind: EventSnapshot,
+			Questions: []*pb.Question{
+				answeredQ(25, 2, "t-race", "Race", "Check race?", []string{"Yes"}, "", ""),
+			},
+		})
+
+		select {
+		case <-inStatus:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for ThreadStatus call")
+		}
+
+		// Ack arrives while ThreadStatus is in flight.
+		b.Enqueue(ctx, Event{
+			Kind:      EventUpdate,
+			EventName: "handled",
+			Questions: []*pb.Question{stateQ(25, 3, "t-race", pb.QuestionState_QUESTION_STATE_HANDLED)},
+		})
+		synctest.Wait()
+		close(releaseStatus)
+
+		assertNoSent(t, t3, 120*time.Millisecond)
 	})
-
-	b.Enqueue(ctx, Event{
-		Kind: EventSnapshot,
-		Questions: []*pb.Question{
-			answeredQ(25, 2, "t-race", "Race", "Check race?", []string{"Yes"}, "", ""),
-		},
-	})
-
-	select {
-	case <-inStatus:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for ThreadStatus call")
-	}
-
-	// Ack arrives while ThreadStatus is in flight.
-	b.Enqueue(ctx, Event{
-		Kind:      EventUpdate,
-		EventName: "handled",
-		Questions: []*pb.Question{stateQ(25, 3, "t-race", pb.QuestionState_QUESTION_STATE_HANDLED)},
-	})
-	time.Sleep(20 * time.Millisecond)
-	close(releaseStatus)
-
-	assertNoSent(t, t3, 120*time.Millisecond)
 }
 
 func TestBridgeSuppressesReopenedAndDeletedQuestions(t *testing.T) {
-	t3 := newFakeT3()
-	t3.setState("t-rd", ThreadState{Exists: true, Status: "completed"})
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		t3.setState("t-rd", ThreadState{Exists: true, Status: "completed"})
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
 
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:           t3,
-		State:        store,
-		Debounce:     60 * time.Millisecond,
-		PollInterval: 20 * time.Millisecond,
-	})
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:           t3,
+			State:        store,
+			Debounce:     60 * time.Millisecond,
+			PollInterval: 20 * time.Millisecond,
+		})
 
-	b.Enqueue(ctx, Event{
-		Kind: EventSnapshot,
-		Questions: []*pb.Question{
-			answeredQ(30, 2, "t-rd", "Q1", "First?", []string{"A"}, "", ""),
-			answeredQ(31, 2, "t-rd", "Q2", "Second?", []string{"B"}, "", ""),
-		},
-	})
-	time.Sleep(15 * time.Millisecond)
-	b.Enqueue(ctx, Event{
-		Kind:      EventUpdate,
-		EventName: "reopened",
-		Questions: []*pb.Question{stateQ(30, 3, "t-rd", pb.QuestionState_QUESTION_STATE_OPEN)},
-	})
-	b.Enqueue(ctx, Event{
-		Kind:      EventUpdate,
-		EventName: "deleted",
-		Questions: []*pb.Question{stateQ(31, 3, "t-rd", pb.QuestionState_QUESTION_STATE_DELETED)},
-	})
+		b.Enqueue(ctx, Event{
+			Kind: EventSnapshot,
+			Questions: []*pb.Question{
+				answeredQ(30, 2, "t-rd", "Q1", "First?", []string{"A"}, "", ""),
+				answeredQ(31, 2, "t-rd", "Q2", "Second?", []string{"B"}, "", ""),
+			},
+		})
+		time.Sleep(15 * time.Millisecond)
+		b.Enqueue(ctx, Event{
+			Kind:      EventUpdate,
+			EventName: "reopened",
+			Questions: []*pb.Question{stateQ(30, 3, "t-rd", pb.QuestionState_QUESTION_STATE_OPEN)},
+		})
+		b.Enqueue(ctx, Event{
+			Kind:      EventUpdate,
+			EventName: "deleted",
+			Questions: []*pb.Question{stateQ(31, 3, "t-rd", pb.QuestionState_QUESTION_STATE_DELETED)},
+		})
 
-	assertNoSent(t, t3, 150*time.Millisecond)
+		assertNoSent(t, t3, 150*time.Millisecond)
+	})
 }
 
 func TestBridgeRevisionUpdatesAndRestartIdempotency(t *testing.T) {
@@ -535,65 +545,67 @@ func TestBridgeRecordsAWakeSentAsItStops(t *testing.T) {
 }
 
 func TestBridgeSkipsUnknownLocalThread(t *testing.T) {
-	t3 := newFakeT3()
-	// t-remote is NOT registered in fakeT3 -> Exists: false.
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		// t-remote is NOT registered in fakeT3 -> Exists: false.
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
 
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:           t3,
-		State:        store,
-		Debounce:     15 * time.Millisecond,
-		PollInterval: 15 * time.Millisecond,
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:           t3,
+			State:        store,
+			Debounce:     15 * time.Millisecond,
+			PollInterval: 15 * time.Millisecond,
+		})
+
+		b.Enqueue(ctx, Event{
+			Kind: EventSnapshot,
+			Questions: []*pb.Question{
+				answeredQ(50, 2, "t-remote", "Other", "On another machine?", []string{"Yes"}, "", ""),
+			},
+		})
+
+		assertNoSent(t, t3, 120*time.Millisecond)
+		if calls := t3.statusCount("t-remote"); calls != 1 {
+			t.Fatalf("expected exactly 1 status check for unknown local thread (no polling), got %d", calls)
+		}
 	})
-
-	b.Enqueue(ctx, Event{
-		Kind: EventSnapshot,
-		Questions: []*pb.Question{
-			answeredQ(50, 2, "t-remote", "Other", "On another machine?", []string{"Yes"}, "", ""),
-		},
-	})
-
-	assertNoSent(t, t3, 120*time.Millisecond)
-	if calls := t3.statusCount("t-remote"); calls != 1 {
-		t.Fatalf("expected exactly 1 status check for unknown local thread (no polling), got %d", calls)
-	}
 }
 
 func TestBridgeRetriesTransientT3ServerErrors(t *testing.T) {
-	t3 := newFakeT3()
-	t3.setStatusErr("t-err", errors.New("No running T3 Code server"))
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		t3.setStatusErr("t-err", errors.New("No running T3 Code server"))
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "state.json")}
 
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:              t3,
-		State:           store,
-		Debounce:        15 * time.Millisecond,
-		PollInterval:    20 * time.Millisecond,
-		MaxErrorBackoff: 40 * time.Millisecond,
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:              t3,
+			State:           store,
+			Debounce:        15 * time.Millisecond,
+			PollInterval:    20 * time.Millisecond,
+			MaxErrorBackoff: 40 * time.Millisecond,
+		})
+
+		b.Enqueue(ctx, Event{
+			Kind: EventSnapshot,
+			Questions: []*pb.Question{
+				answeredQ(60, 2, "t-err", "Retry", "Server back?", []string{"Yes"}, "", ""),
+			},
+		})
+
+		// Advance fake clock past debounce (15ms) and multiple retry backoffs (<=40ms).
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		if t3.statusCount("t-err") < 2 {
+			t.Fatalf("expected retries on T3 error, got %d calls", t3.statusCount("t-err"))
+		}
+
+		// Server starts up and thread is idle -> bridge delivers.
+		t3.setState("t-err", ThreadState{Exists: true, Status: "completed"})
+		w := waitSent(t, t3, time.Second)
+		if w.ThreadID != "t-err" || !strings.Contains(w.Message, "hotbed question ack 60") {
+			t.Fatalf("unexpected wake after recovery: %+v", w)
+		}
 	})
-
-	b.Enqueue(ctx, Event{
-		Kind: EventSnapshot,
-		Questions: []*pb.Question{
-			answeredQ(60, 2, "t-err", "Retry", "Server back?", []string{"Yes"}, "", ""),
-		},
-	})
-
-	// Wait for at least 2 failed attempts.
-	deadline := time.Now().Add(time.Second)
-	for t3.statusCount("t-err") < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if t3.statusCount("t-err") < 2 {
-		t.Fatalf("expected retries on T3 error, got %d calls", t3.statusCount("t-err"))
-	}
-
-	// Server starts up and thread is idle -> bridge delivers.
-	t3.setState("t-err", ThreadState{Exists: true, Status: "completed"})
-	w := waitSent(t, t3, time.Second)
-	if w.ThreadID != "t-err" || !strings.Contains(w.Message, "hotbed question ack 60") {
-		t.Fatalf("unexpected wake after recovery: %+v", w)
-	}
 }
 
 func TestBridgeEndToEndWebSocketReconnectAndIdempotency(t *testing.T) {

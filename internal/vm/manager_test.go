@@ -627,141 +627,213 @@ func TestManagerForceStopEscalatesAfterStopTimeout(t *testing.T) {
 	}
 }
 
-func startSlowShutdownGuestd(t *testing.T, shutdownDelay time.Duration, shutdownErr bool) (func(string) guestd.DialFunc, *atomic.Bool) {
-	t.Helper()
-	sockDir := shortSockDir(t)
-	ctrlSock := filepath.Join(sockDir, "ctrl.sock")
-	ln, err := net.Listen("unix", ctrlSock)
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	var completed atomic.Bool
+// startPipeShutdownGuestd runs an in-memory guestd Health+Shutdown HTTP server
+// over net.Pipe so shutdown timing tests run deterministically inside
+// testing/synctest without racing real sockets or CPU scheduling (#19733).
+func startPipeShutdownGuestd(shutdownFn func(context.Context) error) (func(string) guestd.DialFunc, func()) {
+	conns := make(chan net.Conn)
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	closeLn := func() { closeOnce.Do(func() { close(done) }) }
+	ln := &chanPipeListener{conns: conns, done: done, closeFn: closeLn}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/guestd.v1.GuestService/Health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/proto")
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/guestd.v1.GuestService/Shutdown", func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(shutdownDelay):
-		}
-		if shutdownErr {
+		if err := shutdownFn(r.Context()); err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"code":"internal","message":"sync failed"}`))
 			return
 		}
-		completed.Store(true)
 		w.Header().Set("Content-Type", "application/proto")
 		w.WriteHeader(http.StatusOK)
 	})
 	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(func() { _ = srv.Close() })
-	return func(_ string) guestd.DialFunc {
-		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
-	}, &completed
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ln)
+	}()
+	dial := func(ctx context.Context, port uint32) (net.Conn, error) {
+		if port != guestd.ControlPort {
+			return nil, os.ErrNotExist
+		}
+		c1, c2 := net.Pipe()
+		select {
+		case conns <- c2:
+			return c1, nil
+		case <-done:
+			_ = c1.Close()
+			_ = c2.Close()
+			return nil, net.ErrClosed
+		case <-ctx.Done():
+			_ = c1.Close()
+			_ = c2.Close()
+			return nil, ctx.Err()
+		}
+	}
+	cleanup := func() {
+		_ = srv.Close()
+		closeLn()
+		<-serveDone
+	}
+	return func(string) guestd.DialFunc { return dial }, cleanup
 }
 
 func TestManagerStopSyncFSWaitsBeyondShutdownTimeoutAndFailsOnSyncError(t *testing.T) {
-	ctx := context.Background()
-
 	// 1. Sync takes 150ms (> 50ms ShutdownTimeout, < 2s SyncShutdownTimeout):
 	// Stop(syncFS=true) must wait for full guest syscall.Sync() (board 11807).
-	fv1 := newFakeVMM()
-	dialer1, completed1 := startSlowShutdownGuestd(t, 150*time.Millisecond, false)
-	mgr1, err := NewManager(Config{
-		RunDir:              shortSockDir(t),
-		DisableNetwork:      true,
-		BootTimeout:         5 * time.Second,
-		ShutdownTimeout:     50 * time.Millisecond,
-		SyncShutdownTimeout: 2 * time.Second,
-	}, WithVMM(fv1), WithDialerFactory(dialer1))
-	if err != nil {
-		t.Fatalf("NewManager 1: %v", err)
-	}
-	inst1, err := mgr1.Start(ctx, LaunchSpec{
-		ID:           "prov-slow-sync",
-		CellHostPath: "0/30",
+	t.Run("waits past ShutdownTimeout within SyncShutdownTimeout", func(t *testing.T) {
+		runDir := shortSockDir(t)
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			fv1 := newFakeVMM()
+			var completed1 atomic.Bool
+			dialer1, stopSrv1 := startPipeShutdownGuestd(func(ctx context.Context) error {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(150 * time.Millisecond):
+					completed1.Store(true)
+					return nil
+				}
+			})
+			defer stopSrv1()
+			mgr1, err := NewManager(Config{
+				RunDir:              runDir,
+				DisableNetwork:      true,
+				BootTimeout:         5 * time.Second,
+				ShutdownTimeout:     50 * time.Millisecond,
+				SyncShutdownTimeout: 2 * time.Second,
+			}, WithVMM(fv1), WithDialerFactory(dialer1))
+			if err != nil {
+				t.Fatalf("NewManager 1: %v", err)
+			}
+			inst1, err := mgr1.Start(ctx, LaunchSpec{
+				ID:           "prov-slow-sync",
+				CellHostPath: "0/30",
+			})
+			if err != nil {
+				t.Fatalf("Start 1: %v", err)
+			}
+			start := time.Now()
+			if err := mgr1.Stop(ctx, "prov-slow-sync", true); err != nil {
+				t.Fatalf("Stop(syncFS=true) failed on slow sync within SyncShutdownTimeout: %v", err)
+			}
+			if took := time.Since(start); took < 150*time.Millisecond {
+				t.Fatalf("Stop returned in %v, want >= 150ms (past 50ms ShutdownTimeout)", took)
+			}
+			if !completed1.Load() {
+				t.Fatal("guest Shutdown(SyncFs=true) did not complete before VM was stopped")
+			}
+			if _, err := os.Stat(inst1.Dir); !os.IsNotExist(err) {
+				t.Fatalf("expected %s removed after Stop", inst1.Dir)
+			}
+		})
 	})
-	if err != nil {
-		t.Fatalf("Start 1: %v", err)
-	}
-	if err := mgr1.Stop(ctx, "prov-slow-sync", true); err != nil {
-		t.Fatalf("Stop(syncFS=true) failed on slow sync within SyncShutdownTimeout: %v", err)
-	}
-	if !completed1.Load() {
-		t.Fatal("guest Shutdown(SyncFs=true) did not complete before VM was stopped")
-	}
-	if _, err := os.Stat(inst1.Dir); !os.IsNotExist(err) {
-		t.Fatalf("expected %s removed after Stop", inst1.Dir)
-	}
 
-	// 2. Sync exceeds SyncShutdownTimeout: Stop(syncFS=true) must still stop
-	// the VM and clean up metadata, AND return an error so callers never
+	// 2. Sync blocks past SyncShutdownTimeout: Stop(syncFS=true) must still
+	// stop the VM and clean up metadata, AND return an error so callers never
 	// snapshot a half-flushed cell to R2.
-	fv2 := newFakeVMM()
-	dialer2, completed2 := startSlowShutdownGuestd(t, 400*time.Millisecond, false)
-	mgr2, err := NewManager(Config{
-		RunDir:              shortSockDir(t),
-		DisableNetwork:      true,
-		BootTimeout:         5 * time.Second,
-		ShutdownTimeout:     50 * time.Millisecond,
-		SyncShutdownTimeout: 80 * time.Millisecond,
-	}, WithVMM(fv2), WithDialerFactory(dialer2))
-	if err != nil {
-		t.Fatalf("NewManager 2: %v", err)
-	}
-	inst2, err := mgr2.Start(ctx, LaunchSpec{
-		ID:           "prov-timeout-sync",
-		CellHostPath: "0/31",
+	t.Run("fails and stops VM when sync exceeds SyncShutdownTimeout", func(t *testing.T) {
+		runDir := shortSockDir(t)
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			fv2 := newFakeVMM()
+			var entered2, completed2 atomic.Bool
+			release2 := make(chan struct{})
+			defer close(release2)
+			dialer2, stopSrv2 := startPipeShutdownGuestd(func(ctx context.Context) error {
+				entered2.Store(true)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release2:
+					completed2.Store(true)
+					return nil
+				}
+			})
+			defer stopSrv2()
+			mgr2, err := NewManager(Config{
+				RunDir:              runDir,
+				DisableNetwork:      true,
+				BootTimeout:         5 * time.Second,
+				ShutdownTimeout:     50 * time.Millisecond,
+				SyncShutdownTimeout: 80 * time.Millisecond,
+			}, WithVMM(fv2), WithDialerFactory(dialer2))
+			if err != nil {
+				t.Fatalf("NewManager 2: %v", err)
+			}
+			inst2, err := mgr2.Start(ctx, LaunchSpec{
+				ID:           "prov-timeout-sync",
+				CellHostPath: "0/31",
+			})
+			if err != nil {
+				t.Fatalf("Start 2: %v", err)
+			}
+			start := time.Now()
+			if err := mgr2.Stop(ctx, "prov-timeout-sync", true); err == nil {
+				t.Fatal("expected Stop(syncFS=true) to fail when guest sync timed out")
+			}
+			if took := time.Since(start); took < 80*time.Millisecond {
+				t.Fatalf("Stop returned in %v, want >= 80ms SyncShutdownTimeout", took)
+			}
+			if !entered2.Load() {
+				t.Fatal("expected Stop(syncFS=true) to invoke guest Shutdown")
+			}
+			if completed2.Load() {
+				t.Fatal("expected timed-out sync not to have completed")
+			}
+			if st, _ := fv2.Status(ctx, inst2.UnitName); st.Alive() {
+				t.Fatalf("VM unit %s must still be stopped after sync timeout", inst2.UnitName)
+			}
+			if _, err := os.Stat(inst2.Dir); !os.IsNotExist(err) {
+				t.Fatalf("expected %s cleaned up after sync timeout stop", inst2.Dir)
+			}
+		})
 	})
-	if err != nil {
-		t.Fatalf("Start 2: %v", err)
-	}
-	if err := mgr2.Stop(ctx, "prov-timeout-sync", true); err == nil {
-		t.Fatal("expected Stop(syncFS=true) to fail when guest sync timed out")
-	}
-	if completed2.Load() {
-		t.Fatal("expected timed-out sync not to have completed")
-	}
-	if st, _ := fv2.Status(ctx, inst2.UnitName); st.Alive() {
-		t.Fatalf("VM unit %s must still be stopped after sync timeout", inst2.UnitName)
-	}
-	if _, err := os.Stat(inst2.Dir); !os.IsNotExist(err) {
-		t.Fatalf("expected %s cleaned up after sync timeout stop", inst2.Dir)
-	}
 
 	// 3. Cancelled context with syncFS=true: must still stop VM cleanly AND
 	// return a non-nil sync-skipped error.
-	fv3 := newFakeVMM()
-	mgr3, err := NewManager(Config{
-		RunDir:          shortSockDir(t),
-		DisableNetwork:  true,
-		BootTimeout:     5 * time.Second,
-		ShutdownTimeout: 50 * time.Millisecond,
-	}, WithVMM(fv3), WithDialerFactory(startTestGuestd(t)))
-	if err != nil {
-		t.Fatalf("NewManager 3: %v", err)
-	}
-	inst3, err := mgr3.Start(ctx, LaunchSpec{
-		ID:           "prov-cancel-sync",
-		CellHostPath: "0/32",
+	t.Run("cancelled context reports sync skipped and stops VM", func(t *testing.T) {
+		runDir := shortSockDir(t)
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			fv3 := newFakeVMM()
+			dialer3, stopSrv3 := startPipeShutdownGuestd(func(context.Context) error { return nil })
+			defer stopSrv3()
+			mgr3, err := NewManager(Config{
+				RunDir:          runDir,
+				DisableNetwork:  true,
+				BootTimeout:     5 * time.Second,
+				ShutdownTimeout: 50 * time.Millisecond,
+			}, WithVMM(fv3), WithDialerFactory(dialer3))
+			if err != nil {
+				t.Fatalf("NewManager 3: %v", err)
+			}
+			inst3, err := mgr3.Start(ctx, LaunchSpec{
+				ID:           "prov-cancel-sync",
+				CellHostPath: "0/32",
+			})
+			if err != nil {
+				t.Fatalf("Start 3: %v", err)
+			}
+			cancelledCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			if err := mgr3.Stop(cancelledCtx, "prov-cancel-sync", true); err == nil {
+				t.Fatal("expected Stop(syncFS=true) with cancelled ctx to report sync skipped")
+			}
+			if st, _ := fv3.Status(ctx, inst3.UnitName); st.Alive() {
+				t.Fatalf("VM unit %s must still be stopped on cancelled ctx", inst3.UnitName)
+			}
+		})
 	})
-	if err != nil {
-		t.Fatalf("Start 3: %v", err)
-	}
-	cancelledCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	if err := mgr3.Stop(cancelledCtx, "prov-cancel-sync", true); err == nil {
-		t.Fatal("expected Stop(syncFS=true) with cancelled ctx to report sync skipped")
-	}
-	if st, _ := fv3.Status(ctx, inst3.UnitName); st.Alive() {
-		t.Fatalf("VM unit %s must still be stopped on cancelled ctx", inst3.UnitName)
-	}
 }
 
 func TestManagerReconnectAdoptsBaseBuildVMsAndReapsProvisioningVMs(t *testing.T) {
@@ -1733,49 +1805,58 @@ func TestManagerFreeGetsFreshDeadlineAfterSlowStop(t *testing.T) {
 }
 
 func TestManagerStopForDiscardSkipsGuestShutdownAndWaitLoop(t *testing.T) {
-	ctx := t.Context()
+	runDir := shortSockDir(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
 
-	// Shutdown RPC would block for 2s and ShutdownTimeout is 2s, so if
-	// StopForDiscard mistakenly ran guest Shutdown or the graceful-poweroff
-	// waitLoop it would stall for seconds instead of stopping the VMM unit
-	// immediately.
-	fv := newFakeVMM()
-	dialer, shutdownCalled := startSlowShutdownGuestd(t, 2*time.Second, false)
-	mgr, err := NewManager(Config{
-		RunDir:              shortSockDir(t),
-		DisableNetwork:      true,
-		BootTimeout:         5 * time.Second,
-		ShutdownTimeout:     2 * time.Second,
-		SyncShutdownTimeout: 5 * time.Second,
-	}, WithVMM(fv), WithDialerFactory(dialer))
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-	inst, err := mgr.Start(ctx, LaunchSpec{
-		ID:           "ws-discard",
-		CellHostPath: "0/40",
+		// Shutdown RPC would block until cancelled and ShutdownTimeout is 2s,
+		// so if StopForDiscard mistakenly ran guest Shutdown or the
+		// graceful-poweroff waitLoop it would advance fake time by seconds
+		// instead of stopping the VMM unit immediately.
+		fv := newFakeVMM()
+		var shutdownCalled atomic.Bool
+		dialer, stopSrv := startPipeShutdownGuestd(func(ctx context.Context) error {
+			shutdownCalled.Store(true)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		defer stopSrv()
+		mgr, err := NewManager(Config{
+			RunDir:              runDir,
+			DisableNetwork:      true,
+			BootTimeout:         5 * time.Second,
+			ShutdownTimeout:     2 * time.Second,
+			SyncShutdownTimeout: 5 * time.Second,
+		}, WithVMM(fv), WithDialerFactory(dialer))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		inst, err := mgr.Start(ctx, LaunchSpec{
+			ID:           "ws-discard",
+			CellHostPath: "0/40",
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		start := time.Now()
+		if err := mgr.StopForDiscard(ctx, "ws-discard"); err != nil {
+			t.Fatalf("StopForDiscard: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("StopForDiscard took %v, expected immediate VMM stop without waiting for guest shutdown", elapsed)
+		}
+		if shutdownCalled.Load() {
+			t.Fatal("StopForDiscard called guest Shutdown RPC; want VMM-only stop")
+		}
+		if st, _ := fv.Status(ctx, inst.UnitName); st.Alive() {
+			t.Fatalf("VM unit %s still alive after StopForDiscard", inst.UnitName)
+		}
+		if _, err := os.Stat(inst.Dir); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed after StopForDiscard", inst.Dir)
+		}
+		if mgr.Get("ws-discard") != nil {
+			t.Fatal("expected ws-discard removed from Manager.instances after StopForDiscard")
+		}
 	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-
-	start := time.Now()
-	if err := mgr.StopForDiscard(ctx, "ws-discard"); err != nil {
-		t.Fatalf("StopForDiscard: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed >= time.Second {
-		t.Fatalf("StopForDiscard took %v, expected immediate VMM stop without waiting for guest shutdown", elapsed)
-	}
-	if shutdownCalled.Load() {
-		t.Fatal("StopForDiscard called guest Shutdown RPC; want VMM-only stop")
-	}
-	if st, _ := fv.Status(ctx, inst.UnitName); st.Alive() {
-		t.Fatalf("VM unit %s still alive after StopForDiscard", inst.UnitName)
-	}
-	if _, err := os.Stat(inst.Dir); !os.IsNotExist(err) {
-		t.Fatalf("expected %s removed after StopForDiscard", inst.Dir)
-	}
-	if mgr.Get("ws-discard") != nil {
-		t.Fatal("expected ws-discard removed from Manager.instances after StopForDiscard")
-	}
 }
