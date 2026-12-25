@@ -515,10 +515,14 @@ type workspace struct {
 	// Guarded by e.mu.
 	vmUsed bool
 	// vmRetiring says a background retireOneVM goroutine is currently stopping
-	// this workspace's VM while holding w.vm exclusively. vmRetireDone closes
+	// this workspace's VM while holding w.vm exclusively. vmRetiringForCapture
+	// says that retirement is running TeardownForCapture (git pack compaction +
+	// /work ownership walk), which is serialized per worker so multiple idle VMs
+	// do not stampede cladefsd's DAX cache simultaneously. vmRetireDone closes
 	// when that retirement finishes. Guarded by e.mu.
-	vmRetiring   bool
-	vmRetireDone chan struct{}
+	vmRetiring           bool
+	vmRetiringForCapture bool
+	vmRetireDone         chan struct{}
 	// migrationWaiters counts PrepareWorkspaceMigration calls waiting for
 	// vmRetireDone so retireOneVM does not immediately start background
 	// auto-capture ahead of a pending migration. Guarded by e.mu.

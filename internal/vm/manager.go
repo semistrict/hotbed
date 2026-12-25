@@ -1001,7 +1001,8 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 			}); err != nil {
 				syncErr = fmt.Errorf("guest shutdown/sync failed: %w", err)
 				slog.Error("vm guest sync/shutdown failed before stop",
-					"vm", id, "timeout", effectiveTimeout, "elapsed", time.Since(syncStart), "err", err)
+					"vm", id, "normalizeWorkOwner", opts.NormalizeWorkOwner,
+					"timeout", effectiveTimeout, "elapsed", time.Since(syncStart), "err", err)
 			}
 			cancel()
 		}

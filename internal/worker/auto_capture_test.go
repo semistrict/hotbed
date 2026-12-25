@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2760,4 +2761,249 @@ func TestStaleCaptureBaseKeepsWarmVMAlive(t *testing.T) {
 	if deny := eng.warmDenyReasonLocked(freshWS); deny != "capture pending" {
 		t.Fatalf("warmDenyReasonLocked(freshWS) = %q, want %q", deny, "capture pending")
 	}
+}
+
+type recordingRetireRuntime struct {
+	runtime.WorkspaceRuntime
+	mu                 sync.Mutex
+	running            map[string]bool
+	plainTeardowns     []string
+	captureTeardowns   []string
+	blockCapture       map[string]chan struct{}
+	captureStartedCh   chan string
+	plainStartedCh     chan string
+}
+
+func (r *recordingRetireRuntime) IsVMRunning(wsID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.running[wsID]
+}
+
+func (r *recordingRetireRuntime) Teardown(_ context.Context, wsID string) error {
+	r.mu.Lock()
+	r.plainTeardowns = append(r.plainTeardowns, wsID)
+	r.running[wsID] = false
+	ch := r.plainStartedCh
+	r.mu.Unlock()
+	if ch != nil {
+		ch <- wsID
+	}
+	return nil
+}
+
+func (r *recordingRetireRuntime) TeardownForCapture(_ context.Context, wsID string) error {
+	r.mu.Lock()
+	r.captureTeardowns = append(r.captureTeardowns, wsID)
+	started := r.captureStartedCh
+	gate := r.blockCapture[wsID]
+	r.mu.Unlock()
+	if started != nil {
+		started <- wsID
+	}
+	if gate != nil {
+		<-gate
+	}
+	r.mu.Lock()
+	r.running[wsID] = false
+	r.mu.Unlock()
+	return nil
+}
+
+// Regression test for live ubu1/ubu2 180s Shutdown deadlocks:
+//  1. Under acute host memory pressure (or pending worker upgrade), retiring a
+//     VM with speculative ephemeral auto-capture armed must drop capture and
+//     run plain Teardown to free RAM immediately instead of TeardownForCapture
+//     (git repack + full /work tree crawl), and maybePromoteCaptureLocked /
+//     maybeStartCaptureLocked must not arm or start speculative capture.
+//  2. A CaptureBase workspace whose capturePending is false (e.g. "no command
+//     ran in it") must run plain Teardown rather than TeardownForCapture.
+//  3. Multiple capture-pending retirements on a healthy host serialize
+//     TeardownForCapture (<= 1 at a time) while plain Teardowns still run in
+//     parallel.
+func TestRetireVMsSkipsSpeculativeCaptureUnderPressureAndSerializesCaptureTeardowns(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+
+	now := time.Date(2026, 12, 25, 11, 20, 0, 0, time.UTC)
+	rt := &recordingRetireRuntime{
+		WorkspaceRuntime: vmb.Runtime(),
+		running: map[string]bool{
+			"ws-ephem-pressure": true,
+			"ws-cap-idle":       true,
+			"ws-cap-1":          true,
+			"ws-cap-2":          true,
+			"ws-plain":          true,
+		},
+		blockCapture: map[string]chan struct{}{
+			"ws-cap-1": make(chan struct{}),
+		},
+		captureStartedCh: make(chan string, 8),
+		plainStartedCh:   make(chan string, 8),
+	}
+
+	dir := t.TempDir()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:     dir,
+		NodeID:  "node-1",
+		Host:    "node-1",
+		Store:   &fake.Store{Root: filepath.Join(dir, "volumes")},
+		Units:   &fake.Units{},
+		System:  fake.NewSystem(),
+		VM:      vmb,
+		Runtime: rt,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	curKey := vmb.baseKeyFor(eng.cfg.BaseSpec)
+	seedWS := func(id string, cell uint64, vmUsed, captureBase, capturePending, captureEphemeral bool, lastActive time.Time) *workspace {
+		eng.vmWorkspaces.Store(id, struct{}{})
+		w := &workspace{
+			vmUsed:           vmUsed,
+			capturePending:   capturePending,
+			captureEphemeral: captureEphemeral,
+			rec: &pb.WorkspaceRecord{
+				BaseKey:     curKey,
+				CaptureBase: captureBase,
+				Workspace: &pb.Workspace{
+					Id:           id,
+					Project:      "cladefs",
+					Runtime:      runtime.KindVM,
+					State:        idle,
+					CaptureBase:  captureBase,
+					LastActiveAt: lastActive.UnixMilli(),
+					CladefsCell:  &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: cell, Version: 1},
+				},
+			},
+		}
+		eng.workspaces[id] = w
+		return w
+	}
+
+	// 1. Acute memory hold: speculative ephemeral auto-capture must drop to
+	// plain Teardown, and maybePromoteCaptureLocked / maybeStartCaptureLocked
+	// must refuse to arm or start speculative capture.
+	wsEphem := seedWS("ws-ephem-pressure", 901, true, false, true, true, now)
+	wsCapIdle := seedWS("ws-cap-idle", 902, false, true, false, false, now.Add(-time.Minute))
+	eng.mu.Lock()
+	eng.lastMem.Total = 32 << 30
+	eng.lastMem.Available = 2 << 30
+	eng.held = hold{kind: "memory", reason: "swap 100% full"}
+	eng.mu.Unlock()
+
+	eng.retireVMs(ctx)
+	for range 2 {
+		select {
+		case <-rt.plainStartedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for plain teardowns under memory hold")
+		}
+	}
+	eventuallyTrue(t, "pressure retirements finished", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return !wsEphem.vmRetiring && !wsCapIdle.vmRetiring
+	})
+	rt.mu.Lock()
+	if len(rt.captureTeardowns) != 0 {
+		t.Fatalf("unexpected TeardownForCapture under memory hold / non-pending CaptureBase: %v", rt.captureTeardowns)
+	}
+	plainGot := slices.Clone(rt.plainTeardowns)
+	rt.mu.Unlock()
+	slices.Sort(plainGot)
+	wantPlain := []string{"ws-cap-idle", "ws-ephem-pressure"}
+	if !slices.Equal(plainGot, wantPlain) {
+		t.Fatalf("plainTeardowns = %v, want %v", plainGot, wantPlain)
+	}
+	eng.mu.Lock()
+	if wsEphem.capturePending || wsEphem.captureEphemeral || wsEphem.capturing {
+		t.Fatalf("wsEphem capture state not cleared under memory hold: pending=%v ephem=%v capturing=%v",
+			wsEphem.capturePending, wsEphem.captureEphemeral, wsEphem.capturing)
+	}
+	// maybePromoteCaptureLocked must not arm promoteChecking under memory hold.
+	eng.maybePromoteCaptureLocked(wsEphem)
+	if wsEphem.promoteChecking || wsEphem.capturePending {
+		t.Fatalf("maybePromoteCaptureLocked armed under memory hold: checking=%v pending=%v",
+			wsEphem.promoteChecking, wsEphem.capturePending)
+	}
+	// maybeStartCaptureLocked must clear speculative capturePending under memory hold.
+	wsEphem.capturePending = true
+	wsEphem.captureEphemeral = true
+	eng.maybeStartCaptureLocked(wsEphem)
+	if wsEphem.capturePending || wsEphem.captureEphemeral || wsEphem.capturing {
+		t.Fatalf("maybeStartCaptureLocked did not drop speculative capture under memory hold")
+	}
+
+	// 2. Healthy host: two capture-pending VMs serialize TeardownForCapture
+	// while a non-capture VM retires immediately in parallel via plain Teardown.
+	eng.held = hold{}
+	eng.lastMem.Available = 28 << 30
+	wsCap1 := seedWS("ws-cap-1", 903, true, true, true, false, now.Add(-20*time.Minute))
+	wsCap2 := seedWS("ws-cap-2", 904, true, true, true, false, now.Add(-15*time.Minute))
+	wsPlain := seedWS("ws-plain", 905, true, false, false, false, now.Add(-12*time.Minute))
+	eng.mu.Unlock()
+
+	eng.retireVMs(ctx)
+
+	select {
+	case got := <-rt.captureStartedCh:
+		if got != "ws-cap-1" {
+			t.Fatalf("first capture teardown = %q, want ws-cap-1", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ws-cap-1 TeardownForCapture")
+	}
+	select {
+	case got := <-rt.plainStartedCh:
+		if got != "ws-plain" {
+			t.Fatalf("parallel plain teardown = %q, want ws-plain", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ws-plain plain Teardown while ws-cap-1 captures")
+	}
+	eng.mu.Lock()
+	cap2Retiring := wsCap2.vmRetiring
+	cap1CaptureFlag := wsCap1.vmRetiringForCapture
+	eng.mu.Unlock()
+	if !cap1CaptureFlag {
+		t.Fatal("expected wsCap1.vmRetiringForCapture = true while TeardownForCapture is in flight")
+	}
+	if cap2Retiring {
+		t.Fatal("ws-cap-2 started TeardownForCapture concurrently with ws-cap-1")
+	}
+	eventuallyTrue(t, "ws-plain finished", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return !wsPlain.vmRetiring
+	})
+
+	// Unblock ws-cap-1; next retireVMs starts ws-cap-2.
+	close(rt.blockCapture["ws-cap-1"])
+	eventuallyTrue(t, "ws-cap-1 finished", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return !wsCap1.vmRetiring && !wsCap1.vmRetiringForCapture
+	})
+
+	eng.retireVMs(ctx)
+	select {
+	case got := <-rt.captureStartedCh:
+		if got != "ws-cap-2" {
+			t.Fatalf("second capture teardown = %q, want ws-cap-2", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ws-cap-2 TeardownForCapture after ws-cap-1 finished")
+	}
+	eventuallyTrue(t, "ws-cap-2 finished", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return !wsCap2.vmRetiring && !wsCap2.vmRetiringForCapture
+	})
 }

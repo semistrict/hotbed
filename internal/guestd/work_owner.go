@@ -149,7 +149,10 @@ func normalizeWorkOwner(
 		return int(chowned.Load()), cmp.Or(ctx.Err(), firstErr)
 	}
 
-	workers := min(max(runtime.NumCPU(), 4), 16)
+	// Keep directory walk concurrency modest so cold cladefs/DAX workspaces do
+	// not flood the host with 16 simultaneous metadata fault streams during
+	// pre-capture shutdown while still hiding per-extent round-trip latency.
+	workers := min(max(runtime.NumCPU(), 2), 4)
 	var mu sync.Mutex
 	cond := sync.NewCond(&mu)
 	queue := []string{workDir}
@@ -180,16 +183,16 @@ func normalizeWorkOwner(
 				queue = queue[:len(queue)-1]
 				mu.Unlock()
 
-				entries, err := os.ReadDir(dir)
+				names, err := readDirNames(dir)
 				var subdirs []string
 				if err != nil {
 					recordErr("readdir", dir, err)
 				} else {
-					for _, e := range entries {
+					for _, name := range names {
 						if ctx.Err() != nil {
 							break
 						}
-						child := filepath.Join(dir, e.Name())
+						child := filepath.Join(dir, name)
 						info, lerr := os.Lstat(child)
 						if lerr != nil {
 							recordErr("lstat", child, lerr)
@@ -232,4 +235,16 @@ func normalizeWorkOwner(
 	}
 	wg.Wait()
 	return int(chowned.Load()), cmp.Or(ctx.Err(), firstErr)
+}
+
+// readDirNames returns the unsorted entry names in dir without paying
+// os.ReadDir's per-directory sort cost on large build trees.
+func readDirNames(dir string) ([]string, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	names, err := f.Readdirnames(-1)
+	_ = f.Close()
+	return names, err
 }

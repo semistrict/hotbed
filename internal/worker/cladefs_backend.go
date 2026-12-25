@@ -2238,6 +2238,9 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 	if w.rec.CaptureBase || w.rec.NoCapture || ws.Throwaway || ws.Runtime != b.Kind() {
 		return
 	}
+	if e.acuteMemoryPressureOrUpgradeLocked() != "" {
+		return
+	}
 	if w.baseRequiresSteps && len(w.rec.StepHashes) == 0 {
 		return
 	}
@@ -2302,7 +2305,8 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 		w.promoteChecking = false
 		ws = w.ws()
 		if w.releasing || w.capturing || w.snapshotting || w.capturePending || w.rec.NoCapture || ws.Throwaway ||
-			ws.State == released || ws.State == failedWS || ws.CladefsCell.GetCell() != cell.GetCell() {
+			ws.State == released || ws.State == failedWS || ws.CladefsCell.GetCell() != cell.GetCell() ||
+			e.acuteMemoryPressureOrUpgradeLocked() != "" {
 			return
 		}
 		w.capturePending = true
@@ -2327,6 +2331,11 @@ func (e *Engine) maybeStartCaptureLocked(w *workspace) {
 		return
 	}
 	if (!w.rec.CaptureBase && !w.captureEphemeral) || w.rec.NoCapture || (ws.Throwaway && !w.rec.CaptureBase) || ws.Runtime != b.Kind() {
+		w.capturePending = false
+		w.captureEphemeral = false
+		return
+	}
+	if w.captureEphemeral && !w.rec.CaptureBase && e.acuteMemoryPressureOrUpgradeLocked() != "" {
 		w.capturePending = false
 		w.captureEphemeral = false
 		return

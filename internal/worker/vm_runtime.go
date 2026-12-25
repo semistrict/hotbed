@@ -196,6 +196,49 @@ func (e *Engine) keepWarmVMsLocked() bool {
 	return e.keepWarmDenyReasonLocked() == ""
 }
 
+// acuteMemoryPressureOrUpgradeLocked reports why the worker must reclaim idle
+// VM memory immediately rather than delaying teardown for speculative ephemeral
+// auto-capture (which runs git repack + a full /work tree walk inside the guest
+// and can deadlock cladefsd when host RAM/DAX cache is already tight).
+// Call with e.mu held.
+func (e *Engine) acuteMemoryPressureOrUpgradeLocked() string {
+	if b := e.cfg.VM; b != nil && b.mgr != nil && b.mgr.HasMemoryWaiters() {
+		return "VM memory waiters queued"
+	}
+	if e.held.kind == "memory" || e.held.kind == "cladefs-memory" {
+		return "worker held: " + e.held.kind
+	}
+	if e.systemUpgrading {
+		return "worker upgrading"
+	}
+	if e.memPressureHolding {
+		return "memory pressure hold"
+	}
+	if p := e.usage.GetMemoryPressure(); p >= guestCacheReclaimPressure {
+		return fmt.Sprintf("host memory pressure %.1f%%", p)
+	}
+	if tight, why := e.cladefsMemoryTight(); tight {
+		return why
+	}
+	for _, c := range e.commands {
+		if c.cmd().State == queued && (c.waiting == "memory" || c.waiting == "pressure" || c.waiting == "cladefs-memory") {
+			return "command queued for " + c.waiting
+		}
+	}
+	return ""
+}
+
+// hasCaptureRetiringLocked reports whether another workspace on this worker is
+// currently running TeardownForCapture. Call with e.mu held.
+func (e *Engine) hasCaptureRetiringLocked() bool {
+	for _, w := range e.workspaces {
+		if w.vmRetiringForCapture {
+			return true
+		}
+	}
+	return false
+}
+
 // keepWarmDenyReasonLocked returns "" when this host has plentiful actual RAM
 // headroom to keep idle workspace VMs warm, or a concise reason why warm idle
 // VMs should retire now. Checks actual host memory usage rather than
@@ -215,22 +258,8 @@ func (e *Engine) keepWarmDenyReasonLocked() string {
 	if e.held.kind != "" {
 		return "worker held: " + e.held.kind
 	}
-	if e.systemUpgrading {
-		return "worker upgrading"
-	}
-	if e.memPressureHolding {
-		return "memory pressure hold"
-	}
-	if p := e.usage.GetMemoryPressure(); p >= guestCacheReclaimPressure {
-		return fmt.Sprintf("host memory pressure %.1f%%", p)
-	}
-	if tight, why := e.cladefsMemoryTight(); tight {
+	if why := e.acuteMemoryPressureOrUpgradeLocked(); why != "" {
 		return why
-	}
-	for _, c := range e.commands {
-		if c.cmd().State == queued && (c.waiting == "memory" || c.waiting == "pressure" || c.waiting == "cladefs-memory") {
-			return "command queued for " + c.waiting
-		}
 	}
 	used := e.reportedMemUsedLocked(e.lastMem)
 	headroom := limit - used
@@ -391,8 +420,33 @@ func (e *Engine) retireVMs(ctx context.Context) {
 			w.captureEphemeral = false
 		}
 		why := e.retireReasonLocked(w)
-		forCapture := (w.capturePending || w.promoteChecking || w.rec.CaptureBase) && (w.rec.PreserveCaptureCell || !ineligible)
 		if why == "" {
+			e.mu.Unlock()
+			w.vm.Unlock()
+			continue
+		}
+		// Under acute memory/DAX pressure or a pending worker upgrade, drop
+		// speculative ephemeral auto-capture so the VM runs plain Teardown and
+		// frees host RAM immediately instead of running git repack + a full
+		// /work crawl against an already-full cladefsd DAX cache.
+		pressureWhy := ""
+		if !w.rec.CaptureBase {
+			pressureWhy = e.acuteMemoryPressureOrUpgradeLocked()
+		}
+		if pressureWhy != "" && (w.capturePending || w.captureEphemeral || w.promoteChecking) {
+			if w.capturePending || w.captureEphemeral {
+				slog.Info("skipping speculative auto-capture while retiring VM under host pressure",
+					"workspace", wsID, "reason", pressureWhy)
+			}
+			w.capturePending = false
+			w.captureEphemeral = false
+		}
+		// Only run TeardownForCapture when capture is actually pending/checking
+		// (never merely because rec.CaptureBase is set while no command passed),
+		// and serialize TeardownForCapture per worker so multiple idle VMs do
+		// not fault cold R2 metadata into cladefsd simultaneously.
+		forCapture := (w.capturePending || (w.promoteChecking && pressureWhy == "")) && (w.rec.PreserveCaptureCell || !ineligible)
+		if forCapture && e.hasCaptureRetiringLocked() {
 			e.mu.Unlock()
 			w.vm.Unlock()
 			continue
@@ -401,6 +455,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		// so a slow guest sync/shutdown (up to 3.5m for capture-eligible VMs)
 		// never freezes Engine.step() for other workspaces (board #17038).
 		w.vmRetiring = true
+		w.vmRetiringForCapture = forCapture
 		w.vmRetireDone = make(chan struct{})
 		started := e.startBgLocked(func(bgCtx context.Context) {
 			retireCtx, cancel := context.WithCancel(bgCtx)
@@ -423,6 +478,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 func (w *workspace) finishRetirementLocked() {
 	w.vm.Unlock()
 	w.vmRetiring = false
+	w.vmRetiringForCapture = false
 	if w.vmRetireDone != nil {
 		close(w.vmRetireDone)
 		w.vmRetireDone = nil
