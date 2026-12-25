@@ -124,7 +124,10 @@ export async function migrateWorkspace(
 					c.state === CommandState.QUEUED ||
 					c.state === CommandState.PARKED),
 		);
-		if (opts.coldOnly && hasRunningCmd) {
+		if (
+			opts.coldOnly &&
+			(hasRunningCmd || ctrl.isWorkspaceBusyInController?.(workspaceId, sourceView, ctrl.now()))
+		) {
 			throw hotbedError(
 				ErrorCode.Conflict,
 				`workspace ${workspaceId} became busy on ${sourceHost} before automatic migration`,
@@ -258,6 +261,16 @@ export async function migrateWorkspace(
 				throw hotbedError(
 					ErrorCode.Internal,
 					`${sourceHost} returned an empty migration payload for ${workspaceId}`,
+				);
+			}
+			if (
+				opts.coldOnly &&
+				(freezeRes.payload.commands.length > 0 || freezeRes.payload.vm !== undefined)
+			) {
+				throw hotbedError(
+					ErrorCode.Conflict,
+					`workspace ${workspaceId} became busy on ${sourceHost} during automatic migration`,
+					{ retryable: true },
 				);
 			}
 			// What the frozen workspace's commands need, now final (one may

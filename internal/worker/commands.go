@@ -105,6 +105,11 @@ func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Comma
 		return nil, api.Errorf(api.CodeConflict, "workspace %s failed: %s", req.WorkspaceId, w.ws().Reason).
 			WithSuggestion("run again: the controller releases a failed workspace and gives the session a new one")
 	}
+	if w.migrating || w.migrationFrozen {
+		err := api.Errorf(api.CodeConflict, "workspace %s is migrating to another node; retry shortly", req.WorkspaceId)
+		err.Retryable = true
+		return nil, err
+	}
 	if ran := w.rec.ThrowawayCommand; ran != "" {
 		return nil, api.Errorf(api.CodeConflict, "workspace %s is throwaway: command %s ran in it, and it goes when that ends", req.WorkspaceId, ran).
 			WithSuggestion("hotbed run --fork gets each command a throwaway workspace of its own")
@@ -657,6 +662,7 @@ func (e *Engine) step(ctx context.Context) {
 	e.stopIdleHogs()
 	e.checkVMHungTasks(ctx)
 	e.retireVMs(ctx)
+	e.reapStaleMigrations(ctx)
 	e.releaseSpentThrowaways()
 	e.maybeStartPendingFreshens(ctx)
 	e.forget()

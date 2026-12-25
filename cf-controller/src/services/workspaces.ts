@@ -1702,7 +1702,13 @@ export function createWorkspaceService(
 		if (found.runtime !== "vm") return null;
 		if (found.captureBase) return null;
 		if (ctrl.creatingWS.has(w.id) || ctrl.activeMigrations?.has(w.id)) return null;
-		if (isWorkspaceSyncingCheckout(found) || isWorkspaceBusyOnView(w.id, sourceView)) return null;
+		if (
+			isWorkspaceSyncingCheckout(found) ||
+			isWorkspaceBusyOnView(w.id, sourceView) ||
+			ctrl.isWorkspaceBusyInController?.(w.id, sourceView, ctrl.now())
+		) {
+			return null;
+		}
 		if (!sourceView.online || sourceView.tunnelConnected === false || !sourceView.hb) return null;
 		if (sourceView.hb.cladefsStore?.mismatch) return null;
 		const caps = sourceView.hb.resources?.capabilities ?? [];
@@ -2263,66 +2269,106 @@ export function createWorkspaceService(
 	}
 
 	async function runCommandInternal(req: RunCommandRequest): Promise<Command> {
-		const { host, row, project } = workspaceOf(req.workspaceId);
-		if (hasOutputFilter(req.filter)) {
-			requireCapability(
-				row.node,
-				host,
-				OUTPUT_FILTER_CAPABILITY,
-				"output filters (--grep, --exclude, --head, --tail)",
-			);
-		}
-		const fwd = clone(RunCommandRequestSchema, req);
-		const desc = checkCommandDescription(fwd.description);
-		fwd.description = desc;
-		if (!fwd.id) fwd.id = newCommandId(desc);
-		// Only publish confirmed commands. A worker event may register a command
-		// while its RPC is in flight. Losing the reply must never erase that route.
-		const register = () =>
-			ctrl.store.commands.add(fwd.id, row.session, row.node, row.id, ctrl.now());
-		ctrl.noteSessionWork(row.session);
-		try {
-			const cmd = await ctrl.tunnel.callUnary(
-				row.node,
-				host,
-				"/hotbed.v1.WorkspaceService/RunCommand",
-				RunCommandRequestSchema,
-				fwd,
-				CommandSchema,
-				WORKER_RPC_TIMEOUT_MS,
-			);
-			register();
-			cmd.project = project;
-			return cmd;
-		} catch (err) {
-			const failure = fromWorkerError(host, err);
-			if (failure.code === ErrorCode.Conflict && req.id) {
-				// A retry can beat the queued event. Restore routing for GetCommand
-				// and output only if this worker confirms the original workspace.
-				const existing = await ctrl.tunnel
-					.callUnary(
-						row.node,
-						host,
-						"/hotbed.v1.WorkspaceService/GetCommand",
-						GetCommandRequestSchema,
-						create(GetCommandRequestSchema, { id: fwd.id }),
-						CommandSchema,
-						WORKER_RPC_TIMEOUT_MS,
-					)
-					.catch((lookupErr: unknown) => {
-						const lookupFailure = fromWorkerError(host, lookupErr);
-						if (isUnreachable(lookupFailure)) throw lookupFailure;
-						return undefined;
-					});
-				if (
-					existing?.id === fwd.id &&
-					existing.workspaceId === row.id &&
-					existing.sessionId === row.session
-				)
-					register();
+		const desc = checkCommandDescription(req.description);
+		const cmdId = req.id || newCommandId(desc);
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const inflightMig = ctrl.activeMigrationPromises?.get(req.workspaceId);
+			if (inflightMig) await inflightMig;
+			await ctrl.awaitMigrationCutover?.(req.workspaceId);
+
+			const { host, row, project } = workspaceOf(req.workspaceId);
+			if (hasOutputFilter(req.filter)) {
+				requireCapability(
+					row.node,
+					host,
+					OUTPUT_FILTER_CAPABILITY,
+					"output filters (--grep, --exclude, --head, --tail)",
+				);
 			}
-			throw failure;
+			const fwd = clone(RunCommandRequestSchema, req);
+			fwd.description = desc;
+			fwd.id = cmdId;
+			// Only publish confirmed commands. A worker event may register a command
+			// while its RPC is in flight. Losing the reply must never erase that route.
+			const register = () => {
+				ctrl.store.commands.add(fwd.id, row.session, row.node, row.id, ctrl.now());
+				ctrl.noteRecentWorkspaceCommand?.(row.id, fwd.id, ctrl.now());
+			};
+			ctrl.noteSessionWork(row.session);
+			const endCmd = ctrl.beginWorkspaceCommand?.(row.id, row.node);
+			let retryForMigration = false;
+			try {
+				const cmd = await ctrl.tunnel.callUnary(
+					row.node,
+					host,
+					"/hotbed.v1.WorkspaceService/RunCommand",
+					RunCommandRequestSchema,
+					fwd,
+					CommandSchema,
+					WORKER_RPC_TIMEOUT_MS,
+				);
+				register();
+				cmd.project = project;
+				return cmd;
+			} catch (err) {
+				const failure = fromWorkerError(host, err);
+				let movedAway = false;
+				if (failure.code === ErrorCode.NotFound) {
+					try {
+						movedAway = ctrl.store.workspaces.get(req.workspaceId).node !== row.node;
+					} catch {
+						movedAway = false;
+					}
+				}
+				const migratingConflict =
+					failure.code === ErrorCode.Conflict &&
+					failure.retryable &&
+					failure.message.includes("migrating");
+				if (attempt < 2 && (migratingConflict || movedAway)) {
+					retryForMigration = true;
+				} else {
+					if (failure.code === ErrorCode.Conflict && req.id) {
+						// A retry can beat the queued event. Restore routing for GetCommand
+						// and output only if this worker confirms the original workspace.
+						const existing = await ctrl.tunnel
+							.callUnary(
+								row.node,
+								host,
+								"/hotbed.v1.WorkspaceService/GetCommand",
+								GetCommandRequestSchema,
+								create(GetCommandRequestSchema, { id: fwd.id }),
+								CommandSchema,
+								WORKER_RPC_TIMEOUT_MS,
+							)
+							.catch((lookupErr: unknown) => {
+								const lookupFailure = fromWorkerError(host, lookupErr);
+								if (isUnreachable(lookupFailure)) throw lookupFailure;
+								return undefined;
+							});
+						if (
+							existing?.id === fwd.id &&
+							existing.workspaceId === row.id &&
+							existing.sessionId === row.session
+						)
+							register();
+					}
+					throw failure;
+				}
+			} finally {
+				endCmd?.();
+			}
+			if (retryForMigration) {
+				const mig = ctrl.activeMigrationPromises?.get(req.workspaceId);
+				if (mig) await mig;
+				await ctrl.awaitMigrationCutover?.(req.workspaceId);
+				continue;
+			}
 		}
+		throw hotbedError(
+			ErrorCode.Conflict,
+			`workspace ${req.workspaceId} is migrating to another node; retry shortly`,
+			{ retryable: true },
+		);
 	}
 
 	async function byHand(
@@ -2526,6 +2572,9 @@ export function createWorkspaceService(
 			}
 			const head = first.value;
 			const header = first.value.msg.value;
+			const inflightMig = ctrl.activeMigrationPromises?.get(header.workspaceId);
+			if (inflightMig) await inflightMig;
+			await ctrl.awaitMigrationCutover?.(header.workspaceId);
 			const { host, row } = workspaceOf(header.workspaceId);
 			ctrl.noteSessionWork(row.session);
 			const endWork = ctrl.beginActiveSessionWork(row.session);
@@ -3036,6 +3085,9 @@ export function createWorkspaceService(
 		},
 
 		async openShell(req) {
+			const inflightMig = ctrl.activeMigrationPromises?.get(req.workspaceId);
+			if (inflightMig) await inflightMig;
+			await ctrl.awaitMigrationCutover?.(req.workspaceId);
 			const { host, row } = workspaceOf(req.workspaceId);
 			try {
 				return await ctrl.tunnel.callUnary(

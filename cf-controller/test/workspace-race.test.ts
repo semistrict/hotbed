@@ -16,6 +16,7 @@ import {
 	GetSessionRequestSchema,
 	ImportWorkspaceMigrationResponseSchema,
 	ListCommandsRequestSchema,
+	MigratedCommandSchema,
 	MigrationPayloadSchema,
 	PrepareWorkspaceMigrationResponseSchema,
 	RunCommandRequestSchema,
@@ -1619,5 +1620,389 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		expect(fallbackWs.id).toBe("ws-mobile");
 		expect(fallbackWs.nodeId).toBe("n-ubu2");
 		expect(prepCalls).toBe(1);
+	});
+
+	it("concurrent -w RunCommand and auto-migration never lose commands (#19739)", async () => {
+		let nowMs = 1_700_000_000_000;
+		const wsRow = {
+			id: "ws-burst",
+			session: "sess-1",
+			node: "n-ubu2",
+			createdAt: nowMs - 60_000,
+			released: false,
+			releasedReason: "",
+			throwaway: false,
+		};
+		const wsProto = create(WorkspaceSchema, {
+			id: "ws-burst",
+			sessionId: "sess-1",
+			project: "hotbed",
+			runtime: "vm",
+			state: WorkspaceState.IDLE,
+			nodeId: "n-ubu2",
+			setupRevision: 0n,
+			cladefsCell: create(CladefsCellSchema, { tenant: 1n, cell: 42n, arch: "amd64" }),
+		});
+		let ubu2ViewCmds: Array<ReturnType<typeof create<typeof CommandSchema>>> = [];
+		const makeView = (id: string, hostname: string, cpus: number, cpuBusy: number) => ({
+			node: create(NodeSchema, { id, hostname, online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					os: "linux",
+					arch: "amd64",
+					cpus,
+					memoryBytes: 16n << 30n,
+					runtimes: ["vm"],
+					capabilities: ["cold-migrate", "live-migrate"],
+				}),
+				usage: create(NodeUsageSchema, { cpuBusy }),
+			}),
+			workspaces: wsRow.node === id ? [wsProto] : [],
+			commands: id === "n-ubu2" ? ubu2ViewCmds : [],
+			bases: [],
+		});
+
+		const addedCommands: Array<{ id: string; node: string }> = [];
+		let releaseFirstRunCmd!: () => void;
+		let runCmdStarted!: () => void;
+		const firstRunCmdStarted = new Promise<void>((r) => {
+			runCmdStarted = r;
+		});
+		let holdRunCmdOnUbu2 = false;
+		let holdMigrationFreeze = false;
+		let releaseMigrationFreeze!: () => void;
+		let freezeEntered!: () => void;
+		const freezeEnteredPromise = new Promise<void>((r) => {
+			freezeEntered = r;
+		});
+		let freezeReturnsLateCommand = false;
+		const rpcLog: Array<{ node: string; proc: string }> = [];
+
+		// Wire real ControllerContext workspace busy tracking onto the test ctrl.
+		const ctrl = {
+			now: () => nowMs,
+			placementWaitCapMs: 15,
+			maxQueueWaitMs: 60_000,
+			clusterId: "test-cluster",
+			nodeChanges: new Wakeups(),
+			capacityChanges: new Wakeups(),
+			sessionRaces: new Map(),
+			creatingWS: new Map(),
+			syncingWS: new Map(),
+			startingCmdWS: new Map(),
+			recentCmdWS: new Map(),
+			activeMigrations: new Set<string>(),
+			activeMigrationPromises: new Map<string, Promise<void>>(),
+			migrationCutovers: new Map(),
+			beginMigrationCutover(wsId: string) {
+				return ControllerContext.prototype.beginMigrationCutover.call(
+					this as unknown as ControllerContext,
+					wsId,
+				);
+			},
+			awaitMigrationCutover(wsId: string, timeoutMs?: number) {
+				return ControllerContext.prototype.awaitMigrationCutover.call(
+					this as unknown as ControllerContext,
+					wsId,
+					timeoutMs,
+				);
+			},
+			beginWorkspaceCommand(wsId: string, nodeId: string) {
+				return ControllerContext.prototype.beginWorkspaceCommand.call(
+					this as unknown as ControllerContext,
+					wsId,
+					nodeId,
+				);
+			},
+			noteRecentWorkspaceCommand(wsId: string, cmdId: string, now?: number, ttlMs?: number) {
+				return ControllerContext.prototype.noteRecentWorkspaceCommand.call(
+					this as unknown as ControllerContext,
+					wsId,
+					cmdId,
+					now,
+					ttlMs,
+				);
+			},
+			isWorkspaceBusyInController(
+				wsId: string,
+				sourceView?: Parameters<ControllerContext["isWorkspaceBusyInController"]>[1],
+				now?: number,
+			) {
+				return ControllerContext.prototype.isWorkspaceBusyInController.call(
+					this as unknown as ControllerContext,
+					wsId,
+					sourceView,
+					now,
+				);
+			},
+			cladefsTenantId: null,
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			reserveNodeClaim: () => {},
+			releaseNodeClaim: () => {},
+			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({ ...n, online: true }),
+			readonlyViews: () => [
+				makeView("n-ubu2", "ubu2", 8, 0.9),
+				makeView("n-vultr", "vultr", 48, 0.01),
+			],
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			workers: { appendEvents: async () => {} },
+			tunnel: {
+				isConnected: () => true,
+				callUnary: async (
+					node: string,
+					_host: string,
+					proc: string,
+					_reqSchema: unknown,
+					req: unknown,
+				) => {
+					rpcLog.push({ node, proc });
+					if (proc.endsWith("/RunCommand")) {
+						const r = req as { id: string; workspaceId: string };
+						if (node === "n-ubu2" && holdRunCmdOnUbu2) {
+							runCmdStarted();
+							await new Promise<void>((resolve) => {
+								releaseFirstRunCmd = resolve;
+							});
+						}
+						if (node === "n-ubu2" && ctrl.activeMigrations.has("ws-burst")) {
+							throw hotbedError(
+								ErrorCode.Conflict,
+								"workspace ws-burst is migrating to another node; retry shortly",
+								{ retryable: true },
+							);
+						}
+						return create(CommandSchema, {
+							id: r.id,
+							workspaceId: r.workspaceId,
+							sessionId: "sess-1",
+							nodeId: node,
+							state: CommandState.QUEUED,
+						});
+					}
+					if (proc.endsWith("/PrepareWorkspaceMigration")) {
+						return create(PrepareWorkspaceMigrationResponseSchema, {
+							workspaceId: "ws-burst",
+							hasLiveVm: false,
+						});
+					}
+					if (proc.endsWith("/AbortWorkspaceMigration")) {
+						return create(AbortWorkspaceMigrationResponseSchema, {});
+					}
+					if (proc.endsWith("/FreezeWorkspaceMigration")) {
+						if (holdMigrationFreeze) {
+							freezeEntered();
+							await new Promise<void>((resolve) => {
+								releaseMigrationFreeze = resolve;
+							});
+						}
+						return create(FreezeWorkspaceMigrationResponseSchema, {
+							payload: create(MigrationPayloadSchema, {
+								workspace: wsProto,
+								diskCell: create(CladefsCellSchema, { tenant: 1n, cell: 42n, arch: "amd64" }),
+								commands: freezeReturnsLateCommand
+									? [
+											create(MigratedCommandSchema, {
+												command: create(CommandSchema, {
+													id: "cmd-late",
+													workspaceId: "ws-burst",
+													state: CommandState.QUEUED,
+												}),
+											}),
+										]
+									: [],
+							}),
+						});
+					}
+					if (proc.endsWith("/ImportWorkspaceMigration")) {
+						return create(ImportWorkspaceMigrationResponseSchema, {
+							workspace: create(WorkspaceSchema, { ...wsProto, nodeId: node }),
+							commands: [],
+						});
+					}
+					if (proc.endsWith("/FinalizeWorkspaceMigration")) {
+						return create(FinalizeWorkspaceMigrationResponseSchema, {});
+					}
+					if (proc.endsWith("/GetWorkspace")) {
+						return create(WorkspaceSchema, {
+							...wsProto,
+							nodeId: wsRow.node,
+							node: wsRow.node === "n-vultr" ? "vultr" : "ubu2",
+						});
+					}
+					throw new Error(`unexpected RPC ${proc}`);
+				},
+			},
+			store: {
+				fleet: {
+					addPlacement: () => {},
+					get: (id: string) => ({
+						node: create(NodeSchema, {
+							id,
+							hostname: id === "n-vultr" ? "vultr" : "ubu2",
+							online: true,
+						}),
+					}),
+					tryGetActive: (id: string) => ({
+						node: create(NodeSchema, {
+							id,
+							hostname: id === "n-vultr" ? "vultr" : "ubu2",
+							online: true,
+						}),
+						hb: create(HeartbeatRequestSchema, {
+							resources: create(ResourcesSchema, {
+								capabilities: ["cold-migrate", "live-migrate"],
+							}),
+						}),
+					}),
+				},
+				sessions: {
+					live: (id: string) => create(SessionSchema, { id, project: "hotbed", agent: "agent" }),
+					tryGet: (id: string) => create(SessionSchema, { id, project: "hotbed", agent: "agent" }),
+					touch: () => {},
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/hotbed"] }),
+					listRepos: () => [
+						create(RepoSchema, { id: "hotbed", url: "https://github.com/semistrict/hotbed.git" }),
+					],
+				},
+				workspaces: {
+					get: (id: string) => {
+						if (id !== wsRow.id) throw hotbedError(ErrorCode.NotFound, `no workspace ${id}`);
+						return { ...wsRow };
+					},
+					ofSession: () => [{ ...wsRow }],
+					diskEstimate: () => 0n,
+				},
+				commands: {
+					add: (id: string, _session: string, node: string) => {
+						addedCommands.push({ id, node });
+					},
+					finished: () => null,
+				},
+				nodeState: {
+					migrateWorkspaceState: (_wsId: string, _from: string, to: string) => {
+						wsRow.node = to;
+						wsProto.nodeId = to;
+					},
+				},
+				cladefs: {
+					hasSharedBase: () => false,
+					nextFencingToken: () => 100n,
+				},
+				workerConfigs: { get: () => null },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const { impl, helpers } = createWorkspaceService(ctrl);
+
+		// A. While RunCommand is in flight to ubu2, concurrent -w placement MUST
+		//    NOT cold-migrate ws-burst to vultr.
+		holdRunCmdOnUbu2 = true;
+		const cmd1Promise = impl.runCommand(
+			create(RunCommandRequestSchema, {
+				id: "cmd-inflight",
+				workspaceId: "ws-burst",
+				args: ["echo", "1"],
+			}),
+			{} as never,
+		);
+		await firstRunCmdStarted;
+		const placedDuringSend = await helpers.createWhenFree(
+			create(CreateWorkspaceRequestSchema, {
+				id: "ws-burst",
+				sessionId: "sess-1",
+				repo: "hotbed",
+				syncDir: "/repo",
+				waitForCapacity: false,
+			}),
+		);
+		expect(placedDuringSend.nodeId).toBe("n-ubu2");
+		expect(rpcLog.some((r) => r.proc.endsWith("/PrepareWorkspaceMigration"))).toBe(false);
+
+		// B. Right after RunCommand finishes (before ubu2's heartbeat updates
+		//    ubu2ViewCmds), concurrent -w placement STILL sees the recent command
+		//    and keeps ws-burst on ubu2.
+		releaseFirstRunCmd();
+		const cmd1 = await cmd1Promise;
+		expect(cmd1.nodeId).toBe("n-ubu2");
+		const placedBeforeHeartbeat = await helpers.createWhenFree(
+			create(CreateWorkspaceRequestSchema, {
+				id: "ws-burst",
+				sessionId: "sess-1",
+				repo: "hotbed",
+				syncDir: "/repo",
+				waitForCapacity: false,
+			}),
+		);
+		expect(placedBeforeHeartbeat.nodeId).toBe("n-ubu2");
+		expect(rpcLog.some((r) => r.proc.endsWith("/PrepareWorkspaceMigration"))).toBe(false);
+
+		// C. Once heartbeat catches up with cmd-inflight SUCCEEDED, ws-burst is
+		//    eligible to move again. If a concurrent RunCommand arrives while
+		//    FreezeWorkspaceMigration is in progress, it waits for the migration
+		//    and runs cleanly on vultr instead of landing on ubu2 and vanishing.
+		ubu2ViewCmds = [
+			create(CommandSchema, {
+				id: "cmd-inflight",
+				workspaceId: "ws-burst",
+				state: CommandState.SUCCEEDED,
+			}),
+		];
+		holdRunCmdOnUbu2 = false;
+		holdMigrationFreeze = true;
+		rpcLog.length = 0;
+		const migratePlacePromise = helpers.createWhenFree(
+			create(CreateWorkspaceRequestSchema, {
+				id: "ws-burst",
+				sessionId: "sess-1",
+				repo: "hotbed",
+				syncDir: "/repo",
+				waitForCapacity: false,
+			}),
+		);
+		await freezeEnteredPromise;
+		const cmd2Promise = impl.runCommand(
+			create(RunCommandRequestSchema, {
+				id: "cmd-during-mig",
+				workspaceId: "ws-burst",
+				args: ["echo", "2"],
+			}),
+			{} as never,
+		);
+		releaseMigrationFreeze();
+		const [movedWs, cmd2] = await Promise.all([migratePlacePromise, cmd2Promise]);
+		expect(movedWs.nodeId).toBe("n-vultr");
+		expect(cmd2.nodeId).toBe("n-vultr");
+		expect(addedCommands).toContainEqual({ id: "cmd-during-mig", node: "n-vultr" });
+		expect(rpcLog.filter((r) => r.proc.endsWith("/RunCommand") && r.node === "n-ubu2")).toEqual([]);
+
+		// D. Defense in depth: if an older source worker returns a late command
+		//    in FreezeWorkspaceMigration during coldOnly auto-migration, abort
+		//    the migration and keep ws-burst on ubu2.
+		wsRow.node = "n-ubu2";
+		wsProto.nodeId = "n-ubu2";
+		nowMs += 60_000;
+		holdMigrationFreeze = false;
+		freezeReturnsLateCommand = true;
+		rpcLog.length = 0;
+		const abortedFallback = await helpers.createWhenFree(
+			create(CreateWorkspaceRequestSchema, {
+				id: "ws-burst",
+				sessionId: "sess-1",
+				repo: "hotbed",
+				syncDir: "/repo",
+				waitForCapacity: false,
+			}),
+		);
+		expect(abortedFallback.nodeId).toBe("n-ubu2");
+		expect(rpcLog.some((r) => r.proc.endsWith("/AbortWorkspaceMigration"))).toBe(true);
+		expect(rpcLog.some((r) => r.proc.endsWith("/ImportWorkspaceMigration"))).toBe(false);
 	});
 });

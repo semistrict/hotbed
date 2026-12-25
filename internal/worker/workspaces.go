@@ -907,6 +907,12 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 			e.mu.Unlock()
 			return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
 		}
+		if w.migrating || w.migrationFrozen {
+			e.mu.Unlock()
+			err := api.Errorf(api.CodeConflict, "workspace %s is migrating to another node; retry shortly", h.WorkspaceId)
+			err.Retryable = true
+			return nil, err
+		}
 		if sd := w.snapshotDone; sd != nil {
 			e.mu.Unlock()
 			snapStart := time.Now()
@@ -931,6 +937,12 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	if w.ws().State == released || w.releasing {
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
+	}
+	if w.migrating || w.migrationFrozen {
+		e.mu.Unlock()
+		err := api.Errorf(api.CodeConflict, "workspace %s is migrating to another node; retry shortly", h.WorkspaceId)
+		err.Retryable = true
+		return nil, err
 	}
 	if err := e.checkSetupSizeLocked(h.WorkspaceId, h.SetupPlacement); err != nil {
 		e.mu.Unlock()

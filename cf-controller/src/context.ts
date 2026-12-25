@@ -239,6 +239,16 @@ export class ControllerContext {
 		{ promise: Promise<void>; resolve: () => void }
 	>();
 	/**
+	 * Workspaces with an in-flight RunCommand RPC currently being sent to a worker,
+	 * so concurrent placement will not cold-migrate the workspace mid-send (#19739).
+	 */
+	private readonly startingCmdWS = new Map<string, { nodeId: string; count: number }>();
+	/**
+	 * Recently confirmed command IDs per workspace (bridging the gap between
+	 * RunCommand returning and the worker's next PushEvents/Heartbeat view update).
+	 */
+	private readonly recentCmdWS = new Map<string, Map<string, number>>();
+	/**
 	 * Tracks live workspaces currently designated to auto-capture a shared R2
 	 * project base (keyed by project|arch|tenant|runtime) so concurrent sessions
 	 * do not all upload duplicate R2 bases at once.
@@ -530,6 +540,78 @@ export class ControllerContext {
 				this.pendingNodeClaims.delete(wsId);
 			}
 		};
+	}
+
+	beginWorkspaceCommand(wsId: string, nodeId: string): () => void {
+		if (!wsId || !nodeId) return () => {};
+		const cur = this.startingCmdWS.get(wsId);
+		if (cur) {
+			cur.count += 1;
+			cur.nodeId = nodeId;
+		} else {
+			this.startingCmdWS.set(wsId, { nodeId, count: 1 });
+		}
+		let done = false;
+		return () => {
+			if (done) return;
+			done = true;
+			const entry = this.startingCmdWS.get(wsId);
+			if (!entry) return;
+			entry.count -= 1;
+			if (entry.count <= 0) {
+				this.startingCmdWS.delete(wsId);
+			}
+		};
+	}
+
+	noteRecentWorkspaceCommand(
+		wsId: string,
+		cmdId: string,
+		nowMs = this.now(),
+		ttlMs = POST_READY_CLAIM_BRIDGE_MS,
+	): void {
+		if (!wsId || !cmdId) return;
+		let cmds = this.recentCmdWS.get(wsId);
+		if (!cmds) {
+			cmds = new Map();
+			this.recentCmdWS.set(wsId, cmds);
+		}
+		cmds.set(cmdId, nowMs + ttlMs);
+	}
+
+	/**
+	 * Reports whether the controller already knows wsId is syncing, sending a
+	 * command, or has a just-confirmed command not yet reflected in sourceView
+	 * (closing the heartbeat lag window against cold auto-migration, #19739).
+	 */
+	isWorkspaceBusyInController(
+		wsId: string,
+		sourceView?: ReadonlyNodeView,
+		nowMs = this.now(),
+	): boolean {
+		if (!wsId) return false;
+		if (this.syncingWS.has(wsId) || this.startingCmdWS.has(wsId)) {
+			return true;
+		}
+		const recent = this.recentCmdWS.get(wsId);
+		if (!recent || recent.size === 0) return false;
+		let unseen = false;
+		for (const [cmdId, expiresAt] of recent) {
+			if (expiresAt <= nowMs) {
+				recent.delete(cmdId);
+				continue;
+			}
+			const inView = sourceView?.commands.some((c) => c.id === cmdId) ?? false;
+			if (inView || this.store.commands.finished?.(cmdId)) {
+				recent.delete(cmdId);
+				continue;
+			}
+			unseen = true;
+		}
+		if (recent.size === 0) {
+			this.recentCmdWS.delete(wsId);
+		}
+		return unseen;
 	}
 
 	reserveNodeClaim(

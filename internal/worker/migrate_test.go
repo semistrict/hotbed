@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -368,5 +369,188 @@ func TestPrepareWorkspaceMigrationWaitsForRetiringVM(t *testing.T) {
 	eng.mu.Unlock()
 	if waitersAfterCancel != 0 {
 		t.Fatalf("migrationWaiters after cancel = %d, want 0", waitersAfterCancel)
+	}
+}
+
+// Regression test for board #19739: while a workspace is migrating on its
+// source worker, Exec, Sync, and OpenShell must fail with a retryable Conflict
+// so no new command can be accepted on the source worker after Freeze snapshots
+// commands and then be wiped by FinalizeWorkspaceMigration. Conversely,
+// PrepareWorkspaceMigration must refuse with Conflict while Sync is in flight.
+func TestMigrationRejectsConcurrentExecSyncAndOpenShell(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	vmb, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
+	vmb.imagesMu.Lock()
+	vmb.baseImages[vmb.baseKeyFor(baseimage.Spec{})] = cladefs.CellRef{Tenant: 1, Cell: 999, Version: 1}
+	vmb.imagesMu.Unlock()
+
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              t.TempDir(),
+		NodeID:           "n-src",
+		Host:             "ubu2",
+		ControllerNodeID: "ctrl-1",
+		Store:            &fake.Store{Root: t.TempDir()},
+		Units:            units,
+		System:           fake.NewSystem(),
+		VM:               vmb,
+		Now:              time.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-mig-guard",
+		SessionId: "s-guard",
+		Agent:     "agent-1",
+		Project:   &pb.HostedProject{Name: "scratch"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
+		t.Fatalf("CreateWorkspace state = %v (%s), want IDLE", ws.State, ws.Reason)
+	}
+
+	// 1. PrepareWorkspaceMigration must reject while Sync is active on the workspace.
+	eng.mu.Lock()
+	w := eng.workspaces["ws-mig-guard"]
+	w.syncing = true
+	eng.mu.Unlock()
+	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
+		WorkspaceId:  "ws-mig-guard",
+		FencingToken: 1,
+	}); api.CodeOf(err) != api.CodeConflict {
+		t.Fatalf("PrepareWorkspaceMigration while syncing = %v, want CONFLICT", err)
+	}
+	eng.mu.Lock()
+	w.syncing = false
+	eng.mu.Unlock()
+
+	// 2. Prepare migration (marks w.migrating = true).
+	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
+		WorkspaceId:  "ws-mig-guard",
+		FencingToken: 2,
+	}); err != nil {
+		t.Fatalf("PrepareWorkspaceMigration: %v", err)
+	}
+
+	// 3. Exec, Sync, and OpenShell must all refuse with retryable Conflict.
+	if _, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: "ws-mig-guard",
+		Args:        []string{"echo", "hi"},
+	}); api.CodeOf(err) != api.CodeConflict || !api.FromConnect(err).Retryable {
+		t.Fatalf("Exec while migrating = %v, want retryable CONFLICT", err)
+	}
+	if _, err := eng.Sync(ctx, &pb.SyncHeader{
+		WorkspaceId: "ws-mig-guard",
+		Repo:        "hotbed",
+	}, bytes.NewReader(nil)); api.CodeOf(err) != api.CodeConflict || !api.FromConnect(err).Retryable {
+		t.Fatalf("Sync while migrating = %v, want retryable CONFLICT", err)
+	}
+	eng.shellServer = &ShellServer{}
+	if _, err := eng.OpenShell(ctx, &pb.OpenShellRequest{
+		WorkspaceId: "ws-mig-guard",
+		PublicKey:   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@hotbed",
+	}); api.CodeOf(err) != api.CodeConflict || !api.FromConnect(err).Retryable {
+		t.Fatalf("OpenShell while migrating = %v, want retryable CONFLICT", err)
+	}
+
+	// 4. After AbortWorkspaceMigration, Exec succeeds again.
+	if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{
+		WorkspaceId: "ws-mig-guard",
+	}); err != nil {
+		t.Fatalf("AbortWorkspaceMigration: %v", err)
+	}
+	if cmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: "ws-mig-guard",
+		Args:        []string{"echo", "ok"},
+	}); err != nil || cmd.Id == "" {
+		t.Fatalf("Exec after AbortWorkspaceMigration = (%v, %v), want queued command", cmd, err)
+	}
+}
+
+func TestReapStaleMigrationsAbortsOrphanedPrepare(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Unix(1798190000, 0)
+	capi := newStrictVMCladefsClient()
+	vmb, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
+	vmb.imagesMu.Lock()
+	vmb.baseImages[vmb.baseKeyFor(baseimage.Spec{})] = cladefs.CellRef{Tenant: 1, Cell: 999, Version: 1}
+	vmb.imagesMu.Unlock()
+
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              t.TempDir(),
+		NodeID:           "n-src",
+		Host:             "vultr",
+		ControllerNodeID: "ctrl-1",
+		Store:            &fake.Store{Root: t.TempDir()},
+		Units:            units,
+		System:           fake.NewSystem(),
+		VM:               vmb,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-stale-mig",
+		SessionId: "s-stale",
+		Agent:     "agent-1",
+		Project:   &pb.HostedProject{Name: "scratch"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
+		t.Fatalf("CreateWorkspace state = %v (%s), want IDLE", ws.State, ws.Reason)
+	}
+
+	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
+		WorkspaceId:  "ws-stale-mig",
+		FencingToken: 10,
+	}); err != nil {
+		t.Fatalf("PrepareWorkspaceMigration: %v", err)
+	}
+
+	// Active migrationOp must never be reaped even past the timeout.
+	eng.mu.Lock()
+	w := eng.workspaces["ws-stale-mig"]
+	w.migrationOp = true
+	eng.mu.Unlock()
+	now = now.Add(stalePreparedMigrationAfter + 5*time.Second)
+	eng.reapStaleMigrations(ctx)
+	eng.mu.Lock()
+	stillMigrating := w.migrating
+	w.migrationOp = false
+	eng.mu.Unlock()
+	if !stillMigrating {
+		t.Fatal("reapStaleMigrations aborted while migrationOp was active")
+	}
+
+	// Once idle past stalePreparedMigrationAfter, reapStaleMigrations aborts it
+	// so Exec and restartHold are unblocked.
+	eng.reapStaleMigrations(ctx)
+	eng.mu.Lock()
+	afterReap := w.migrating
+	eng.mu.Unlock()
+	if afterReap {
+		t.Fatal("reapStaleMigrations did not clear orphaned prepared migration")
+	}
+	if cmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: "ws-stale-mig",
+		Args:        []string{"echo", "recovered"},
+	}); err != nil || cmd.Id == "" {
+		t.Fatalf("Exec after stale migration reap = (%v, %v), want queued command", cmd, err)
 	}
 }

@@ -170,6 +170,9 @@ func (e *Engine) OpenShell(ctx context.Context, req *pb.OpenShellRequest) (*pb.O
 	if w.snapshotting {
 		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + req.WorkspaceId + " is being snapshotted", Retryable: true}
 	}
+	if w.migrating || w.migrationFrozen {
+		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + req.WorkspaceId + " is migrating to another node; retry shortly", Retryable: true}
+	}
 	switch w.ws().State {
 	case preparing:
 		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + req.WorkspaceId + " is still preparing: " + w.ws().Reason, Retryable: true}

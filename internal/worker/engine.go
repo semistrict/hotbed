@@ -68,7 +68,15 @@ const (
 	quickReservation int64 = 512 << 20
 	// maxQueueWait caps how long anything may stay queued before it is cancelled.
 	maxQueueWait = 15 * time.Minute
-	keepEnded    = 2 * time.Minute
+	// stalePreparedMigrationAfter is how long a prepared (unfrozen) workspace
+	// migration may sit idle waiting for Freeze/Abort before the worker aborts
+	// it (e.g. if the controller DO resets mid-migration).
+	stalePreparedMigrationAfter = 30 * time.Second
+	// staleFrozenMigrationAfter is how long a frozen workspace migration may
+	// sit idle waiting for Finalize/Abort before the worker clears its stale
+	// migration lock without re-fencing.
+	staleFrozenMigrationAfter = 3 * time.Minute
+	keepEnded                 = 2 * time.Minute
 	keepReleased = 10 * time.Minute
 	// keepProfiles is how long a command's profile file stays when the
 	// controller may lack it: as long as the controller keeps history.
@@ -559,9 +567,14 @@ type workspace struct {
 	// migrating says a cross-node workspace migration is in flight on this
 	// worker; migrationFrozen is true while the VM is paused for cutover
 	// (until FinalizeWorkspaceMigration or AbortWorkspaceMigration).
+	// migrationOp is true while a migration RPC is actively executing, and
+	// migratingSince records when the last migration step started/finished so
+	// reapStaleMigrations can abort migrations orphaned by a controller reset.
 	// Guarded by e.mu.
 	migrating       bool
 	migrationFrozen bool
+	migrationOp     bool
+	migratingSince  time.Time
 	// baseRequiresSteps says its project had setup steps when it forked, so
 	// auto-capture refuses it while it has none of them (rec.StepHashes): an
 	// unstepped bare OS image is never a project base.

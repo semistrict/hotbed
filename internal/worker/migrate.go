@@ -60,9 +60,9 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		case ws.State == released || ws.State == failedWS:
 			e.mu.Unlock()
 			return nil, api.Errorf(api.CodeConflict, "workspace %s is %s and cannot be migrated", wsID, ws.State)
-		case ws.State == preparing || w.forking || w.releasing || w.capturing || w.promoteChecking || w.snapshotting:
+		case ws.State == preparing || w.forking || w.releasing || w.capturing || w.promoteChecking || w.snapshotting || w.isSyncingLocked():
 			e.mu.Unlock()
-			return nil, api.Errorf(api.CodeConflict, "workspace %s is busy (preparing, releasing, capturing, or snapshotting)", wsID)
+			return nil, api.Errorf(api.CodeConflict, "workspace %s is busy (preparing, syncing, releasing, capturing, or snapshotting)", wsID)
 		case w.vmRetiring:
 			// An idle VM retirement is already stopping the VM this cold
 			// migration needs stopped. Wait for it instead of failing with a
@@ -110,16 +110,27 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		}
 		shellOpen = e.shellOpenLocked(wsID)
 		w.migrating = true
+		w.migrationOp = true
+		w.migratingSince = e.now()
 		cpuVendor = e.resources.GetCpuVendor()
 		cpuFingerprint = e.resources.GetCpuFingerprint()
 		e.mu.Unlock()
 		break
 	}
+	defer func() {
+		e.mu.Lock()
+		w.migrationOp = false
+		if w.migrating {
+			w.migratingSince = e.now()
+		}
+		e.mu.Unlock()
+	}()
 
 	rollbackFlag := func() {
 		e.mu.Lock()
 		w.migrating = false
 		w.migrationFrozen = false
+		w.migratingSince = time.Time{}
 		if w.migrationWaiters == 0 {
 			e.maybeStartCaptureLocked(w)
 		}
@@ -277,7 +288,21 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeConflict, "workspace %s is not prepared for migration", wsID)
 	}
+	if w.migrationOp {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeConflict, "workspace %s has another migration step in progress", wsID)
+	}
+	w.migrationOp = true
+	w.migratingSince = e.now()
 	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		w.migrationOp = false
+		if w.migrating {
+			w.migratingSince = e.now()
+		}
+		e.mu.Unlock()
+	}()
 
 	freezeStart := e.now()
 	w.vm.Lock()
@@ -677,6 +702,7 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 		e.mu.Unlock()
 		return &pb.AbortWorkspaceMigrationResponse{}, nil
 	}
+	w.migrationOp = true
 	frozen := w.migrationFrozen
 	var startedCmds []*command
 	for _, c := range e.commands {
@@ -687,11 +713,18 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 	e.mu.Unlock()
 
 	var firstErr error
+	var diskAbortErr error
 	if b != nil {
-		if err := b.AbortWorkspaceDiskPromotion(ctx, wsID, req.GetFencingToken()); err != nil && firstErr == nil {
-			firstErr = err
+		if err := b.AbortWorkspaceDiskPromotion(ctx, wsID, req.GetFencingToken()); err != nil {
+			diskAbortErr = err
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
-		if frozen && b.Manager() != nil && b.Manager().Get(wsID) != nil {
+		// Only resume a paused VM when disk ownership was not lost to the
+		// target node (or controller explicitly provided a re-fencing token).
+		canResumeVM := diskAbortErr == nil || req.GetFencingToken() > 0
+		if frozen && canResumeVM && b.Manager() != nil && b.Manager().Get(wsID) != nil {
 			if err := b.Manager().AbortFrozenMigration(ctx, wsID); err != nil {
 				if firstErr == nil {
 					firstErr = err
@@ -702,7 +735,7 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 		}
 	}
 
-	if e.guest != nil && frozen {
+	if e.guest != nil && frozen && (diskAbortErr == nil || req.GetFencingToken() > 0) {
 		for _, c := range startedCmds {
 			if lp, lerr := e.logPath(c.cmd().Id); lerr == nil {
 				e.guest.register(e.ref(c), lp)
@@ -713,6 +746,8 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 	e.mu.Lock()
 	w.migrating = false
 	w.migrationFrozen = false
+	w.migrationOp = false
+	w.migratingSince = time.Time{}
 	e.notify()
 	e.mu.Unlock()
 	e.changed()
@@ -723,6 +758,38 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 	}
 	slog.Info("aborted workspace migration; resumed on source", "workspace", wsID)
 	return &pb.AbortWorkspaceMigrationResponse{}, nil
+}
+
+// reapStaleMigrations aborts workspace migrations orphaned by a controller
+// restart or disconnect: a prepared migration that sees no Freeze/Abort within
+// stalePreparedMigrationAfter (30s), or a frozen one that sees no
+// Finalize/Abort within staleFrozenMigrationAfter (3m), is aborted without
+// re-fencing so the workspace and worker restart holds never wedge forever.
+func (e *Engine) reapStaleMigrations(ctx context.Context) {
+	type stale struct {
+		wsID   string
+		frozen bool
+	}
+	e.mu.Lock()
+	now := e.now()
+	var list []stale
+	for wsID, w := range e.workspaces {
+		if !w.migrating || w.migrationOp || w.migratingSince.IsZero() {
+			continue
+		}
+		limit := stalePreparedMigrationAfter
+		if w.migrationFrozen {
+			limit = staleFrozenMigrationAfter
+		}
+		if now.Sub(w.migratingSince) > limit {
+			list = append(list, stale{wsID: wsID, frozen: w.migrationFrozen})
+		}
+	}
+	e.mu.Unlock()
+	for _, s := range list {
+		_, err := e.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: s.wsID})
+		slog.Warn("aborted stale workspace migration after controller inactivity", "workspace", s.wsID, "frozen", s.frozen, "err", err)
+	}
 }
 
 func migratedLaunches(commands []*pb.MigratedCommand) []string {
