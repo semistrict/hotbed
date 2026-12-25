@@ -1,6 +1,7 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect } from "@tanstack/react-router";
 import type { CommandStateSlug } from "./api";
 import { Shell } from "./components/Shell";
+import { isTasksTab } from "@hotbed/core/lib/board";
 import type { DocsTab } from "./lib/docsContent";
 import { REVIEWS_TABS, type ReviewsTab } from "./lib/reviews";
 import { keepScrollWithinPage } from "./lib/scroll";
@@ -21,7 +22,7 @@ import type { ReviewsSearch } from "./pages/Reviews";
 import type { SessionsSearch } from "./pages/Sessions";
 import type { SettingsSearch, SettingsTab } from "./pages/Settings";
 import type { SkillsSearch } from "./pages/Skills";
-import type { TasksSearch, TasksTab } from "./pages/Tasks";
+import type { TasksSearch } from "./pages/Tasks";
 
 const AdminAgentPage = lazyRouteComponent(() => import("./pages/AdminAgent"), "AdminAgentPage");
 const AgentDetailPage = lazyRouteComponent(() => import("./pages/Agents"), "AgentDetailPage");
@@ -90,13 +91,12 @@ const boardThread = createRoute({
   path: "/board/$id",
   component: BoardThreadPage,
 });
-const TASK_TABS: readonly TasksTab[] = ["open", "ready", "claimed", "blocked", "waiting", "completed", "failed", "canceled", "all"];
 const tasks = createRoute({
   getParentRoute: () => root,
   path: "/tasks",
   component: TasksPage,
   validateSearch: (s: Record<string, unknown>): TasksSearch => ({
-    tab: typeof s.tab === "string" && TASK_TABS.includes(s.tab as TasksTab) ? (s.tab as TasksTab) : undefined,
+    tab: isTasksTab(s.tab) ? s.tab : undefined,
     q: text(s.q),
   }),
 });

@@ -6,6 +6,7 @@ import { Ionicons } from "@expo/vector-icons";
 import {
   ago,
   BoardTaskState,
+  DEFAULT_TASKS_TAB,
   TASKS_TABS,
   taskStateInfo,
   useBoardViewModel,
@@ -55,7 +56,7 @@ export default function BoardTabScreen() {
 
   const [view, setView] = useState<BoardView>(params.view === "tasks" ? "tasks" : "threads");
   const [search, setSearch] = useState(params.q ?? "");
-  const [taskTab, setTaskTab] = useState<TasksTab>(params.tab ?? "open");
+  const [taskTab, setTaskTab] = useState<TasksTab>(params.tab ?? DEFAULT_TASKS_TAB);
 
   const boardVm = useBoardViewModel({ q: search, label: params.label });
   const tasksVm = useTasksViewModel({ tab: taskTab, q: search });

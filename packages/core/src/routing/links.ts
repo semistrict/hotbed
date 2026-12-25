@@ -6,7 +6,7 @@ import type { CommandStateSlug, QuestionOrderSlug } from "../api/types";
 import type { QuestionTab } from "../lib/questions";
 import type { ReviewsTab } from "../lib/reviews";
 import type { SessionStatus } from "../lib/sessions";
-import type { TasksTab } from "../lib/board";
+import { isTasksTab, type TasksTab } from "../lib/board";
 
 export type HotbedRoute =
   | { kind: "home" }
@@ -30,7 +30,6 @@ export type HotbedRoute =
 
 const QUESTION_TABS = new Set<string>(["inbox", "outbox", "handled", "deleted", "all"]);
 const QUESTION_SORTS = new Set<string>(["rank", "newest", "oldest", "updated"]);
-const TASK_TABS = new Set<string>(["open", "ready", "claimed", "blocked", "waiting", "completed", "failed", "canceled", "all"]);
 const REVIEW_TABS = new Set<string>(["open", "closed", "all"]);
 const SESSION_STATUSES = new Set<string>(["working", "idle", "abandoned", "scheduled", "ended"]);
 const COMMAND_STATES = new Set<string>(["live", "queued", "running", "parked", "paused", "succeeded", "failed", "cancelled"]);
@@ -142,7 +141,7 @@ export function parseHotbedUrl(raw: string, defaultOrigin = "https://hotbed.semi
       const tab = textParam(searchParams, "tab");
       return {
         kind: "tasks",
-        tab: tab && TASK_TABS.has(tab) ? (tab as TasksTab) : undefined,
+        tab: isTasksTab(tab) ? tab : undefined,
         q: textParam(searchParams, "q"),
       };
     }

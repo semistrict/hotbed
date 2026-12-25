@@ -1,6 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { BoardMessageSchema, BoardTaskState, BoardThreadSummarySchema } from "../api";
+import { DEFAULT_TASKS_TAB, isTasksTab, TASKS_TABS } from "../lib/board";
 import {
   canReopenBoardTask,
   orderBoardTasksForDisplay,
@@ -37,6 +38,15 @@ describe("board & tasks viewmodel helpers", () => {
     expect(canReopenBoardTask(BoardTaskState.CLAIMED)).toBe(false);
     expect(canReopenBoardTask(BoardTaskState.BLOCKED)).toBe(false);
     expect(canReopenBoardTask(BoardTaskState.WAITING)).toBe(false);
+  });
+
+  it("puts blocked tasks first, and opens on them", () => {
+    expect(TASKS_TABS[0]).toMatchObject({ tab: "blocked", states: [BoardTaskState.BLOCKED] });
+    expect(DEFAULT_TASKS_TAB).toBe("blocked");
+    expect(new Set(TASKS_TABS.map((t) => t.tab)).size).toBe(TASKS_TABS.length);
+    expect(isTasksTab("open")).toBe(true);
+    expect(isTasksTab("nonsense")).toBe(false);
+    expect(isTasksTab(undefined)).toBe(false);
   });
 
   it("backs off polling on closed-state archive tabs while keeping live queue tabs fast", () => {

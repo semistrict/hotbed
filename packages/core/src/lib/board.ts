@@ -98,17 +98,25 @@ export interface TasksTabDef {
   readonly includeAll?: boolean;
 }
 
+/** The task lists, what needs a person first. */
 export const TASKS_TABS: readonly TasksTabDef[] = [
+  { tab: "blocked", label: "Blocked", states: [BoardTaskState.BLOCKED] },
   { tab: "open", label: "Open" },
   { tab: "ready", label: "Ready", states: [BoardTaskState.READY] },
   { tab: "claimed", label: "Claimed", states: [BoardTaskState.CLAIMED] },
-  { tab: "blocked", label: "Blocked", states: [BoardTaskState.BLOCKED] },
   { tab: "waiting", label: "Waiting", states: [BoardTaskState.WAITING] },
   { tab: "completed", label: "Completed", states: [BoardTaskState.COMPLETED] },
   { tab: "failed", label: "Failed", states: [BoardTaskState.FAILED] },
   { tab: "canceled", label: "Canceled", states: [BoardTaskState.CANCELED] },
   { tab: "all", label: "All", includeAll: true },
 ];
+
+/** The list Tasks opens on: the first tab, whose count is the badge beside Tasks in the navigation. */
+export const DEFAULT_TASKS_TAB: TasksTab = TASKS_TABS[0]!.tab;
+
+export function isTasksTab(v: unknown): v is TasksTab {
+  return TASKS_TABS.some((t) => t.tab === v);
+}
 
 export function taskSearchText(summary: BoardThreadSummary): string[] {
   const m = summary.message;

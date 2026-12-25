@@ -11,6 +11,7 @@ import {
   parseLabelFilters,
   parseLabelInput,
   parseTaskNeeds,
+  DEFAULT_TASKS_TAB,
   TASKS_TABS,
   taskSearchText,
   type TasksTab,
@@ -255,7 +256,7 @@ export function useTasksViewModel(opts: TasksViewModelOptions = {}) {
   const snap = useSnapshot();
   const qc = useQueryClient();
 
-  const tab: TasksTab = opts.tab ?? "open";
+  const tab: TasksTab = opts.tab ?? DEFAULT_TASKS_TAB;
   const q = opts.q ?? "";
   const limit = opts.limit ?? 100;
   const tabDef = TASKS_TABS.find((t) => t.tab === tab) ?? TASKS_TABS[0]!;

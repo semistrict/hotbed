@@ -1,7 +1,7 @@
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Plus, Send } from "lucide-react";
 import { useCallback, useState } from "react";
-import { TASKS_TABS, type TasksTab } from "@hotbed/core/lib/board";
+import { DEFAULT_TASKS_TAB, TASKS_TABS, type TasksTab } from "@hotbed/core/lib/board";
 import { useTasksViewModel } from "@hotbed/core/viewmodels";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -29,7 +29,7 @@ export function TasksPage() {
   const search = useSearch({ from: "/tasks" });
   const navigate = useNavigate({ from: "/tasks" });
 
-  const tab = search.tab ?? "open";
+  const tab = search.tab ?? DEFAULT_TASKS_TAB;
   const q = search.q ?? "";
   const setSearch = useCallback((next: Partial<TasksSearch>) => void navigate({ search: (prev) => ({ ...prev, ...next }), replace: true }), [navigate]);
   const setQ = useCallback((v: string) => setSearch({ q: v || undefined }), [setSearch]);
@@ -55,6 +55,8 @@ export function TasksPage() {
           setForActor("");
           setNeedsText("");
           setComposeOpen(false);
+          // A new task is ready or waiting: show the list it is in.
+          setSearch({ tab: "open", q: undefined });
         },
       },
     );
@@ -134,7 +136,7 @@ export function TasksPage() {
       )}
 
       <FilterBar>
-        <SegmentTabs ariaLabel="Tasks" value={tab} onChange={(v) => setSearch({ tab: v === "open" ? undefined : v })} items={TASKS_TABS.map((t) => ({ value: t.tab, label: t.label }))} />
+        <SegmentTabs ariaLabel="Tasks" value={tab} onChange={(v) => setSearch({ tab: v === DEFAULT_TASKS_TAB ? undefined : v })} items={TASKS_TABS.map((t) => ({ value: t.tab, label: t.label }))} />
         <SearchBox value={q} onChange={setQ} placeholder="Search text, labels, claimant…" ariaLabel="Search tasks" />
         {q && <FilterSummary shown={shown.length} total={tasks.length} onClear={() => setQ("")} />}
       </FilterBar>
@@ -143,7 +145,7 @@ export function TasksPage() {
 
       {tasksQ.data && tasks.length === 0 ? (
         <Card>
-          <Empty>No {tab === "all" ? "" : `${tab} `}tasks. Create one above or with `hotbed board task create`.</Empty>
+          <Empty>{tab === "blocked" ? "No task is blocked." : <>No {tab === "all" ? "" : `${tab} `}tasks. Create one above or with `hotbed board task create`.</>}</Empty>
         </Card>
       ) : tasksQ.data && shown.length === 0 ? (
         <Card>
