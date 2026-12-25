@@ -547,4 +547,57 @@ describe("VultrProvider offers concurrency and 429 retry", () => {
 		expect(res.omitted?.[0]?.reason).toMatch(/<= 39 physical address bits/);
 		expect(res.omitted?.[0]?.regions).toEqual(["sgp"]);
 	});
+
+	it("recovers an orphaned DRAINING cloud node after controller restart and destroys it once idle (#19928)", async () => {
+		const h = makeCloudHarness();
+		h.setBusy(false);
+
+		// Simulate a cloud node left in DRAINING by an earlier ControllerDO instance
+		// that restarted mid-drain, with its fleet node cordoned for shutdown.
+		const setDrainingMock = vi.fn();
+		const fleetRow = {
+			node: {
+				id: "node-vultr-1",
+				hostname: "vultr-ord-test",
+				draining: true,
+				drainReason: "cloud node shutting down",
+			},
+			hb: undefined,
+		};
+		(
+			h.ctrl.store.fleet as unknown as {
+				list: () => unknown[];
+				setDraining: typeof setDrainingMock;
+			}
+		).list = () => [fleetRow];
+		(
+			h.ctrl.store.fleet as unknown as {
+				setDraining: typeof setDrainingMock;
+			}
+		).setDraining = setDrainingMock;
+
+		const node = h.getNode();
+		const originalWorkAt = node.lastWorkAt!;
+		node.state = CloudNodeState.DRAINING;
+		node.detail = "migrating 1 workspace off vultr-ord-test";
+		h.ctrl.store.cloud.save(node);
+
+		// Make a brand-new cloud service instance (simulating ControllerDO restart).
+		const restarted = createCloudService(h.ctrl, { provider: () => h.provider });
+
+		// First reconcile (10m after lastWorkAt): recovers orphaned DRAINING -> READY,
+		// uncordons the node, and preserves original lastWorkAt (does NOT refresh it).
+		h.advanceMs(10 * 60_000);
+		await restarted.reconcile();
+		expect(h.getNode().state).toBe(CloudNodeState.READY);
+		expect(h.getNode().lastWorkAt).toBe(originalWorkAt);
+		expect(setDrainingMock).toHaveBeenCalledWith("node-vultr-1", false, "");
+		expect(h.destroyMock).not.toHaveBeenCalled();
+
+		// Advance past the 30m idleDestroyAfter -> server is destroyed automatically.
+		h.advanceMs(20 * 60_000);
+		await restarted.reconcile();
+		expect(h.destroyMock).toHaveBeenCalledWith("bm-1");
+		expect(h.getNode().state).toBe(CloudNodeState.DESTROYING);
+	});
 });

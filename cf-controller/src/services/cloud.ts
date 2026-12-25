@@ -83,6 +83,9 @@ const PEER_TLS_FILES: Record<string, string> = {
  * region. The user picked the E-2388G (vbm-8c-132gb-v2) first, but its CPU
  * boots no VM (vultr.ts, unfitCpu).
  */
+/** Reason recorded on the fleet node when cloud destroy drains it. */
+const CLOUD_SHUTDOWN_DRAIN_REASON = "cloud node shutting down";
+
 export const PREFERRED_CLOUD_PLANS = ["vbm-6c-32gb-amd"];
 export const DEFAULT_CLOUD_REGION = "ewr";
 export const DEFAULT_IDLE_DESTROY_AFTER = "30m";
@@ -460,9 +463,33 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				break;
 			}
 			case CloudNodeState.DRAINING: {
-				// Explicit shutdown is actively migrating workspaces off this node;
-				// do not auto-destroy or mark failed while draining is in progress.
-				n.lastWorkAt = BigInt(nowMs);
+				if (activeDrains.has(n.hostname)) {
+					// Explicit shutdown is actively migrating workspaces off this node
+					// in this ControllerDO instance; do not auto-destroy while draining.
+					n.lastWorkAt = BigInt(nowMs);
+					break;
+				}
+				// Orphaned DRAINING left behind by an earlier ControllerDO restart
+				// (#19928): return to READY without bumping lastWorkAt so idle
+				// destruction proceeds normally.
+				recoverOrphanedDrain(n, row, nowMs);
+				if (online && n.nodeId && hasWork(ctrl, n.nodeId, row?.hb)) {
+					n.lastWorkAt = BigInt(nowMs);
+					break;
+				}
+				const idle = idleDestroyMs(n.idleDestroyAfter);
+				const since = Number(n.lastWorkAt ?? n.readyAt ?? BigInt(createdAt));
+				if (idle > 0 && nowMs - since >= idle) {
+					markDestroying(
+						n,
+						systemStamp(
+							online
+								? `no work for ${n.idleDestroyAfter}`
+								: `offline, no work for ${n.idleDestroyAfter}`,
+						),
+					);
+					return { remove: inst.id };
+				}
 				break;
 			}
 			case CloudNodeState.READY: {
@@ -492,6 +519,28 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 	};
 
 	const startedAt = ctrl.now();
+	/** Hostnames currently being drained inside an in-flight destroyCloudNode call in this DO instance. */
+	const activeDrains = new Set<string>();
+	const recoverOrphanedDrain = (
+		n: CloudNode,
+		row: ReturnType<typeof joinedRow>["row"],
+		nowMs: number,
+	): void => {
+		n.state = CloudNodeState.READY;
+		n.detail = "drain interrupted by controller restart; returned to ready";
+		ctrl.store.cloud.save(n);
+		if (row && row.node.draining && row.node.drainReason === CLOUD_SHUTDOWN_DRAIN_REASON) {
+			ctrl.store.fleet.setDraining?.(row.node.id, false, "");
+			ctrl.nodeChanges?.wake(row.node.hostname);
+			ctrl.capacityChanges?.wake("*");
+		}
+		ctrl.store.daemonLogs.log(
+			DaemonLogLevel.WARN,
+			"recovered orphaned draining cloud node after controller restart",
+			{ hostname: n.hostname, nodeId: n.nodeId },
+			nowMs,
+		);
+	};
 	const CLOUD_LAST_SWEEP_AT_META_KEY = "cloud_last_sweep_at";
 	const storedLastSweep = Number(ctrl.store.meta?.get(CLOUD_LAST_SWEEP_AT_META_KEY) ?? "0");
 	let lastSweepAt = Number.isFinite(storedLastSweep) && storedLastSweep > 0 ? storedLastSweep : 0;
@@ -530,12 +579,16 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 					break;
 				}
 				if (n.state === CloudNodeState.DRAINING) {
-					const prev = Number(n.lastWorkAt ?? 0n);
-					if (prev === 0 || nowMs - prev >= LAST_WORK_WRITE_MIN_INTERVAL_MS) {
-						n.lastWorkAt = BigInt(nowMs);
-						ctrl.store.cloud.save(n);
+					if (activeDrains.has(n.hostname)) {
+						const prev = Number(n.lastWorkAt ?? 0n);
+						if (prev === 0 || nowMs - prev >= LAST_WORK_WRITE_MIN_INTERVAL_MS) {
+							n.lastWorkAt = BigInt(nowMs);
+							ctrl.store.cloud.save(n);
+						}
+						continue;
 					}
-					continue;
+					const { row } = joinedRow(n);
+					recoverOrphanedDrain(n, row, nowMs);
 				}
 				const { row, online } = joinedRow(n);
 				if (!online) {
@@ -913,14 +966,41 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 							`wait for ${n.hostname} to come back online, or pass --force to destroy it immediately without migrating`,
 						);
 					}
+					if (activeDrains.has(hostname)) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`${n.hostname} is already draining`,
+						).withSuggestion(
+							`wait for the active drain to finish, or pass --force to destroy immediately`,
+						);
+					}
+					activeDrains.add(hostname);
 					n.state = CloudNodeState.DRAINING;
 					n.detail = `migrating ${liveWs.length} workspace${liveWs.length === 1 ? "" : "s"} off ${n.hostname}`;
 					ctrl.store.cloud.save(n);
 
-					const drained = await drainNode(ctrl, row, {
-						reason: "cloud node shutting down",
-						signal: ctx.signal,
-					});
+					let drained;
+					try {
+						drained = await drainNode(ctrl, row, {
+							reason: CLOUD_SHUTDOWN_DRAIN_REASON,
+							signal: ctx.signal,
+						});
+					} catch (err) {
+						const cur = ctrl.store.cloud.get(hostname);
+						if (cur.state === CloudNodeState.DRAINING) {
+							cur.state = CloudNodeState.READY;
+							cur.detail = `drain failed: ${fromUnknownError(err).message}`.slice(0, 2000);
+							ctrl.store.cloud.save(cur);
+						}
+						if (row.node.id) {
+							ctrl.store.fleet.setDraining?.(row.node.id, false, "");
+							ctrl.nodeChanges?.wake(row.node.hostname);
+							ctrl.capacityChanges?.wake("*");
+						}
+						throw err;
+					} finally {
+						activeDrains.delete(hostname);
+					}
 					n = ctrl.store.cloud.get(hostname);
 					if (drained.failedCount > 0) {
 						const failures = drained.workspaces
@@ -942,12 +1022,12 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 						);
 					}
 				} else if (row) {
-					ctrl.store.fleet.setDraining(row.node.id, true, "cloud node shutting down");
+					ctrl.store.fleet.setDraining(row.node.id, true, CLOUD_SHUTDOWN_DRAIN_REASON);
 					ctrl.nodeChanges.wake(row.node.hostname);
 					ctrl.capacityChanges.wake("*");
 				}
 			} else if (row) {
-				ctrl.store.fleet.setDraining(row.node.id, true, "cloud node shutting down");
+				ctrl.store.fleet.setDraining(row.node.id, true, CLOUD_SHUTDOWN_DRAIN_REASON);
 				ctrl.nodeChanges.wake(row.node.hostname);
 				ctrl.capacityChanges.wake("*");
 			}
