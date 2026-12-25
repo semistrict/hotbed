@@ -1461,6 +1461,57 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		expect(await checkPending()).toBe(false);
 		expect(finalizedOnSrc).toEqual([wsId, wsId]);
 
+		// Case 4: An actively running in-flight migration in activeMigrations must
+		// NOT block runMaintenance() (otherwise slow pre-copies trip the 45s step timeout).
+		await seedPending({
+			workspaceId: wsId,
+			sourceId: srcWorker.nodeId,
+			sourceHost: srcHost,
+			targetId: dstWorker.nodeId,
+			targetHost: dstHost,
+			phase: "preparing",
+			sessionId: sess.id,
+			startedAt: Date.now(),
+			phaseAt: Date.now(),
+		});
+		let releaseInFlight!: () => void;
+		const inFlightPromise = new Promise<void>((resolve) => {
+			releaseInFlight = resolve;
+		});
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const ctrl = (
+				instance as unknown as {
+					ctrl: {
+						activeMigrations: Set<string>;
+						activeMigrationPromises: Map<string, Promise<void>>;
+					};
+				}
+			).ctrl;
+			ctrl.activeMigrations.add(wsId);
+			ctrl.activeMigrationPromises.set(wsId, inFlightPromise);
+		});
+		try {
+			const t0 = Date.now();
+			await runMaint();
+			expect(Date.now() - t0).toBeLessThan(5_000);
+			// Pending record remains owned by the active migration, untouched by maintenance.
+			expect(await checkPending()).toBe(true);
+		} finally {
+			await runInDurableObject(stub, (instance: ControllerDO) => {
+				const ctrl = (
+					instance as unknown as {
+						ctrl: {
+							activeMigrations: Set<string>;
+							activeMigrationPromises: Map<string, Promise<void>>;
+						};
+					}
+				).ctrl;
+				ctrl.activeMigrations.delete(wsId);
+				ctrl.activeMigrationPromises.delete(wsId);
+			});
+			releaseInFlight();
+		}
+
 		await Promise.all([closeSocket(srcWorker.ws), closeSocket(dstWorker.ws)]);
 	});
 });

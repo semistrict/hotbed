@@ -106,7 +106,11 @@ import { isCommandLive } from "../wakeups.ts";
 import { KEEP_PLACEMENTS_MS, type ForkRow } from "../store/index.ts";
 import { combineSeries, dayHours, hourOf, SAMPLE_SECONDS, type R2Totals } from "../series.ts";
 import { applyOrgCladefsTenant, assertNoTenantOverride } from "../worker-config.ts";
-import { drainNode, hasPendingMigrations, reconcilePendingMigrations } from "./migration.ts";
+import {
+	drainNode,
+	hasOrphanedPendingMigrations,
+	reconcilePendingMigrations,
+} from "./migration.ts";
 import type { ScheduleRunner } from "./schedules.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
 
@@ -645,12 +649,12 @@ export function createClusterService(
 			if (!ctrl.tunnel.isConnected(caller.nodeId) && ctrl.tunnel.reconcileNode) {
 				ctrl.waitUntil(
 					ctrl.tunnel.reconcileNode(caller.nodeId).then(() => {
-						if (hasPendingMigrations(ctrl.store.meta)) {
+						if (hasOrphanedPendingMigrations(ctrl)) {
 							return reconcilePendingMigrations(ctrl);
 						}
 					}),
 				);
-			} else if (hasPendingMigrations(ctrl.store.meta)) {
+			} else if (hasOrphanedPendingMigrations(ctrl)) {
 				ctrl.waitUntil(reconcilePendingMigrations(ctrl));
 			}
 			const { projects, release } = hostingFor(ctrl, caller.nodeId, caller.hostname);

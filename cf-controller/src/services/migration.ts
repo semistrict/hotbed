@@ -85,6 +85,18 @@ export function hasPendingMigration(meta: MetaStore, workspaceId: string): boole
 	return Boolean(readPendingMigrationMap(meta)[workspaceId]);
 }
 
+/**
+ * True when there is at least one persisted pending migration that is NOT
+ * currently being driven by an active in-memory `migrateWorkspace` call.
+ */
+export function hasOrphanedPendingMigrations(ctrl: ControllerContext): boolean {
+	if (!hasPendingMigrations(ctrl.store.meta)) return false;
+	for (const id of Object.keys(readPendingMigrationMap(ctrl.store.meta))) {
+		if (!ctrl.activeMigrations.has(id)) return true;
+	}
+	return false;
+}
+
 function savePendingMigration(meta: MetaStore, rec: PendingMigrationRecord): void {
 	const map = readPendingMigrationMap(meta);
 	map[rec.workspaceId] = rec;
@@ -855,11 +867,13 @@ export async function reconcilePendingMigration(
 	}
 }
 
-/** Reconciles every pending migration left behind by a ControllerDO reset or disconnect. */
+/** Reconciles every orphaned pending migration left behind by a ControllerDO reset or disconnect. */
 export async function reconcilePendingMigrations(ctrl: ControllerContext): Promise<void> {
 	if (!hasPendingMigrations(ctrl.store.meta)) return;
 	const ids = Object.keys(readPendingMigrationMap(ctrl.store.meta));
 	for (const id of ids) {
+		// Never block maintenance or heartbeats awaiting a normal in-flight migration.
+		if (ctrl.activeMigrations.has(id)) continue;
 		await reconcilePendingMigration(ctrl, id);
 	}
 }
