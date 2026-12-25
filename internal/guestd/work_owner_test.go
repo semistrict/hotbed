@@ -343,20 +343,26 @@ func TestShutdownNormalizeWorkOwnerCompactsMultiPackReposBeforeSync(t *testing.T
 		packsAtSync = countPacks(wsRepo)
 	}
 
-	// Normal shutdown without NormalizeWorkOwner must NOT compact packs.
-	if _, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{SyncFs: true}); err != nil {
+	// Normal shutdown without NormalizeWorkOwner must NOT compact packs or probe repo heads.
+	normalResp, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{SyncFs: true})
+	if err != nil {
 		t.Fatalf("Shutdown(SyncFs=true): %v", err)
+	}
+	if len(normalResp.GetRepoHeads()) != 0 {
+		t.Fatalf("normal Shutdown returned RepoHeads = %+v, want empty", normalResp.GetRepoHeads())
 	}
 	if got := countPacks(wsRepo); got != packsBefore {
 		t.Fatalf("packs changed without NormalizeWorkOwner: got %d, want %d", got, packsBefore)
 	}
 
 	// Capture shutdown with NormalizeWorkOwner=true must compact packs BEFORE
-	// ownership normalization sees the pack directory and BEFORE syncFS runs.
-	if _, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
+	// ownership normalization sees the pack directory and BEFORE syncFS runs,
+	// and report the repo's actual checked-out HEAD (#19823).
+	capResp, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
 		SyncFs:             true,
 		NormalizeWorkOwner: true,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("Shutdown(NormalizeWorkOwner=true): %v", err)
 	}
 	if got := countPacks(wsRepo); got != 1 {
@@ -367,5 +373,14 @@ func TestShutdownNormalizeWorkOwnerCompactsMultiPackReposBeforeSync(t *testing.T
 	}
 	if packsAtSync != 1 {
 		t.Fatalf("packsAtSync = %d, want 1", packsAtSync)
+	}
+	wantHead := strings.TrimSpace(runGit(wsRepo, "rev-parse", "HEAD"))
+	wantAnchor := strings.TrimSpace(runGit(wsRepo, "merge-base", "HEAD", "refs/remotes/origin/main"))
+	if len(capResp.GetRepoHeads()) != 1 {
+		t.Fatalf("capture Shutdown RepoHeads = %+v, want 1 entry", capResp.GetRepoHeads())
+	}
+	rh := capResp.GetRepoHeads()[0]
+	if rh.GetRepo() != "myrepo" || rh.GetHead() != wantHead || rh.GetAnchorCommit() != wantAnchor || rh.GetCommitTime() <= 0 {
+		t.Fatalf("capture Shutdown RepoHead = %+v, want repo=myrepo head=%s anchor=%s commitTime>0", rh, wantHead, wantAnchor)
 	}
 }

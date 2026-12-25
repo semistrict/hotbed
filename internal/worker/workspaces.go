@@ -1222,6 +1222,12 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	}
 	if h.HasAnchor && h.AnchorCommit != "" {
 		cur.AnchorCommit = h.AnchorCommit
+	} else if !h.HasAnchor && commit != "" && commit != cur.AnchorCommit {
+		// Tree-only sync moved the checkout away from any inherited anchor
+		// commit (e.g. a warm base captured from an earlier orphan "hotbed sync"
+		// commit); drop the stale AnchorCommit so workspace capture records
+		// the updated Head instead of re-publishing the old base SHA (#19823).
+		cur.AnchorCommit = ""
 	}
 	if h.AnchorCommitTime > 0 {
 		cur.BaseCommitTime = h.AnchorCommitTime

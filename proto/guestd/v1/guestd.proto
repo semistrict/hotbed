@@ -349,4 +349,21 @@ message ShutdownRequest {
   bool normalize_work_owner = 4;
 }
 
-message ShutdownResponse {}
+message RepoHead {
+  string repo = 1;
+  // Actual git HEAD commit SHA checked out in /work/<repo>.
+  string head = 2;
+  // Upstream anchor commit (merge-base with origin/HEAD|main|master when
+  // available, else head) in /work/<repo>.
+  string anchor_commit = 3;
+  // Committer Unix timestamp (seconds) of anchor_commit (or head), or 0.
+  int64 commit_time = 4;
+}
+
+message ShutdownResponse {
+  // Populated when normalize_work_owner is true: actual git HEAD/anchor of
+  // each repo directory under work_dir at capture time, so commands that ran
+  // git fetch/checkout inside the workspace publish their real commit SHA
+  // instead of an inherited stale base SHA (#19823).
+  repeated RepoHead repo_heads = 1;
+}

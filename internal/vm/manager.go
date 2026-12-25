@@ -128,6 +128,7 @@ type stopOp struct {
 	done               chan struct{}
 	syncFS             bool
 	normalizeWorkOwner bool
+	repoHeads          []*guestdv1.RepoHead
 	err                error
 }
 
@@ -925,7 +926,14 @@ func (m *Manager) Stop(ctx context.Context, id string, syncFS bool) error {
 // normalization so shared bases captured from workspaces where commands or
 // setup steps ran sudo never publish root-owned files under /work (board 16212).
 func (m *Manager) StopForCapture(ctx context.Context, id string) error {
-	return m.StopWithOptions(ctx, id, StopOptions{SyncFS: true, NormalizeWorkOwner: true})
+	_, err := m.StopForCaptureWithRepos(ctx, id)
+	return err
+}
+
+// StopForCaptureWithRepos is StopForCapture, also returning the actual git
+// HEAD/anchor commits probed under /work by hotbed-guestd before quiesce (#19823).
+func (m *Manager) StopForCaptureWithRepos(ctx context.Context, id string) ([]*guestdv1.RepoHead, error) {
+	return m.stopWithOptions(ctx, id, StopOptions{SyncFS: true, NormalizeWorkOwner: true})
 }
 
 // StopForDiscard immediately terminates id's VM without syncing guest
@@ -936,7 +944,12 @@ func (m *Manager) StopForDiscard(ctx context.Context, id string) error {
 	return m.StopWithOptions(ctx, id, StopOptions{Discard: true})
 }
 
-func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptions) (retErr error) {
+func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptions) error {
+	_, err := m.stopWithOptions(ctx, id, opts)
+	return err
+}
+
+func (m *Manager) stopWithOptions(ctx context.Context, id string, opts StopOptions) (repoHeads []*guestdv1.RepoHead, retErr error) {
 	syncFS := opts.SyncFS
 	discard := opts.Discard && !syncFS
 	m.mu.Lock()
@@ -945,28 +958,29 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 		select {
 		case <-op.done:
 			if op.err != nil {
-				return op.err
+				return nil, op.err
 			}
 			if syncFS && !op.syncFS {
-				return fmt.Errorf("vm %s: stopped without guest sync by concurrent stop", id)
+				return nil, fmt.Errorf("vm %s: stopped without guest sync by concurrent stop", id)
 			}
 			if opts.NormalizeWorkOwner && !op.normalizeWorkOwner {
-				return fmt.Errorf("vm %s: stopped without /work ownership normalization by concurrent stop", id)
+				return nil, fmt.Errorf("vm %s: stopped without /work ownership normalization by concurrent stop", id)
 			}
-			return nil
+			return op.repoHeads, nil
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
 	inst, ok := m.instances[id]
 	if !ok {
 		m.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	op := &stopOp{done: make(chan struct{}), syncFS: syncFS, normalizeWorkOwner: opts.NormalizeWorkOwner}
 	m.stopping[id] = op
 	m.mu.Unlock()
 	defer func() {
+		op.repoHeads = repoHeads
 		op.err = retErr
 		m.mu.Lock()
 		if m.stopping[id] == op {
@@ -993,16 +1007,19 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 				}
 			}
 			sctx, cancel := context.WithTimeout(ctx, rpcTimeout)
-			if err := inst.Client.Shutdown(sctx, &guestdv1.ShutdownRequest{
+			resp, err := inst.Client.ShutdownWithResponse(sctx, &guestdv1.ShutdownRequest{
 				SyncFs:             true,
 				StopCommands:       true,
 				PowerOff:           true,
 				NormalizeWorkOwner: opts.NormalizeWorkOwner,
-			}); err != nil {
+			})
+			if err != nil {
 				syncErr = fmt.Errorf("guest shutdown/sync failed: %w", err)
 				slog.Error("vm guest sync/shutdown failed before stop",
 					"vm", id, "normalizeWorkOwner", opts.NormalizeWorkOwner,
 					"timeout", effectiveTimeout, "elapsed", time.Since(syncStart), "err", err)
+			} else if resp != nil {
+				repoHeads = resp.GetRepoHeads()
 			}
 			cancel()
 		}
@@ -1046,7 +1063,7 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 	if err := m.forceStopUnit(stopCtx, inst.UnitName); err != nil {
 		slog.Error("vm stop failed; preserving instance tracking and metadata",
 			"vm", id, "unit", inst.UnitName, "dir", inst.Dir, "err", err)
-		return fmt.Errorf("vm %s: stop failed: %w", id, err)
+		return nil, fmt.Errorf("vm %s: stop failed: %w", id, err)
 	}
 
 	if preSt.DiedAbnormally() || syncErr != nil {
@@ -1073,9 +1090,9 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 	m.releaseCID(inst.ID, inst.GuestCID)
 	_ = os.RemoveAll(inst.Dir)
 	if syncErr != nil {
-		return fmt.Errorf("vm %s: %w", id, syncErr)
+		return nil, fmt.Errorf("vm %s: %w", id, syncErr)
 	}
-	return nil
+	return repoHeads, nil
 }
 
 // freeVM releases driver resources (such as ephemeral cladefs memory cells)

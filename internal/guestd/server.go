@@ -1100,7 +1100,10 @@ func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*
 	if s.beforeSync != nil && (req.GetSyncFs() || req.GetPowerOff()) {
 		s.beforeSync(ctx)
 	}
-	var normErr error
+	var (
+		normErr   error
+		repoHeads []*guestdv1.RepoHead
+	)
 	if req.GetNormalizeWorkOwner() {
 		// Compact accumulated git sync packs before ownership normalization so
 		// captured warm bases start with <= 1 non-promisor pack and any newly
@@ -1111,8 +1114,11 @@ func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*
 		if err != nil {
 			s.log.Warn("normalize /work ownership before capture failed", "chowned", chowned, "elapsed", time.Since(t0).Round(time.Millisecond), "err", err)
 			normErr = err
-		} else if chowned > 0 || time.Since(t0) >= time.Second {
-			s.log.Info("normalized /work ownership before capture", "chowned", chowned, "elapsed", time.Since(t0).Round(time.Millisecond))
+		} else {
+			if chowned > 0 || time.Since(t0) >= time.Second {
+				s.log.Info("normalized /work ownership before capture", "chowned", chowned, "elapsed", time.Since(t0).Round(time.Millisecond))
+			}
+			repoHeads = s.probeCaptureRepoHeads(ctx)
 		}
 	}
 	if req.GetSyncFs() {
@@ -1146,7 +1152,7 @@ func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*
 	if normErr != nil {
 		return nil, connect.NewError(connect.CodeInternal, "normalize /work ownership: "+normErr.Error())
 	}
-	return &guestdv1.ShutdownResponse{}, nil
+	return &guestdv1.ShutdownResponse{RepoHeads: repoHeads}, nil
 }
 
 func exitCodeOf(err error) int {

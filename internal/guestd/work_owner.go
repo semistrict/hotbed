@@ -7,12 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
 )
 
@@ -55,6 +57,77 @@ func (s *Server) compactWorkReposBeforeCapture(ctx context.Context) {
 			)
 		}
 	}
+}
+
+// probeCaptureRepoHeads reads the checked-out HEAD and upstream anchor commit
+// (merge-base with origin/HEAD|main|master when available, else HEAD) of every
+// git repo directly under s.workDir right before base capture (#19823).
+func (s *Server) probeCaptureRepoHeads(ctx context.Context) []*guestdv1.RepoHead {
+	if s.workDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(s.workDir)
+	if err != nil {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var out []*guestdv1.RepoHead
+	for _, e := range entries {
+		if pctx.Err() != nil {
+			break
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(s.workDir, name)
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+			continue
+		}
+		g := repoGit(dir)
+		g.Env = append(g.Env, "GIT_TERMINAL_PROMPT=0")
+		head, err := g.Run(pctx, "rev-parse", "--verify", "--quiet", "HEAD")
+		if err != nil || gitops.ValidateSHA(head) != nil {
+			continue
+		}
+		anchor := ""
+		tryRef := func(ref string) bool {
+			if ref == "" {
+				return false
+			}
+			mb, err := g.Run(pctx, "merge-base", "HEAD", ref)
+			if err == nil && gitops.ValidateSHA(mb) == nil {
+				anchor = mb
+				return true
+			}
+			return false
+		}
+		if sym, err := g.Run(pctx, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil && sym != "" {
+			tryRef(sym)
+		}
+		if anchor == "" {
+			for _, cand := range []string{"refs/remotes/origin/main", "refs/remotes/origin/master"} {
+				if tryRef(cand) {
+					break
+				}
+			}
+		}
+		if anchor == "" {
+			anchor = head
+		}
+		var commitTime int64
+		if tsStr, err := g.Run(pctx, "show", "--no-patch", "--format=%ct", anchor, "--"); err == nil {
+			commitTime, _ = strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64)
+		}
+		out = append(out, &guestdv1.RepoHead{
+			Repo:         name,
+			Head:         head,
+			AnchorCommit: anchor,
+			CommitTime:   commitTime,
+		})
+	}
+	return out
 }
 
 // resolveWorkOwner returns the target (uid, gid) that should own files under

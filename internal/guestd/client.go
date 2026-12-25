@@ -656,12 +656,18 @@ func (c *Client) ReconfigureNetwork(ctx context.Context, ip, netmask, gateway st
 // Shutdown asks the guest agent to flush filesystems and optionally stop
 // commands / power off the VM.
 func (c *Client) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) error {
+	_, err := c.ShutdownWithResponse(ctx, req)
+	return err
+}
+
+// ShutdownWithResponse is Shutdown, additionally returning guestd's response
+// (e.g. probed capture repo HEADs when NormalizeWorkOwner is set).
+func (c *Client) ShutdownWithResponse(ctx context.Context, req *guestdv1.ShutdownRequest) (*guestdv1.ShutdownResponse, error) {
 	ctx, cancel := c.withUnaryTimeout(ctx, 0)
 	defer cancel()
-	_, err := retryUnary(ctx, func(ctx context.Context) (*guestdv1.ShutdownResponse, error) {
+	return retryUnary(ctx, func(ctx context.Context) (*guestdv1.ShutdownResponse, error) {
 		return c.rpc.Shutdown(ctx, req)
 	})
-	return err
 }
 
 // DialTCP opens a tunneled TCP connection to 127.0.0.1:<port> inside the guest.

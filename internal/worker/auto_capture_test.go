@@ -1786,7 +1786,16 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":"internal","message":"normalize /work ownership: eperm"}`))
 			return
 		}
-		b, _ := proto.Marshal(&guestdv1.ShutdownResponse{})
+		var resp guestdv1.ShutdownResponse
+		if req.GetNormalizeWorkOwner() {
+			resp.RepoHeads = []*guestdv1.RepoHead{{
+				Repo:         "d7",
+				Head:         "bf73d28bd0000000000000000000000000000001",
+				AnchorCommit: "bf73d28bd0000000000000000000000000000001",
+				CommitTime:   1_798_204_800,
+			}}
+		}
+		b, _ := proto.Marshal(&resp)
 		w.Header().Set("Content-Type", "application/proto")
 		_, _ = w.Write(b)
 	})
@@ -1826,8 +1835,16 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 	}
 	mu.Unlock()
 
-	if _, _, err := b.CaptureWorkspaceBase(ctx, "ws-unnorm", "cladefs", 10, &projectBase{BaseKey: "k"}); err != nil {
+	capturedUnnorm, _, err := b.CaptureWorkspaceBase(ctx, "ws-unnorm", "cladefs", 10, &projectBase{
+		BaseKey:     "k",
+		Repos:       map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
+		SyncedHeads: map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
+	})
+	if err != nil {
 		t.Fatalf("CaptureWorkspaceBase ws-unnorm: %v", err)
+	}
+	if got := capturedUnnorm.Repos["d7"]; got != "bf73d28bd0000000000000000000000000000001" {
+		t.Fatalf("ws-unnorm captured Repos[d7] = %q, want probed guest HEAD", got)
 	}
 	mu.Lock()
 	if len(shutdownReqs) != 2 || !shutdownReqs[1].GetNormalizeWorkOwner() || !shutdownReqs[1].GetSyncFs() {
@@ -1837,7 +1854,8 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 	mu.Unlock()
 
 	// 2. VM already stopped cleanly via StopVMForCapture: CaptureWorkspaceBase
-	// must NOT boot a second VM.
+	// must NOT boot a second VM and must still apply the repo HEADs probed by
+	// StopVMForCapture (#19823).
 	if _, err := b.PrepareWorkspace(ctx, "ws-norm", baseRef, 2, false); err != nil {
 		t.Fatalf("PrepareWorkspace ws-norm: %v", err)
 	}
@@ -1850,8 +1868,16 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 	mu.Lock()
 	beforeCap := len(shutdownReqs)
 	mu.Unlock()
-	if _, _, err := b.CaptureWorkspaceBase(ctx, "ws-norm", "cladefs", 11, &projectBase{BaseKey: "k"}); err != nil {
+	capturedNorm, _, err := b.CaptureWorkspaceBase(ctx, "ws-norm", "cladefs", 11, &projectBase{
+		BaseKey:     "k",
+		Repos:       map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
+		SyncedHeads: map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
+	})
+	if err != nil {
 		t.Fatalf("CaptureWorkspaceBase ws-norm: %v", err)
+	}
+	if got := capturedNorm.Repos["d7"]; got != "bf73d28bd0000000000000000000000000000001" || capturedNorm.BaseCommitTime != 1_798_204_800 {
+		t.Fatalf("ws-norm captured = (%q, %d), want probed guest HEAD and commit time", got, capturedNorm.BaseCommitTime)
 	}
 	mu.Lock()
 	afterCap := len(shutdownReqs)
@@ -1877,6 +1903,52 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 	}
 	if _, _, err := b.CaptureWorkspaceBase(ctx, "ws-fail", "cladefs", 12, &projectBase{BaseKey: "k"}); err == nil {
 		t.Fatal("CaptureWorkspaceBase must fail when guest normalization fails")
+	}
+}
+
+func TestApplyCaptureRepoHeads(t *testing.T) {
+	t.Parallel()
+	const (
+		oldBase  = "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"
+		newHead  = "bf73d28bd0000000000000000000000000000001"
+		snapHead = "dddddddddddddddddddddddddddddddddddddddd"
+		laptopMB = "cccccccccccccccccccccccccccccccccccccccc"
+		staleRef = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+
+	// 1. In-guest git fetch/checkout moved HEAD away from the inherited base:
+	// capture must publish the new HEAD and commit time (#19823).
+	moved := &projectBase{
+		Repos:          map[string]string{"d7": oldBase},
+		SyncedHeads:    map[string]string{"d7": oldBase},
+		BaseCommitTime: 1_700_000_000,
+	}
+	applyCaptureRepoHeads(moved, []*guestdv1.RepoHead{{
+		Repo:         "d7",
+		Head:         newHead,
+		AnchorCommit: newHead,
+		CommitTime:   1_798_204_800,
+	}})
+	if moved.Repos["d7"] != newHead || moved.BaseCommitTime != 1_798_204_800 {
+		t.Fatalf("moved capture = (%q, %d), want (%q, 1798204800)", moved.Repos["d7"], moved.BaseCommitTime, newHead)
+	}
+
+	// 2. Dirty synced workspace whose HEAD did NOT move inside the guest:
+	// preserve the caller-derived upstream anchor commit instead of regressing
+	// to an older in-VM origin/main ref.
+	synced := &projectBase{
+		Repos:          map[string]string{"hotbed": laptopMB},
+		SyncedHeads:    map[string]string{"hotbed": snapHead},
+		BaseCommitTime: 1_798_200_000,
+	}
+	applyCaptureRepoHeads(synced, []*guestdv1.RepoHead{{
+		Repo:         "hotbed",
+		Head:         snapHead,
+		AnchorCommit: staleRef,
+		CommitTime:   1_700_000_000,
+	}})
+	if synced.Repos["hotbed"] != laptopMB || synced.BaseCommitTime != 1_798_200_000 {
+		t.Fatalf("unchanged synced capture regressed: (%q, %d), want (%q, 1798200000)", synced.Repos["hotbed"], synced.BaseCommitTime, laptopMB)
 	}
 }
 
@@ -1912,7 +1984,16 @@ func TestVMBackendStopVMForDiscardRespectsPreservedCell(t *testing.T) {
 		mu.Lock()
 		shutdownReqs = append(shutdownReqs, &req)
 		mu.Unlock()
-		b, _ := proto.Marshal(&guestdv1.ShutdownResponse{})
+		var resp guestdv1.ShutdownResponse
+		if req.GetNormalizeWorkOwner() {
+			resp.RepoHeads = []*guestdv1.RepoHead{{
+				Repo:         "d7",
+				Head:         "bf73d28bd0000000000000000000000000000001",
+				AnchorCommit: "bf73d28bd0000000000000000000000000000001",
+				CommitTime:   1_798_204_800,
+			}}
+		}
+		b, _ := proto.Marshal(&resp)
 		w.Header().Set("Content-Type", "application/proto")
 		_, _ = w.Write(b)
 	})

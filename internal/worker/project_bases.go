@@ -33,6 +33,7 @@ type projectBase struct {
 	SetupHash    string            `json:"setupHash,omitempty"`
 	ScratchEpoch int64             `json:"scratchEpoch,omitempty"`
 	Repos        map[string]string `json:"repos"`                // repoID -> checked-out HEAD / anchor commit
+	SyncedHeads  map[string]string `json:"-"`                    // transient capture-time workspace r.Head map to detect in-guest git checkout/fetch (#19823)
 	StepHashes   map[string]string `json:"stepHashes,omitempty"` // step name -> last executed script hash
 	// The project's setup revision it was built for; nil for one built
 	// before bases recorded it.
@@ -61,6 +62,7 @@ func (b *projectBase) clone() *projectBase {
 	}
 	c := *b
 	c.Repos = maps.Clone(b.Repos)
+	c.SyncedHeads = maps.Clone(b.SyncedHeads)
 	c.StepHashes = maps.Clone(b.StepHashes)
 	c.SetupRevision = clonePtr(b.SetupRevision)
 	return &c

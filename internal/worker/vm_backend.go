@@ -23,6 +23,7 @@ import (
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/cladefsconf"
+	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/guestd"
@@ -53,9 +54,10 @@ type VMBackend struct {
 	hostMemMiB   int                        // host-derived default guest RAM (MiB) when cfg.MemMiB == 0
 	wsCells      map[string]cladefs.CellRef // wsID -> forked cell ref
 	wsCapture    map[string]bool            // wsID -> true while cell is a bucket-backed uncaptured cell on cladefsd
-	wsPreserve   map[string]bool            // wsID -> true when an uncaptured bucket cell must be dropped locally (never deleted from R2) on release
-	wsNormalized map[string]uint64          // wsID -> cell ID whose /work ownership was normalized on clean StopVMForCapture (cleared on boot/normal stop/cell change)
-	activeBuilds map[string]struct{}        // in-flight base-* / prov-* VM IDs owned by this worker
+	wsPreserve         map[string]bool                 // wsID -> true when an uncaptured bucket cell must be dropped locally (never deleted from R2) on release
+	wsNormalized       map[string]uint64               // wsID -> cell ID whose /work ownership was normalized on clean StopVMForCapture (cleared on boot/normal stop/cell change)
+	wsCaptureRepoHeads map[string][]*guestdv1.RepoHead // wsID -> repo HEADs probed by guestd on clean StopVMForCapture (cleared alongside wsNormalized)
+	activeBuilds       map[string]struct{}             // in-flight base-* / prov-* VM IDs owned by this worker
 	// writes is what the VMs wrote, for VolumeWrites.
 	writes vmWrites
 	// boots serializes EnsureVM per VM (ID -> *sync.Mutex): a VM is down
@@ -87,9 +89,10 @@ func newVMBackend(workerDir string, cfg statedir.VMConfig) *VMBackend {
 		cfg:          cfg,
 		wsCells:      map[string]cladefs.CellRef{},
 		wsCapture:    map[string]bool{},
-		wsPreserve:   map[string]bool{},
-		wsNormalized: map[string]uint64{},
-		activeBuilds: map[string]struct{}{},
+		wsPreserve:         map[string]bool{},
+		wsNormalized:       map[string]uint64{},
+		wsCaptureRepoHeads: map[string][]*guestdv1.RepoHead{},
+		activeBuilds:       map[string]struct{}{},
 	}
 	b.cladefsCore = newCladefsCore(vmFlavor, b, workerDir)
 	b.rt = runtime.NewGuestRuntime(b)
@@ -1491,6 +1494,10 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 	cellRef, ok := b.wsCells[wsID]
 	isBucket := b.wsCapture[wsID]
 	normalized := cellRef.Cell != 0 && b.wsNormalized[wsID] == cellRef.Cell
+	var probedHeads []*guestdv1.RepoHead
+	if normalized {
+		probedHeads = b.wsCaptureRepoHeads[wsID]
+	}
 	b.mu.Unlock()
 	if !ok || cellRef.Cell == 0 {
 		return nil, nil, fmt.Errorf("capture workspace %s: no cladefs cell recorded", wsID)
@@ -1507,13 +1514,16 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 			}
 		}
 		if b.mgr.Get(wsID) != nil {
-			if err := b.mgr.StopForCapture(ctx, wsID); err != nil {
+			heads, err := b.mgr.StopForCaptureWithRepos(ctx, wsID)
+			if err != nil {
 				return nil, nil, fmt.Errorf("stop VM %s before capture: %w", wsID, err)
 			}
+			probedHeads = heads
 		}
 	}
 	b.mu.Lock()
 	delete(b.wsNormalized, wsID)
+	delete(b.wsCaptureRepoHeads, wsID)
 	b.mu.Unlock()
 	if !isBucket {
 		if _, err := b.promoteAfterStop(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
@@ -1535,6 +1545,7 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 	baseRef.Version = ver
 	baseID := fmt.Sprintf("%s-%s-cap-%s", project, b.baseIDTag, wsID)
 	capt := meta.clone()
+	applyCaptureRepoHeads(capt, probedHeads)
 	capt.Ref, capt.BaseID, capt.AutoCaptured = baseRef, baseID, true
 	if fencingToken > 0 {
 		capt.FencingToken = fencingToken
@@ -1780,6 +1791,7 @@ func (b *VMBackend) DeleteWorkspace(ctx context.Context, wsID string) error {
 	delete(b.wsCapture, wsID)
 	delete(b.wsPreserve, wsID)
 	delete(b.wsNormalized, wsID)
+	delete(b.wsCaptureRepoHeads, wsID)
 	b.mu.Unlock()
 	if !ok || ref.Cell == 0 {
 		if b.mgr != nil {
@@ -1840,6 +1852,7 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 		default:
 			b.mu.Lock()
 			delete(b.wsNormalized, wsID)
+			delete(b.wsCaptureRepoHeads, wsID)
 			b.mu.Unlock()
 			return c, nil
 		}
@@ -1847,6 +1860,7 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 	b.mu.Lock()
 	ref, ok := b.wsCells[wsID]
 	delete(b.wsNormalized, wsID)
+	delete(b.wsCaptureRepoHeads, wsID)
 	b.mu.Unlock()
 	cellPath := ""
 	if ok {
@@ -1950,6 +1964,7 @@ func (b *VMBackend) VMExit(ctx context.Context, wsID string) (unit.VMExit, bool)
 func (b *VMBackend) StopVM(ctx context.Context, wsID string) error {
 	b.mu.Lock()
 	delete(b.wsNormalized, wsID)
+	delete(b.wsCaptureRepoHeads, wsID)
 	b.mu.Unlock()
 	return b.mgr.StopVM(ctx, wsID)
 }
@@ -1964,6 +1979,7 @@ func (b *VMBackend) StopVMForDiscard(ctx context.Context, wsID string) error {
 	b.mu.Lock()
 	preserve := b.wsPreserve[wsID]
 	delete(b.wsNormalized, wsID)
+	delete(b.wsCaptureRepoHeads, wsID)
 	b.mu.Unlock()
 	if preserve {
 		return b.mgr.StopVM(ctx, wsID)
@@ -1977,9 +1993,11 @@ func (b *VMBackend) StopVMForDiscard(ctx context.Context, wsID string) error {
 // normalized on shutdown (board 16443).
 func (b *VMBackend) StopVMForCapture(ctx context.Context, wsID string) error {
 	hadVM := b.mgr != nil && b.mgr.Get(wsID) != nil
-	if err := b.mgr.StopForCapture(ctx, wsID); err != nil {
+	heads, err := b.mgr.StopForCaptureWithRepos(ctx, wsID)
+	if err != nil {
 		b.mu.Lock()
 		delete(b.wsNormalized, wsID)
+		delete(b.wsCaptureRepoHeads, wsID)
 		b.mu.Unlock()
 		return err
 	}
@@ -1990,10 +2008,53 @@ func (b *VMBackend) StopVMForCapture(ctx context.Context, wsID string) error {
 				b.wsNormalized = map[string]uint64{}
 			}
 			b.wsNormalized[wsID] = ref.Cell
+			if len(heads) > 0 {
+				if b.wsCaptureRepoHeads == nil {
+					b.wsCaptureRepoHeads = map[string][]*guestdv1.RepoHead{}
+				}
+				b.wsCaptureRepoHeads[wsID] = heads
+			} else {
+				delete(b.wsCaptureRepoHeads, wsID)
+			}
 		}
 	}
 	b.mu.Unlock()
 	return nil
+}
+
+// applyCaptureRepoHeads merges repo HEADs probed inside the guest right before
+// capture into capt (#19823). When a repo's checked-out HEAD moved away from
+// the workspace's last forked/synced Head (e.g. a command ran git fetch && git
+// checkout inside the VM), capt.Repos and capt.BaseCommitTime are updated to
+// reflect the actual commit on disk. When guest HEAD still matches SyncedHeads,
+// capt.Repos is preserved so a dirty synced workspace keeps its caller-derived
+// upstream anchor commit rather than regressing to an older in-VM remote ref.
+func applyCaptureRepoHeads(capt *projectBase, heads []*guestdv1.RepoHead) {
+	if capt == nil || len(heads) == 0 {
+		return
+	}
+	for _, rh := range heads {
+		repo := rh.GetRepo()
+		head := rh.GetHead()
+		if repo == "" || head == "" {
+			continue
+		}
+		if prev := capt.SyncedHeads[repo]; prev != "" && strings.EqualFold(prev, head) {
+			continue
+		}
+		commit := head
+		if anchor := rh.GetAnchorCommit(); anchor != "" &&
+			(strings.EqualFold(anchor, head) || !strings.EqualFold(anchor, capt.Repos[repo])) {
+			commit = anchor
+		}
+		if capt.Repos == nil {
+			capt.Repos = map[string]string{}
+		}
+		capt.Repos[repo] = commit
+		if rh.GetCommitTime() > capt.BaseCommitTime {
+			capt.BaseCommitTime = rh.GetCommitTime()
+		}
+	}
 }
 
 // ConsoleTail returns the last maxBytes of wsID's VM console log (trimmed to
@@ -2069,6 +2130,7 @@ func (b *VMBackend) StopAllForUpgrade(ctx context.Context) error {
 	b.mu.Lock()
 	b.wsCells = map[string]cladefs.CellRef{}
 	b.wsNormalized = map[string]uint64{}
+	b.wsCaptureRepoHeads = map[string][]*guestdv1.RepoHead{}
 	b.mu.Unlock()
 	return firstErr
 }

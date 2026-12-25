@@ -2066,16 +2066,45 @@ func workspaceCaptureRepos(ws *pb.Workspace) (map[string]string, int64) {
 func workspaceCaptureMetaLocked(w *workspace, nowMs int64) (*projectBase, map[string]string) {
 	ws := w.ws()
 	repos, maxCommitTime := workspaceCaptureRepos(ws)
+	syncedHeads := make(map[string]string, len(ws.Repos))
+	for _, r := range ws.Repos {
+		if r.Repo != "" && r.Head != "" {
+			syncedHeads[r.Repo] = r.Head
+		}
+	}
 	return &projectBase{
 		BaseKey:        w.rec.BaseKey,
 		SetupHash:      w.rec.SetupHash,
 		ScratchEpoch:   w.rec.ScratchEpoch,
 		Repos:          repos,
+		SyncedHeads:    syncedHeads,
 		StepHashes:     maps.Clone(w.rec.StepHashes),
 		SetupRevision:  clonePtr(ws.SetupRevision),
 		BaseCommitTime: maxCommitTime,
 		CapturedAt:     nowMs,
 	}, repos
+}
+
+// applyCapturedReposLocked updates w's in-memory WorkspaceRepo records when
+// capture probed newer git HEADs from inside the guest (#19823).
+func applyCapturedReposLocked(w *workspace, captured *projectBase) {
+	if w == nil || captured == nil || len(captured.Repos) == 0 {
+		return
+	}
+	for _, r := range w.ws().Repos {
+		head, ok := captured.Repos[r.Repo]
+		if !ok || head == "" {
+			continue
+		}
+		if r.Head != head || r.BaseCommit != head || r.AnchorCommit != head {
+			r.Head = head
+			r.BaseCommit = head
+			r.AnchorCommit = head
+			if captured.BaseCommitTime > r.BaseCommitTime {
+				r.BaseCommitTime = captured.BaseCommitTime
+			}
+		}
+	}
 }
 
 // workspaceMetaProtoLocked builds the portable WorkspaceCaptureMeta describing
@@ -2432,7 +2461,7 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	wsID := ws.Id
 	project := ws.Project
 	fencingToken := ws.GetCladefsCell().GetFencingToken()
-	meta, repos := workspaceCaptureMetaLocked(w, e.nowMs())
+	meta, _ := workspaceCaptureMetaLocked(w, e.nowMs())
 	e.mu.Unlock()
 
 	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, fencingToken, meta)
@@ -2476,6 +2505,7 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	w.vmRetryAt = time.Time{}
 	w.ws().BaseId = captured.BaseID
 	w.rec.BaseSnapshot = captured.BaseID
+	applyCapturedReposLocked(w, captured)
 	if newCell != nil {
 		w.ws().CladefsCell = newCell
 	}
@@ -2488,7 +2518,7 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	e.recordWarmCladefsBase(&pb.HostedProject{Name: project, ScratchEpoch: meta.ScratchEpoch}, captured, goruntime.GOARCH)
 	slog.Info("auto-captured workspace as project base",
 		"workspace", wsID, "project", project, "baseId", captured.BaseID,
-		"cell", captured.Ref.Cell, "version", captured.Ref.Version, "repos", maps.Clone(repos))
+		"cell", captured.Ref.Cell, "version", captured.Ref.Version, "repos", maps.Clone(captured.Repos))
 }
 
 // CaptureWorkspaceBase explicitly quiesces a workspace (stopping its VM/mount),
@@ -2601,7 +2631,7 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", wsID)
 	}
-	meta, repos := workspaceCaptureMetaLocked(w, e.nowMs())
+	meta, _ := workspaceCaptureMetaLocked(w, e.nowMs())
 	e.mu.Unlock()
 
 	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, req.GetFencingToken(), meta)
@@ -2641,6 +2671,7 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 	w.ws().LastActiveAt = now
 	w.ws().BaseId = captured.BaseID
 	w.rec.BaseSnapshot = captured.BaseID
+	applyCapturedReposLocked(w, captured)
 	if newCell != nil {
 		w.ws().CladefsCell = newCell
 	}
@@ -2653,7 +2684,7 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 	e.recordWarmCladefsBase(&pb.HostedProject{Name: project, ScratchEpoch: meta.ScratchEpoch}, captured, goruntime.GOARCH)
 	slog.Info("captured workspace as project base",
 		"workspace", wsID, "project", project, "baseId", captured.BaseID,
-		"cell", captured.Ref.Cell, "version", captured.Ref.Version, "repos", maps.Clone(repos))
+		"cell", captured.Ref.Cell, "version", captured.Ref.Version, "repos", maps.Clone(captured.Repos))
 	return captured.shared(project, b.Kind()), nil
 }
 
