@@ -86,6 +86,9 @@ type Server struct {
 	mu         sync.RWMutex
 	status     *pb.CloudflareAuthStatus
 	lastSynced time.Time
+	// updates counts the statuses set, so that a refresh can tell one set
+	// while it was asking the controller, which is newer than its answer.
+	updates uint64
 }
 
 // Start creates and starts the worker-side Cloudflare API proxy Unix socket.
@@ -176,7 +179,8 @@ func Start(cfg Config) (*Server, error) {
 		go func() {
 			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			s.Refresh(rctx)
+			// Only a first status: any set since Start is newer.
+			s.refresh(rctx, 0)
 		}()
 	}
 
@@ -213,6 +217,11 @@ func (s *Server) SetStatus(st *pb.CloudflareAuthStatus) {
 		return
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setStatusLocked(st)
+}
+
+func (s *Server) setStatusLocked(st *pb.CloudflareAuthStatus) {
 	s.status = &pb.CloudflareAuthStatus{
 		Configured:  st.GetConfigured(),
 		Credential:  st.GetCredential(),
@@ -220,23 +229,42 @@ func (s *Server) SetStatus(st *pb.CloudflareAuthStatus) {
 		AccountName: st.GetAccountName(),
 	}
 	s.lastSynced = time.Now()
-	s.mu.Unlock()
+	s.updates++
 }
 
 // Refresh fetches the current Cloudflare credential summary from the
-// controller. Transient failures leave the last known status untouched.
+// controller. Transient failures leave the last known status untouched, and
+// so does an answer overtaken by a heartbeat's status.
 func (s *Server) Refresh(ctx context.Context) {
 	if s == nil || s.rpcClient == nil {
 		return
 	}
+	s.mu.RLock()
+	seen := s.updates
+	s.mu.RUnlock()
+	s.refresh(ctx, seen)
+}
+
+// refresh sets the controller's answer unless a status was set after the
+// first seen ones.
+func (s *Server) refresh(ctx context.Context, seen uint64) {
 	resp, err := s.rpcClient.ListCloudflareCredentials(ctx, &pb.ListCloudflareCredentialsRequest{})
 	if err != nil {
 		return
 	}
-	creds := resp.GetCredentials()
+	st := statusOf(resp.GetCredentials())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.updates == seen {
+		s.setStatusLocked(st)
+	}
+}
+
+// statusOf summarizes the controller's credentials: the one named cloudflare,
+// else the first, is used.
+func statusOf(creds []*pb.CloudflareCredential) *pb.CloudflareAuthStatus {
 	if len(creds) == 0 {
-		s.SetStatus(&pb.CloudflareAuthStatus{Configured: false})
-		return
+		return &pb.CloudflareAuthStatus{Configured: false}
 	}
 	chosen := creds[0]
 	for _, c := range creds {
@@ -245,12 +273,12 @@ func (s *Server) Refresh(ctx context.Context) {
 			break
 		}
 	}
-	s.SetStatus(&pb.CloudflareAuthStatus{
+	return &pb.CloudflareAuthStatus{
 		Configured:  true,
 		Credential:  chosen.GetName(),
 		AccountId:   chosen.GetAccountId(),
 		AccountName: chosen.GetAccountName(),
-	})
+	}
 }
 
 // RefreshIfStale refreshes credential status from the controller when no update

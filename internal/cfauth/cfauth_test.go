@@ -164,6 +164,46 @@ func TestWorkspaceEnvRespectsStatusAndOverrides(t *testing.T) {
 	}
 }
 
+// heldCFClient answers each call only when released.
+type heldCFClient struct {
+	fakeCFClient
+	asked, release chan struct{}
+}
+
+func (h *heldCFClient) ListCloudflareCredentials(ctx context.Context, req *pb.ListCloudflareCredentialsRequest) (*pb.ListCloudflareCredentialsResponse, error) {
+	h.asked <- struct{}{}
+	<-h.release
+	return h.fakeCFClient.ListCloudflareCredentials(ctx, req)
+}
+
+// A heartbeat's status that comes while a refresh asks the controller is
+// newer than the refresh's answer, which must not bring a removed credential
+// back.
+func TestRefreshDoesNotOverwriteANewerStatus(t *testing.T) {
+	c := &heldCFClient{
+		fakeCFClient: fakeCFClient{creds: []*pb.CloudflareCredential{{Name: "cloudflare", AccountId: "acc999"}}},
+		asked:        make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	srv := &Server{rpcClient: c}
+	refresh := func(during func()) {
+		done := make(chan struct{})
+		go func() { defer close(done); srv.Refresh(t.Context()) }()
+		<-c.asked
+		during()
+		c.release <- struct{}{}
+		<-done
+	}
+	refresh(func() { srv.SetStatus(&pb.CloudflareAuthStatus{Configured: false}) })
+	if env := srv.WorkspaceEnv(nil); len(env) != 0 {
+		t.Fatalf("an overtaken refresh set %v, want the heartbeat's status", env)
+	}
+	refresh(func() {})
+	if env := srv.WorkspaceEnv(nil); len(env) == 0 {
+		t.Fatal("a refresh nothing overtook set no status")
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
