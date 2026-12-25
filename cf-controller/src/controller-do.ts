@@ -1619,7 +1619,25 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				this.cachedPublicOrigin = origin;
 			}
 			const rpcStart = Date.now();
-			const res = await this.dispatcher.handle(request, caller, this.builds.currentBuildNumber());
+			const tunnel = this.tunnel;
+			const rpcPromise = this.dispatcher.handle(request, caller, this.builds.currentBuildNumber());
+			let res: Response;
+			if (tunnel instanceof MortalTunnelClient) {
+				rpcPromise.catch(() => {});
+				const out = await Promise.race([rpcPromise, tunnel.killed.then(() => null)]);
+				if (out === null) {
+					// Match a real Cloudflare Durable Object deploy/eviction reset so
+					// index.ts maps it to retryable CONTROLLER_UNREACHABLE instead of
+					// workerd failing the hanging MortalTunnelClient promise with a bare 500.
+					throw Object.assign(
+						new Error("Durable Object reset because its runtime was restarted."),
+						{ retryable: true },
+					);
+				}
+				res = out;
+			} else {
+				res = await rpcPromise;
+			}
 			const rpcMs = Date.now() - rpcStart;
 			if (rpcMs >= SLOW_CONTROLLER_RPC_MS && !SLOW_RPC_EXEMPT_PATHS.has(pathname)) {
 				this.store.daemonLogs.log(

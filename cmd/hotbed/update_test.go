@@ -263,6 +263,7 @@ func TestWorkerUpgradesWhileACommandRunsWhichRunsOnThroughTheRestart(t *testing.
 			return &worker.Follow{URL: "http://" + ctrl, Client: hc, Exe: workerExe}
 		},
 	})
+	c.cli.rideOut = 30 * time.Second
 	c.addRepo(upstream(t))
 	c.ok(nil, "session", "start", "drain-fox")
 	c.workspace("drain-fox", nil)
@@ -315,6 +316,63 @@ func TestWorkerUpgradesWhileACommandRunsWhichRunsOnThroughTheRestart(t *testing.
 		}
 	case <-time.After(60 * time.Second):
 		t.Fatal("running command never finished")
+	}
+}
+
+// Regression test for board #19801: if the controller restarts while a client's
+// RunCommand RPC is still waiting for the worker's reply (after the worker
+// already started the command), the controller must answer with a retryable
+// CONTROLLER_UNREACHABLE reset (never a bare 500 Internal Server Error) so
+// hotbed run recovers the running command and finishes cleanly without running
+// it twice.
+func TestRunRecoversWhenControllerRestartsMidSubmit(t *testing.T) {
+	t.Parallel()
+	c := newClusterWith(t, clusterOpts{engine: onHostArch})
+	c.cli.rideOut = 30 * time.Second
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "submit-fox")
+	c.workspace("submit-fox", nil)
+
+	g := newGate(t)
+	logFile := filepath.Join(t.TempDir(), "runs.log")
+	reached, answer := c.nodes[0].losesReply(t, "/RunCommand", true)
+
+	type result struct {
+		code     int
+		out, err string
+	}
+	runDone := make(chan result, 1)
+	script := []string{
+		"sh", "-c",
+		`echo ran >> "$2"; echo started; while [ ! -e "$1" ]; do sleep 0.05; done; echo finished`,
+		"sh", filepath.Join(string(g), "go"), logFile,
+	}
+	go func() {
+		code, out, stderr := c.hotbed(append([]string{"run", "-s", "submit-fox", "-r", "app", "--"}, script...)...)
+		runDone <- result{code, out, stderr}
+	}()
+
+	select {
+	case <-reached:
+	case <-time.After(30 * time.Second):
+		t.Fatal("RunCommand never reached the worker")
+	}
+	// Restart the controller while RunCommand is still waiting on the worker's
+	// reply, then release the worker's reply to the dead runtime.
+	c.restart()
+	answer()
+	g.open(t, "go")
+
+	select {
+	case r := <-runDone:
+		if r.code != 0 || r.out != "started\nfinished\n" {
+			t.Fatalf("run across mid-submit controller restart: exit %d, stdout %q, stderr %q", r.code, r.out, r.err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("command never finished after mid-submit controller restart")
+	}
+	if got := strings.TrimSpace(read(t, logFile)); got != "ran" {
+		t.Fatalf("command ran more than once across mid-submit restart: log=%q, want single \"ran\"", got)
 	}
 }
 

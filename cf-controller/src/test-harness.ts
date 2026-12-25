@@ -53,9 +53,16 @@ export class TestOverrides {
  */
 export class MortalTunnelClient extends WorkerTunnelClient {
 	private dead = false;
+	private resolveKilled!: () => void;
+	/** Resolves once kill() ends this runtime so in-flight HTTP RPCs fail as a DO reset instead of hanging workerd into a bare 500. */
+	readonly killed = new Promise<void>((resolve) => {
+		this.resolveKilled = resolve;
+	});
 
 	kill(): void {
+		if (this.dead) return;
 		this.dead = true;
+		this.resolveKilled();
 	}
 
 	override async callUnary<Req extends DescMessage, Res extends DescMessage>(
