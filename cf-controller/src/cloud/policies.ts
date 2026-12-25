@@ -44,6 +44,11 @@ export interface CloudPolicy {
 	cellsOnRootDisk: boolean;
 	/** The kernel its first boot installs: 6.9 or newer, for cladefsd's pidfs. */
 	kernelPackage: string;
+	/**
+	 * Whether its workspaces have /dev/kvm (hotbed run --kvm) from the start;
+	 * a workspace VM that has it can't be live-migrated.
+	 */
+	nestedKvm: boolean;
 	/** Whether the fleet's cladefs daemons can reach a server at its own address. */
 	peerMesh: boolean;
 	/** Whether a brief outage of the workers its calls go through is waited out. */
@@ -75,6 +80,7 @@ export const CLOUD_POLICIES: Record<CloudProviderName, CloudPolicy> = {
 		cellsOnRootDisk: true,
 		// Upgrades Vultr's Ubuntu 24.04 GA 6.8 kernel to 7.0.
 		kernelPackage: "linux-generic-hwe-24.04",
+		nestedKvm: false,
 		peerMesh: true,
 		relayed: true,
 	},
@@ -103,6 +109,8 @@ export const CLOUD_POLICIES: Record<CloudProviderName, CloudPolicy> = {
 		// Its root is a small network disk: cells go on its NVMe disks alone.
 		cellsOnRootDisk: false,
 		kernelPackage: "linux-aws",
+		// What cladefs rents them for; and nothing moves off a reserved node.
+		nestedKvm: true,
 		// Its own address is private to its network.
 		peerMesh: false,
 		relayed: false,

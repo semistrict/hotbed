@@ -129,6 +129,11 @@ hotbed run --node HOST --kvm -- cargo test           # a run on it
 hotbed cloud destroy HOST                            # when done; it is billed by the second
 ```
 
+Workspaces there have `/dev/kvm`. On the VM types a guest in a workspace is the third level of
+virtualization, and slow at whatever leaves it: 130 µs an exit, and 6.6s to boot a small Linux,
+against 11 µs and 1.1s on bare metal (Vultr's EPYC 7443P; measured 2026-12-26). Use a metal type for
+timings.
+
 They differ from Vultr's in what keeps them from costing money unseen:
 
 - An AWS node is **reserved**: it takes only the runs that name it with `--node`, and no workspace

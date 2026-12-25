@@ -803,6 +803,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 							cladefsControlSock: CLADEFSD_CONTROL_SOCK,
 							cladefsVmSock: CLADEFSD_VM_SOCK,
 							cellRoot: req.cellRoot,
+							nestedKvm: policyOf(n).nestedKvm || undefined,
 							// Its worker reports addr + site in heartbeats, which scopes
 							// intra-DC peers (Heartbeat's cladefsScopedPeers).
 							cladefsPeerAddr: req.cladefsPeerAddr || undefined,

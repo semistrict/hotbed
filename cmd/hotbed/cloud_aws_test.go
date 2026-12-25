@@ -570,6 +570,11 @@ func TestAWSCloudNodeLifecycle(t *testing.T) {
 		t.Fatalf("cloud ls once up: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 
+	// Its workspaces have /dev/kvm: what it is rented for.
+	if code, out, stderr := c.hotbed("config", "show", n.Hostname, "--json"); code != 0 || !regexp.MustCompile(`"nestedKvm":\s*true`).MatchString(out) {
+		t.Fatalf("config show of an AWS node: exit %d, want nestedKvm in %s, stderr %q", code, out, stderr)
+	}
+
 	// It takes no run that does not name it.
 	var nodes pb.ListNodesResponse
 	c.ok(&nodes, "nodes")
