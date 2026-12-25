@@ -45,6 +45,15 @@ export interface BootstrapSpec {
 	peerMesh: boolean;
 	/** DC/site label for cladefs.toml `[peers].site` (e.g. "vultr-cdg"). */
 	peerSite?: string;
+	/** The kernel to install, 6.9 or newer: it reboots into it if it runs an older one. */
+	kernelPackage: string;
+	/** Whether the disk the OS is on holds cells, beside the empty disks; false needs an empty one. */
+	cellsOnRootDisk: boolean;
+	/**
+	 * When it shuts itself down for good, whatever runs on it; 0 never. For a
+	 * provider that then deletes the server, should the controller not have.
+	 */
+	powerOffAtMs: number;
 }
 
 /** The port a cladefs daemon serves its peers on, as the fleet's hand-set hosts do. */
@@ -68,6 +77,46 @@ function artifactVars(name: string, a: BootArtifact): string {
 		`${name}_PATH=$(d '${b64(a.path)}')`,
 		`${name}_SHA=$(d '${b64(a.sha256)}')`,
 	].join("\n");
+}
+
+/** A time as systemd's OnCalendar takes it, to the second. */
+function calendarTime(ms: number): string {
+	return `${new Date(ms).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+}
+
+/**
+ * A timer of its own, set before anything that can fail or hang, so that no
+ * server outlives its limit for want of a controller that can delete it. By
+ * the clock, not from boot: a reboot does not start it over, and one that was
+ * down when it was due goes as it comes back (Persistent).
+ */
+function powerOffTimer(atMs: number): string {
+	if (atMs <= 0) return "";
+	return `cat > /etc/systemd/system/hotbed-power-off.service <<'EOF'
+[Unit]
+Description=Shut this cloud node down: it reached its lifetime
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl poweroff
+EOF
+cat > /etc/systemd/system/hotbed-power-off.timer <<'EOF'
+[Unit]
+Description=This cloud node's lifetime
+
+[Timer]
+OnCalendar=${calendarTime(atMs)}
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now hotbed-power-off.timer
+# A timer first started past its time never fires.
+[[ $(date +%s) -lt ${Math.floor(atMs / 1000)} ]] || { systemctl poweroff; exit 1; }
+`;
 }
 
 export function renderBootstrap(s: BootstrapSpec): string {
@@ -120,6 +169,11 @@ fetch() {
   chmod 0755 "$tmp" && mv -f "$tmp" "$4"
 }
 
+${powerOffTimer(s.powerOffAtMs)}
+# A worker joins under its host's name, and EC2 names a server by its address:
+# this name, which cloud-init is to leave alone at later boots.
+echo 'preserve_hostname: true' > /etc/cloud/cloud.cfg.d/99-hotbed-hostname.cfg
+hostnamectl set-hostname "$HOST"
 if [[ -n $SSH_KEYS ]]; then
   # First, so a first boot that fails later can be looked at: root by its
   # keys alone, never a password.
@@ -141,10 +195,9 @@ fi
 step "installing packages"
 export DEBIAN_FRONTEND=noninteractive
 # cloud-init's and unattended-upgrades' apt runs may hold the lock a while.
-# linux-generic-hwe-24.04 upgrades Vultr's Ubuntu 24.04 GA 6.8 kernel to 6.9+
-# (7.0 HWE), which provides pidfs for cladefsd's ServeMemory Mappings backend.
+# The kernel is 6.9+, which provides pidfs for cladefsd's ServeMemory Mappings backend.
 apt-get -o DPkg::Lock::Timeout=900 update -qq
-apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certificates curl python3 linux-generic-hwe-24.04
+apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certificates curl python3 ${s.kernelPackage}
 
 step "guarding the public network"
 # Workers listen on nothing: drop what comes in on the public interface but
@@ -213,7 +266,7 @@ systemctl enable --now hotbed-guard.service
 step "preparing disks"
 # Each whole disk with nothing on it (Vultr's mdisk_mode none leaves the
 # disks the OS is not on raw) becomes an XFS filesystem of cladefsd's.
-roots=(/var/lib/cladefsd)
+roots=(${s.cellsOnRootDisk ? "/var/lib/cladefsd" : ""})
 n=0
 for dev in $(lsblk -dnpo NAME,TYPE | awk '$2 == "disk" && $1 !~ /zram|loop/ {print $1}'); do
   [[ $(lsblk -nro NAME "$dev" | wc -l) -eq 1 ]] || continue
@@ -227,6 +280,7 @@ for dev in $(lsblk -dnpo NAME,TYPE | awk '$2 == "disk" && $1 !~ /zram|loop/ {pri
   mount "$mnt"
   roots+=("$mnt/cladefsd")
 done
+[[ \${#roots[@]} -gt 0 ]] || { echo "no empty disk to keep cells on"; false; }
 join() { local IFS=:; echo "$*"; }
 under() { local out=() r; for r in "\${roots[@]}"; do out+=("$r/$1"); done; join "\${out[@]}"; }
 

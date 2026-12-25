@@ -1395,7 +1395,9 @@ export function createWorkspaceService(
 					const nodeFits =
 						Boolean(nodeRow && ctrl.withOnline(nodeRow.node).online) &&
 						ctrl.tunnel.isConnected(oldRow.node) &&
-						(!placement.node || nodeRow?.node.hostname === placement.node) &&
+						(placement.node
+							? nodeRow?.node.hostname === placement.node
+							: !ctrl.store.cloud.isReserved(oldRow.node)) &&
 						(!placement.kvm || supportsGuestKvm(nodeRow)) &&
 						(placement.vmCpus === 0 || (nodeRow?.hb?.resources?.cpus ?? 0) >= placement.vmCpus) &&
 						(placement.vmMemoryBytes === 0n ||
@@ -1974,7 +1976,8 @@ export function createWorkspaceService(
 							(nv) => nv.node.id === targetRow.node || canNodeReceiveMove(nv, movableTarget),
 						);
 					} else {
-						if (!eff.node) eff.node = sourceHost;
+						// Not a reserved node: the run has to name that one itself.
+						if (!eff.node && !ctrl.store.cloud.isReserved(targetRow.node)) eff.node = sourceHost;
 						eligibleNvs = eligibleNvs.filter((nv) => nv.node.id === targetRow.node);
 					}
 					placementForChoice = eff;

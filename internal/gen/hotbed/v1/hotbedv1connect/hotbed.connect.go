@@ -9012,14 +9012,17 @@ var (
 
 // CloudServiceClient is a client for the hotbed.v1.CloudService service.
 type CloudServiceClient interface {
-	// Bare-metal plans the provider has in stock, by region, with their
-	// hourly prices.
+	// The plans that can be rented, by region, with their hourly prices: what
+	// Vultr has in stock, and what AWS offers (AWS says whether it has one free
+	// only as it is ordered).
 	ListCloudOffers(context.Context, *v1.ListCloudOffersRequest) (*v1.ListCloudOffersResponse, error)
-	// Rent a bare-metal server and make it a worker. It takes some 10 to 20
-	// minutes: the provider installs the server, then its first boot sets it
-	// up and joins it (hotbed cloud ls shows how far it got). It is deleted
-	// once it has had no work for --idle-destroy-after, or by hotbed cloud
-	// destroy. Needs the cloud secrets (hotbed cloud secrets).
+	// Rent a server and make it a worker. It takes some 10 to 20 minutes: the
+	// provider installs the server, then its first boot sets it up and joins
+	// it (hotbed cloud ls shows how far it got). It is deleted once it has had
+	// no work for --idle-destroy-after, once it has existed for
+	// --max-lifetime whatever runs on it, or by hotbed cloud destroy. An AWS
+	// node is reserved: it takes only the runs that name it (hotbed run
+	// --node HOST). Needs the cloud secrets (hotbed cloud secrets).
 	CreateCloudNode(context.Context, *v1.CreateCloudNodeRequest) (*v1.CloudNode, error)
 	// Cloud nodes: those that exist (being made, up, or being deleted), and
 	// with all, the deleted and failed ones of the last days.
@@ -9031,7 +9034,8 @@ type CloudServiceClient interface {
 	// node first (unless --force is passed), then delete its server to stop
 	// billing and retire the node.
 	DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error)
-	// Set a secret cloud nodes are made with: vultr (the Vultr API key),
+	// Set a secret cloud nodes are made with: vultr (the Vultr API key), aws
+	// (AWS_ACCESS_KEY_ID= and AWS_SECRET_ACCESS_KEY= lines),
 	// cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,
 	// CLADEFSD_TOKEN and the bucket's AWS_* credentials), cladefs-master-key
 	// (the cladefs master key file), or, optional, ssh-authorized-keys (public
@@ -9060,14 +9064,17 @@ func NewCloudServiceClient(client *connect.Client) CloudServiceClient {
 
 // CloudServiceHandler is an implementation of the hotbed.v1.CloudService service.
 type CloudServiceHandler interface {
-	// Bare-metal plans the provider has in stock, by region, with their
-	// hourly prices.
+	// The plans that can be rented, by region, with their hourly prices: what
+	// Vultr has in stock, and what AWS offers (AWS says whether it has one free
+	// only as it is ordered).
 	ListCloudOffers(context.Context, *v1.ListCloudOffersRequest) (*v1.ListCloudOffersResponse, error)
-	// Rent a bare-metal server and make it a worker. It takes some 10 to 20
-	// minutes: the provider installs the server, then its first boot sets it
-	// up and joins it (hotbed cloud ls shows how far it got). It is deleted
-	// once it has had no work for --idle-destroy-after, or by hotbed cloud
-	// destroy. Needs the cloud secrets (hotbed cloud secrets).
+	// Rent a server and make it a worker. It takes some 10 to 20 minutes: the
+	// provider installs the server, then its first boot sets it up and joins
+	// it (hotbed cloud ls shows how far it got). It is deleted once it has had
+	// no work for --idle-destroy-after, once it has existed for
+	// --max-lifetime whatever runs on it, or by hotbed cloud destroy. An AWS
+	// node is reserved: it takes only the runs that name it (hotbed run
+	// --node HOST). Needs the cloud secrets (hotbed cloud secrets).
 	CreateCloudNode(context.Context, *v1.CreateCloudNodeRequest) (*v1.CloudNode, error)
 	// Cloud nodes: those that exist (being made, up, or being deleted), and
 	// with all, the deleted and failed ones of the last days.
@@ -9079,7 +9086,8 @@ type CloudServiceHandler interface {
 	// node first (unless --force is passed), then delete its server to stop
 	// billing and retire the node.
 	DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error)
-	// Set a secret cloud nodes are made with: vultr (the Vultr API key),
+	// Set a secret cloud nodes are made with: vultr (the Vultr API key), aws
+	// (AWS_ACCESS_KEY_ID= and AWS_SECRET_ACCESS_KEY= lines),
 	// cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,
 	// CLADEFSD_TOKEN and the bucket's AWS_* credentials), cladefs-master-key
 	// (the cladefs master key file), or, optional, ssh-authorized-keys (public

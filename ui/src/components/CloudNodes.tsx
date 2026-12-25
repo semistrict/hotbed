@@ -19,7 +19,8 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { CloudNodeState, ErrorInfoSchema, type CloudNode, type CloudOffer, type ListCloudOffersResponse } from "../api";
 import { cloudStateLabel, useCloudNodes, useCloudOffers, useCreateCloudNode, useDestroyCloudNode, useUpdateCloudNode, usd } from "../lib/cloud";
-import { ago, duration } from "../lib/format";
+import { durationMs } from "../lib/ciTiming";
+import { ago } from "../lib/format";
 import { Card, Empty } from "./Panel";
 
 /** A failed call's words, with its suggestion. */
@@ -103,7 +104,7 @@ function parseIdleDurationMs(raw: string): number | null {
 }
 
 /**
- * The organization's cloud nodes: bare metal rented by the hour, which an
+ * The organization's cloud nodes: servers rented by the hour, which an
  * admin adds and deletes here. Each is a node like any other once it joined;
  * its server is deleted, and stops costing, once it has had no work for its
  * idle time, or by hand.
@@ -121,8 +122,8 @@ export function CloudNodesCard({ canEdit, now, delay = 0 }: { canEdit: boolean; 
       title="Cloud nodes"
       sub={
         billing.length > 0
-          ? `${billing.length} rented · ${usd(perHour, 3)}/h while they run · bare metal on Vultr, deleted once idle`
-          : "Bare metal on Vultr, rented by the hour: each joins as a node and is deleted once idle"
+          ? `${billing.length} rented · ${usd(perHour, 3)}/h while they run · deleted once idle`
+          : "Servers on Vultr or AWS, rented by the hour: each joins as a node and is deleted once idle"
       }
       right={
         canEdit && (
@@ -185,16 +186,24 @@ function CloudNodeRow({
             <span className="font-mono text-[12.5px] font-medium text-foreground">{n.hostname}</span>
           )}
           <CloudStateTag state={n.state} />
+          {n.reserved && !gone && (
+            <span className="font-mono text-[10.5px] text-muted-foreground" title={`Takes only the runs that name it: hotbed run --node ${n.hostname}`}>
+              reserved
+            </span>
+          )}
         </div>
         <div className="font-mono text-[11px] text-muted-foreground">
           {n.plan} · {n.region} · {usd(n.hourlyUsd, 3)}/h · {usd(n.costUsd)} so far
           {createdAt > 0n ? ` · ordered ${ago(createdAt, now)}` : ""}
           {!gone &&
             (n.idleDestroyAfter === "0"
-              ? " · never auto-deleted"
+              ? n.deleteAt === undefined
+                ? " · never auto-deleted"
+                : " · kept while idle"
               : n.idleDestroyAfter
                 ? ` · deleted after ${n.idleDestroyAfter} idle`
                 : "")}
+          {!gone && n.deleteAt !== undefined && ` · deleted in ${durationMs(Math.max(0, Number(n.deleteAt) - now))} at the latest`}
         </div>
         {n.detail && (
           <div className={`font-mono text-[11px] break-words ${n.state === CloudNodeState.FAILED ? "text-critical" : "text-faint"}`}>{n.detail}</div>
@@ -236,6 +245,11 @@ function CloudNodeRow({
 
 function offerLine(o: CloudOffer): string {
   return `${o.cpuModel} · ${o.cores}c/${o.threads}t · ${Math.round(o.ramGib)} GB · ${o.disks}`;
+}
+
+/** How long a server of this plan may exist, or "" for no limit. */
+function lifetimeOf(o: CloudOffer): string {
+  return o.defaultMaxLifetime === "0" ? "" : o.defaultMaxLifetime;
 }
 
 /** A plan in a region: what cloud create takes. */
@@ -287,7 +301,10 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
 
   function submit() {
     if (!chosen || create.isPending) return;
-    create.mutate({ plan: chosen.offer.plan, region: chosen.region, idleDestroyAfter: idle }, { onSuccess: () => onOpenChange(false) });
+    create.mutate(
+      { provider: chosen.offer.provider, plan: chosen.offer.plan, region: chosen.region, idleDestroyAfter: idle },
+      { onSuccess: () => onOpenChange(false) },
+    );
   }
 
   return (
@@ -296,11 +313,11 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
         <DialogHeader>
           <DialogTitle>Add a cloud node</DialogTitle>
           <DialogDescription>
-            Rents a bare-metal server on Vultr, billed by the hour, which sets itself up and joins as a worker in some 10 to 20 minutes.
+            Rents a server, which sets itself up and joins as a worker in some 10 to 20 minutes.
           </DialogDescription>
         </DialogHeader>
         {offers.isLoading ? (
-          <div className="py-6 text-center font-mono text-[11.5px] text-muted-foreground">asking Vultr what is in stock…</div>
+          <div className="py-6 text-center font-mono text-[11.5px] text-muted-foreground">asking what is in stock…</div>
         ) : offers.error ? (
           <div className="space-y-2">
             <ErrorLine error={offers.error} />
@@ -310,6 +327,11 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
           </div>
         ) : (
           <div className="space-y-4">
+            {offers.data?.unavailable.map((u) => (
+              <p key={u.provider} className="font-mono text-[11px] text-muted-foreground">
+                {u.provider}'s plans are missing: {u.error}
+              </p>
+            ))}
             <label className="block space-y-1.5">
               <span className="eyebrow">region</span>
               <Select
@@ -375,6 +397,16 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
                 </SelectContent>
               </Select>
             </label>
+            {chosen && (chosen.offer.reserved || lifetimeOf(chosen.offer)) && (
+              <p className="font-mono text-[11px] text-muted-foreground">
+                {[
+                  chosen.offer.reserved && "It takes only the runs that name it (hotbed run --node HOST).",
+                  lifetimeOf(chosen.offer) && `Its server is deleted ${lifetimeOf(chosen.offer)} after its order, whatever runs on it.`,
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              </p>
+            )}
           </div>
         )}
         <ErrorLine error={create.error} />
@@ -474,7 +506,7 @@ export function EditCloudNodeIdleDialog({
               </div>
               {deletesImmediately && (
                 <p className="font-mono text-[11px] text-warning-ink">
-                  Last worked {duration(idleSinceMs)} ago — already past {idle.trim()}, so its server will be deleted on the next check unless work starts.
+                  Last worked {durationMs(idleSinceMs)} ago — already past {idle.trim()}, so its server will be deleted on the next check unless work starts.
                 </p>
               )}
             </div>
@@ -513,8 +545,8 @@ export function DestroyCloudNodeDialog({ node, onOpenChange }: { node: CloudNode
             <AlertDialogHeader>
               <AlertDialogTitle>Destroy {node.hostname}?</AlertDialogTitle>
               <AlertDialogDescription>
-                Live-migrates active workspaces, running jobs, and sandboxes off {node.hostname} to another compatible node first, then deletes its server on
-                Vultr ({usd(node.hourlyUsd, 3)}/h, {usd(node.costUsd)} so far) and retires the node. If migration fails, the server is kept running unless you
+                Live-migrates active workspaces, running jobs, and sandboxes off {node.hostname} to another compatible node first, then deletes its server
+                ({usd(node.hourlyUsd, 3)}/h, {usd(node.costUsd)} so far) and retires the node. If migration fails, the server is kept running unless you
                 force deletion.
               </AlertDialogDescription>
             </AlertDialogHeader>

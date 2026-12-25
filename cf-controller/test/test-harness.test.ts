@@ -92,4 +92,31 @@ describe("test harness", () => {
 			expect(setAlarmSpy).toHaveBeenCalledTimes(1);
 		});
 	});
+
+	it("keeps an alarm while a cloud provider's secret is set, so strays are swept with no node left", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("alarm-cloud");
+		await runInDurableObject(stub, async (instance: ControllerDO) => {
+			const internals = instance as unknown as {
+				desiredAlarmDelayMs: () => number | null;
+				builds: { needsBackgroundRefresh: () => boolean };
+				store: {
+					cloud: {
+						putSecret: (row: {
+							name: string;
+							value: string;
+							updatedAt: number;
+							updatedBy: string;
+						}) => void;
+						deleteSecret: (name: string) => boolean;
+					};
+				};
+			};
+			vi.spyOn(internals.builds, "needsBackgroundRefresh").mockReturnValue(false);
+			expect(internals.desiredAlarmDelayMs()).toBeNull();
+			internals.store.cloud.putSecret({ name: "aws", value: "k", updatedAt: 1, updatedBy: "t" });
+			expect(internals.desiredAlarmDelayMs()).toBe(60_000);
+			internals.store.cloud.deleteSecret("aws");
+			expect(internals.desiredAlarmDelayMs()).toBeNull();
+		});
+	});
 });

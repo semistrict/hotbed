@@ -522,6 +522,11 @@ export function candidateUnfit(
 	if (hosts.length > 0 && !hosts.includes(c.host)) {
 		return `${c.host} keeps no bases of the project`;
 	}
+	// Even of a session with a workspace there: a run that did not ask for the
+	// node must not keep it, and what it costs, up.
+	if (c.view.node.reserved && p?.node !== c.host) {
+		return `${c.host} takes only the runs that name it (--node ${c.host})`;
+	}
 	if (requiredCapability) {
 		const caps = c.view.hb.resources?.capabilities ?? [];
 		if (!caps.includes(requiredCapability)) {
@@ -1565,6 +1570,10 @@ export function migrationTargetUnfit(nv: ReadonlyNodeView, opts: MigrationTarget
 		return nv.node.drainReason
 			? `${host} is draining (${nv.node.drainReason})`
 			: `${host} is draining`;
+	}
+	const named = (opts.targetNode ?? "").trim();
+	if (nv.node.reserved && named !== nv.node.hostname && named !== nv.node.id) {
+		return `${host} takes only the workspaces sent to it by name (--to ${host})`;
 	}
 	const mismatch = nv.hb.cladefsStore?.mismatch ?? "";
 	if (mismatch) {

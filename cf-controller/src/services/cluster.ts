@@ -77,7 +77,7 @@ import { isSupportedPlatform } from "../builds.ts";
 import { isOrgAdminCaller, sha256Hex } from "../auth.ts";
 import { getCaller } from "../connect-adapter.ts";
 import { formatOrgToken } from "../orgs.ts";
-import { linkCloudNode } from "./cloud.ts";
+import { checkCloudHostname, linkCloudNode } from "./cloud.ts";
 import { cladefsStoreMismatch } from "../cloud/cladefs-secrets.ts";
 import {
 	canonicalizeSharedBase,
@@ -479,6 +479,7 @@ export function createClusterService(
 		async join(_req, ctx) {
 			const caller = getCaller(ctx.values);
 			const nowMs = ctrl.now();
+			if (caller.joinTokenId) checkCloudHostname(ctrl, caller.joinTokenId, caller.hostname);
 			const node = ctrl.store.fleet.join(caller.nodeId, caller.hostname, caller.login, nowMs);
 			if (caller.joinTokenId) linkCloudNode(ctrl, caller.joinTokenId, node.id);
 			let workerToken = "";
@@ -1792,6 +1793,8 @@ export function createClusterService(
 						.filter((n) => {
 							if (!n.online || !ctrl.tunnel.isConnected(n.id)) return false;
 							if (n.cladefsStore?.mismatch) return false;
+							// A reserved node does this for itself alone.
+							if (n.reserved && n.hostname !== caller.hostname) return false;
 							const res = n.resources;
 							const os = res?.os || (res?.kernel?.startsWith("Darwin") ? "darwin" : "linux");
 							if (os !== "linux") return false;

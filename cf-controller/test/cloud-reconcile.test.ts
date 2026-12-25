@@ -1,25 +1,42 @@
 import { create } from "@bufbuild/protobuf";
+import { createContextValues } from "@connectrpc/connect";
 import { describe, expect, it, vi } from "vite-plus/test";
-import {
-	unfitCpu,
-	VULTR_STOCK_CONCURRENCY,
-	VultrProvider,
-	type CloudFetch,
-	type CloudInstance,
-	type CloudProvider,
-} from "../src/cloud/vultr.ts";
+import { AWS_CALL_BUDGET_MS, AwsProvider } from "../src/cloud/aws.ts";
+import type { CloudProviderName } from "../src/cloud/policies.ts";
+import type { CloudFetch, CloudInstance, CloudProvider } from "../src/cloud/provider.ts";
+import { NO_RELAY_WORKER_MSG, workerRelay } from "../src/cloud/relay.ts";
+import { unfitCpu, VULTR_STOCK_CONCURRENCY, VultrProvider } from "../src/cloud/vultr.ts";
+import { CALLER_KEY } from "../src/connect-adapter.ts";
 import type { ControllerContext } from "../src/context.ts";
+import { MAINTENANCE_STEP_TIMEOUT_MS } from "../src/controller-do.ts";
 import { ErrorCode, hotbedError } from "../src/errors.ts";
 import {
 	CloudNodeSchema,
 	CloudNodeState,
 	CommandSchema,
 	CommandState,
+	DestroyCloudNodeRequestSchema,
+	ListCloudOffersRequestSchema,
 	RelayCloudRequestResponseSchema,
 	StampSchema,
 	type CloudNode,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import { createCloudService, NO_RELAY_WORKER_MSG, workerRelay } from "../src/services/cloud.ts";
+import { cloudCostUsd, createCloudService } from "../src/services/cloud.ts";
+
+/** A running EC2 instance. */
+function awsServer(id: string, region: string, over: Partial<CloudInstance> = {}): CloudInstance {
+	return {
+		id,
+		region,
+		label: "",
+		mainIp: "",
+		status: "running",
+		installed: true,
+		gone: false,
+		orderId: "",
+		...over,
+	};
+}
 
 function makeCloudHarness() {
 	let nowMs = 1_700_000_000_000;
@@ -28,18 +45,22 @@ function makeCloudHarness() {
 	const cloudNodes = new Map<string, CloudNode>();
 	const servers = new Map<string, CloudInstance>();
 
-	const listMock = vi.fn(async (_tag: string): Promise<CloudInstance[]> => [...servers.values()]);
-	const destroyMock = vi.fn(async (id: string) => {
-		servers.delete(id);
+	const listMock = vi.fn(async (_tag: string, _region: string): Promise<CloudInstance[]> => [
+		...servers.values(),
+	]);
+	const destroyMock = vi.fn(async ({ id }: { id: string; region: string }) => {
+		return !servers.delete(id);
 	});
 	const provider: CloudProvider = {
-		name: "vultr",
+		verify: async () => {},
 		offers: async () => [],
 		regionNames: async () => ({}),
 		create: async () => {
 			throw new Error("unexpected create");
 		},
+		regions: [],
 		list: listMock,
+		findOrder: async () => null,
 		destroy: destroyMock,
 	};
 
@@ -61,12 +82,37 @@ function makeCloudHarness() {
 	cloudNodes.set(hostname, readyNode);
 	servers.set("bm-1", {
 		id: "bm-1",
+		region: "ord",
 		label: `hotbed ${hostname}`,
 		mainIp: "198.51.100.10",
 		status: "active",
-		powerStatus: "running",
-		tags: ["hotbed-cluster:test-cluster"],
+		installed: true,
+		gone: false,
+		orderId: "",
 	});
+
+	// AWS's half, off until a test sets its secret.
+	const awsServers = new Map<string, CloudInstance>();
+	const awsListMock = vi.fn(async (_tag: string, region: string): Promise<CloudInstance[]> =>
+		[...awsServers.values()].filter((s) => s.region === region),
+	);
+	const awsFindOrderMock = vi.fn(
+		async (orderId: string, region: string): Promise<CloudInstance | null> =>
+			[...awsServers.values()].find((s) => s.orderId === orderId && s.region === region) ?? null,
+	);
+	const awsDestroyMock = vi.fn(async ({ id }: { id: string; region: string }) => {
+		const i = awsServers.get(id);
+		if (i) awsServers.set(id, { ...i, status: "shutting-down" });
+		return !i;
+	});
+	let awsSet = false;
+	const aws: CloudProvider = {
+		...provider,
+		regions: ["us-east-1", "us-east-2", "us-west-2"],
+		list: awsListMock,
+		findOrder: awsFindOrderMock,
+		destroy: awsDestroyMock,
+	};
 
 	const meta = new Map<string, string>();
 	const daemonLogMock = vi.fn();
@@ -74,6 +120,8 @@ function makeCloudHarness() {
 		clusterId: "test-cluster",
 		now: () => nowMs,
 		withOnline: (n: { id: string }) => ({ ...n, online }),
+		nodeChanges: { wake: () => {} },
+		capacityChanges: { wake: () => {} },
 		retireNode: vi.fn(async () => {}),
 		store: {
 			meta: {
@@ -91,8 +139,9 @@ function makeCloudHarness() {
 				save: (n: CloudNode) => {
 					cloudNodes.set(n.hostname, n);
 				},
-				joinTokenOf: () => null,
-				secret: (name: string) => (name === "vultr" ? { value: "vk-test" } : null),
+				joinTokenOf: (h: string) => `jt_${h}`,
+				secret: (name: string) =>
+					name === "vultr" || (name === "aws" && awsSet) ? { value: "key-test" } : null,
 			},
 			tokens: {
 				revokeJoinToken: () => {},
@@ -115,8 +164,37 @@ function makeCloudHarness() {
 		},
 	} as unknown as ControllerContext;
 
-	const svc = createCloudService(ctrl, { provider: () => provider });
+	const deps = { provider: (name: CloudProviderName) => (name === "aws" ? aws : provider) };
+	const svc = createCloudService(ctrl, deps);
+	/** Has a fresh AWS node, its order given `ageMs` ago, beside the Vultr one. */
+	const addAwsNode = (over: Partial<CloudNode>, server?: Partial<CloudInstance>) => {
+		awsSet = true;
+		const n = create(CloudNodeSchema, {
+			hostname: "aws-us-east-2-test",
+			provider: "aws",
+			region: "us-east-2",
+			plan: "r8id.2xlarge",
+			instanceId: "i-1",
+			state: CloudNodeState.CREATING,
+			idleDestroyAfter: "30m",
+			deleteAt: BigInt(nowMs + 4 * 3_600_000),
+			reserved: true,
+			created: create(StampSchema, { at: BigInt(nowMs) }),
+		});
+		Object.assign(n, over);
+		cloudNodes.set(n.hostname, n);
+		if (server) {
+			awsServers.set("i-1", awsServer("i-1", n.region, { orderId: `jt_${n.hostname}`, ...server }));
+		}
+		return () => cloudNodes.get(n.hostname)!;
+	};
 	return {
+		addAwsNode,
+		awsServers,
+		awsListMock,
+		awsFindOrderMock,
+		awsDestroyMock,
+		restart: () => createCloudService(ctrl, deps),
 		svc,
 		ctrl,
 		provider,
@@ -172,7 +250,7 @@ describe("cloud reconcile polling", () => {
 		h.advanceMs(26 * 60_000);
 		await h.svc.reconcile();
 		expect(h.listMock).toHaveBeenCalledTimes(3);
-		expect(h.destroyMock).toHaveBeenCalledWith("bm-1");
+		expect(h.destroyMock).toHaveBeenCalledWith({ id: "bm-1", region: "ord" });
 		expect(h.getNode().state).toBe(CloudNodeState.DESTROYING);
 	});
 
@@ -212,7 +290,7 @@ describe("cloud reconcile polling", () => {
 		h.advanceMs(15_000);
 		await h.svc.reconcile();
 		expect(h.listMock).toHaveBeenCalledTimes(2);
-		expect(h.destroyMock).toHaveBeenCalledWith("bm-1");
+		expect(h.destroyMock).toHaveBeenCalledWith({ id: "bm-1", region: "ord" });
 	});
 
 	it("silently defers initial Vultr poll during startup relay grace window until a worker connects or grace expires", async () => {
@@ -308,6 +386,310 @@ describe("cloud reconcile polling", () => {
 		await expect(h.svc.reconcile()).resolves.toBeUndefined();
 		h.advanceMs(30_000);
 		await expect(h.svc.reconcile()).rejects.toThrow(NO_RELAY_WORKER_MSG);
+	});
+});
+
+describe("cloud reconcile of AWS nodes", () => {
+	const HOUR = 3_600_000;
+	const server = { id: "i-1", region: "us-east-2" };
+
+	it("deletes a busy, online node at its deadline, between sweeps", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode(
+			{ state: CloudNodeState.READY, nodeId: "node-vultr-1", readyAt: 1n, lastWorkAt: 1n },
+			{},
+		);
+		await h.svc.reconcile();
+		h.advanceMs(4 * HOUR - 60_000);
+		await h.svc.reconcile();
+		expect(h.awsDestroyMock).not.toHaveBeenCalled();
+		h.advanceMs(60_000);
+		await h.svc.reconcile();
+		expect(h.awsDestroyMock).toHaveBeenCalledWith(server);
+		expect(node().state).toBe(CloudNodeState.DESTROYING);
+		expect(node().destroyed?.reason).toContain("--max-lifetime");
+	});
+
+	it.each([
+		CloudNodeState.CREATING,
+		CloudNodeState.BOOTING,
+		CloudNodeState.FAILED,
+		CloudNodeState.READY,
+		CloudNodeState.DRAINING,
+	])("deletes at the deadline from state %s, after a controller restart", async (state) => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({ state }, {});
+		h.advanceMs(4 * HOUR);
+		await h.restart().reconcile();
+		expect(h.awsDestroyMock).toHaveBeenCalledWith(server);
+		expect(node().state).toBe(CloudNodeState.DESTROYING);
+	});
+
+	it("never takes a server missing from EC2's list for gone, however old", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({}); // ordered, and never listed
+		for (let i = 0; i < 6; i++) {
+			await h.svc.reconcile();
+			expect(node().state).toBe(CloudNodeState.CREATING);
+			h.advanceMs(9 * 60_000);
+		}
+		// Its time limits hold all the same: failed at an hour, deleted 30m on.
+		h.advanceMs(10 * 60_000);
+		await h.svc.reconcile();
+		expect(node().state).toBe(CloudNodeState.FAILED);
+		h.advanceMs(31 * 60_000);
+		await h.svc.reconcile();
+		expect(h.awsDestroyMock).toHaveBeenCalledWith(server);
+		// EC2 knows of none such, so long after its order: it is gone.
+		expect(node().state).toBe(CloudNodeState.DESTROYED);
+	});
+
+	it("takes a server listed as terminated for gone, and deletes no stray that is", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({}, { status: "terminated", gone: true });
+		h.awsServers.set("i-ended", { ...h.awsServers.get("i-1")!, id: "i-ended", label: "" });
+		await h.svc.reconcile();
+		expect(node().state).toBe(CloudNodeState.DESTROYED);
+		expect(node().destroyed?.reason).toContain("deleted outside hotbed");
+		expect(h.awsDestroyMock).not.toHaveBeenCalled();
+	});
+
+	/** Has one region's list answer as fn does; the others list what they hold. */
+	const inRegion = (
+		h: ReturnType<typeof makeCloudHarness>,
+		region: string,
+		fn: () => Promise<CloudInstance[]>,
+	) =>
+		h.awsListMock.mockImplementation(async (_tag, r) =>
+			r === region ? fn() : [...h.awsServers.values()].filter((s) => s.region === r),
+		);
+
+	it("applies time limits and deletes strays while another region, or its own, can't be listed", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({ state: CloudNodeState.BOOTING }); // us-east-2
+		h.awsServers.set("i-stray", awsServer("i-stray", "us-west-2"));
+		inRegion(h, "us-east-2", async () => {
+			throw new Error("us-east-2 is down");
+		});
+		await expect(h.svc.reconcile()).rejects.toThrow("us-east-2 is down");
+		expect(h.awsDestroyMock.mock.calls.map(([s]) => s.id)).toEqual(["i-stray"]);
+		h.advanceMs(4 * HOUR);
+		await expect(h.svc.reconcile()).rejects.toThrow("us-east-2 is down");
+		expect(h.awsDestroyMock).toHaveBeenCalledWith(server);
+		expect(node().destroyed?.reason).toContain("--max-lifetime");
+	});
+
+	it("deletes in one region while another's list, or another deletion there, is still unanswered", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({ state: CloudNodeState.BOOTING }, {});
+		h.awsServers.set("i-0", awsServer("i-0", "us-east-2")); // a stray beside it
+		h.advanceMs(4 * HOUR);
+		const never = new Promise<never>(() => {});
+		inRegion(h, "us-west-2", () => never);
+		const asked: string[] = [];
+		h.awsDestroyMock.mockImplementation(async ({ id }) => {
+			asked.push(id);
+			return never;
+		});
+		void h.svc.reconcile();
+		await vi.waitFor(() => expect(asked.sort()).toEqual(["i-0", "i-1"]));
+		expect(node().state).toBe(CloudNodeState.DESTROYING);
+	});
+
+	it("knows the server of a lost order by its order, whatever it is called now", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({ instanceId: "" }, { label: "renamed by a tag policy" });
+		h.awsDestroyMock.mockRejectedValue(new Error("TerminateInstances is down"));
+		h.advanceMs(4 * HOUR);
+		await expect(h.svc.reconcile()).rejects.toThrow("TerminateInstances is down");
+		expect(node().instanceId).toBe("i-1");
+		// Not over until it is deleted: its key may not be removed before.
+		expect(node().state).toBe(CloudNodeState.DESTROYING);
+	});
+
+	it("keeps hold of a lost order's server that no list shows, its cluster tag gone", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({ instanceId: "" }, {});
+		h.awsListMock.mockResolvedValue([]);
+		h.advanceMs(HOUR + 1);
+		// Not given up for want of an answer either.
+		h.awsFindOrderMock.mockRejectedValueOnce(new Error("EC2 is down"));
+		await expect(h.svc.reconcile()).rejects.toThrow("EC2 is down");
+		expect(node().instanceId).toBe("");
+		expect(node().state).not.toBe(CloudNodeState.DESTROYED);
+
+		await h.svc.reconcile();
+		expect(h.awsFindOrderMock).toHaveBeenLastCalledWith("jt_aws-us-east-2-test", "us-east-2");
+		expect(node().instanceId).toBe("i-1");
+		// The key may end no server without the tag: it says so on every pass,
+		// and the node stays in cloud ls.
+		h.awsDestroyMock.mockRejectedValue(new Error("UnauthorizedOperation"));
+		h.advanceMs(4 * HOUR);
+		await expect(h.svc.reconcile()).rejects.toThrow("UnauthorizedOperation");
+		expect(node().state).toBe(CloudNodeState.DESTROYING);
+	});
+
+	it("takes no other order's server for its own, though it has its label", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode(
+			{ instanceId: "" },
+			{ orderId: "jt_other", label: "hotbed aws-us-east-2-test" },
+		);
+		await h.svc.reconcile();
+		expect(node().instanceId).toBe("");
+		expect(h.awsDestroyMock).toHaveBeenCalledWith(server);
+	});
+
+	it("gives up an unconfirmed order only once its region could be asked", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({ instanceId: "" });
+		inRegion(h, "us-east-2", async () => {
+			throw new Error("us-east-2 is down");
+		});
+		h.advanceMs(2 * HOUR);
+		await expect(h.svc.reconcile()).rejects.toThrow();
+		expect(node().state).toBe(CloudNodeState.CREATING);
+		inRegion(h, "us-east-2", async () => []);
+		await h.svc.reconcile();
+		expect(node().state).toBe(CloudNodeState.DESTROYED);
+	});
+
+	it.each([CloudNodeState.DESTROYING, CloudNodeState.DESTROYED])(
+		"leaves a node its lifetime put in state %s as it is when its drain ends",
+		async (ended) => {
+			const h = makeCloudHarness();
+			const node = h.addAwsNode({ state: CloudNodeState.READY, nodeId: "node-vultr-1" }, {});
+			// What the drain moves, which fails here, as its source goes away.
+			const liveOnNode = vi
+				.fn()
+				.mockReturnValueOnce([{ id: "ws-1", session: "s" }])
+				.mockImplementation(() => {
+					expect(node().state).toBe(CloudNodeState.DRAINING);
+					node().state = ended;
+					return [{ id: "ws-1", session: "s" }];
+				});
+			Object.assign(h.ctrl.store, { workspaces: { liveOnNode } });
+			Object.assign(h.ctrl.store.fleet, { setDraining: () => {} });
+			Object.assign(h.ctrl, {
+				userStamp: () => ({ by: create(StampSchema) }),
+			});
+			const values = createContextValues().set(CALLER_KEY, {
+				role: "owner",
+				hostname: "mac",
+				login: "me",
+			} as never);
+			const res = await h.svc.impl.destroyCloudNode(
+				create(DestroyCloudNodeRequestSchema, { hostname: node().hostname }),
+				{ values } as never,
+			);
+			expect(liveOnNode).toHaveBeenCalledTimes(2);
+			expect(res.state).toBe(ended);
+			expect(node().state).toBe(ended);
+		},
+	);
+
+	it("counts what a server costs until it is gone, not until its deletion is asked for", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({ state: CloudNodeState.READY, hourlyUsd: 1 }, {});
+		h.advanceMs(4 * HOUR);
+		await h.svc.reconcile();
+		h.advanceMs(HOUR);
+		expect(cloudCostUsd(node(), h.ctrl.now())).toBeCloseTo(5);
+		h.awsServers.set("i-1", { ...h.awsServers.get("i-1")!, status: "terminated", gone: true });
+		await h.svc.reconcile();
+		h.advanceMs(HOUR);
+		expect(cloudCostUsd(node(), h.ctrl.now())).toBeCloseTo(5);
+	});
+
+	it("does not take a server ordered while the list was being made for gone", async () => {
+		const h = makeCloudHarness();
+		// Vultr's list has no lag, so only the order of events protects it.
+		h.listMock.mockImplementationOnce(async () => {
+			h.getNode().instanceId = "bm-late";
+			return [];
+		});
+		h.getNode().instanceId = "";
+		await h.svc.reconcile();
+		expect(h.getNode().state).toBe(CloudNodeState.READY);
+	});
+
+	it("goes on asking for a young server's deletion though EC2 knows of none such yet", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({ state: CloudNodeState.DESTROYING });
+		await h.svc.reconcile();
+		h.advanceMs(14 * 60_000);
+		await h.svc.reconcile();
+		expect(h.awsDestroyMock).toHaveBeenCalledTimes(2);
+		expect(node().state).toBe(CloudNodeState.DESTROYING);
+		h.advanceMs(60_000);
+		await h.svc.reconcile();
+		expect(node().state).toBe(CloudNodeState.DESTROYED);
+	});
+
+	it("deletes the server of an order whose answer was lost, once destroyed", async () => {
+		const h = makeCloudHarness();
+		const node = h.addAwsNode({ instanceId: "", state: CloudNodeState.DESTROYING }, {});
+		await h.svc.reconcile();
+		expect(node().instanceId).toBe("i-1");
+		expect(h.awsDestroyMock).toHaveBeenCalledWith(server);
+	});
+
+	it("deletes AWS servers while Vultr can't be reached, and the other way round", async () => {
+		const h = makeCloudHarness();
+		h.addAwsNode({}, {});
+		await h.svc.reconcile();
+		h.advanceMs(4 * HOUR);
+		h.listMock.mockRejectedValue(new Error("vultr is down"));
+		await expect(h.svc.reconcile()).rejects.toThrow("vultr is down");
+		expect(h.awsDestroyMock).toHaveBeenCalledWith(server);
+
+		h.listMock.mockReset();
+		h.listMock.mockResolvedValue([awsServer("bm-stray", "ord")]);
+		h.awsListMock.mockRejectedValue(new Error("aws is down"));
+		h.advanceMs(HOUR);
+		await expect(h.svc.reconcile()).rejects.toThrow("aws is down");
+		expect(h.destroyMock).toHaveBeenCalledWith(expect.objectContaining({ id: "bm-stray" }));
+	});
+
+	it("deletes strays of every region, though it has no live node", async () => {
+		const h = makeCloudHarness();
+		h.addAwsNode({ state: CloudNodeState.DESTROYED, instanceId: "i-old" });
+		for (const region of ["us-east-1", "us-west-2"]) {
+			h.awsServers.set(`i-${region}`, awsServer(`i-${region}`, region));
+		}
+		await h.svc.reconcile();
+		expect(h.awsDestroyMock.mock.calls.map(([s]) => [s.id, s.region])).toEqual([
+			["i-us-east-1", "us-east-1"],
+			["i-us-west-2", "us-west-2"],
+		]);
+	});
+});
+
+describe("AwsProvider calls", () => {
+	it("gives up on an EC2 that does not answer in time to list and delete within one maintenance step", async () => {
+		let nowMs = 0;
+		const timeouts: number[] = [];
+		const aws = new AwsProvider(
+			{ accessKeyId: "AKIA", secretAccessKey: "s" },
+			async (_method, _url, _headers, _body, timeoutMs) => {
+				timeouts.push(timeoutMs!);
+				nowMs += timeoutMs!;
+				throw new Error("timed out");
+			},
+			undefined,
+			{
+				now: () => nowMs,
+				sleep: async (ms) => {
+					nowMs += ms;
+				},
+			},
+		);
+		await expect(aws.list("hotbed-c", "us-east-2")).rejects.toThrow("timed out");
+		await expect(aws.destroy({ id: "i-1", region: "us-east-2" })).rejects.toThrow("timed out");
+		expect(timeouts.length).toBeGreaterThan(2);
+		expect(Math.min(...timeouts)).toBeGreaterThan(0);
+		expect(nowMs).toBeLessThanOrEqual(2 * AWS_CALL_BUDGET_MS);
+		expect(2 * AWS_CALL_BUDGET_MS).toBeLessThan(MAINTENANCE_STEP_TIMEOUT_MS);
 	});
 });
 
@@ -498,7 +880,8 @@ describe("VultrProvider offers concurrency and 429 retry", () => {
 				hostname: "vultr-ord-1",
 				label: "hotbed vultr-ord-1",
 				userData: "#!/bin/sh\n",
-				tags: ["hotbed-cluster:test"],
+				tag: "hotbed-test",
+				orderId: "jt_test",
 			}),
 		).rejects.toThrow("429 rate limit exceeded");
 		expect(attempts).toBe(1);
@@ -539,7 +922,7 @@ describe("VultrProvider offers concurrency and 429 retry", () => {
 				unfit: unfitCpu("EPYC 4245P"),
 			},
 		];
-		const res = await h.svc.impl.listCloudOffers({ region: "" } as never, {} as never);
+		const res = await h.svc.impl.listCloudOffers(create(ListCloudOffersRequestSchema), {} as never);
 		expect(res.offers?.map((o) => o.plan)).toEqual(["vbm-6c-32gb-amd"]);
 		expect(res.omitted).toHaveLength(1);
 		expect(res.omitted?.[0]?.plan).toBe("vbm-4c-32gb");
@@ -597,7 +980,7 @@ describe("VultrProvider offers concurrency and 429 retry", () => {
 		// Advance past the 30m idleDestroyAfter -> server is destroyed automatically.
 		h.advanceMs(20 * 60_000);
 		await restarted.reconcile();
-		expect(h.destroyMock).toHaveBeenCalledWith("bm-1");
+		expect(h.destroyMock).toHaveBeenCalledWith({ id: "bm-1", region: "ord" });
 		expect(h.getNode().state).toBe(CloudNodeState.DESTROYING);
 	});
 });

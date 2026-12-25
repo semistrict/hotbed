@@ -337,7 +337,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	t.Parallel()
 	c, vultr := newCloudCluster(t)
 
-	if code, out, stderr := c.hotbed("cloud", "secrets"); code != 0 || out != "vultr                 not set\ncladefsd-env          not set\ncladefs-master-key    not set\nssh-authorized-keys   not set\ncladefs-peer-ca       not set\ncladefs-peer-cert     not set\ncladefs-peer-key      not set\n" {
+	if code, out, stderr := c.hotbed("cloud", "secrets"); code != 0 || out != "vultr                 not set\naws                   not set\ncladefsd-env          not set\ncladefs-master-key    not set\nssh-authorized-keys   not set\ncladefs-peer-ca       not set\ncladefs-peer-cert     not set\ncladefs-peer-key      not set\n" {
 		t.Fatalf("cloud secrets: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 	if _, e := c.fails("cloud", "create"); e == nil || e.Code != api.CodeNotInitialized || e.Message != "cloud nodes need the secrets vultr, cladefsd-env, cladefs-master-key" {
@@ -349,8 +349,8 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if _, e := c.failsIn("CLADEFSD_BUCKET=s3://cells\n", "cloud", "set-secret", "cladefsd-env", "--file", "-"); e == nil || e.Code != api.CodeInvalidArgs || e.Message != "cladefsd-env sets no CLADEFSD_TOKEN: it is cladefsd's environment file, KEY=VALUE lines" {
 		t.Fatalf("set-secret cladefsd-env without CLADEFSD_TOKEN = %+v, want INVALID_ARGS", e)
 	}
-	if _, e := c.fails("cloud", "set-secret", "aws", "--value", "x"); e == nil || e.Code != api.CodeInvalidArgs || e.Message != "no cloud secret is called aws" {
-		t.Fatalf("set-secret aws = %+v, want INVALID_ARGS", e)
+	if _, e := c.fails("cloud", "set-secret", "gcp", "--value", "x"); e == nil || e.Code != api.CodeInvalidArgs || e.Message != "no cloud secret is called gcp" {
+		t.Fatalf("set-secret gcp = %+v, want INVALID_ARGS", e)
 	}
 	c.setCloudSecrets()
 	var secrets pb.ListCloudSecretsResponse
@@ -369,7 +369,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if offers.DefaultRegion != "ewr" || offers.RegionNames["ewr"] != "New Jersey" || offers.DefaultPlans["ewr"] != "vbm-6c-32gb-amd" || offers.DefaultPlans["ams"] != "vbm-6c-32gb-amd" || len(offers.Offers) != 2 || offers.Offers[1].Plan != "vbm-24c-256gb-amd" || strings.Join(offers.Offers[1].Regions, ",") != "ams" || len(offers.Omitted) != 1 || offers.Omitted[0].Plan != "vbm-8c-132gb-v2" {
 		t.Fatalf("cloud offers: %+v", &offers)
 	}
-	wantEwr := "vbm-6c-32gb-amd         EPYC 4245P      6c/12t  32G     2x960GB NVMe        $0.410/h  ewr  (default)\n\nomitted (cannot run VMs):\n  vbm-8c-132gb-v2         E-2388G         its E-2388G has 39 physical address bits; Firecracker's VMs need 40  (ewr)\n"
+	wantEwr := "vbm-6c-32gb-amd         EPYC 4245P      6c/12t  32G     2x960GB NVMe        $0.410/h  ewr  (default)\n\nomitted (cannot be cloud nodes):\n  vbm-8c-132gb-v2         E-2388G         its E-2388G has 39 physical address bits; Firecracker's VMs need 40  (ewr)\n"
 	if code, out, stderr := c.hotbed("cloud", "offers", "--region", "ewr"); code != 0 || out != wantEwr {
 		t.Fatalf("cloud offers --region ewr: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}

@@ -70,8 +70,8 @@ nothing again, for when incremental state has gone bad.
 
 ## Cloud nodes
 
-A cloud node is a worker on a Vultr bare-metal server rented by the hour (ordinary cloud VMs have
-no nested virtualization, so no `/dev/kvm` for Firecracker). The cockpit's Nodes page adds one
+A cloud node is a worker on a rented server with `/dev/kvm` for Firecracker: Vultr bare metal, or on
+AWS an Intel metal server or a VM with nested virtualization (below). The cockpit's Nodes page adds one
 ("Add cloud node") and destroys it; `hotbed cloud` does the same from the CLI. The controller orders
 the server with a first-boot script that installs machined, Firecracker and hotbed, guards the
 public interface (nothing listens) and the metadata service (root only), takes the cladefs secrets
@@ -80,8 +80,8 @@ reports each step (`hotbed cloud ls`, its log `/var/log/hotbed-bootstrap.log` on
 server is deleted once the node has had no work (commands, workspaces in use, bases building) while
 online for its idle time, 30 minutes by default; a node that never came up is deleted after the
 same time (30 minutes when it is 0), kept for a look. Every server carries the tag
-`hotbed-CLUSTER_ID`: one no cloud node owns is deleted, and the Vultr key cannot change while cloud
-nodes are up.
+`hotbed-CLUSTER_ID`: one no cloud node owns is deleted, and a provider's key cannot change while its
+cloud nodes are up.
 
 Once per organization (an admin):
 
@@ -112,7 +112,36 @@ Vultr refuses every request from Cloudflare Workers (an nginx 403 at its edge, w
 so the controller makes its Vultr calls through an online worker that is no cloud node
 (`RelayCloudRequest` over the worker's tunnel; the worker sees the API key in each call). With no
 such worker online, nothing can be created or deleted until one is. The key's access control on
-Vultr must allow any IP. Cloud nodes join no cladefs peer mesh: they read bases from the bucket.
+Vultr must allow any IP.
+
+### AWS
+
+AWS nodes are for work that needs cladefs's production CPU, Intel Granite Rapids: `r8id.2xlarge` (the
+default, a VM with nested virtualization) up to `r8id.metal-48xl`, production's own type.
+`hotbed cloud offers --provider aws` lists them with AWS's prices, and why the account can't have one
+(its vCPU limit in the region, or no default network there).
+
+```sh
+scripts/setup-aws-cloud.sh --profile PROFILE         # once: a narrow access key, given to the controller
+hotbed cloud create --provider aws --region us-east-2
+hotbed cloud ls                                      # its HOST, once ready
+hotbed run --node HOST --kvm -- cargo test           # a run on it
+hotbed cloud destroy HOST                            # when done; it is billed by the second
+```
+
+They differ from Vultr's in what keeps them from costing money unseen:
+
+- An AWS node is **reserved**: it takes only the runs that name it with `--node`, and no workspace
+  that is moved off another node, so ordinary work never keeps it up. Each run must name it: a
+  session's next run without `--node` goes elsewhere.
+- Its server is deleted `--max-lifetime` after its order (4h by default, at most 24h), **whatever
+  runs on it**, besides being deleted once idle. That can't be moved later: 10 minutes after it, the
+  server shuts itself down, which deletes it, even if the controller can't.
+- The access key can order only those types, only in the regions `offers` lists, only tagged as this
+  cluster's, and can end only servers so tagged.
+
+The controller calls AWS itself, through no worker. AWS nodes join no cladefs peer mesh: they read
+bases from the bucket.
 
 ## Measurements
 

@@ -43,6 +43,8 @@ export class TestOverrides {
 	maintenancePaused = false;
 	/** Where cloud nodes' Vultr calls go: a test's fake Vultr. */
 	vultrApiBase?: string;
+	/** Where AWS calls go: a test's fake AWS, each service and region at BASE/SERVICE/REGION/. */
+	awsApiBase?: string;
 }
 
 /**
@@ -186,6 +188,8 @@ interface ConfigBody {
 	allowLocalRepos?: boolean;
 	/** Where cloud nodes' Vultr calls go (TestOverrides.vultrApiBase). */
 	vultrApiBase?: string;
+	/** Where AWS calls go (TestOverrides.awsApiBase). */
+	awsApiBase?: string;
 	/** false pauses the DO alarm's maintenance (TestOverrides.maintenancePaused). */
 	maintenanceAlarm?: boolean;
 	updatesRepo?: string;
@@ -222,6 +226,10 @@ async function configure(host: TestHarnessHost, b: ConfigBody) {
 	}
 	if (typeof b.vultrApiBase === "string") {
 		o.vultrApiBase = b.vultrApiBase;
+		host.restart();
+	}
+	if (typeof b.awsApiBase === "string") {
+		o.awsApiBase = b.awsApiBase;
 		host.restart();
 	}
 	if (typeof b.maintenanceAlarm === "boolean") {

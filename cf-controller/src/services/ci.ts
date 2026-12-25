@@ -1902,7 +1902,7 @@ export function createCIService(
 			let maxCompatMem = 0n;
 			for (const nr of ctrl.store.fleet.list()) {
 				const res = nr.node?.resources;
-				if (!res?.memoryBytes) continue;
+				if (!res?.memoryBytes || ctrl.store.cloud?.isReserved(nr.node.id)) continue;
 				if (targetOs && res.os && res.os !== targetOs) continue;
 				if (targetArch && res.arch && res.arch !== targetArch) continue;
 				if (res.memoryBytes > maxCompatMem) maxCompatMem = res.memoryBytes;
@@ -3540,7 +3540,7 @@ export function createCIService(
 			const node = ctrl.withOnline(nr.node);
 			// Minimal mock nodes in unit tests omit id/hostname/online; treat as capable.
 			if (!node.id && !node.hostname) return true;
-			if (!node.online || node.draining) continue;
+			if (!node.online || node.draining || node.reserved) continue;
 			const res = node.resources;
 			if (res) {
 				if (reqOS && res.os && res.os !== reqOS) continue;

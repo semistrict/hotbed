@@ -11,7 +11,7 @@ import { TextInput } from "./ConfigSection";
 import { Card, Empty } from "./Panel";
 
 /**
- * The secrets cloud nodes are made with: the Vultr API key, and cladefsd's
+ * The secrets cloud nodes are made with: the providers' keys, and cladefsd's
  * bucket environment and master key, which each new server's first boot
  * installs. Write-only: the controller never hands one back.
  */
@@ -20,7 +20,7 @@ export function CloudSecretsSettings({ orgLabel, canEdit, now }: { orgLabel: str
   return (
     <Card
       title="Cloud node secrets"
-      sub={`Stored write-only inside ${orgLabel}'s Cloudflare Durable Object. A new cloud node's first boot gets the cladefs ones; the Vultr key never leaves the controller.`}
+      sub={`Stored write-only inside ${orgLabel}'s Cloudflare Durable Object. A new cloud node's first boot gets the cladefs ones; the providers' keys never leave the controller.`}
       right={
         <Badge variant="outline" className="font-mono text-[10.5px] text-muted-foreground">
           <KeyRound className="mr-1 size-3" /> write-only

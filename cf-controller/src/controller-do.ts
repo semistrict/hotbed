@@ -60,8 +60,12 @@ import {
 	serveBoardAttachment,
 	type BoardServiceBundle,
 } from "./services/board.ts";
+import { AwsProvider, parseAwsCredentials } from "./cloud/aws.ts";
+import { CLOUD_POLICIES, CLOUD_PROVIDER_NAMES } from "./cloud/policies.ts";
+import { directFetch } from "./cloud/provider.ts";
+import { workerRelay } from "./cloud/relay.ts";
 import { VULTR_API_BASE, VultrProvider } from "./cloud/vultr.ts";
-import { createCloudService, workerRelay, type CloudServiceBundle } from "./services/cloud.ts";
+import { createCloudService, type CloudServiceBundle } from "./services/cloud.ts";
 import { hasPendingMigrations, reconcilePendingMigrations } from "./services/migration.ts";
 import {
 	createCloudflareAuthService,
@@ -272,6 +276,9 @@ function jsonErrorDTO(status: number, payload: unknown): EdgeErrorResponseDTO {
 	};
 }
 
+/** How long one step of the maintenance alarm may hold up the next. */
+export const MAINTENANCE_STEP_TIMEOUT_MS = 45_000;
+
 export class ControllerDO extends DurableObject<ControllerEnv> {
 	private db!: DrizzleSqliteDODatabase<typeof dbSchema>;
 	private store!: ControllerStore;
@@ -462,12 +469,24 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		};
 		const relay = workerRelay(this.ctrl);
 		this.cloudSvc = createCloudService(this.ctrl, {
-			provider: (apiKey) =>
-				new VultrProvider(
-					apiKey,
-					relay,
-					this.test.vultrApiBase ?? ((this.env.VULTR_API_BASE ?? "").trim() || VULTR_API_BASE),
-				),
+			provider: (name, secret) => {
+				switch (name) {
+					case "vultr":
+						return new VultrProvider(
+							secret,
+							relay,
+							this.test.vultrApiBase ?? ((this.env.VULTR_API_BASE ?? "").trim() || VULTR_API_BASE),
+						);
+					case "aws": {
+						const base = this.test.awsApiBase;
+						return new AwsProvider(
+							parseAwsCredentials(secret),
+							directFetch,
+							base ? (service, region) => `${base}/${service}/${region}/` : undefined,
+						);
+					}
+				}
+			},
 		});
 		this.cfAuthSvc = createCloudflareAuthService(this.ctrl);
 		const services = {
@@ -515,7 +534,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.ciRunner.hasActiveWork() ||
 			hasPendingMigrations(this.store.meta);
 		if (hasActiveWork) return ACTIVE_ALARM_MS;
-		const hasIdleWork = this.store.fleet.list().length > 0 || this.builds.needsBackgroundRefresh();
+		const hasIdleWork =
+			this.store.fleet.list().length > 0 ||
+			this.builds.needsBackgroundRefresh() ||
+			// Its servers are swept for strays, known nodes or none.
+			CLOUD_PROVIDER_NAMES.some((name) => this.store.cloud.secret(CLOUD_POLICIES[name].secret));
 		return hasIdleWork ? IDLE_ALARM_MS : null;
 	}
 
@@ -601,7 +624,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				fn: () => this.ctrl.maybePrune(),
 			},
 		];
-		const MAINTENANCE_STEP_TIMEOUT_MS = 45_000;
 		const passStart = Date.now();
 		const stepDurations: Record<string, number> = {};
 		for (const step of steps) {

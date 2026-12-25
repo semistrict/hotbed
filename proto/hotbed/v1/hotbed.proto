@@ -927,6 +927,10 @@ message Node {
   string drain_reason = 23;
   reserved 24;
   reserved "reapi";
+  // True for a cloud node that takes only the work that names it (--node):
+  // placement, CI and migrations leave it alone otherwise. Set by the
+  // controller (CloudNode.reserved).
+  bool reserved = 25;
 }
 
 // Cumulative cladefsd object-store (R2) counters since daemon start.
@@ -9591,8 +9595,9 @@ message ImportBoardResponse {
   map<string, int64> id_map = 7;
 }
 
-// Cloud nodes: workers on bare metal rented by the hour (Vultr), made and
-// deleted from the controller, so a node costs only while it exists. The
+// Cloud nodes: workers on rented servers (Vultr's bare metal; AWS's Intel
+// metal and VMs with nested virtualization), made and deleted from the
+// controller, so a node costs only while it exists. The
 // controller launches the server with a first-boot script that installs
 // cladefsd, Firecracker and hotbed with the cloud secrets and joins it as a
 // worker; it deletes the server when asked, or once the node has had no work
@@ -9600,28 +9605,31 @@ message ImportBoardResponse {
 service CloudService {
   option (group) = {
     name: "cloud"
-    help: "Provision, list, update, or destroy bare-metal cloud workers."
+    help: "Provision, list, update, or destroy rented cloud workers (Vultr, AWS)."
   };
-  // Bare-metal plans the provider has in stock, by region, with their
-  // hourly prices.
+  // The plans that can be rented, by region, with their hourly prices: what
+  // Vultr has in stock, and what AWS offers (AWS says whether it has one free
+  // only as it is ordered).
   rpc ListCloudOffers(ListCloudOffersRequest) returns (ListCloudOffersResponse) {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "cloud offers"
       read_only: true
-      format: "{{range .offers}}{{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.cores}}c/{{.threads}}t  {{pad 6 (printf \"%.0fG\" .ramGib)}}  {{pad 18 .disks}}  ${{printf \"%.3f\" .hourlyUsd}}/h  {{join \",\" .regions}}{{if .isDefault}}  (default){{end}}\n{{else}}(nothing in stock)\n{{end}}{{if .omitted}}\nomitted (cannot run VMs):\n{{range .omitted}}  {{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.reason}}  ({{join \",\" .regions}})\n{{end}}{{end}}"
+      format: "{{range .offers}}{{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.cores}}c/{{.threads}}t  {{pad 6 (printf \"%.0fG\" .ramGib)}}  {{pad 18 .disks}}  ${{printf \"%.3f\" .hourlyUsd}}/h  {{join \",\" .regions}}{{if .isDefault}}  (default){{end}}\n{{else}}(nothing in stock)\n{{end}}{{if .omitted}}\nomitted (cannot be cloud nodes):\n{{range .omitted}}  {{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.reason}}  ({{join \",\" .regions}})\n{{end}}{{end}}{{range .unavailable}}\n{{.provider}} could not be asked: {{.error}}\n{{end}}"
     };
   }
-  // Rent a bare-metal server and make it a worker. It takes some 10 to 20
-  // minutes: the provider installs the server, then its first boot sets it
-  // up and joins it (hotbed cloud ls shows how far it got). It is deleted
-  // once it has had no work for --idle-destroy-after, or by hotbed cloud
-  // destroy. Needs the cloud secrets (hotbed cloud secrets).
+  // Rent a server and make it a worker. It takes some 10 to 20 minutes: the
+  // provider installs the server, then its first boot sets it up and joins
+  // it (hotbed cloud ls shows how far it got). It is deleted once it has had
+  // no work for --idle-destroy-after, once it has existed for
+  // --max-lifetime whatever runs on it, or by hotbed cloud destroy. An AWS
+  // node is reserved: it takes only the runs that name it (hotbed run
+  // --node HOST). Needs the cloud secrets (hotbed cloud secrets).
   rpc CreateCloudNode(CreateCloudNodeRequest) returns (CloudNode) {
     option (command) = {
       name: "cloud create"
       session: true
-      format: "{{.hostname}}  {{state .state}}  {{.plan}} in {{.region}}  ${{printf \"%.3f\" .hourlyUsd}}/h{{with .detail}}  ({{.}}){{end}}"
+      format: "{{.hostname}}  {{state .state}}  {{.plan}} in {{.region}}  ${{printf \"%.3f\" .hourlyUsd}}/h{{with .detail}}  ({{.}}){{end}}{{with .deleteAt}}\ndeleted by {{ts .}} at the latest{{end}}{{if .reserved}}\nit takes only the runs that name it: hotbed run --node {{.hostname}} -- ...{{end}}"
     };
   }
   // Cloud nodes: those that exist (being made, up, or being deleted), and
@@ -9631,7 +9639,7 @@ service CloudService {
     option (command) = {
       name: "cloud ls"
       read_only: true
-      format: "{{range .nodes}}{{pad 18 .hostname}}  {{pad 10 (state .state)}}  {{pad 16 .plan}}  {{pad 4 .region}}  ${{printf \"%.3f\" .hourlyUsd}}/h  ${{printf \"%.2f\" .costUsd}} so far{{with .ip}}  {{.}}{{end}}{{with .detail}}  {{.}}{{end}}\n{{else}}(no cloud nodes)\n{{end}}"
+      format: "{{range .nodes}}{{pad 18 .hostname}}  {{pad 10 (state .state)}}  {{pad 16 .plan}}  {{pad 4 .region}}  ${{printf \"%.3f\" .hourlyUsd}}/h  ${{printf \"%.2f\" .costUsd}} so far{{with .ip}}  {{.}}{{end}}{{if .reserved}}  reserved{{end}}{{with .deleteAt}}  deleted by {{ts .}}{{end}}{{with .detail}}  {{.}}{{end}}\n{{else}}(no cloud nodes)\n{{end}}"
     };
   }
   // Change a cloud node's settings after creation, such as how long it may
@@ -9654,7 +9662,8 @@ service CloudService {
       format: "{{.hostname}}  {{state .state}}{{with .detail}}  ({{.}}){{end}}"
     };
   }
-  // Set a secret cloud nodes are made with: vultr (the Vultr API key),
+  // Set a secret cloud nodes are made with: vultr (the Vultr API key), aws
+  // (AWS_ACCESS_KEY_ID= and AWS_SECRET_ACCESS_KEY= lines),
   // cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,
   // CLADEFSD_TOKEN and the bucket's AWS_* credentials), cladefs-master-key
   // (the cladefs master key file), or, optional, ssh-authorized-keys (public
@@ -9714,7 +9723,7 @@ enum CloudNodeState {
 
 // A worker on a rented server.
 message CloudNode {
-  // Its host name, which is its node's: vultr-ewr-3f2a.
+  // Its host name, which is its node's: vultr-ewr-3f2a, aws-us-east-1-9c01.
   string hostname = 1;
   string provider = 2;
   string plan = 3;
@@ -9741,6 +9750,13 @@ message CloudNode {
   optional int64 ready_at = 15;
   // Who or what deleted it, when, and why.
   Stamp destroyed = 16;
+  // When its server is deleted at the latest, whatever runs on it; unset
+  // for no limit.
+  optional int64 delete_at = 17;
+  // It takes only the runs that name it (--node).
+  bool reserved = 18;
+  // When its server was found gone: it cost until then.
+  optional int64 ended_at = 19;
 }
 
 message CloudOffer {
@@ -9757,12 +9773,22 @@ message CloudOffer {
   // The plan cloud create takes when none is named, in the region asked
   // about (or the default region).
   bool is_default = 9;
+  // Who rents it out: vultr or aws.
+  string provider = 10;
+  // Its node would take only the runs that name it (Node.reserved).
+  bool reserved = 11;
+  // How long its server may exist when cloud create names no
+  // --max-lifetime, such as 4h; 0 for no limit.
+  string default_max_lifetime = 12;
 }
 
 message ListCloudOffersRequest {
-  // Only plans in stock in this region, such as ewr (New Jersey); every
-  // region's when empty.
+  // Only plans in this region, such as ewr (New Jersey); every region's
+  // when empty.
   string region = 1;
+  // Only this provider's plans: vultr or aws. Empty for every provider whose
+  // secret is set.
+  string provider = 2;
 }
 
 message OmittedCloudOffer {
@@ -9770,6 +9796,14 @@ message OmittedCloudOffer {
   string cpu_model = 2;
   string reason = 3;
   repeated string regions = 4;
+  // Who rents it out: vultr or aws.
+  string provider = 5;
+}
+
+message UnavailableCloudProvider {
+  // vultr or aws.
+  string provider = 1;
+  string error = 2;
 }
 
 message ListCloudOffersResponse {
@@ -9785,13 +9819,16 @@ message ListCloudOffersResponse {
   // In-stock plans excluded because their hardware cannot run Hotbed VMs
   // (e.g. Intel Xeon E-2xxx / E3-1xxx with <= 39 physical address bits).
   repeated OmittedCloudOffer omitted = 5;
+  // The providers that could not be asked, whose plans are missing here. A
+  // provider asked for by name, or the only one, fails the call instead.
+  repeated UnavailableCloudProvider unavailable = 6;
 }
 
 message CreateCloudNodeRequest {
-  // A plan of hotbed cloud offers (default: vbm-6c-32gb-amd, the EPYC
-  // 4245P).
+  // A plan of hotbed cloud offers (default: Vultr's vbm-6c-32gb-amd, the
+  // EPYC 4245P; AWS's r8id.2xlarge).
   string plan = 1;
-  // Its region (default ewr, New Jersey).
+  // Its region (default: Vultr's ewr, New Jersey; AWS's us-east-1).
   string region = 2;
   // How long it may have no work before it is deleted, such as 30m or 2h;
   // 0 never (default 30m). Anything running on it counts as work, and its
@@ -9803,6 +9840,13 @@ message CreateCloudNodeRequest {
     hidden: true
     default: "named_session"
   }];
+  // Who to rent from: vultr (the default) or aws.
+  string provider = 5;
+  // Delete it this long after its order, whatever runs on it, such as 4h
+  // (default: 4h on AWS, at most 24h there; no limit on Vultr). It cannot be
+  // moved later: an AWS server also shuts itself down soon after, in case
+  // the controller cannot delete it.
+  string max_lifetime = 6 [(param) = {name: "max-lifetime"}];
 }
 
 message ListCloudNodesRequest {
@@ -9854,7 +9898,7 @@ message CloudSecret {
 }
 
 message PutCloudSecretRequest {
-  // vultr, cladefsd-env, cladefs-master-key or ssh-authorized-keys.
+  // vultr, aws, cladefsd-env, cladefs-master-key or ssh-authorized-keys.
   string name = 1 [(param) = {
     positional: true
     required: true

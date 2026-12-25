@@ -72,6 +72,8 @@ function fakeController(opts: { releaseFails?: unknown } = {}) {
 			},
 		},
 		store: {
+			meta: emptyMeta,
+			cloud: noReservedNode,
 			workspaces: { release: (id: string) => rowsReleased.push(id) },
 			daemonLogs: { log: () => {} },
 		},
@@ -80,6 +82,10 @@ function fakeController(opts: { releaseFails?: unknown } = {}) {
 }
 
 const loser = { host: "slow-host", view: { node: { id: "node-slow" } } };
+
+/** The meta of a controller with nothing under way, such as a migration. */
+const emptyMeta = { get: () => null, set: () => {}, delete: () => {} };
+const noReservedNode = { isReserved: (_nodeId: string) => false };
 
 function deferred() {
 	let resolve!: (v: { ws?: Workspace; err?: unknown }) => void;
@@ -167,6 +173,8 @@ describe("createWhenFree max queue wait", () => {
 			readonlyViews: () => [busyNode("n1", "ubu1"), busyNode("n2", "vm1")],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				fleet: {
 					addPlacement: () => {},
 				},
@@ -243,6 +251,8 @@ describe("createWhenFree max queue wait", () => {
 			readonlyViews: () => [fullNode],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				fleet: { addPlacement: () => {} },
 				sessions: {
 					live: (id: string) => create(SessionSchema, { id, project: "cladefs", agent: "agent" }),
@@ -343,6 +353,8 @@ describe("createWhenFree max queue wait", () => {
 					}),
 			},
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				fleet: {
 					get: () => ({ node: create(NodeSchema, { id: "n1", hostname: "ubu1", online: true }) }),
 					addPlacement: () => {},
@@ -500,6 +512,8 @@ describe("a --fresh placement and a workspace its session is still making", () =
 				sibling.released = true;
 			},
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				fleet: { addPlacement: () => {} },
 				sessions: {
 					live: (id: string) => create(SessionSchema, { id, project: "cladefs", agent: "agent" }),
@@ -589,6 +603,8 @@ describe("sync setupCommand registration", () => {
 				},
 			},
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				fleet: {
 					get: () => ({ node }),
 				},
@@ -637,7 +653,7 @@ describe("ControllerDO cold-start online grace and transient all-offline capacit
 		let nowMs = 1_000_000;
 		const connected = new Set(["n-live"]);
 		const ctrl = new ControllerContext({
-			store: {} as never,
+			store: { cloud: noReservedNode } as never,
 			commands: {} as never,
 			workers: {} as never,
 			tunnel: { isConnected: (id: string) => connected.has(id) } as never,
@@ -752,6 +768,8 @@ describe("ControllerDO cold-start online grace and transient all-offline capacit
 					}),
 			},
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				fleet: {
 					get: () => ({ node: create(NodeSchema, { id: "n1", hostname: "ubu1", online: true }) }),
 					list: () => [],
@@ -858,6 +876,8 @@ describe("command routing across a lost RunCommand reply (#17619)", () => {
 					withOnline: () => node,
 					noteSessionWork: () => {},
 					store: {
+						meta: emptyMeta,
+						cloud: noReservedNode,
 						commands,
 						fleet: { get: () => ({ node }) },
 						sessions: {
@@ -933,6 +953,8 @@ describe("calls that meet their workspace moving to another node", () => {
 			noteSessionWork: () => {},
 			beginActiveSessionWork: () => () => {},
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				commands: {
 					add: (id: string, _session: string, node: string) => routes.push({ id, node }),
 					lookup: () => {
@@ -1064,6 +1086,8 @@ describe("getCommand history fallback", () => {
 				now: () => 20_000,
 				withOnline: () => node,
 				store: {
+					meta: emptyMeta,
+					cloud: noReservedNode,
 					commands: {
 						lookup: () => ({
 							session: finishedCmd.sessionId,
@@ -1138,6 +1162,8 @@ describe("getCommand history fallback", () => {
 			now: () => 20_000,
 			withOnline: () => node,
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				commands: {
 					lookup: (id: string) => ({ session: "s1", node: "n1", source: "commands" as const, id }),
 					view: (id: string) =>
@@ -1202,6 +1228,8 @@ describe("getCommand history fallback", () => {
 			now: () => 20_000,
 			withOnline: () => node,
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				commands: {
 					lookup: (id: string) => ({ session: "s1", node: "n1", source: "commands" as const, id }),
 					view: (id: string) => (id === "c-live" ? { nodeId: "n1", cmd: liveView } : null),
@@ -1601,6 +1629,8 @@ describe("session and command listing skip tunnel polls for released workspaces 
 			liveNodeCommands,
 			liveNodeWorkspaces,
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				sessions: {
 					get: (id: string) => sessionsById.get(id)!,
 					tryGet: (id: string) => sessionsById.get(id) ?? null,
@@ -1782,6 +1812,8 @@ describe("session and command listing skip tunnel polls for released workspaces 
 				},
 			},
 			store: {
+				meta: emptyMeta,
+				cloud: { ...noReservedNode },
 				fleet: {
 					addPlacement: () => {},
 					get: (id: string) => ({
@@ -1831,6 +1863,7 @@ describe("session and command listing skip tunnel polls for released workspaces 
 				},
 				cladefs: {
 					hasSharedBase: () => false,
+					latestSharedBaseWithMeta: () => undefined,
 					nextFencingToken: () => 100n,
 				},
 				workerConfigs: { get: () => null },
@@ -1947,6 +1980,34 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		expect(fallbackWs.id).toBe("ws-mobile");
 		expect(fallbackWs.nodeId).toBe("n-ubu2");
 		expect(prepCalls).toBe(1);
+
+		// 6. A workspace that can't move (it captures a base) on a reserved node:
+		//    -w alone does not name the node, so the run is refused there.
+		wsRow.node = "n-vultr";
+		wsProto.nodeId = "n-vultr";
+		wsProto.captureBase = true;
+		ctrl.store.cloud.isReserved = (id: string) => id === "n-vultr";
+		ctrl.readonlyViews = (() => {
+			const views = [
+				makeView("n-ubu2", "ubu2", 8, 8n, 0.01),
+				makeView("n-vultr", "vultr", 48, 168n, 0.01),
+			];
+			views[1].node.reserved = true;
+			return views;
+		}) as unknown as typeof ctrl.readonlyViews;
+		const inPlace = (node: string) =>
+			helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					id: "ws-mobile",
+					sessionId: "sess-1",
+					repo: "cladefs",
+					syncDir: "/repo",
+					placement: create(PlacementSchema, { node }),
+					waitForCapacity: false,
+				}),
+			);
+		await expect(inPlace("")).rejects.toThrow(/vultr takes only the runs that name it/);
+		expect((await inPlace("vultr")).nodeId).toBe("n-vultr");
 	});
 
 	it("concurrent -w RunCommand and auto-migration never lose commands (#19739)", async () => {
@@ -2164,6 +2225,8 @@ describe("session and command listing skip tunnel polls for released workspaces 
 				},
 			},
 			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
 				fleet: {
 					addPlacement: () => {},
 					get: (id: string) => ({
@@ -2220,6 +2283,7 @@ describe("session and command listing skip tunnel polls for released workspaces 
 				},
 				cladefs: {
 					hasSharedBase: () => false,
+					latestSharedBaseWithMeta: () => undefined,
 					nextFencingToken: () => 100n,
 				},
 				workerConfigs: { get: () => null },

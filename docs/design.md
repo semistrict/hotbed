@@ -570,10 +570,12 @@ guides for command references):
   scheduled jobs, surgical node/matrix reruns (`single`/`downstream`/`failed`), commit-scoped skips
   (`hotbed ci skip`), GitHub webhook triggers and status/Check Run reporting, and R2 archival of
   completed logs, outputs, and `upload-artifact` bundles (`hotbed ci artifacts` / `download`).
-- **On-demand bare-metal cloud nodes (`hotbed cloud`):** Rents Vultr bare-metal servers (which have
-  `/dev/kvm` for Firecracker), bootstraps `machined`, Firecracker, and `hotbed`, joins them to the
+- **On-demand cloud nodes (`hotbed cloud`):** Rents servers with `/dev/kvm` for Firecracker (Vultr bare
+  metal; AWS metal, or VMs with nested virtualization), bootstraps `machined`, Firecracker, and `hotbed`, joins them to the
   organization, and auto-drains/destroys them after an idle timeout. Vultr API calls are relayed
   through a non-cloud worker (`RelayCloudRequest`) because Vultr blocks Cloudflare Workers egress.
+  What differs by provider is a row of `cf-controller/src/cloud/policies.ts`: AWS nodes are reserved
+  (they take only runs that name them) and have a hard lifetime, which the server also keeps itself.
 - **Memories, Skills & Persistent Agents (`hotbed memory`, `hotbed skills`, `hotbed agent`):**
   Global, project, and agent-scoped memories surfaced at `hotbed session start`; an `npx
   skills`-compatible Agent Skills registry served over CLI and MCP (SEP-2640); and long-lived named

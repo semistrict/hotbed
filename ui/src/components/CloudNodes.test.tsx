@@ -108,6 +108,31 @@ describe("CloudNodesCard", () => {
     expect(html).not.toContain('aria-label="Change idle delete time for vultr-ewr-draining"');
   });
 
+  it("shows a reserved node's hard deadline, even one kept while idle", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(
+      ["cloud-nodes"],
+      [
+        create(CloudNodeSchema, {
+          hostname: "aws-us-east-2-1a2b",
+          provider: "aws",
+          plan: "r8id.2xlarge",
+          region: "us-east-2",
+          state: CloudNodeState.READY,
+          nodeId: "w4",
+          hourlyUsd: 0.665,
+          idleDestroyAfter: "0",
+          reserved: true,
+          deleteAt: BigInt(NOW + 3 * 3_600_000),
+        }),
+      ],
+    );
+    const html = render(qc, <CloudNodesCard canEdit now={NOW} />);
+    expect(html).toContain(">reserved<");
+    expect(html).toContain("kept while idle · deleted in 3h 0m at the latest");
+    expect(html).not.toContain("never auto-deleted");
+  });
+
   it("gives a member who is no admin neither Add nor Destroy nor idle edit", () => {
     const qc = new QueryClient();
     qc.setQueryData(["cloud-nodes"], nodes);
@@ -131,6 +156,7 @@ describe("EditCloudNodeIdleDialog", () => {
     expect(html).toContain("Idle delete time for vultr-ewr-3f2a");
     expect(html).toContain('value="30m"');
     expect(html).toContain("never (0)");
+    expect(html).toContain("Last worked 45m 0s ago");
     expect(html).toContain("already past 30m");
   });
 });
@@ -161,6 +187,27 @@ describe("CreateCloudNodeDialog", () => {
     expect(html).not.toContain("vbm-24c-256gb-amd");
     expect(html).toContain("Rent for $0.410/h");
     expect(html).toContain('data-select-value="30m"');
+  });
+});
+
+describe("CreateCloudNodeDialog for a reserved plan", () => {
+  it("says that it takes only runs that name it, and when it is deleted", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(
+      ["cloud-offers", ""],
+      create(ListCloudOffersResponseSchema, {
+        defaultRegion: "us-east-2",
+        defaultPlans: { "us-east-2": "r8id.2xlarge" },
+        unavailable: [{ provider: "vultr", error: "no worker is online to reach Vultr through" }],
+        offers: [
+          create(CloudOfferSchema, { provider: "aws", plan: "r8id.2xlarge", hourlyUsd: 0.665, regions: ["us-east-2"], reserved: true, defaultMaxLifetime: "4h" }),
+        ],
+      }),
+    );
+    const html = render(qc, <CreateCloudNodeDialog open onOpenChange={vi.fn()} />);
+    expect(html).toContain("vultr&#x27;s plans are missing: no worker is online to reach Vultr through");
+    expect(html).toContain("takes only the runs that name it");
+    expect(html).toContain("deleted 4h after its order, whatever runs on it");
   });
 });
 

@@ -1461,29 +1461,32 @@ Move an approved memory in the user's startup priority order.
 
 ## `cloud`
 
-Provision, list, update, or destroy bare-metal cloud workers.
+Provision, list, update, or destroy rented cloud workers (Vultr, AWS).
 
 ### `hotbed cloud offers`
 
-Bare-metal plans the provider has in stock, by region, with their hourly prices.
+The plans that can be rented, by region, with their hourly prices: what Vultr has in stock, and what AWS offers (AWS says whether it has one free only as it is ordered).
 
 *MCP tool: `cloud_offers`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
-| `--region` |  | Only plans in stock in this region, such as ewr (New Jersey); every region's when empty. |
+| `--region` |  | Only plans in this region, such as ewr (New Jersey); every region's when empty. |
+| `--provider` |  | Only this provider's plans: vultr or aws. Empty for every provider whose secret is set. |
 
 ### `hotbed cloud create`
 
-Rent a bare-metal server and make it a worker. It takes some 10 to 20 minutes: the provider installs the server, then its first boot sets it up and joins it (hotbed cloud ls shows how far it got). It is deleted once it has had no work for --idle-destroy-after, or by hotbed cloud destroy. Needs the cloud secrets (hotbed cloud secrets).
+Rent a server and make it a worker. It takes some 10 to 20 minutes: the provider installs the server, then its first boot sets it up and joins it (hotbed cloud ls shows how far it got). It is deleted once it has had no work for --idle-destroy-after, once it has existed for --max-lifetime whatever runs on it, or by hotbed cloud destroy. An AWS node is reserved: it takes only the runs that name it (hotbed run --node HOST). Needs the cloud secrets (hotbed cloud secrets).
 
 *MCP tool: `cloud_create` · uses `-s/--session`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
-| `--plan` |  | A plan of hotbed cloud offers (default: vbm-6c-32gb-amd, the EPYC 4245P). |
-| `--region` |  | Its region (default ewr, New Jersey). |
+| `--plan` |  | A plan of hotbed cloud offers (default: Vultr's vbm-6c-32gb-amd, the EPYC 4245P; AWS's r8id.2xlarge). |
+| `--region` |  | Its region (default: Vultr's ewr, New Jersey; AWS's us-east-1). |
 | `--idle-destroy-after` |  | How long it may have no work before it is deleted, such as 30m or 2h; 0 never (default 30m). Anything running on it counts as work, and its idle time starts only once all of it has ended: commands, dev servers, shells, base builds and freshens, forks and captures. |
+| `--provider` |  | Who to rent from: vultr (the default) or aws. |
+| `--max-lifetime` |  | Delete it this long after its order, whatever runs on it, such as 4h (default: 4h on AWS, at most 24h there; no limit on Vultr). It cannot be moved later: an AWS server also shuts itself down soon after, in case the controller cannot delete it. |
 
 ### `hotbed cloud ls`
 
@@ -1519,13 +1522,13 @@ Live-migrate any active workspaces, running jobs, and sandboxes off a cloud node
 
 ### `hotbed cloud set-secret NAME`
 
-Set a secret cloud nodes are made with: vultr (the Vultr API key), cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET, CLADEFSD_TOKEN and the bucket's AWS_* credentials), cladefs-master-key (the cladefs master key file), or, optional, ssh-authorized-keys (public keys that may SSH in as root; without them no cloud node listens on port 22). Stored write-only on the controller: no call returns it.
+Set a secret cloud nodes are made with: vultr (the Vultr API key), aws (AWS_ACCESS_KEY_ID= and AWS_SECRET_ACCESS_KEY= lines), cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET, CLADEFSD_TOKEN and the bucket's AWS_* credentials), cladefs-master-key (the cladefs master key file), or, optional, ssh-authorized-keys (public keys that may SSH in as root; without them no cloud node listens on port 22). Stored write-only on the controller: no call returns it.
 
 *MCP tool: `cloud_set-secret`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
-| `NAME` |  | vultr, cladefsd-env, cladefs-master-key or ssh-authorized-keys. |
+| `NAME` |  | vultr, aws, cladefsd-env, cladefs-master-key or ssh-authorized-keys. |
 | `--value` |  | Its value (prefer --file - to read it from stdin, which keeps it out of the command line). |
 | `--file` |  | Read `--value` from this file (`-` for stdin). |
 

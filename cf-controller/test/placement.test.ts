@@ -2538,3 +2538,48 @@ describe("syncing workspace placement reservations (#19275)", () => {
 		).toBe("vultr-ord-b92f");
 	});
 });
+
+describe("reserved nodes", () => {
+	const reserved = (over: Partial<Candidate> = {}): Candidate => {
+		const c = vmNode({ host: "aws", cpus: 64, ...over });
+		c.view.node.reserved = true;
+		return c;
+	};
+
+	it("take only the runs that name them, whatever they have to offer", () => {
+		const cs = [vmNode({ warm: false, cpuBusy: 1 }), reserved()];
+		expect(chooseCandidate(cs, undefined, [], true).chosen?.host).toBe("big");
+		const named = create(PlacementSchema, { node: "aws" });
+		expect(chooseCandidate(cs, named, [], true).chosen?.host).toBe("aws");
+	});
+
+	it("do not keep a session whose workspace is there: its next run names it or goes elsewhere", () => {
+		const cs = [vmNode(), reserved({ mine: "ws1", mineState: WorkspaceState.IDLE })];
+		expect(chooseCandidate(cs, undefined, [], true).chosen?.host).toBe("big");
+	});
+
+	it("are refused by name when nothing else can take the run", () => {
+		const res = chooseCandidate([reserved()], undefined, [], true);
+		expect(res.chosen).toBeUndefined();
+		expect(res.err?.message).toContain("aws takes only the runs that name it (--node aws)");
+	});
+
+	it("receive no workspace a drain moves off another node, unless named", () => {
+		const nv = {
+			node: { id: "n-aws", hostname: "aws", reserved: true, draining: false, drainReason: "" },
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					runtimes: ["vm"],
+					capabilities: ["cold-migrate"],
+				}),
+			}),
+		} as unknown as Parameters<typeof migrationTargetUnfit>[0];
+		const opts = { sourceNodeId: "n-1", runtime: "vm", arch: "amd64", live: false };
+		expect(migrationTargetUnfit(nv, opts)).toContain("sent to it by name");
+		expect(migrationTargetUnfit(nv, { ...opts, targetNode: "aws" })).toBe("");
+		expect(migrationTargetUnfit(nv, { ...opts, targetNode: "n-aws" })).toBe("");
+	});
+});

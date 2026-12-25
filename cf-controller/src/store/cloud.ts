@@ -141,6 +141,11 @@ export class CloudStore {
 		return this.loadAll().some((n) => LIVE_CLOUD_STATE_SET.has(n.state));
 	}
 
+	/** Whether the node joined as a reserved cloud node: one only runs that name it go to. */
+	isReserved(nodeId: string): boolean {
+		return this.loadAll().some((n) => n.reserved && n.nodeId === nodeId);
+	}
+
 	/** Forgets destroyed cloud nodes deleted (not ordered) before cutoffMs. */
 	pruneDestroyed(cutoffMs: number): void {
 		const toDelete = this.loadAll().filter(

@@ -145,8 +145,8 @@ export const QUICKSTART_STEPS: readonly QuickstartStep[] = [
   {
     step: "02",
     id: "workers",
-    title: "Attach worker nodes (Linux, macOS, or on-demand Vultr)",
-    summary: "Workers connect outbound to the controller over HTTPS/WSS. Mix always-on Linux boxes, Apple Silicon Macs, and hourly Vultr bare-metal burst nodes.",
+    title: "Attach worker nodes (Linux, macOS, or on-demand Vultr or AWS)",
+    summary: "Workers connect outbound to the controller over HTTPS/WSS. Mix always-on Linux boxes, Apple Silicon Macs, and hourly Vultr or AWS burst nodes.",
     details: [
       "Mint a join token (hbj_...) from the Organization page, or omit --token to approve the machine interactively via device code.",
       "On Linux, worker-setup.sh provisions /var/lib/hotbed, machined, Firecracker, guest kernel, hotbed-guestd, systemd units, and zero-intervention auto-upgrades.",

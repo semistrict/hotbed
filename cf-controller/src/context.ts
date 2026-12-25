@@ -794,6 +794,7 @@ export class ControllerContext {
 
 	withOnline(n: Node): Node {
 		const nowMs = this.now();
+		n.reserved = this.store.cloud.isReserved(n.id);
 		if (n.lastSeen === undefined) {
 			n.online = false;
 			return n;
