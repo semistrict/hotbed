@@ -1335,7 +1335,7 @@ func retryGitOp(ctx context.Context, backoffs []time.Duration, onRetry func(atte
 		if err = fn(); err == nil {
 			return nil
 		}
-		if ctx.Err() != nil || attempt == len(backoffs) {
+		if ctx.Err() != nil || attempt == len(backoffs) || isPermanentGitError(err) {
 			return err
 		}
 		if onRetry != nil {
@@ -1350,6 +1350,28 @@ func retryGitOp(ctx context.Context, backoffs []time.Duration, onRetry func(atte
 		}
 	}
 	return err
+}
+
+// isPermanentGitError reports git errors that cannot succeed on retry (such as
+// a force-pushed/missing commit SHA or nonexistent ref/repository), avoiding
+// redundant full-repo re-fetches and backoff sleeps.
+func isPermanentGitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"not our ref",
+		"couldn't find remote ref",
+		"does not allow request for unadvertised object",
+		"repository not found",
+		"not a valid object name",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func isHexString(s string) bool {
@@ -1668,11 +1690,14 @@ func (jr *jobRunner) checkoutPRMerge(ctx context.Context, checkoutDir, repoURL, 
 			if _, err := runGit(ctx, checkoutDir, "--no-lazy-fetch", "cat-file", "-e", sha+"^{commit}"); err == nil {
 				return nil
 			}
-			_ = retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
+			var lastShaOut string
+			lastErr := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
 				jr.printf("[hotbed/ci/checkout] git fetch %s failed (attempt %d/%d): %v; retrying\n", sha[:7], attempt, len(checkoutRetryBackoffs)+1, err)
 			}, func() error {
-				if _, err := runGit(ctx, checkoutDir, "fetch", "origin", sha); err == nil {
+				if out, err := runGit(ctx, checkoutDir, "fetch", "origin", sha); err == nil {
 					return nil
+				} else {
+					lastShaOut = strings.TrimSpace(string(out))
 				}
 				if fallbackRef != "" {
 					if _, ferr := runGit(ctx, checkoutDir, "fetch", "origin", fallbackRef); ferr == nil {
@@ -1686,6 +1711,12 @@ func (jr *jobRunner) checkoutPRMerge(ctx context.Context, checkoutDir, repoURL, 
 				return nil
 			})
 			if _, err := runGit(ctx, checkoutDir, "--no-lazy-fetch", "cat-file", "-e", sha+"^{commit}"); err != nil {
+				if lastErr != nil {
+					return fmt.Errorf("commit %s not available after fetching %s: %w", sha, repoURL, lastErr)
+				}
+				if lastShaOut != "" {
+					return fmt.Errorf("commit %s not available after fetching %s (%s)", sha, repoURL, lastShaOut)
+				}
 				return fmt.Errorf("commit %s not available after fetching %s", sha, repoURL)
 			}
 			return nil
@@ -1806,14 +1837,14 @@ func checkoutFetchAndSwitch(ctx context.Context, checkoutDir, repoURL, target, r
 		coRef := resolveCheckoutTarget(ctx, checkoutDir, target)
 		if coRef == "" && target != "" {
 			// Target may be an unadvertised/PR commit SHA not on refs/heads/*.
-			if _, err := runGit(ctx, checkoutDir, "fetch", "origin", target); err != nil {
+			if out, err := runGit(ctx, checkoutDir, "fetch", "origin", target); err != nil {
 				if explicitRef != "" {
-					if out, ferr := runGit(ctx, checkoutDir, "fetch", "origin", explicitRef); ferr != nil {
-						return fmt.Errorf("git fetch %s (%s): %v (%s)", repoURL, explicitRef, ferr, strings.TrimSpace(string(out)))
+					if out2, ferr := runGit(ctx, checkoutDir, "fetch", "origin", explicitRef); ferr != nil {
+						return fmt.Errorf("git fetch %s (%s): %v (%s)", repoURL, explicitRef, ferr, strings.TrimSpace(string(out2)))
 					}
 					coRef = target
 				} else {
-					return fmt.Errorf("git fetch %s (%s): %v", repoURL, target, err)
+					return fmt.Errorf("git fetch %s (%s): %v (%s)", repoURL, target, err, strings.TrimSpace(string(out)))
 				}
 			} else {
 				coRef = "FETCH_HEAD"

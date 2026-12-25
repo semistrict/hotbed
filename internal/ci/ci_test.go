@@ -798,6 +798,66 @@ func TestRetryGitOp(t *testing.T) {
 	if cancelledAttempts != 1 {
 		t.Fatalf("cancelledAttempts = %d, want 1 (no retry after ctx cancel)", cancelledAttempts)
 	}
+
+	// Permanent git fetch errors (e.g. force-pushed/missing commit SHA) must
+	// fail on attempt 1 without redundant retries or backoff sleeps.
+	for _, msg := range []string{
+		"git fetch origin (abc): exit status 128 (fatal: remote error: upload-pack: not our ref abc)",
+		"git fetch origin (abc): exit status 128 (fatal: couldn't find remote ref refs/heads/gone)",
+		"git fetch origin (abc): exit status 128 (error: Server does not allow request for unadvertised object abc)",
+		"git fetch origin (abc): exit status 128 (remote: Repository not found.)",
+	} {
+		permAttempts := 0
+		permRetries := 0
+		perr := retryGitOp(context.Background(), []time.Duration{time.Second, time.Second}, func(int, error) {
+			permRetries++
+		}, func() error {
+			permAttempts++
+			return errors.New(msg)
+		})
+		if perr == nil || permAttempts != 1 || permRetries != 0 {
+			t.Fatalf("permanent error %q: err=%v attempts=%d retries=%d, want 1 attempt and 0 retries", msg, perr, permAttempts, permRetries)
+		}
+	}
+}
+
+func TestCheckoutFetchAndSwitchIncludesGitStderrOnMissingSHA(t *testing.T) {
+	ctx := t.Context()
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	if out, err := runGit(ctx, "", "init", "--bare", "-q", "-b", "main", origin); err != nil {
+		t.Fatalf("git init bare: %v (%s)", err, out)
+	}
+	seed := t.TempDir()
+	if out, err := runGit(ctx, "", "clone", "-q", origin, seed); err != nil {
+		t.Fatalf("git clone seed: %v (%s)", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"config", "user.name", "test"},
+		{"config", "user.email", "test@example.com"},
+		{"add", "."},
+		{"commit", "-q", "-m", "init"},
+		{"push", "-q", "origin", "main"},
+	} {
+		if out, err := runGit(ctx, seed, args...); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+
+	checkoutDir := t.TempDir()
+	if out, err := runGit(ctx, "", "clone", "-q", origin, checkoutDir); err != nil {
+		t.Fatalf("git clone checkout: %v (%s)", err, out)
+	}
+	missingSHA := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	err := checkoutFetchAndSwitch(ctx, checkoutDir, origin, missingSHA, "", "", "0")
+	if err == nil {
+		t.Fatal("expected error fetching missing SHA")
+	}
+	if !strings.Contains(err.Error(), missingSHA) || !isPermanentGitError(err) {
+		t.Fatalf("err = %q, want git stderr detailing permanent ref failure", err)
+	}
 }
 
 func TestCloneActionRetriesTransientFailure(t *testing.T) {
