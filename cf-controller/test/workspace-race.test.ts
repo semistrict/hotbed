@@ -1172,6 +1172,70 @@ describe("getCommand history fallback", () => {
 		expect(live.project).toBe("hotbed");
 		expect(callUnary).toHaveBeenCalledTimes(1);
 	});
+
+	it("returns cached node_state immediately on GetCommand when the worker tunnel is disconnected", async () => {
+		const node = create(NodeSchema, {
+			id: "n1",
+			hostname: "vultr",
+			online: true,
+			lastSeen: 10_000n,
+		});
+		const liveView = create(CommandSchema, {
+			id: "c-live",
+			nodeId: "n1",
+			sessionId: "s1",
+			state: CommandState.RUNNING,
+			argv: "sleep 60",
+			memoryBytes: 256n << 20n,
+		});
+		const liveFresh = create(CommandSchema, {
+			id: "c-live",
+			nodeId: "n1",
+			sessionId: "s1",
+			state: CommandState.RUNNING,
+			argv: "sleep 60",
+			memoryBytes: 512n << 20n,
+		});
+		let connected = false;
+		const callUnary = vi.fn(async () => liveFresh);
+		const ctrl = {
+			now: () => 20_000,
+			withOnline: () => node,
+			store: {
+				commands: {
+					lookup: (id: string) => ({ session: "s1", node: "n1", source: "commands" as const, id }),
+					view: (id: string) => (id === "c-live" ? { nodeId: "n1", cmd: liveView } : null),
+					finished: () => null,
+					baseBuiltBy: () => null,
+				},
+				fleet: { get: () => ({ node }) },
+				sessions: { touch: () => {}, tryGet: () => ({ project: "hotbed" }) },
+			},
+			tunnel: { callUnary, isConnected: () => connected },
+		} as unknown as ControllerContext;
+
+		const { impl } = createWorkspaceService(ctrl);
+
+		// While the worker's tunnel is down (e.g. during self-upgrade), GetCommand
+		// serves the cached node_state view in 0ms instead of stalling 5s on callUnary.
+		const cached = await impl.getCommand(
+			create(GetCommandRequestSchema, { id: "c-live" }),
+			{} as never,
+		);
+		expect(cached.id).toBe("c-live");
+		expect(cached.memoryBytes).toBe(256n << 20n);
+		expect(cached.project).toBe("hotbed");
+		expect(callUnary).not.toHaveBeenCalled();
+
+		// Once the tunnel reconnects, GetCommand queries the live worker again.
+		connected = true;
+		const fresh = await impl.getCommand(
+			create(GetCommandRequestSchema, { id: "c-live" }),
+			{} as never,
+		);
+		expect(fresh.memoryBytes).toBe(512n << 20n);
+		expect(callUnary).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("WorkerTunnelClient DO transport error mapping", () => {

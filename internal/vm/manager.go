@@ -1127,7 +1127,9 @@ func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool
 		units, err := m.vmm.List(ctx, slice)
 		if err != nil {
 			listFailed = true
-			m.listUnitsWarn.Warn("vm reconcile orphans: list units failed", err, "slice", slice)
+			if ctx.Err() == nil {
+				m.listUnitsWarn.Warn("vm reconcile orphans: list units failed", err, "slice", slice)
+			}
 			continue
 		}
 		listedAny = true

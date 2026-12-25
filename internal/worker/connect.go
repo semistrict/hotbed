@@ -68,6 +68,14 @@ const (
 	cladefsHeartbeatLimit = 10 * time.Second
 )
 
+// Bound controller-bound event and outbox RPCs so a stalled HTTP/2 stream
+// after a controller deploy or network blip times out and resets the transport
+// instead of hanging until TCP keepalive (~2m). Overridable in tests.
+var (
+	pushEventsRPCTimeout = 30 * time.Second
+	outboxRPCTimeout     = 30 * time.Second
+)
+
 // Connect keeps the controller up to date until ctx ends: the event stream,
 // in order, as soon as events are written, and a heartbeat every
 // ReportInterval, whose reply says which repos to host and which workspaces
@@ -344,13 +352,17 @@ func (p *pusher) once(ctx context.Context) (bool, error) {
 // controller explicitly acknowledges it.
 func (p *pusher) pushOutbox(ctx context.Context) (bool, error) {
 	if err := deliver(ctx, p.eng.db, pendingDiagnostics, func(ctx context.Context, d *pb.CommandDiagnostics) error {
-		_, err := p.cluster.SaveCommandDiagnostics(ctx, &pb.SaveCommandDiagnosticsRequest{Diagnostics: d})
+		rpcCtx, cancel := context.WithTimeout(ctx, outboxRPCTimeout)
+		defer cancel()
+		_, err := p.cluster.SaveCommandDiagnostics(rpcCtx, &pb.SaveCommandDiagnosticsRequest{Diagnostics: d})
 		return err
 	}); err != nil {
 		return false, err
 	}
 	return false, deliver(ctx, p.eng.db, pendingSamples, func(ctx context.Context, s *pb.CommandSample) error {
-		_, err := p.cluster.SaveCommandSample(ctx, &pb.SaveCommandSampleRequest{Sample: s})
+		rpcCtx, cancel := context.WithTimeout(ctx, outboxRPCTimeout)
+		defer cancel()
+		_, err := p.cluster.SaveCommandSample(rpcCtx, &pb.SaveCommandSampleRequest{Sample: s})
 		return err
 	})
 }
@@ -417,7 +429,9 @@ func (p *pusher) pushCheckpoint(ctx context.Context, cp *pb.Checkpoint) error {
 
 func (p *pusher) push(ctx context.Context, req *pb.PushEventsRequest) error {
 	req.ClusterId, req.Epoch = p.clusterID, p.eng.Epoch()
-	res, err := p.cluster.PushEvents(ctx, req)
+	rpcCtx, cancel := context.WithTimeout(ctx, pushEventsRPCTimeout)
+	defer cancel()
+	res, err := p.cluster.PushEvents(rpcCtx, req)
 	if err != nil {
 		return err
 	}

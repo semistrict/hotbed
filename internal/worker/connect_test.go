@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -1427,5 +1428,100 @@ func TestPusherIdleSkipsSQLiteAndDeliversNewEventsAndOutbox(t *testing.T) {
 	}
 	if more, err := p.once(t.Context()); err != nil || more {
 		t.Fatalf("idle once with closed SQLite = (%v, %v), want (false, nil) (zero SQLite calls)", more, err)
+	}
+}
+
+type hangingPushCluster struct {
+	hotbedv1connect.ClusterServiceClient
+}
+
+func (*hangingPushCluster) PushEvents(ctx context.Context, _ *pb.PushEventsRequest) (*pb.PushEventsResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (*hangingPushCluster) SaveCommandDiagnostics(ctx context.Context, _ *pb.SaveCommandDiagnosticsRequest) (*pb.SaveCommandDiagnosticsResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// Verify PushEvents and outbox RPCs enforce their per-RPC timeouts so a half-open
+// HTTP/2 stream cannot stall event delivery or self-upgrade shutdown indefinitely.
+func TestPusherEnforcesPerRPCTimeouts(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	cmd := eng.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "cmd-hang", WorkspaceId: "ws-1", State: running}})
+	eng.mu.Lock()
+	eng.commands["cmd-hang"] = cmd
+	eng.saveCommand(cmd, change{
+		what: "paused",
+		out: outbox{
+			diagnostics: &pb.CommandDiagnostics{CommandId: "cmd-hang", Intervention: &pb.CommandIntervention{Seq: 1}},
+		},
+	})
+	eng.mu.Unlock()
+
+	p := &pusher{eng: eng, cluster: &hangingPushCluster{}, clusterID: "cl"}
+
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		err := p.push(t.Context(), &pb.PushEventsRequest{})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("push err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed != pushEventsRPCTimeout {
+			t.Fatalf("push timed out after %v, want %v", elapsed, pushEventsRPCTimeout)
+		}
+
+		start = time.Now()
+		_, err = p.pushOutbox(t.Context())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("pushOutbox err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed != outboxRPCTimeout {
+			t.Fatalf("pushOutbox timed out after %v, want %v", elapsed, outboxRPCTimeout)
+		}
+	})
+}
+
+// Verify Engine.Run prioritizes ctx cancellation over ready tickers/kicks and
+// skips sampleObjectStore once ctx is already canceled.
+func TestEngineRunExitsPromptlyOnCanceledContext(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	var sampleCalls atomic.Int32
+	eng.sampleObjectStore = func(ctx context.Context) (*pb.ObjectStoreStats, error) {
+		sampleCalls.Add(1)
+		return nil, ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	eng.stepSoon()
+	eng.collectSoon()
+	eng.Run(ctx)
+
+	if got := sampleCalls.Load(); got != 0 {
+		t.Fatalf("sampleObjectStore called %d times on already-canceled ctx, want 0", got)
 	}
 }

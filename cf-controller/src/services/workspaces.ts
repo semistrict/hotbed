@@ -3148,6 +3148,13 @@ export function createWorkspaceService(
 				if (vcmd && !isCommandLive(vcmd.state)) {
 					return vcmd;
 				}
+				// Match liveFromNodes: when the worker's tunnel is currently down
+				// (e.g. during a self-upgrade restart) and we already have a
+				// node_state view, return it immediately instead of stalling 5s on
+				// WorkerTunnelDO reconnect wait only to fall back to vcmd anyway.
+				if (vcmd && ctrl.tunnel.isConnected && !ctrl.tunnel.isConnected(route.node)) {
+					return vcmd;
+				}
 				if (!vcmd && (route.source === "commands" || route.source === "history")) {
 					const f = ctrl.store.commands.finished(req.id);
 					if (f) {

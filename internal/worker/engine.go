@@ -1133,7 +1133,7 @@ func (e *Engine) Run(ctx context.Context) {
 	defer sample.Stop()
 	usage := time.NewTicker(2 * time.Minute)
 	defer usage.Stop()
-	e.Sample()
+	e.sample(ctx)
 	e.MeasureDisk(ctx)
 	e.sweepTmp()
 	e.pruneLogs()
@@ -1152,6 +1152,11 @@ func (e *Engine) Run(ctx context.Context) {
 	// Volumes left busy before a restart go now, not two minutes on.
 	e.collectSoon()
 	for {
+		// Prioritize cancellation over ready tickers/signals so shutdown
+		// never runs extra step/reconcile passes on an already-canceled ctx.
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -1160,7 +1165,7 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-e.stepc:
 			e.step(ctx)
 		case <-sample.C:
-			e.Sample()
+			e.sample(ctx)
 		case <-e.collect:
 			e.collectWorkspaces(ctx)
 			e.collectBases(ctx)
@@ -1315,12 +1320,20 @@ func (e *Engine) projectLock(name string) *sync.Mutex {
 }
 
 // Sample measures the machine's load and memory now, for the next report;
-// the engine does it every api.ReportInterval.
+// Sample reads the node's CPU, memory and pressure; Run calls sample(ctx)
+// every api.ReportInterval so shutdown cancels in-flight probes promptly.
 func (e *Engine) Sample() {
+	e.sample(context.Background())
+}
+
+func (e *Engine) sample(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	// What the machine's OS cannot measure (errors.ErrUnsupported: macOS
 	// has no PSI) is reported as zero, unlogged.
 	warn := func(what string, err error) {
-		if err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		if err != nil && !errors.Is(err, errors.ErrUnsupported) && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			slog.Warn("sample "+what, "err", err)
 		}
 	}
@@ -1334,7 +1347,7 @@ func (e *Engine) Sample() {
 	warn("cpu pressure", err)
 	oom, err := e.cfg.System.OOMKills()
 	warn("oom kills", err)
-	objStore, objErr := e.sampleObjectStore(context.Background())
+	objStore, objErr := e.sampleObjectStore(ctx)
 	var checkBinaryStale, binaryStale bool
 	var binaryStaleDetail string
 	if (e.cladefs() != nil && !e.daemonManagedMachined()) || (e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.CladefsdBin != "") {
@@ -1343,7 +1356,7 @@ func (e *Engine) Sample() {
 		if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.CladefsdBin != "" {
 			binPath = e.cfg.SystemUpgradeOps.CladefsdBin
 		}
-		if e.cladefsdBinaryNewerThanService(context.Background(), binPath, defaultCladefsdService) {
+		if e.cladefsdBinaryNewerThanService(ctx, binPath, defaultCladefsdService) {
 			binaryStale = true
 			binaryStaleDetail = fmt.Sprintf("%s on disk is newer than running %s; run `hotbed system upgrade` to restart %s", binPath, defaultCladefsdService, defaultCladefsdService)
 		}
@@ -1351,7 +1364,7 @@ func (e *Engine) Sample() {
 	// The disk's free space is a statfs, read each sample: the disk hold
 	// lets work go as soon as space is freed, and the free space reported is
 	// df's of now (issue 43), not of the last volume walk (MeasureDisk).
-	sp, spErr := e.cfg.Store.Space(context.Background())
+	sp, spErr := e.cfg.Store.Space(ctx)
 	warn("disk space", spErr)
 	e.mu.Lock()
 	if spErr == nil && e.disk != nil {

@@ -501,7 +501,9 @@ func (e *Engine) readStates(ctx context.Context, active []*command) (states []*u
 		}
 		got, at, err := x.StatusMany(ctx, refs)
 		if err != nil {
-			slog.Warn("read commands", "count", len(refs), "err", err)
+			if ctx.Err() == nil {
+				slog.Warn("read commands", "count", len(refs), "err", err)
+			}
 			return time.Time{}
 		}
 		maps.Copy(byName, got)

@@ -637,11 +637,17 @@ func startPipeShutdownGuestd(shutdownFn func(context.Context) error) (func(strin
 	closeLn := func() { closeOnce.Do(func() { close(done) }) }
 	ln := &chanPipeListener{conns: conns, done: done, closeFn: closeLn}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/guestd.v1.GuestService/Health", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/guestd.v1.GuestService/Health", func(w http.ResponseWriter, r *http.Request) {
+		// Drain request body before replying: guestd.Client sets DisableKeepAlives
+		// (Connection: close), so http.Server closes the unbuffered net.Pipe right
+		// after flushing headers, which otherwise races http.Transport.writeLoop
+		// with "io: read/write on closed pipe" (#19786).
+		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/proto")
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/guestd.v1.GuestService/Shutdown", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
 		if err := shutdownFn(r.Context()); err != nil {
 			if r.Context().Err() != nil {
 				return
