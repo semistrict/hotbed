@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { create } from "@bufbuild/protobuf";
+import { ControllerContext } from "../context.ts";
 import {
 	CreateWorkspaceRequestSchema,
 	HostedProjectSchema,
@@ -140,7 +141,7 @@ describe("shouldCaptureProjectBase", () => {
 		).toBe(false);
 	});
 
-	it("respects --no-capture, --bench, --fork, and explicit --capture-base", () => {
+	it("respects --no-capture, --bench, unsynced --fork, and explicit --capture-base", () => {
 		expect(
 			shouldCaptureProjectBase({
 				req: create(CreateWorkspaceRequestSchema, { repo: "hotbed", noCapture: true }),
@@ -187,6 +188,90 @@ describe("shouldCaptureProjectBase", () => {
 				nowMs,
 			}),
 		).toBe(true);
+	});
+
+	it("auto-captures synced --fork workspaces when the base is missing or stale, but stays ephemeral when fresh or in-flight", () => {
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					syncDir: "/repo",
+					throwaway: true,
+				}),
+				hosted,
+				latest: undefined,
+				inFlight: false,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(true);
+
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					syncDir: "/repo",
+					throwaway: true,
+					baseCommit: "bbbb",
+					baseCommitTime: 1_700_001_000n,
+				}),
+				hosted,
+				latest: staleBase,
+				inFlight: false,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(true);
+
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					syncDir: "/repo",
+					throwaway: true,
+					baseCommit: "bbbb",
+					baseCommitTime: 1_700_001_000n,
+				}),
+				hosted,
+				latest: freshBase,
+				inFlight: false,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(false);
+
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					syncDir: "/repo",
+					throwaway: true,
+					baseCommit: "bbbb",
+					baseCommitTime: 1_700_001_000n,
+				}),
+				hosted,
+				latest: staleBase,
+				inFlight: true,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(false);
+
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					syncDir: "/repo",
+					throwaway: true,
+					noCapture: true,
+				}),
+				hosted,
+				latest: staleBase,
+				inFlight: false,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(false);
 	});
 
 	it("captures after project rebuild bumps scratch_epoch", () => {
@@ -244,5 +329,28 @@ describe("shouldCaptureProjectBase", () => {
 				nowMs,
 			}),
 		).toBe(true);
+	});
+});
+
+describe("ControllerContext.isBaseCaptureInFlight", () => {
+	it("clears the in-flight entry once the capturing workspace is no longer live", () => {
+		let live = true;
+		const fakeCtrl = {
+			capturingBase: new Map<string, { wsId: string; since: number }>(),
+			store: {
+				workspaces: {
+					isLive: (id: string) => id === "ws-cap" && live,
+				},
+			},
+		};
+		const key = "d7\x00amd64\x000\x00vm";
+		ControllerContext.prototype.markBaseCapture.call(fakeCtrl, key, "ws-cap", 1_000);
+		expect(ControllerContext.prototype.isBaseCaptureInFlight.call(fakeCtrl, key, 2_000)).toBe(true);
+
+		live = false;
+		expect(ControllerContext.prototype.isBaseCaptureInFlight.call(fakeCtrl, key, 3_000)).toBe(
+			false,
+		);
+		expect(fakeCtrl.capturingBase.has(key)).toBe(false);
 	});
 });

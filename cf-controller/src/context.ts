@@ -360,6 +360,10 @@ export class ControllerContext {
 			this.capturingBase.delete(key);
 			return false;
 		}
+		if (!this.store.workspaces.isLive(cur.wsId)) {
+			this.capturingBase.delete(key);
+			return false;
+		}
 		return true;
 	}
 

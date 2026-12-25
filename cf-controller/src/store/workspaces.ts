@@ -454,6 +454,11 @@ export class WorkspaceStore {
 		}
 	}
 
+	/** Reports whether workspace id currently exists and has not been released. */
+	isLive(id: string): boolean {
+		return this.ensureLiveCache().has(id);
+	}
+
 	get(id: string): WorkspaceRow {
 		const live = this.ensureLiveCache().get(id);
 		if (live) return cloneWorkspaceRow(live.row);

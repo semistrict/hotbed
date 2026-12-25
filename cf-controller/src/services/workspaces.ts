@@ -166,7 +166,11 @@ export function shouldCaptureProjectBase(opts: {
 	if (req.noCapture || req.placement?.bench || req.baseImage) return false;
 	if ((req.placement?.runtime || req.runtime) === "host") return false;
 	if (req.captureBase || req.resumeCapture) return true;
-	if (req.fromSnapshot || req.throwaway) return false;
+	if (req.fromSnapshot) return false;
+	// Unsynced throwaway probes (--fork --no-sync) stay strictly ephemeral,
+	// whereas synced --fork runs can refresh a missing or stale project base so
+	// projects whose agents work via --fork do not starve auto-capture forever.
+	if (req.throwaway && !req.syncDir) return false;
 	if (inFlight) return false;
 	if (!latest) return true;
 	if (latest.base.scratchEpoch < hosted.scratchEpoch) return true;
