@@ -566,6 +566,26 @@ func (m *Manager) benchPin(spec LaunchSpec, cfg Config) (func(ctx context.Contex
 	}, nil
 }
 
+// waitHealthySchedule returns the per-attempt RPC deadline and inter-probe
+// delay for a VM boot that has been waiting for elapsed. Early in boot,
+// Firecracker holds host-initiated vsock CONNECTs for ~1s before timing out
+// when guestd is not listening yet, so short initial deadlines avoid
+// quantizing readiness to 1s steps. Widening progressively across 1.5s–5s
+// prevents loaded hosts from repeatedly cancelling a valid first Health RPC
+// at 100ms until the 5s mark.
+func waitHealthySchedule(elapsed time.Duration) (attemptTimeout, pollInterval time.Duration) {
+	switch {
+	case elapsed < 1500*time.Millisecond:
+		return 150 * time.Millisecond, 20 * time.Millisecond
+	case elapsed < 3*time.Second:
+		return 300 * time.Millisecond, 30 * time.Millisecond
+	case elapsed < 5*time.Second:
+		return 600 * time.Millisecond, 50 * time.Millisecond
+	default:
+		return 2 * time.Second, 100 * time.Millisecond
+	}
+}
+
 // waitHealthy waits for the guestd of the VM unitName runs to answer, and
 // says how many times it asked. A guest still booting writes to its console
 // as it goes, slowly on a loaded host (a cold base's boot once took 35 s
@@ -583,18 +603,9 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog string, 
 		if ctx.Err() != nil {
 			return checks, ctx.Err()
 		}
-		// Firecracker holds host-initiated vsock CONNECTs for ~1s before timing
-		// out when guestd is not listening yet. Using a short per-attempt
-		// deadline early in boot avoids quantizing VM readiness to 1s steps
-		// (cutting post-guestd-ready detection lag to ~50ms), then widens under load.
-		attemptTimeout := 100 * time.Millisecond
-		pollInterval := 20 * time.Millisecond
-		if time.Since(start) >= 5*time.Second {
-			attemptTimeout = 2 * time.Second
-			pollInterval = 100 * time.Millisecond
-		}
+		attemptTimeout, pollInterval := waitHealthySchedule(time.Since(start))
 		hctx, cancel := context.WithTimeout(ctx, attemptTimeout)
-		_, err := client.Health(hctx)
+		_, err := client.ProbeHealth(hctx)
 		cancel()
 		checks++
 		if err == nil {

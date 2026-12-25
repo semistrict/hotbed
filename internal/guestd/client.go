@@ -185,6 +185,16 @@ func (c *Client) Health(ctx context.Context) (*guestdv1.HealthResponse, error) {
 	})
 }
 
+// ProbeHealth issues a single Health RPC without retryUnary backoff.
+// Boot-readiness loops (vm.Manager.waitHealthy) manage their own polling
+// cadence and VM exit/console checks, so nested retry sleeps would both waste
+// per-attempt budgets and delay liveness checks.
+func (c *Client) ProbeHealth(ctx context.Context) (*guestdv1.HealthResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	return c.rpc.Health(ctx, &guestdv1.HealthRequest{})
+}
+
 // WaitReady polls Health until the guest agent answers or ctx expires.
 func (c *Client) WaitReady(ctx context.Context) (*guestdv1.HealthResponse, error) {
 	for {
