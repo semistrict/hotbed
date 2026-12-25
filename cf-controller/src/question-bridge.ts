@@ -79,6 +79,8 @@ export type QuestionBridgeDownMessage =
 			agentMessage: JsonValue;
 	  }
 	| { type: "ci_failure"; ciFailure: JsonValue }
+	// A thread launch waits for host's daemon, which claims it (ClaimThreadLaunch).
+	| { type: "thread_launch"; host: string }
 	| {
 			type: "review";
 			review: JsonValue;
@@ -247,6 +249,11 @@ export class QuestionBridgeHub {
 
 	broadcastCIFailure(notice: CIFailureBridgeNotice): void {
 		this.broadcast({ type: "ci_failure", ciFailure: toJson(CIFailureBridgeNoticeSchema, notice) });
+	}
+
+	/** Tells host's daemon a thread launch waits for it; one not connected claims when it connects. */
+	broadcastThreadLaunch(host: string): void {
+		this.broadcast({ type: "thread_launch", host });
 	}
 
 	private broadcast(frame: QuestionBridgeDownMessage): void {

@@ -114,6 +114,7 @@ func (f controllerClient) runner(d deps, sessions apicmd.Sessions) (*apicmd.Runn
 		reviews:           hotbedv1connect.NewReviewServiceClient(calls),
 		openURL:           d.openURL,
 		t3URL:             d.t3codeThreadURL,
+		checkT3Project:    d.checkT3Project,
 		repo: func(ctx context.Context) (string, error) {
 			return f.resolveRepo(ctx, d, "", "", "")
 		},
@@ -158,6 +159,8 @@ type cliHooks struct {
 	reviews hotbedv1connect.ReviewServiceClient
 	openURL func(ctx context.Context, url string) error
 	t3URL   func(ctx context.Context, threadID string) string
+	// checkT3Project fails unless a folder is a project of the local T3 Code.
+	checkT3Project func(ctx context.Context, dir string) error
 	// repo is the registered repo this checkout is of.
 	repo func(ctx context.Context) (string, error)
 }
@@ -350,6 +353,44 @@ func (h cliHooks) TakeoverAgentT3CodeThreadURL(ctx context.Context, _ *apicmd.Ca
 // scheduled command runs in when no repo is named.
 func (h cliHooks) CheckoutRepo(ctx context.Context, _ *apicmd.Call, _ *pb.PutScheduleRequest) (string, error) {
 	return h.repo(ctx)
+}
+
+// FailureWatchCheckout fills in the T3 Code project a failure watch starts
+// its threads in, by default this checkout, and reads which repo it is of. A
+// linked worktree stands for its main one: it may be gone when a job fails.
+func (h cliHooks) FailureWatchCheckout(ctx context.Context, _ *apicmd.Call, req *pb.PutFailureWatchRequest) error {
+	w := req.Watch
+	local, err := os.Hostname()
+	if err != nil {
+		return err
+	}
+	if w.Host != "" && w.Host != local {
+		return nil // another machine's folder, which only it can read
+	}
+	// Named as its daemon names itself when it claims (t3bridge's launcher).
+	w.Host = local
+	cwd, err := h.getwd()
+	if err != nil {
+		return err
+	}
+	dir := cwd
+	if filepath.IsAbs(w.Dir) {
+		dir = w.Dir
+	} else if w.Dir != "" {
+		dir = filepath.Join(cwd, w.Dir)
+	}
+	root, err := gitMainCheckout(ctx, dir)
+	if err != nil {
+		return api.Errorf(api.CodeInvalidArgs, "%s is in no git checkout, which the threads' worktrees come from", dir).
+			WithSuggestion("pass --dir with the T3 Code project's folder, or run it there")
+	}
+	urls := gitRemoteURLs(ctx, root)
+	if len(urls) == 0 {
+		return api.Errorf(api.CodeInvalidArgs, "%s has no git remote to tell which project it is of", root).
+			WithSuggestion("pass --dir with the T3 Code project's folder")
+	}
+	w.Dir, req.DirRemote = root, gitops.CanonicalRemote(urls[0])
+	return h.checkT3Project(ctx, root)
 }
 
 // Size reads 512M, 2G, 1.5G or a plain byte count.

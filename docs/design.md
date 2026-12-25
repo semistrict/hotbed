@@ -548,6 +548,13 @@ come.
   workspace are recorded before the command is sent, and a worker takes an ID only once, so a command
   whose reply the stopped controller never read is found, not run twice.
 - A schedule keeps its last 200 runs, however old.
+- **A failure can start a thread.** A failure watch (`hotbed on-failure`, `failure_watches`) names a
+  scheduled command or CI workflow. The two run stores tell it of every failed run, whichever path
+  ended it, and it queues a launch (`thread_launches`, one per watch and run) for one host. The
+  bridge's WebSocket only wakes that host's daemon, which claims launches over the API, runs `t3 thread
+  start` and reports the thread. So a launch outlives a sleeping laptop and a reconnect. A daemon that
+  dies between claim and report leaves the launch failed, not repeated: a thread may exist, and two
+  agents fixing one nightly are worse than one to start by hand.
 
 ## Board, CI, Cloud, Memories, Skills & Persistent Agents
 

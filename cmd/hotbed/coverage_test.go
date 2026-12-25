@@ -21,8 +21,8 @@ import (
 // clients record each procedure the CLI calls, and a run of the whole suite
 // fails if one in the API was never called by it.
 
-// nodeProtocol is the API workers speak to the controller on their own,
-// under hotbed join and hotbed serve: no person or agent makes these calls.
+// nodeProtocol is the API workers and the hotbed daemon speak to the
+// controller on their own: no person or agent makes these calls.
 var nodeProtocol = []string{
 	"/hotbed.v1.ClusterService/Join",
 	"/hotbed.v1.ClusterService/PushEvents",
@@ -53,6 +53,9 @@ var nodeProtocol = []string{
 	"/hotbed.v1.CIService/ReportCIJobResult",
 	"/hotbed.v1.CIService/PutCIBlob",
 	"/hotbed.v1.CIService/GetCIBlob",
+	// The hotbed daemon's own calls (internal/t3bridge/launch.go).
+	"/hotbed.v1.FailureWatchService/ClaimThreadLaunch",
+	"/hotbed.v1.FailureWatchService/ReportThreadLaunch",
 }
 
 var cliCalls sync.Map // procedure -> struct{}

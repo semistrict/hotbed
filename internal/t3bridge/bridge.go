@@ -11,6 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"connectrpc.com/connect/v2"
+
+	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
@@ -33,6 +36,7 @@ const (
 	EventAgentMessage
 	EventReview
 	EventCIFailure
+	EventThreadLaunch
 )
 
 // Event is an input from the controller WebSocket stream into Bridge.
@@ -71,11 +75,28 @@ type Config struct {
 	Debounce        time.Duration
 	PollInterval    time.Duration
 	MaxErrorBackoff time.Duration
+	LaunchRetry     time.Duration
 	PingInterval    time.Duration
 	ReadTimeout     time.Duration
 	Logger          *slog.Logger
 	Now             func() time.Time
 	OnStatus        func(Status)
+}
+
+// dial connects to the controller's API, as host when given.
+func (cfg Config) dial(ctx context.Context, host string) (*connect.Client, error) {
+	var token string
+	if cfg.TokenFunc != nil {
+		var err error
+		if token, err = cfg.TokenFunc(ctx); err != nil {
+			return nil, err
+		}
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	return api.Dial(cfg.ControllerURL, api.DefaultPort, hc, api.AuthInterceptor(token, "", host))
 }
 
 type threadWork struct {
@@ -155,6 +176,8 @@ type Bridge struct {
 	lastWakeIDs           []int32
 	lastError             string
 	workerWG              sync.WaitGroup
+
+	launches *launcher
 }
 
 // New constructs a Bridge and loads persisted notified revisions from cfg.State.
@@ -219,6 +242,7 @@ func New(cfg Config) (*Bridge, error) {
 		notifiedReviews:       stateData.Reviews,
 		notifiedCI:            stateData.CI,
 		threads:               map[string]*threadWork{},
+		launches:              newLauncher(cfg, log),
 	}, nil
 }
 
@@ -260,6 +284,8 @@ func (b *Bridge) Run(ctx context.Context) error {
 		)
 		loopCancel()
 	}()
+
+	wg.Go(func() { b.launches.run(loopCtx) })
 
 	loopErr := b.RunLoop(loopCtx)
 	loopCancel()
@@ -458,6 +484,8 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) {
 
 	case EventSnapshot:
 		b.connected = true
+		// Launches queued while this machine was away.
+		b.launches.wake()
 		for tid, tw := range b.threads {
 			if len(tw.ci) > 0 && !tw.inFlight {
 				b.armNextTimer(tid, tw)
@@ -638,6 +666,9 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) {
 	case EventAgentMessage:
 		b.connected = true
 		b.enqueueAgentMessage(ev.AgentMessage)
+
+	case EventThreadLaunch:
+		b.launches.wake()
 
 	case EventCIFailure:
 		b.enqueueCIFailure(ev.CIFailure)

@@ -38,6 +38,7 @@ import {
 	CloudService,
 	ClusterService,
 	DaemonLogLevel,
+	FailureWatchService,
 	GitAuthService,
 	IssueService,
 	MemoryService,
@@ -73,6 +74,7 @@ import {
 	type GitHubWebhookDeliveryInput,
 	type GitHubWebhookDeliveryResult,
 } from "./services/ci.ts";
+import { createFailureWatchService } from "./services/failure-watches.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
 import { createMemoryService } from "./services/memories.ts";
@@ -429,6 +431,10 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.ctrl.placementWaitCapMs = this.test.placementWaitCapMs;
 		}
 
+		this.store.failureWatches.setOnQueued((host) => {
+			this.questionBridge.broadcastThreadLaunch(host);
+		});
+
 		const wsSvc = createWorkspaceService(this.ctrl, this.env.GC_BUCKET);
 		const schedSvc = createScheduleService(this.ctrl, wsSvc.helpers);
 		this.scheduleRunner = schedSvc.runner;
@@ -463,6 +469,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			skill: createSkillService(this.ctrl),
 			agent: createAgentService(this.ctrl),
 			benchmark: createBenchmarkService(this.ctrl),
+			failureWatch: createFailureWatchService(this.ctrl),
 			review: createReviewService(this.ctrl, this.boardSvc),
 			issue: createIssueService(this.ctrl, this.boardSvc),
 			gitAuth: createGitAuthService(this.ctrl),
@@ -476,6 +483,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			router.service(SkillService, services.skill);
 			router.service(AgentService, services.agent);
 			router.service(BenchmarkService, services.benchmark);
+			router.service(FailureWatchService, services.failureWatch);
 			router.service(ReviewService, services.review);
 			router.service(IssueService, services.issue);
 			router.service(CloudService, this.cloudSvc.impl);

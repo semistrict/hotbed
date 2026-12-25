@@ -2089,3 +2089,86 @@ Permanently delete a recorded benchmark run by numeric ID or slug.
 | --- | --- | --- |
 | `REF` |  | Benchmark numeric ID (e.g. 42 or #42) or slug. |
 | `-p`, `--project` | `HOTBED_PROJECT` |  |
+
+## `on-failure`
+
+Start a T3 Code thread whenever a scheduled command or CI workflow fails.
+
+### `hotbed on-failure add NAME`
+
+Start a T3 Code thread whenever a job fails, or replace the watch of that name. Each failed run gets one thread, in a new git worktree of the T3 project; rerunning a CI run's jobs starts no other. A run cancelled, skipped or missed is no failure; one that could not start is.
+
+*MCP tool: `on-failure_add` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | Lowercase words joined by dashes, such as cladefs-nightly. |
+| `--schedule` |  | A scheduled command (hotbed schedule ls). |
+| `--workflow` |  | A registered CI workflow (hotbed ci workflows). |
+| `-p`, `--project` | `HOTBED_PROJECT` | The CI workflow's project (default: HOTBED_PROJECT, else the session's project). A scheduled command has its own. |
+| `--event` |  | Which triggers' runs count (repeatable; default: schedule): schedule, workflow_dispatch (started by hand), push or pull_request. |
+| `--prompt` |  | What the thread is asked to do about the failure, after an account of it (default: find the cause and fix it). |
+| `--prompt-file` |  | Read `--prompt` from this file (`-` for stdin). |
+| `--host` |  | The machine whose T3 Code runs the threads (default: this one). Its hotbed daemon must be running. |
+| `--dir` |  | The T3 Code project's folder on that machine (default: this checkout). |
+| `--base` |  | What each thread's new worktree starts from (default: origin/ and the repo's branch). |
+| `--provider` |  | T3 Code provider and model of the threads, given together (default: the T3 project's). |
+| `--model` |  |  |
+| `--option` |  | Model option as ID=VALUE, such as effort=high (repeatable; needs --model). |
+| `--paused` |  | Record no failures until resumed. |
+
+### `hotbed on-failure ls`
+
+The failure watches, and each one's latest launch.
+
+*MCP tool: `on-failure_ls`*
+
+### `hotbed on-failure show NAME`
+
+A failure watch and its launches: the failures, and the thread each got.
+
+*MCP tool: `on-failure_show`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | The failure watch's name. |
+
+### `hotbed on-failure rm NAME`
+
+Remove a failure watch and its launches; threads already started go on.
+
+*MCP tool: `on-failure_rm`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | The failure watch's name. |
+
+### `hotbed on-failure pause NAME`
+
+Record no failures until resumed, and start no thread for those waiting.
+
+*MCP tool: `on-failure_pause`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | The failure watch's name. |
+
+### `hotbed on-failure resume NAME`
+
+Watch again; failures while paused get no thread.
+
+*MCP tool: `on-failure_resume`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | The failure watch's name. |
+
+### `hotbed on-failure launch NAME`
+
+Start a thread now for the job's latest failed run, whatever triggered it: to try a watch out, or again after a launch failed. Refused when that run already has its thread.
+
+*MCP tool: `on-failure_launch`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | The failure watch's name. |

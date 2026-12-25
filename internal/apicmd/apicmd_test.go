@@ -883,11 +883,6 @@ func TestRenderCommandReferenceSkipsMessageParams(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := apicmd.RenderCommandReference(s.Schema)
-	for _, bad := range []string{"`--questions`", "`--prompt`"} {
-		if strings.Contains(doc, bad) {
-			t.Errorf("RenderCommandReference documented nonexistent message flag %s", bad)
-		}
-	}
 	// Class check: no message param on any command is rendered as a flag in its
 	// own command section, and every documented --flag matches a real Kong flag.
 	flagRE := regexp.MustCompile("`--([a-z0-9-]+)`")
@@ -943,6 +938,18 @@ func TestRenderCommandReferenceSkipsMessageParams(t *testing.T) {
 				if !realFlags[currentCmd][m[1]] {
 					t.Errorf("%s: skilldoc documents --%s, which Kong does not accept", currentCmd, m[1])
 				}
+			}
+		}
+	}
+	// The questions a command reads from stdin are no flags of it. (Another
+	// command may have a --prompt of its own, as on-failure add does.)
+	for cmd, flags := range docFlags {
+		if !strings.HasPrefix(cmd, "question ") {
+			continue
+		}
+		for _, bad := range []string{"questions", "prompt"} {
+			if flags[bad] {
+				t.Errorf("%s: skilldoc documents nonexistent message flag --%s", cmd, bad)
 			}
 		}
 	}

@@ -36,6 +36,8 @@ type Hooks interface {
 	Commit(ctx context.Context, c *apicmd.Call, text string) (string, error)
 	// DownloadCIArtifact runs after ci download.
 	DownloadCIArtifact(ctx context.Context, c *apicmd.Call, req *v1.GetCIArtifactRequest, res *v1.GetCIArtifactResponse) error
+	// FailureWatchCheckout runs before on-failure add, and may change its request.
+	FailureWatchCheckout(ctx context.Context, c *apicmd.Call, req *v1.PutFailureWatchRequest) error
 	// Pattern reads a param's text (schedule add).
 	Pattern(ctx context.Context, c *apicmd.Call, text string) (string, error)
 	// PinReviewedVersion runs before review request, and may change its request.
@@ -108,6 +110,9 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.After["DownloadCIArtifact"] = func(ctx context.Context, c *apicmd.Call, req, res proto.Message) error {
 		return h.DownloadCIArtifact(ctx, c, req.(*v1.GetCIArtifactRequest), res.(*v1.GetCIArtifactResponse))
+	}
+	t.Before["FailureWatchCheckout"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
+		return h.FailureWatchCheckout(ctx, c, req.(*v1.PutFailureWatchRequest))
 	}
 	t.Parse["Pattern"] = func(ctx context.Context, c *apicmd.Call, text string) (any, error) {
 		return h.Pattern(ctx, c, text)

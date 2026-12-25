@@ -4,14 +4,12 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 )
@@ -131,19 +129,7 @@ type ciReader interface {
 }
 
 func (b *Bridge) ciClient(ctx context.Context) (ciReader, error) {
-	var token string
-	if b.cfg.TokenFunc != nil {
-		var err error
-		token, err = b.cfg.TokenFunc(ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
-	hc := b.cfg.HTTPClient
-	if hc == nil {
-		hc = http.DefaultClient
-	}
-	conn, err := api.Dial(b.cfg.ControllerURL, api.DefaultPort, hc, api.AuthInterceptor(token, "", ""))
+	conn, err := b.cfg.dial(ctx, "")
 	if err != nil {
 		return nil, err
 	}

@@ -911,6 +911,7 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		"agent takeover":  {"", []string{"1"}, "name the session making the change"},
 		"bench record":    {"", []string{"--title", "t", "--metric", "x=1 ms lower"}, "could not determine which project"},
 		"bench ls":        {"", nil, "say which project"},
+		"on-failure add":  {"", []string{"w", "--workflow", "ci", "--host", "elsewhere", "--dir", "/t3"}, "say which project"},
 	}
 	// Commands that legitimately act as the user when called outside a session
 	// (e.g. review respond, and cross-project persistent agent ls/send).

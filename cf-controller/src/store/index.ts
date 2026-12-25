@@ -5,6 +5,7 @@
 // dependency graph.
 import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import type * as dbSchema from "../db/schema.ts";
+import { ciRunFailure, scheduledRunFailure } from "../job-failures.ts";
 import { AgentStore } from "./agents.ts";
 import { BenchmarkStore } from "./benchmarks.ts";
 import { CaptureStore } from "./captures.ts";
@@ -14,6 +15,7 @@ import { CloudStore } from "./cloud.ts";
 import { CloudflareCredentialStore } from "./cloudflare-credentials.ts";
 import { CommandStore } from "./commands.ts";
 import { DaemonLogStore } from "./daemon-logs.ts";
+import { FailureWatchStore } from "./failure-watches.ts";
 import { FleetStore } from "./fleet.ts";
 import { FreshenStore } from "./freshens.ts";
 import { GitCredentialStore } from "./git-credentials.ts";
@@ -72,6 +74,7 @@ export class ControllerStore {
 	readonly snapshots: SnapshotStore;
 	readonly captures: CaptureStore;
 	readonly ci: CIStore;
+	readonly failureWatches: FailureWatchStore;
 
 	constructor(storage: DurableObjectStorage, db: DrizzleSqliteDODatabase<typeof dbSchema>) {
 		const sql = new SqlKernel(storage, db);
@@ -129,6 +132,25 @@ export class ControllerStore {
 		this.benchmarks = new BenchmarkStore(sql, this.projects);
 		this.snapshots = new SnapshotStore(sql);
 		this.ci = new CIStore(sql);
+		this.failureWatches = new FailureWatchStore(sql);
+		// Hooked here, where every end of a run passes, not at the many places
+		// that end one.
+		this.schedules.setOnRunEnded((run) => {
+			const failure = scheduledRunFailure(run);
+			if (!failure) return;
+			// Pausing or removing a schedule stops the run it was starting.
+			const sc = this.schedules.tryGet(run.schedule);
+			if (!sc || (sc.paused && run.slotAt !== undefined && !run.commandId)) return;
+			this.failureWatches.recordFailure({ schedule: run.schedule }, failure);
+		});
+		this.ci.setOnRunFailed((run) => {
+			const failure = ciRunFailure(run, this.ci.listJobs(run.id));
+			// A run has its workflow's own name, not the one it is registered by.
+			for (const wf of this.ci.listWorkflows(run.project)) {
+				if (wf.workflowName !== run.workflowName) continue;
+				this.failureWatches.recordFailure({ project: wf.project, workflow: wf.name }, failure);
+			}
+		});
 	}
 
 	/**

@@ -118,6 +118,9 @@ export const VIEWER_ALLOWED_PROCEDURES = new Set([
 	// ScheduleService (read-only)
 	"/hotbed.v1.ScheduleService/ListSchedules",
 	"/hotbed.v1.ScheduleService/GetSchedule",
+	// FailureWatchService (read-only)
+	"/hotbed.v1.FailureWatchService/ListFailureWatches",
+	"/hotbed.v1.FailureWatchService/GetFailureWatch",
 	// QuestionService (read-only)
 	"/hotbed.v1.QuestionService/ListQuestions",
 	"/hotbed.v1.QuestionService/ListQuestionProjects",

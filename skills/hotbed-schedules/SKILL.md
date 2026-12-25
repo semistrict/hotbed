@@ -1,6 +1,6 @@
 ---
 name: hotbed-schedules
-description: Run recurring hotbed commands on a cron schedule, each run a session of its own, and look into their runs. Use when work should run by itself, such as a nightly benchmark.
+description: Run recurring hotbed commands on a cron schedule, each run a session of its own, look into their runs, and start a T3 Code thread whenever one (or a CI workflow) fails. Use when work should run by itself, such as a nightly benchmark, or a failed nightly should start a thread.
 license: MIT
 ---
 
@@ -35,3 +35,28 @@ hotbed schedule run nightly                 # a run now; prints its session, for
   and the schedule was not changed meanwhile.
 - `schedule add` with an existing name replaces it. `schedule ls [-p PROJECT | --all-projects]`
   lists the active project's schedules by default. `schedule pause`, `resume`, `rm`.
+
+## A thread for each failure
+
+`hotbed on-failure` starts a T3 Code thread whenever a scheduled command or a registered CI workflow
+fails:
+
+```sh
+hotbed on-failure add fix-nightly --schedule nightly --prompt "Fix it and open a PR."
+hotbed on-failure add fix-ci-nightly --workflow nightly -p app --dir ~/src/app
+hotbed on-failure ls                        # the watches, and each one's latest failure and thread
+hotbed on-failure show fix-nightly          # every failure it recorded, and the thread each got
+hotbed on-failure launch fix-nightly        # a thread now for the latest failed run: to try it, or again
+```
+
+- **Where.** Threads start in the T3 Code project at `--dir` (default: this checkout) on this machine,
+  each in a new worktree of `--base` (default: `origin/` and the repo's branch). `hotbed daemon` starts
+  them there. A failure while the machine sleeps or T3 Code is closed waits for both. Of several that
+  waited, the newest gets the thread, which is told of the others.
+- **What counts.** Runs the cron schedule started; `--event workflow_dispatch|push|pull_request`
+  (repeatable) names others. A run that failed or could not start counts; one cancelled, skipped or
+  missed does not. A run gets one thread, however often its jobs are rerun.
+- **What the thread is told.** The run, why it failed, its failed jobs, how to look into it, the threads
+  of earlier failures, and to hand over to a thread already on them, then `--prompt` (or `--prompt-file`). `--provider`, `--model` and `--option
+  effort=high` pick the agent.
+- `on-failure add` with an existing name replaces it. `pause`, `resume`, `rm`.

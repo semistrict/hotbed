@@ -1394,3 +1394,38 @@ export const benchmarks = sqliteTable(
 			.where(sql`${t.envHost} != ''`),
 	],
 );
+
+// ---- Failure watches ---------------------------------------------------------
+
+/** Jobs whose failed runs start a T3 Code thread: a scheduled command (schedule), or a project's CI workflow. */
+export const failureWatches = sqliteTable("failure_watches", {
+	name: text("name").primaryKey(),
+	schedule: text("schedule").notNull().default(""),
+	project: text("project").notNull(),
+	workflow: text("workflow").notNull().default(""),
+	doc: text("doc").notNull(),
+});
+
+/** Failed runs of watched jobs, each with the thread its host's daemon starts for it. */
+export const threadLaunches = sqliteTable(
+	"thread_launches",
+	{
+		id: integer("id").primaryKey({ autoIncrement: true }),
+		watch: text("watch")
+			.notNull()
+			.references(() => failureWatches.name, { onDelete: "cascade" }),
+		runId: text("run_id").notNull(),
+		host: text("host").notNull(),
+		state: integer("state").notNull(),
+		claimedAt: integer("claimed_at"),
+		doc: text("doc").notNull(),
+	},
+	(t) => [
+		uniqueIndex("thread_launches_run").on(t.watch, t.runId),
+		index("thread_launches_watch").on(t.watch, t.id),
+		// ThreadLaunchState PENDING and STARTING.
+		index("thread_launches_open")
+			.on(t.host, t.state, t.id)
+			.where(sql`${t.state} IN (1, 2)`),
+	],
+);

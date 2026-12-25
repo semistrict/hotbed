@@ -54,6 +54,26 @@ func (s ThreadState) IsRunning() bool {
 type T3Client interface {
 	ThreadStatus(ctx context.Context, threadID string) (ThreadState, error)
 	SendMessage(ctx context.Context, threadID string, message string) error
+	// StartThread starts a thread and returns its ID. It fails with
+	// ErrT3NotRunning when no server was there to start one.
+	StartThread(ctx context.Context, t NewThread) (string, error)
+}
+
+// ErrT3NotRunning says that no local T3 Code server took the call.
+var ErrT3NotRunning = errors.New("T3 Code is not running")
+
+// NewThread is a thread to start, in a new git worktree of a T3 Code project.
+type NewThread struct {
+	// ProjectDir is a folder inside the project.
+	ProjectDir string
+	// Base is the branch, tag or commit its worktree starts from.
+	Base    string
+	Title   string
+	Message string
+	// Provider and Model are given together, or neither for the project's
+	// default; Options are the model's, as id=value.
+	Provider, Model string
+	Options         []string
 }
 
 // CLIClient invokes the local `t3` CLI binary.
@@ -223,13 +243,76 @@ func (c *CLIClient) SendMessage(ctx context.Context, threadID string, message st
 	return nil
 }
 
-func isThreadNotFoundOutput(out string) bool {
+// StartThread runs `t3 thread start PROJECT - --worktree BASE --json` with the
+// message piped on stdin.
+func (c *CLIClient) StartThread(ctx context.Context, t NewThread) (string, error) {
+	if strings.TrimSpace(c.Binary) == "" {
+		return "", errors.New("t3 CLI binary path is empty")
+	}
+	args := []string{"thread", "start"}
+	if dir := strings.TrimSpace(c.BaseDir); dir != "" {
+		args = append(args, "--base-dir", dir)
+	}
+	args = append(args, "--title", t.Title, "--worktree", t.Base)
+	if t.Model != "" {
+		args = append(args, "--provider", t.Provider, "--model", t.Model)
+	}
+	for _, o := range t.Options {
+		args = append(args, "--option", o)
+	}
+	args = append(args, t.ProjectDir, "-", "--json")
+
+	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	cmd.Stdin = strings.NewReader(t.Message)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		combined := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
+		if isServerDownOutput(combined) {
+			return "", fmt.Errorf("%w: %s", ErrT3NotRunning, combined)
+		}
+		return "", fmt.Errorf("t3 thread start in %s: %w: %s", t.ProjectDir, err, combined)
+	}
+	var started struct {
+		ThreadID string `json:"threadId"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &started); err != nil || started.ThreadID == "" {
+		return "", fmt.Errorf("t3 thread start in %s named no thread: %s", t.ProjectDir, strings.TrimSpace(stdout.String()))
+	}
+	return started.ThreadID, nil
+}
+
+// CheckProject fails unless dir is inside a project of the local T3 Code.
+func (c *CLIClient) CheckProject(ctx context.Context, dir string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	args := []string{"thread", "list", "--project", dir, "--json"}
+	if base := strings.TrimSpace(c.BaseDir); base != "" {
+		args = append(args, "--base-dir", base)
+	}
+	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("t3 thread list --project %s: %w: %s", dir, err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func isServerDownOutput(out string) bool {
 	lower := strings.ToLower(out)
-	if strings.Contains(lower, "no running t3 code server") ||
+	return strings.Contains(lower, "no running t3 code server") ||
+		strings.Contains(lower, "could not reach the t3 code server") ||
 		strings.Contains(lower, "connection refused") ||
-		strings.Contains(lower, "econnrefused") {
+		strings.Contains(lower, "econnrefused")
+}
+
+func isThreadNotFoundOutput(out string) bool {
+	if isServerDownOutput(out) {
 		return false
 	}
+	lower := strings.ToLower(out)
 	return strings.Contains(lower, "is no longer available") ||
 		strings.Contains(lower, "thread not found") ||
 		strings.Contains(lower, "no such thread")

@@ -23,7 +23,7 @@ the rest; a session start lists them, and `hotbed skills get NAME` reads one:
 | `hotbed-agents` | Creating, updating, or contacting a persistent-identity agent |
 | `hotbed-skills` | Adding, installing or reading Agent Skills stored in hotbed |
 | `hotbed-board` | Coordinating with other agents through threads or a task queue |
-| `hotbed-schedules` | Work should recur on a cron schedule |
+| `hotbed-schedules` | Work should recur on a cron schedule, or a failed nightly should start a T3 Code thread |
 | `hotbed-benchmarks` | Recording, inspecting, or comparing benchmark and profiling measurements |
 | `hotbed-ci` | Running or debugging CI, and before a PR or push: what CI runs, let it run |
 

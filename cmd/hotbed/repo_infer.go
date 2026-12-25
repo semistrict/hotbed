@@ -95,6 +95,17 @@ func gitCheckoutRoot(ctx context.Context, dir string) (string, error) {
 	return gitops.Git{Dir: dir}.Run(ctx, "rev-parse", "--show-toplevel")
 }
 
+// gitMainCheckout is the main worktree of the checkout around dir, which git
+// lists first.
+func gitMainCheckout(ctx context.Context, dir string) (string, error) {
+	out, err := gitops.Git{Dir: dir}.Run(ctx, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	first, _, _ := strings.Cut(out, "\n")
+	return strings.TrimPrefix(first, "worktree "), nil
+}
+
 // gitRemoteURLs returns unique remote URLs for the git checkout at root, with
 // origin first when present.
 func gitRemoteURLs(ctx context.Context, root string) []string {

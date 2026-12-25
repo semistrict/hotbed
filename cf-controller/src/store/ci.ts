@@ -61,6 +61,13 @@ export class CIStore {
 		}
 	>();
 
+	/** Told of a run whenever it completes as failed, whichever caller completed it. */
+	private onRunFailed?: (run: CIRunRow) => void;
+
+	setOnRunFailed(fn: (run: CIRunRow) => void): void {
+		this.onRunFailed = fn;
+	}
+
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
 			this.hasRunningRunCache = null;
@@ -220,6 +227,9 @@ export class CIStore {
 				this.clearDurationCaches();
 			}
 		}
+		if (patch.status === "completed" && patch.conclusion === "failure") {
+			this.onRunFailed?.(this.getRun(id));
+		}
 	}
 
 	getRun(id: string): CIRunRow {
@@ -230,6 +240,23 @@ export class CIStore {
 
 	tryGetRun(id: string): CIRunRow | undefined {
 		return this.sql.db.select().from(ciRuns).where(eq(ciRuns.id, id)).get();
+	}
+
+	latestFailedRun(project: string, workflowName: string): CIRunRow | undefined {
+		return this.sql.db
+			.select()
+			.from(ciRuns)
+			.where(
+				and(
+					eq(ciRuns.project, project),
+					eq(ciRuns.workflowName, workflowName),
+					eq(ciRuns.status, "completed"),
+					eq(ciRuns.conclusion, "failure"),
+				),
+			)
+			.orderBy(desc(ciRuns.createdAt))
+			.limit(1)
+			.get();
 	}
 
 	getRunsBatch(ids: string[]): Map<string, CIRunRow> {

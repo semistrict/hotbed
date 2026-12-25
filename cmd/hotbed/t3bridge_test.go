@@ -26,6 +26,9 @@ type bridgeTestT3 struct {
 	states map[string]t3bridge.ThreadState
 	sent   []bridgeTestSent
 	sentCh chan bridgeTestSent
+	// down: T3 Code is not running, so starts no threads.
+	down    bool
+	started []t3bridge.NewThread
 }
 
 func newBridgeTestT3() *bridgeTestT3 {
@@ -58,6 +61,18 @@ func (f *bridgeTestT3) SendMessage(_ context.Context, threadID string, message s
 	f.mu.Unlock()
 	f.sentCh <- w
 	return nil
+}
+
+func (f *bridgeTestT3) StartThread(_ context.Context, n t3bridge.NewThread) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down {
+		return "", t3bridge.ErrT3NotRunning
+	}
+	f.started = append(f.started, n)
+	id := fmt.Sprintf("started-%d", len(f.started))
+	f.states[id] = t3bridge.ThreadState{Exists: true, Link: "https://t3.test/threads/" + id}
+	return id, nil
 }
 
 func TestT3BridgeEndToEndWithControllerDO(t *testing.T) {

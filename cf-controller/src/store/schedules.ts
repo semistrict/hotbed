@@ -30,6 +30,9 @@ export class ScheduleStore {
 	} | null = null;
 	private allLiveRunsCache: ScheduledRun[] | null = null;
 
+	/** Told of each run once, when it ends, whichever caller ended it. */
+	private onRunEnded?: (run: ScheduledRun) => void;
+
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
@@ -38,6 +41,10 @@ export class ScheduleStore {
 		this.sql.onRollback(() => {
 			this.invalidateAll();
 		});
+	}
+
+	setOnRunEnded(fn: (run: ScheduledRun) => void): void {
+		this.onRunEnded = fn;
 	}
 
 	private invalidateAll(): void {
@@ -86,14 +93,19 @@ export class ScheduleStore {
 	}
 
 	get(name: string): ScheduledCommand {
+		const sc = this.tryGet(name);
+		if (!sc) {
+			throw hotbedError(ErrorCode.NotFound, `no scheduled command ${name}`).withSuggestion(
+				"hotbed schedule ls",
+			);
+		}
+		return sc;
+	}
+
+	tryGet(name: string): ScheduledCommand | undefined {
 		if (this.listAllCache !== null) {
 			const found = this.listAllCache.find((sc) => sc.name === name);
-			if (!found) {
-				throw hotbedError(ErrorCode.NotFound, `no scheduled command ${name}`).withSuggestion(
-					"hotbed schedule ls",
-				);
-			}
-			return clone(ScheduledCommandSchema, found);
+			return found && clone(ScheduledCommandSchema, found);
 		}
 		const rows = this.sql
 			.exec(
@@ -101,11 +113,7 @@ export class ScheduleStore {
 				name,
 			)
 			.toArray();
-		if (rows.length === 0) {
-			throw hotbedError(ErrorCode.NotFound, `no scheduled command ${name}`).withSuggestion(
-				"hotbed schedule ls",
-			);
-		}
+		if (rows.length === 0) return undefined;
 		const sc = unmarshal(ScheduledCommandSchema, str(rows[0].doc));
 		sc.project = str(rows[0].project);
 		sc.nextAt = optBig(rows[0].next_at);
@@ -197,6 +205,7 @@ export class ScheduleStore {
 		this.recentRunsAllCache = null;
 		this.allLiveRunsCache = null;
 		this.onScheduleRunChanged?.();
+		if (run.endedAt !== undefined) this.onRunEnded?.(run);
 		return run;
 	}
 
@@ -215,6 +224,7 @@ export class ScheduleStore {
 			this.recentRunsAllCache = null;
 			this.allLiveRunsCache = null;
 			this.onScheduleRunChanged?.();
+			if (run.endedAt !== undefined) this.onRunEnded?.(run);
 		}
 		return res.rowsWritten > 0;
 	}

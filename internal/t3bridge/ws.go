@@ -388,6 +388,8 @@ func serveWSOnce(
 			for _, raw := range frame.CIFailures {
 				emitCIFailure(raw, emit, log)
 			}
+		case "thread_launch":
+			emit(Event{Kind: EventThreadLaunch})
 		case "ci_failure":
 			emitCIFailure(frame.CIFailure, emit, log)
 		case "update":

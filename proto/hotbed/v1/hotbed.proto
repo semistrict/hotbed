@@ -12115,6 +12115,258 @@ message DeleteBenchmarkResponse {
   string slug = 2;
 }
 
+// ---- failure watches ---------------------------------------------------------
+
+// FailureWatchService starts a T3 Code thread whenever a watched job fails: a
+// scheduled command, or a registered CI workflow. The controller records each
+// failure as a launch for one machine, whose hotbed daemon starts the thread
+// in its local T3 Code. A launch waits for that machine, so a failure at night
+// starts its thread when a sleeping laptop wakes.
+service FailureWatchService {
+  option (group) = {
+    name: "on-failure"
+    help: "Start a T3 Code thread whenever a scheduled command or CI workflow fails."
+  };
+  // Start a T3 Code thread whenever a job fails, or replace the watch of that
+  // name. Each failed run gets one thread, in a new git worktree of the T3
+  // project; rerunning a CI run's jobs starts no other. A run cancelled,
+  // skipped or missed is no failure; one that could not start is.
+  rpc PutFailureWatch(PutFailureWatchRequest) returns (FailureWatch) {
+    option (command) = {
+      name: "on-failure add"
+      session: true
+      before: ["FailureWatchCheckout"]
+      omit: [
+        "watch.created_at",
+        "watch.updated_at",
+        "watch.launches",
+        "dir_remote"
+      ]
+      format: "{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}\nthreads start on {{.host}} in {{.dir}}, from {{.base}}"
+    };
+  }
+  // The failure watches, and each one's latest launch.
+  rpc ListFailureWatches(ListFailureWatchesRequest) returns (ListFailureWatchesResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "on-failure ls"
+      read_only: true
+      format: "{{range .watches}}{{pad 24 .name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}{{with .launches}}{{with index . 0}}  last={{with .failure}}{{.runId}}{{end}} {{state .state}}{{with .threadUrl}} {{.}}{{end}}{{end}}{{end}}\n{{end}}"
+    };
+  }
+  // A failure watch and its launches: the failures, and the thread each got.
+  rpc GetFailureWatch(GetFailureWatchRequest) returns (FailureWatch) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "on-failure show"
+      read_only: true
+    };
+  }
+  // Remove a failure watch and its launches; threads already started go on.
+  rpc DeleteFailureWatch(DeleteFailureWatchRequest) returns (DeleteFailureWatchResponse) {
+    option (command) = {
+      name: "on-failure rm"
+      destructive: true
+    };
+  }
+  // PauseFailureWatch stops (or, with paused false, resumes) a watch.
+  rpc PauseFailureWatch(PauseFailureWatchRequest) returns (FailureWatch) {
+    option (command) = {
+      name: "on-failure pause"
+      help: "Record no failures until resumed, and start no thread for those waiting."
+      format: "{{.name}}  paused"
+      fixed: [
+        {
+          field: "paused"
+          value: "true"
+        }
+      ]
+    };
+    option (command) = {
+      name: "on-failure resume"
+      help: "Watch again; failures while paused get no thread."
+      format: "{{.name}}  active"
+      fixed: [
+        {
+          field: "paused"
+          value: "false"
+        }
+      ]
+    };
+  }
+  // Start a thread now for the job's latest failed run, whatever triggered
+  // it: to try a watch out, or again after a launch failed. Refused when that
+  // run already has its thread.
+  rpc LaunchFailureThread(LaunchFailureThreadRequest) returns (ThreadLaunch) {
+    option (command) = {
+      name: "on-failure launch"
+      format: "#{{.id}}  {{with .failure}}{{.runId}}{{end}}  {{state .state}} for the hotbed daemon on {{.host}}"
+    };
+  }
+  // The daemon's own call: takes the oldest launch waiting for its host, with
+  // the message to start the thread with. No launch when none waits.
+  rpc ClaimThreadLaunch(ClaimThreadLaunchRequest) returns (ClaimThreadLaunchResponse);
+  // The daemon's own call: how the launch it claimed went.
+  rpc ReportThreadLaunch(ReportThreadLaunchRequest) returns (ReportThreadLaunchResponse);
+}
+
+message FailureWatch {
+  // Lowercase words joined by dashes, such as cladefs-nightly.
+  string name = 1 [(param) = {positional: true}];
+  // The job watched.
+  oneof job {
+    // A scheduled command (hotbed schedule ls).
+    string schedule = 2;
+    // A registered CI workflow (hotbed ci workflows).
+    string workflow = 3;
+  }
+  // The CI workflow's project (default: HOTBED_PROJECT, else the session's
+  // project). A scheduled command has its own.
+  string project = 4 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // Which triggers' runs count (repeatable; default: schedule): schedule,
+  // workflow_dispatch (started by hand), push or pull_request.
+  repeated string events = 5 [(param) = {name: "event"}];
+  // What the thread is asked to do about the failure, after an account of it
+  // (default: find the cause and fix it).
+  string prompt = 6 [(param) = {file_flag: "prompt-file"}];
+  // The machine whose T3 Code runs the threads (default: this one). Its
+  // hotbed daemon must be running.
+  string host = 7;
+  // The T3 Code project's folder on that machine (default: this checkout).
+  string dir = 8;
+  // What each thread's new worktree starts from (default: origin/ and the
+  // repo's branch).
+  string base = 9;
+  // T3 Code provider and model of the threads, given together (default: the
+  // T3 project's).
+  string provider = 10;
+  string model = 11;
+  // Model option as ID=VALUE, such as effort=high (repeatable; needs --model).
+  repeated string options = 12 [(param) = {name: "option"}];
+  // Record no failures until resumed.
+  bool paused = 13;
+  int64 created_at = 14;
+  int64 updated_at = 15;
+  // The newest first: one when listed, more from GetFailureWatch.
+  repeated ThreadLaunch launches = 16;
+}
+
+enum ThreadLaunchState {
+  THREAD_LAUNCH_STATE_UNSPECIFIED = 0;
+  // Waiting for its machine's daemon.
+  THREAD_LAUNCH_STATE_PENDING = 1;
+  // The daemon is starting the thread.
+  THREAD_LAUNCH_STATE_STARTING = 2;
+  THREAD_LAUNCH_STATE_STARTED = 3;
+  // No thread was started, or none is known to have been (error says why).
+  THREAD_LAUNCH_STATE_FAILED = 4;
+  // A later failure of the same job came while this one still waited: that
+  // one gets the thread.
+  THREAD_LAUNCH_STATE_SUPERSEDED = 5;
+}
+
+// One failed run of a watched job, and the thread started for it.
+message ThreadLaunch {
+  int64 id = 1;
+  string watch = 2;
+  ThreadLaunchState state = 3;
+  JobFailure failure = 4;
+  string host = 5;
+  int64 created_at = 6;
+  // When the daemon last took it.
+  optional int64 claimed_at = 7;
+  optional int64 ended_at = 8;
+  string thread_id = 9;
+  string thread_url = 10;
+  // Why no thread started, or why the last try is to be repeated.
+  string error = 11;
+}
+
+// A failed run of a scheduled command or CI workflow.
+message JobFailure {
+  // The CI run, or the scheduled run's number.
+  string run_id = 1;
+  // What triggered it: schedule, workflow_dispatch, push or pull_request.
+  string event = 2;
+  int64 at = 3;
+  // Why it failed or did not start, if known.
+  string reason = 4;
+  string session_id = 5;
+  // A scheduled command's.
+  string command_id = 6;
+  // A CI run's; empty when it could not start.
+  string ref = 7;
+  string sha = 8;
+  repeated string failed_jobs = 9;
+}
+
+message PutFailureWatchRequest {
+  FailureWatch watch = 1 [(param) = {flatten: true}];
+  // The canonical remote of watch.dir, which must be of the job's project; the
+  // client reads it from the checkout (FailureWatchCheckout).
+  string dir_remote = 2;
+  // The session whose project the CI workflow is in, when watch names none.
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+}
+
+message ListFailureWatchesRequest {}
+
+message ListFailureWatchesResponse {
+  repeated FailureWatch watches = 1;
+}
+
+message GetFailureWatchRequest {
+  // The failure watch's name.
+  string name = 1 [(param) = {positional: true}];
+}
+
+message DeleteFailureWatchRequest {
+  // The failure watch's name.
+  string name = 1 [(param) = {positional: true}];
+}
+
+message DeleteFailureWatchResponse {}
+
+message PauseFailureWatchRequest {
+  // The failure watch's name.
+  string name = 1 [(param) = {positional: true}];
+  bool paused = 2;
+}
+
+message LaunchFailureThreadRequest {
+  // The failure watch's name.
+  string name = 1 [(param) = {positional: true}];
+}
+
+message ClaimThreadLaunchRequest {
+  string host = 1;
+}
+
+message ClaimThreadLaunchResponse {
+  ThreadLaunch launch = 1;
+  FailureWatch watch = 2;
+  string title = 3;
+  string message = 4;
+}
+
+message ReportThreadLaunchRequest {
+  int64 id = 1;
+  string thread_id = 2;
+  string thread_url = 3;
+  // Why the thread did not start; empty when it did.
+  string error = 4;
+  // T3 Code could not be reached, so nothing started: the launch waits again.
+  bool retry = 5;
+}
+
+message ReportThreadLaunchResponse {}
+
 // ---- commands and tools -----------------------------------------------------
 //
 // An RPC that names a command is a command of the CLI (hotbed question ls)

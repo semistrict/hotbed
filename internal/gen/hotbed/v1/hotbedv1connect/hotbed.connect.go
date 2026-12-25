@@ -49,6 +49,8 @@ const (
 	AgentServiceName = "hotbed.v1.AgentService"
 	// BenchmarkServiceName is the fully-qualified name of the BenchmarkService service.
 	BenchmarkServiceName = "hotbed.v1.BenchmarkService"
+	// FailureWatchServiceName is the fully-qualified name of the FailureWatchService service.
+	FailureWatchServiceName = "hotbed.v1.FailureWatchService"
 )
 
 // These constants are the procedure names of the RPCs defined in this package. They're exposed at
@@ -699,6 +701,30 @@ const (
 	// BenchmarkServiceDeleteBenchmarkProcedure is the procedure name of the BenchmarkService's
 	// DeleteBenchmark RPC.
 	BenchmarkServiceDeleteBenchmarkProcedure = "/hotbed.v1.BenchmarkService/DeleteBenchmark"
+	// FailureWatchServicePutFailureWatchProcedure is the procedure name of the FailureWatchService's
+	// PutFailureWatch RPC.
+	FailureWatchServicePutFailureWatchProcedure = "/hotbed.v1.FailureWatchService/PutFailureWatch"
+	// FailureWatchServiceListFailureWatchesProcedure is the procedure name of the FailureWatchService's
+	// ListFailureWatches RPC.
+	FailureWatchServiceListFailureWatchesProcedure = "/hotbed.v1.FailureWatchService/ListFailureWatches"
+	// FailureWatchServiceGetFailureWatchProcedure is the procedure name of the FailureWatchService's
+	// GetFailureWatch RPC.
+	FailureWatchServiceGetFailureWatchProcedure = "/hotbed.v1.FailureWatchService/GetFailureWatch"
+	// FailureWatchServiceDeleteFailureWatchProcedure is the procedure name of the FailureWatchService's
+	// DeleteFailureWatch RPC.
+	FailureWatchServiceDeleteFailureWatchProcedure = "/hotbed.v1.FailureWatchService/DeleteFailureWatch"
+	// FailureWatchServicePauseFailureWatchProcedure is the procedure name of the FailureWatchService's
+	// PauseFailureWatch RPC.
+	FailureWatchServicePauseFailureWatchProcedure = "/hotbed.v1.FailureWatchService/PauseFailureWatch"
+	// FailureWatchServiceLaunchFailureThreadProcedure is the procedure name of the
+	// FailureWatchService's LaunchFailureThread RPC.
+	FailureWatchServiceLaunchFailureThreadProcedure = "/hotbed.v1.FailureWatchService/LaunchFailureThread"
+	// FailureWatchServiceClaimThreadLaunchProcedure is the procedure name of the FailureWatchService's
+	// ClaimThreadLaunch RPC.
+	FailureWatchServiceClaimThreadLaunchProcedure = "/hotbed.v1.FailureWatchService/ClaimThreadLaunch"
+	// FailureWatchServiceReportThreadLaunchProcedure is the procedure name of the FailureWatchService's
+	// ReportThreadLaunch RPC.
+	FailureWatchServiceReportThreadLaunchProcedure = "/hotbed.v1.FailureWatchService/ReportThreadLaunch"
 )
 
 var (
@@ -10907,6 +10933,342 @@ func (h benchmarkServiceHandler) deleteBenchmark(ctx context.Context, _ connect.
 		return err
 	}
 	res, err := h.svc.DeleteBenchmark(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+var (
+	failureWatchServicePutFailureWatchSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FailureWatchService").Methods().ByName("PutFailureWatch"),
+			Procedure:  FailureWatchServicePutFailureWatchProcedure,
+		}
+	})
+	failureWatchServiceListFailureWatchesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("FailureWatchService").Methods().ByName("ListFailureWatches"),
+			Procedure:        FailureWatchServiceListFailureWatchesProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	failureWatchServiceGetFailureWatchSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("FailureWatchService").Methods().ByName("GetFailureWatch"),
+			Procedure:        FailureWatchServiceGetFailureWatchProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	failureWatchServiceDeleteFailureWatchSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FailureWatchService").Methods().ByName("DeleteFailureWatch"),
+			Procedure:  FailureWatchServiceDeleteFailureWatchProcedure,
+		}
+	})
+	failureWatchServicePauseFailureWatchSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FailureWatchService").Methods().ByName("PauseFailureWatch"),
+			Procedure:  FailureWatchServicePauseFailureWatchProcedure,
+		}
+	})
+	failureWatchServiceLaunchFailureThreadSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FailureWatchService").Methods().ByName("LaunchFailureThread"),
+			Procedure:  FailureWatchServiceLaunchFailureThreadProcedure,
+		}
+	})
+	failureWatchServiceClaimThreadLaunchSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FailureWatchService").Methods().ByName("ClaimThreadLaunch"),
+			Procedure:  FailureWatchServiceClaimThreadLaunchProcedure,
+		}
+	})
+	failureWatchServiceReportThreadLaunchSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FailureWatchService").Methods().ByName("ReportThreadLaunch"),
+			Procedure:  FailureWatchServiceReportThreadLaunchProcedure,
+		}
+	})
+)
+
+// FailureWatchServiceClient is a client for the hotbed.v1.FailureWatchService service.
+type FailureWatchServiceClient interface {
+	// Start a T3 Code thread whenever a job fails, or replace the watch of that
+	// name. Each failed run gets one thread, in a new git worktree of the T3
+	// project; rerunning a CI run's jobs starts no other. A run cancelled,
+	// skipped or missed is no failure; one that could not start is.
+	PutFailureWatch(context.Context, *v1.PutFailureWatchRequest) (*v1.FailureWatch, error)
+	// The failure watches, and each one's latest launch.
+	ListFailureWatches(context.Context, *v1.ListFailureWatchesRequest) (*v1.ListFailureWatchesResponse, error)
+	// A failure watch and its launches: the failures, and the thread each got.
+	GetFailureWatch(context.Context, *v1.GetFailureWatchRequest) (*v1.FailureWatch, error)
+	// Remove a failure watch and its launches; threads already started go on.
+	DeleteFailureWatch(context.Context, *v1.DeleteFailureWatchRequest) (*v1.DeleteFailureWatchResponse, error)
+	// PauseFailureWatch stops (or, with paused false, resumes) a watch.
+	PauseFailureWatch(context.Context, *v1.PauseFailureWatchRequest) (*v1.FailureWatch, error)
+	// Start a thread now for the job's latest failed run, whatever triggered
+	// it: to try a watch out, or again after a launch failed. Refused when that
+	// run already has its thread.
+	LaunchFailureThread(context.Context, *v1.LaunchFailureThreadRequest) (*v1.ThreadLaunch, error)
+	// The daemon's own call: takes the oldest launch waiting for its host, with
+	// the message to start the thread with. No launch when none waits.
+	ClaimThreadLaunch(context.Context, *v1.ClaimThreadLaunchRequest) (*v1.ClaimThreadLaunchResponse, error)
+	// The daemon's own call: how the launch it claimed went.
+	ReportThreadLaunch(context.Context, *v1.ReportThreadLaunchRequest) (*v1.ReportThreadLaunchResponse, error)
+}
+
+// NewFailureWatchServiceClient constructs a client for the hotbed.v1.FailureWatchService service.
+// Multiple service clients may share a single connect.Client.
+func NewFailureWatchServiceClient(client *connect.Client) FailureWatchServiceClient {
+	return &failureWatchServiceClient{client: client}
+}
+
+// FailureWatchServiceHandler is an implementation of the hotbed.v1.FailureWatchService service.
+type FailureWatchServiceHandler interface {
+	// Start a T3 Code thread whenever a job fails, or replace the watch of that
+	// name. Each failed run gets one thread, in a new git worktree of the T3
+	// project; rerunning a CI run's jobs starts no other. A run cancelled,
+	// skipped or missed is no failure; one that could not start is.
+	PutFailureWatch(context.Context, *v1.PutFailureWatchRequest) (*v1.FailureWatch, error)
+	// The failure watches, and each one's latest launch.
+	ListFailureWatches(context.Context, *v1.ListFailureWatchesRequest) (*v1.ListFailureWatchesResponse, error)
+	// A failure watch and its launches: the failures, and the thread each got.
+	GetFailureWatch(context.Context, *v1.GetFailureWatchRequest) (*v1.FailureWatch, error)
+	// Remove a failure watch and its launches; threads already started go on.
+	DeleteFailureWatch(context.Context, *v1.DeleteFailureWatchRequest) (*v1.DeleteFailureWatchResponse, error)
+	// PauseFailureWatch stops (or, with paused false, resumes) a watch.
+	PauseFailureWatch(context.Context, *v1.PauseFailureWatchRequest) (*v1.FailureWatch, error)
+	// Start a thread now for the job's latest failed run, whatever triggered
+	// it: to try a watch out, or again after a launch failed. Refused when that
+	// run already has its thread.
+	LaunchFailureThread(context.Context, *v1.LaunchFailureThreadRequest) (*v1.ThreadLaunch, error)
+	// The daemon's own call: takes the oldest launch waiting for its host, with
+	// the message to start the thread with. No launch when none waits.
+	ClaimThreadLaunch(context.Context, *v1.ClaimThreadLaunchRequest) (*v1.ClaimThreadLaunchResponse, error)
+	// The daemon's own call: how the launch it claimed went.
+	ReportThreadLaunch(context.Context, *v1.ReportThreadLaunchRequest) (*v1.ReportThreadLaunchResponse, error)
+}
+
+// RegisterFailureWatchServiceHandler registers svc as the hotbed.v1.FailureWatchService
+// implementation on server.
+func RegisterFailureWatchServiceHandler(server *connect.Server, svc FailureWatchServiceHandler) {
+	adapter := failureWatchServiceHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: failureWatchServicePutFailureWatchSpec(), Handler: adapter.putFailureWatch},
+		connect.Method{Spec: failureWatchServiceListFailureWatchesSpec(), Handler: adapter.listFailureWatches},
+		connect.Method{Spec: failureWatchServiceGetFailureWatchSpec(), Handler: adapter.getFailureWatch},
+		connect.Method{Spec: failureWatchServiceDeleteFailureWatchSpec(), Handler: adapter.deleteFailureWatch},
+		connect.Method{Spec: failureWatchServicePauseFailureWatchSpec(), Handler: adapter.pauseFailureWatch},
+		connect.Method{Spec: failureWatchServiceLaunchFailureThreadSpec(), Handler: adapter.launchFailureThread},
+		connect.Method{Spec: failureWatchServiceClaimThreadLaunchSpec(), Handler: adapter.claimThreadLaunch},
+		connect.Method{Spec: failureWatchServiceReportThreadLaunchSpec(), Handler: adapter.reportThreadLaunch},
+	)
+}
+
+// UnimplementedFailureWatchServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedFailureWatchServiceHandler struct{}
+
+func (UnimplementedFailureWatchServiceHandler) PutFailureWatch(context.Context, *v1.PutFailureWatchRequest) (*v1.FailureWatch, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FailureWatchService.PutFailureWatch is not implemented")
+}
+
+func (UnimplementedFailureWatchServiceHandler) ListFailureWatches(context.Context, *v1.ListFailureWatchesRequest) (*v1.ListFailureWatchesResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FailureWatchService.ListFailureWatches is not implemented")
+}
+
+func (UnimplementedFailureWatchServiceHandler) GetFailureWatch(context.Context, *v1.GetFailureWatchRequest) (*v1.FailureWatch, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FailureWatchService.GetFailureWatch is not implemented")
+}
+
+func (UnimplementedFailureWatchServiceHandler) DeleteFailureWatch(context.Context, *v1.DeleteFailureWatchRequest) (*v1.DeleteFailureWatchResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FailureWatchService.DeleteFailureWatch is not implemented")
+}
+
+func (UnimplementedFailureWatchServiceHandler) PauseFailureWatch(context.Context, *v1.PauseFailureWatchRequest) (*v1.FailureWatch, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FailureWatchService.PauseFailureWatch is not implemented")
+}
+
+func (UnimplementedFailureWatchServiceHandler) LaunchFailureThread(context.Context, *v1.LaunchFailureThreadRequest) (*v1.ThreadLaunch, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FailureWatchService.LaunchFailureThread is not implemented")
+}
+
+func (UnimplementedFailureWatchServiceHandler) ClaimThreadLaunch(context.Context, *v1.ClaimThreadLaunchRequest) (*v1.ClaimThreadLaunchResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FailureWatchService.ClaimThreadLaunch is not implemented")
+}
+
+func (UnimplementedFailureWatchServiceHandler) ReportThreadLaunch(context.Context, *v1.ReportThreadLaunchRequest) (*v1.ReportThreadLaunchResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FailureWatchService.ReportThreadLaunch is not implemented")
+}
+
+type failureWatchServiceClient struct {
+	client *connect.Client
+}
+
+func (c *failureWatchServiceClient) PutFailureWatch(ctx context.Context, req *v1.PutFailureWatchRequest) (*v1.FailureWatch, error) {
+	var res v1.FailureWatch
+	if err := c.client.CallUnary(ctx, failureWatchServicePutFailureWatchSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *failureWatchServiceClient) ListFailureWatches(ctx context.Context, req *v1.ListFailureWatchesRequest) (*v1.ListFailureWatchesResponse, error) {
+	var res v1.ListFailureWatchesResponse
+	if err := c.client.CallUnary(ctx, failureWatchServiceListFailureWatchesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *failureWatchServiceClient) GetFailureWatch(ctx context.Context, req *v1.GetFailureWatchRequest) (*v1.FailureWatch, error) {
+	var res v1.FailureWatch
+	if err := c.client.CallUnary(ctx, failureWatchServiceGetFailureWatchSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *failureWatchServiceClient) DeleteFailureWatch(ctx context.Context, req *v1.DeleteFailureWatchRequest) (*v1.DeleteFailureWatchResponse, error) {
+	var res v1.DeleteFailureWatchResponse
+	if err := c.client.CallUnary(ctx, failureWatchServiceDeleteFailureWatchSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *failureWatchServiceClient) PauseFailureWatch(ctx context.Context, req *v1.PauseFailureWatchRequest) (*v1.FailureWatch, error) {
+	var res v1.FailureWatch
+	if err := c.client.CallUnary(ctx, failureWatchServicePauseFailureWatchSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *failureWatchServiceClient) LaunchFailureThread(ctx context.Context, req *v1.LaunchFailureThreadRequest) (*v1.ThreadLaunch, error) {
+	var res v1.ThreadLaunch
+	if err := c.client.CallUnary(ctx, failureWatchServiceLaunchFailureThreadSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *failureWatchServiceClient) ClaimThreadLaunch(ctx context.Context, req *v1.ClaimThreadLaunchRequest) (*v1.ClaimThreadLaunchResponse, error) {
+	var res v1.ClaimThreadLaunchResponse
+	if err := c.client.CallUnary(ctx, failureWatchServiceClaimThreadLaunchSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *failureWatchServiceClient) ReportThreadLaunch(ctx context.Context, req *v1.ReportThreadLaunchRequest) (*v1.ReportThreadLaunchResponse, error) {
+	var res v1.ReportThreadLaunchResponse
+	if err := c.client.CallUnary(ctx, failureWatchServiceReportThreadLaunchSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type failureWatchServiceHandler struct{ svc FailureWatchServiceHandler }
+
+func (h failureWatchServiceHandler) putFailureWatch(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PutFailureWatchRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PutFailureWatch(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h failureWatchServiceHandler) listFailureWatches(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListFailureWatchesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListFailureWatches(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h failureWatchServiceHandler) getFailureWatch(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetFailureWatchRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetFailureWatch(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h failureWatchServiceHandler) deleteFailureWatch(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteFailureWatchRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteFailureWatch(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h failureWatchServiceHandler) pauseFailureWatch(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PauseFailureWatchRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PauseFailureWatch(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h failureWatchServiceHandler) launchFailureThread(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.LaunchFailureThreadRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.LaunchFailureThread(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h failureWatchServiceHandler) claimThreadLaunch(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ClaimThreadLaunchRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ClaimThreadLaunch(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h failureWatchServiceHandler) reportThreadLaunch(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ReportThreadLaunchRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ReportThreadLaunch(ctx, &req)
 	if err != nil {
 		return err
 	}

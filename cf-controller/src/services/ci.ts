@@ -59,6 +59,7 @@ import {
 	type Published,
 } from "../ci-status.ts";
 import { estimateRunTiming, medianDurationMs } from "../ci-timing.ts";
+import { ciStartFailure } from "../job-failures.ts";
 import {
 	DEFAULT_CI_JOB_TIMEOUT_MINUTES,
 	canonicalJson,
@@ -3755,6 +3756,10 @@ export function createCIService(
 						"scheduled CI workflow failed to start",
 						{ workflow: `${wf.project}/${wf.name}`, err: fromUnknownError(err).message },
 						nowMs,
+					);
+					ctrl.store.failureWatches.recordFailure(
+						{ project: wf.project, workflow: wf.name },
+						ciStartFailure(wf.defaultRef, wf.nextAt, nowMs, fromUnknownError(err).message),
 					);
 				}
 			}

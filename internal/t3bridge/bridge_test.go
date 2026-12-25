@@ -133,6 +133,10 @@ func (f *fakeT3) SendMessage(_ context.Context, threadID string, message string)
 	return nil
 }
 
+func (f *fakeT3) StartThread(context.Context, NewThread) (string, error) {
+	return "", errors.New("fakeT3 starts no threads")
+}
+
 func waitSent(t *testing.T, f *fakeT3, timeout time.Duration) sentWake {
 	t.Helper()
 	select {
@@ -754,6 +758,16 @@ if [ "$1" = "thread" ] && [ "$2" = "show" ]; then
       ;;
   esac
 fi
+if [ "$1" = "thread" ] && [ "$2" = "start" ]; then
+  if [ "$7" = "/down" ]; then
+    echo "No running T3 Code server uses /tmp/x. Start T3 Code, then retry." >&2
+    exit 1
+  fi
+  echo "$@" > "` + sentFile + `"
+  cat >> "` + sentFile + `"
+  echo '{"threadId":"new-thread","runId":"run-1"}'
+  exit 0
+fi
 if [ "$1" = "thread" ] && [ "$2" = "send" ]; then
   cat > "` + sentFile + `"
   echo '{"ok":true}'
@@ -806,6 +820,22 @@ exit 2
 	}
 	if string(got) != "hello from bridge\n" {
 		t.Fatalf("sent stdin = %q, want %q", string(got), "hello from bridge\n")
+	}
+
+	id, err := cli.StartThread(ctx, NewThread{
+		ProjectDir: "/src/app", Base: "origin/main", Title: "nightly-failed", Message: "look",
+		Provider: "codex", Model: "m", Options: []string{"effort=high"},
+	})
+	if err != nil || id != "new-thread" {
+		t.Fatalf("StartThread = %q, %v", id, err)
+	}
+	got, _ = os.ReadFile(sentFile)
+	want := "thread start --title nightly-failed --worktree origin/main --provider codex --model m --option effort=high /src/app - --json\nlook"
+	if string(got) != want {
+		t.Errorf("t3 was given %q, want %q", got, want)
+	}
+	if _, err := cli.StartThread(ctx, NewThread{ProjectDir: "/down", Base: "main", Title: "x"}); !errors.Is(err, ErrT3NotRunning) {
+		t.Errorf("StartThread with no server = %v, want ErrT3NotRunning", err)
 	}
 }
 
