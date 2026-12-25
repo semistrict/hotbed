@@ -11,6 +11,7 @@ import {
 	RepoSchema,
 	ResourcesSchema,
 	RunOutcome,
+	RunScheduleRequestSchema,
 	ScheduledCommandSchema,
 	SessionSchema,
 	type ScheduledCommand,
@@ -54,9 +55,13 @@ function fullCluster(schedules: ScheduledCommand[], opts: { clockAheadMs?: numbe
 		bases: [],
 		workspaces: [],
 	};
+	const background: Promise<unknown>[] = [];
 	const ctrl = {
 		now: () => Date.now() + (opts.clockAheadMs ?? 0),
-		waitUntil: () => {},
+		waitUntil: (p: Promise<unknown>) => {
+			background.push(p);
+		},
+		settleRuns: async () => {},
 		endSession: async () => {},
 		startingRuns: new Map(),
 		nodeChanges: new Wakeups(),
@@ -89,8 +94,14 @@ function fullCluster(schedules: ScheduledCommand[], opts: { clockAheadMs?: numbe
 			cladefs: { hasSharedBase: () => false },
 			workerConfigs: { get: () => null },
 			schedules: {
+				get: (name: string) => {
+					const found = schedules.find((s) => s.name === name);
+					if (!found) throw new Error(`no schedule ${name}`);
+					return found;
+				},
 				allLiveRuns: () => runs.filter((r) => r.endedAt === undefined),
-				liveRun: () => null,
+				liveRun: (name: string) =>
+					runs.find((r) => r.schedule === name && r.endedAt === undefined) ?? null,
 				listDue: (nowMs: number) => schedules.filter((s) => Number(s.nextAt) <= nowMs),
 				setNextAt: (name: string, next: bigint | undefined) => {
 					schedules.find((s) => s.name === name)!.nextAt = next;
@@ -105,8 +116,8 @@ function fullCluster(schedules: ScheduledCommand[], opts: { clockAheadMs?: numbe
 		},
 	} as unknown as ControllerContext;
 	const { helpers } = createWorkspaceService(ctrl);
-	const { runner } = createScheduleService(ctrl, helpers);
-	return { runner, helpers, runs, claims: () => claims };
+	const { impl, runner } = createScheduleService(ctrl, helpers);
+	return { impl, runner, helpers, runs, background, claims: () => claims };
 }
 
 describe("a scheduled run while every node is full", () => {
@@ -189,5 +200,35 @@ describe("a scheduled run while every node is full", () => {
 		await vi.advanceTimersByTimeAsync(2 * MINUTE);
 		await placing;
 		expect(String(failure)).toContain("nothing can queue for more than 6h");
+	});
+
+	it("RunSchedule returns immediately with the recorded run and session while every node is full (#19742)", async () => {
+		const { impl, runs, background } = fullCluster([nightly(6n * 3600n)]);
+		// Must resolve immediately before fake timers advance — never blocking the
+		// caller across a 6h capacity wait.
+		const run = await impl.runSchedule(
+			create(RunScheduleRequestSchema, { name: "perf-nightly" }),
+			{} as never,
+		);
+		expect(run.outcome).toBe(RunOutcome.RUNNING);
+		expect(run.sessionId).toMatch(/^perf-nightly-/);
+		expect(run.slotAt).toBeUndefined();
+		expect(runs).toHaveLength(1);
+		expect(background).toHaveLength(1);
+
+		// A second manual RunSchedule while the first is waiting for capacity is refused.
+		await expect(
+			impl.runSchedule(create(RunScheduleRequestSchema, { name: "perf-nightly" }), {} as never),
+		).rejects.toThrow(/in progress/);
+
+		// Background launch keeps waiting until the schedule's 6h queue limit expires.
+		await vi.advanceTimersByTimeAsync(6 * HOUR - MINUTE);
+		expect(runs[0]).toMatchObject({ outcome: RunOutcome.RUNNING, reason: "" });
+		await vi.advanceTimersByTimeAsync(2 * MINUTE);
+		await Promise.all(background);
+		expect(runs[0]).toMatchObject({
+			outcome: RunOutcome.NOT_STARTED,
+			reason: "cancelled: nothing can queue for more than 6h",
+		});
 	});
 });

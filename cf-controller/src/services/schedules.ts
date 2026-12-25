@@ -592,7 +592,13 @@ export function createScheduleService(
 			const parsed = parseCron(sc.cron, ctrl.now());
 			const res = reserveRun(sc, undefined, parsed.timeZone);
 			if (!res.key || !res.abort) return res.run;
-			return finishStart(sc, res.run, res.key, res.abort);
+			// Start placement and command launch in waitUntil so RunSchedule answers
+			// as soon as the run and its session are recorded, rather than holding the
+			// caller's HTTP request open across potentially hour-long capacity waits
+			// (#19742).
+			const out = clone(ScheduledRunSchema, res.run);
+			ctrl.waitUntil(finishStart(sc, res.run, res.key, res.abort));
+			return out;
 		},
 
 		pauseSchedule(req) {

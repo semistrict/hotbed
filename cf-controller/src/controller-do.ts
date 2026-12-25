@@ -236,7 +236,6 @@ const SLOW_RPC_EXEMPT_PATHS = new Set<string>([
 	"/hotbed.v1.ClusterService/EnsureOSBaseImage",
 	"/hotbed.v1.CloudService/CreateCloudNode",
 	"/hotbed.v1.CloudService/DestroyCloudNode",
-	"/hotbed.v1.ScheduleService/RunScheduleNow",
 	"/hotbed.v1.GitAuthService/CompleteGitHubLogin",
 	"/hotbed.v1.CloudflareAuthService/CompleteCloudflareLogin",
 ]);

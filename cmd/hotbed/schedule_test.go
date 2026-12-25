@@ -160,6 +160,7 @@ func TestFailedScheduledRunLingers(t *testing.T) {
 	if _, e := c.fails("schedule", "run", "flaky"); e.Code != api.CodeConflict {
 		t.Errorf("a second run while one is in progress: %+v", e)
 	}
+	c.admitted(run.SessionId)
 
 	c.later(3 * time.Hour)
 	if err := c.server.ReapIdle(t.Context()); err != nil {
@@ -263,6 +264,7 @@ func TestScheduledRunSurvivesRestart(t *testing.T) {
 	c.ok(nil, "schedule", "add", "soak", "-r", "app", "--cron", nightly, "--", "sh", "-c", waitFor(flag, "true"))
 	run := &pb.ScheduledRun{}
 	c.ok(run, "schedule", "run", "soak")
+	c.admitted(run.SessionId)
 
 	c.restart()
 	if sc := c.schedule("soak"); sc.Cron != nightly || len(sc.Runs) != 1 || sc.Runs[0].Outcome != pb.RunOutcome_RUN_OUTCOME_RUNNING {
@@ -282,8 +284,16 @@ func TestScheduledRunThatCannotStart(t *testing.T) {
 	c.ok(nil, "schedule", "add", "pinned", "-r", "app", "--cron", nightly, "--arch", "amd64", "--", "true")
 	run := &pb.ScheduledRun{}
 	c.ok(run, "schedule", "run", "pinned")
-	if run.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || run.Reason != "no node can take the run: asahimbp is arm64, not amd64 (--arch)" || run.EndedAt == nil {
-		t.Fatalf("run on an arch that is not there = %v", run)
+	if run.SessionId == "" {
+		t.Fatalf("schedule run returned no session: %v", run)
+	}
+	c.eventually("run to settle as not started", func() bool {
+		runs := c.schedule("pinned").Runs
+		return len(runs) > 0 && runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_NOT_STARTED
+	})
+	got := c.schedule("pinned").Runs[0]
+	if got.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || got.Reason != "no node can take the run: asahimbp is arm64, not amd64 (--arch)" || got.EndedAt == nil {
+		t.Fatalf("run on an arch that is not there = %v", got)
 	}
 	if s := c.session(run.SessionId); s.EndedAt == nil || s.EndReason != "its scheduled run could not start" {
 		t.Errorf("the run's session = %v", s)
@@ -357,18 +367,23 @@ func TestScheduledRunPinnedToNodeIsAllowedButDiscouraged(t *testing.T) {
 
 	run := &pb.ScheduledRun{}
 	c.ok(run, "schedule", "run", "on-asahi")
-	if run.NodeId != c.nodes[0].peer.NodeID {
-		t.Fatalf("pinned schedule ran on node %q, want asahimbp (%q)", run.NodeId, c.nodes[0].peer.NodeID)
-	}
 	c.eventually("pinned run succeeds", func() bool {
-		return c.schedule("on-asahi").Runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_SUCCEEDED
+		runs := c.schedule("on-asahi").Runs
+		return len(runs) > 0 && runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_SUCCEEDED
 	})
+	if got := c.schedule("on-asahi").Runs[0]; got.NodeId != c.nodes[0].peer.NodeID {
+		t.Fatalf("pinned schedule ran on node %q, want asahimbp (%q)", got.NodeId, c.nodes[0].peer.NodeID)
+	}
 
 	c.ok(nil, "schedule", "add", "missing-node", "-r", "app", "--cron", nightly, "--node", "nowhere", "--", "true")
 	badRun := &pb.ScheduledRun{}
 	c.ok(badRun, "schedule", "run", "missing-node")
-	if badRun.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || badRun.Reason != "no node is called nowhere" || badRun.EndedAt == nil {
-		t.Fatalf("run on missing node = %v", badRun)
+	c.eventually("missing-node run settles as not started", func() bool {
+		runs := c.schedule("missing-node").Runs
+		return len(runs) > 0 && runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_NOT_STARTED
+	})
+	if got := c.schedule("missing-node").Runs[0]; got.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || got.Reason != "no node is called nowhere" || got.EndedAt == nil {
+		t.Fatalf("run on missing node = %v", got)
 	}
 }
 
@@ -384,8 +399,12 @@ func TestScheduledRunKeepsToItsArchitecture(t *testing.T) {
 	}
 	run := &pb.ScheduledRun{}
 	c.ok(run, "schedule", "run", "x86")
-	if run.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || run.Reason != "no node can take the run: asahimbp is arm64, not amd64 (--arch)" {
-		t.Errorf("run with no amd64 node = %v", run)
+	c.eventually("x86 run settles as not started", func() bool {
+		runs := c.schedule("x86").Runs
+		return len(runs) > 0 && runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_NOT_STARTED
+	})
+	if got := c.schedule("x86").Runs[0]; got.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || got.Reason != "no node can take the run: asahimbp is arm64, not amd64 (--arch)" {
+		t.Errorf("run with no amd64 node = %v", got)
 	}
 }
 
@@ -407,8 +426,12 @@ func TestScheduledSizedRunNeedsAVMNode(t *testing.T) {
 	}
 	run := &pb.ScheduledRun{}
 	c.ok(run, "schedule", "run", "big")
-	if run.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || run.Reason != noVMNodeReason() {
-		t.Errorf("sized run with no vm node = %v", run)
+	c.eventually("sized run settles as not started", func() bool {
+		runs := c.schedule("big").Runs
+		return len(runs) > 0 && runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_NOT_STARTED
+	})
+	if got := c.schedule("big").Runs[0]; got.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || got.Reason != noVMNodeReason() {
+		t.Errorf("sized run with no vm node = %v", got)
 	}
 }
 
