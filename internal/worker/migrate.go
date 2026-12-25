@@ -213,9 +213,6 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 	precopyStart := e.now()
 	if hasLiveVM {
 		// Start background disk pre-copy while the live guest continues running.
-		// Cold migrations (!hasLiveVM) already have a stopped VM and promote
-		// directly in FreezeWorkspaceMigration via promoteAfterStop (which retries
-		// transient EBUSY), avoiding a redundant PrepareEphemeralPromotion RPC.
 		if _, _, err := b.PrepareWorkspaceSnapshot(ctx, wsID, req.GetFencingToken()); err != nil {
 			rollbackFlag()
 			return nil, fmt.Errorf("prepare disk pre-copy for workspace %s: %w", wsID, err)
@@ -246,6 +243,21 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 			_ = b.AbortWorkspaceDiskPromotion(context.WithoutCancel(ctx), wsID, 0)
 			rollbackFlag()
 			return nil, fmt.Errorf("upload pre-copy RAM for workspace %s: %w", wsID, err)
+		}
+	} else {
+		// Cold migration: the VM is already stopped, so promote and upload the
+		// ephemeral disk cell during Prepare (under the 5m pre-copy timeout,
+		// before the controller holds the cutover gate). PromoteWorkspaceDiskCell
+		// uses promoteAfterStop (which retries transient EBUSY right after VM
+		// stop), leaving FreezeWorkspaceMigration to flush only a fast SyncCell.
+		w.sync.Lock()
+		w.vm.Lock()
+		_, err := b.PromoteWorkspaceDiskCell(ctx, wsID, req.GetFencingToken())
+		w.vm.Unlock()
+		w.sync.Unlock()
+		if err != nil {
+			rollbackFlag()
+			return nil, fmt.Errorf("prepare cold disk upload for workspace %s: %w", wsID, err)
 		}
 	}
 

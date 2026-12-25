@@ -138,6 +138,11 @@ func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
 	if srcVMB.Manager().Get("ws-mig-1") != nil {
 		t.Fatalf("expected idle warm VM to be stopped during cold migration prepare")
 	}
+	// Cold migration promotes & uploads the stopped disk cell during Prepare
+	// (5m pre-copy budget) so Freeze only flushes a fast SyncCell delta.
+	if _, isBucket, ok := srcVMB.WorkspaceCell("ws-mig-1"); !ok || !isBucket {
+		t.Fatalf("expected cold PrepareWorkspaceMigration to promote disk cell to bucket-backed (ok=%v isBucket=%v)", ok, isBucket)
+	}
 	if _, err := srcEng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{
 		WorkspaceId:  "ws-mig-1",
 		FencingToken: 11,
