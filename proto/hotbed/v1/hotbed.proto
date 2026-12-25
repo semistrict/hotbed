@@ -9609,7 +9609,7 @@ service CloudService {
     option (command) = {
       name: "cloud offers"
       read_only: true
-      format: "{{range .offers}}{{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.cores}}c/{{.threads}}t  {{pad 6 (printf \"%.0fG\" .ramGib)}}  {{pad 18 .disks}}  ${{printf \"%.3f\" .hourlyUsd}}/h  {{join \",\" .regions}}{{if .isDefault}}  (default){{end}}\n{{else}}(nothing in stock)\n{{end}}"
+      format: "{{range .offers}}{{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.cores}}c/{{.threads}}t  {{pad 6 (printf \"%.0fG\" .ramGib)}}  {{pad 18 .disks}}  ${{printf \"%.3f\" .hourlyUsd}}/h  {{join \",\" .regions}}{{if .isDefault}}  (default){{end}}\n{{else}}(nothing in stock)\n{{end}}{{if .omitted}}\nomitted (cannot run VMs):\n{{range .omitted}}  {{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.reason}}  ({{join \",\" .regions}})\n{{end}}{{end}}"
     };
   }
   // Rent a bare-metal server and make it a worker. It takes some 10 to 20
@@ -9765,6 +9765,13 @@ message ListCloudOffersRequest {
   string region = 1;
 }
 
+message OmittedCloudOffer {
+  string plan = 1;
+  string cpu_model = 2;
+  string reason = 3;
+  repeated string regions = 4;
+}
+
 message ListCloudOffersResponse {
   // Cheapest first.
   repeated CloudOffer offers = 1;
@@ -9775,6 +9782,9 @@ message ListCloudOffersResponse {
   // The plan cloud create takes in each region when none is named: the
   // first of its preferred plans in stock there.
   map<string, string> default_plans = 4;
+  // In-stock plans excluded because their hardware cannot run Hotbed VMs
+  // (e.g. Intel Xeon E-2xxx / E3-1xxx with <= 39 physical address bits).
+  repeated OmittedCloudOffer omitted = 5;
 }
 
 message CreateCloudNodeRequest {

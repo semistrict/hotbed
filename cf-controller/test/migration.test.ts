@@ -26,6 +26,7 @@ import {
 	HeartbeatRequestSchema,
 	ImportWorkspaceMigrationRequestSchema,
 	ImportWorkspaceMigrationResponseSchema,
+	ListCommandsResponseSchema,
 	ManagedArtifactSchema,
 	MigrationPayloadSchema,
 	NodeSchema,
@@ -54,7 +55,12 @@ import {
 	migrationTargetUnfit,
 	type NodeView,
 } from "../src/placement.ts";
-import { capabilitiesCommandsNeed } from "../src/services/migration.ts";
+import {
+	capabilitiesCommandsNeed,
+	hasPendingMigrations,
+	PENDING_MIGRATIONS_META_KEY,
+	type PendingMigrationRecord,
+} from "../src/services/migration.ts";
 import type { TunnelDownMessage, TunnelUpMessage } from "../src/tunnel.ts";
 
 const OWNER_TOKEN = "test-owner-secret";
@@ -1227,6 +1233,235 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		expect(vultrDeleted).toEqual([vultrCreated[0].id, vultrCreated[1].id]);
 
 		await Promise.all([closeSocket(cn1Ws), closeSocket(cn2Ws), closeSocket(homeWorker.ws)]);
+	});
+
+	it("reconciles pending migrations across ControllerDO reset (#19914)", async () => {
+		const clients = ownerClients();
+		const suffix = crypto.randomUUID().slice(0, 6);
+		const project = `migrec-${suffix}`;
+		await clients.cluster.putRepo({
+			repo: {
+				id: project,
+				url: `https://github.com/org/${project}.git`,
+			},
+		});
+
+		const srcHost = `rec-src-${suffix}`;
+		const dstHost = `rec-dst-${suffix}`;
+		let wsId = "";
+		const finalizedOnSrc: string[] = [];
+		const abortedOnSrc: Array<{ id: string; token: bigint }> = [];
+		let dstHasWorkspace = true;
+
+		const srcWorker = await joinAndConnectWorker(srcHost, {
+			onFrame(msg, send) {
+				if (msg.type !== "rpc_req") return;
+				const ok = <T extends Parameters<typeof toBinary>[0]>(
+					schema: T,
+					val: Parameters<typeof toBinary<T>>[1],
+				) => {
+					send({ type: "rpc_msg", id: msg.id, body: encodeBase64(toBinary(schema, val)) });
+					send({ type: "rpc_end", id: msg.id });
+				};
+				switch (msg.procedure) {
+					case "/hotbed.v1.WorkspaceService/CreateWorkspace": {
+						const req = fromBinary(CreateWorkspaceRequestSchema, decodeBase64(msg.body));
+						if (!wsId) wsId = req.id;
+						ok(
+							WorkspaceSchema,
+							create(WorkspaceSchema, {
+								id: req.id,
+								project,
+								sessionId: req.sessionId,
+								nodeId: `node-${srcHost}`,
+								runtime: "vm",
+								state: WorkspaceState.IDLE,
+							}),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/FinalizeWorkspaceMigration": {
+						const req = fromBinary(FinalizeWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						finalizedOnSrc.push(req.workspaceId);
+						ok(
+							FinalizeWorkspaceMigrationResponseSchema,
+							create(FinalizeWorkspaceMigrationResponseSchema),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/AbortWorkspaceMigration": {
+						const req = fromBinary(AbortWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						abortedOnSrc.push({ id: req.workspaceId, token: req.fencingToken });
+						ok(
+							AbortWorkspaceMigrationResponseSchema,
+							create(AbortWorkspaceMigrationResponseSchema),
+						);
+						break;
+					}
+					default:
+						send({
+							type: "rpc_err",
+							id: msg.id,
+							code: "INTERNAL",
+							message: `unexpected src ${msg.procedure}`,
+						});
+				}
+			},
+		});
+
+		const dstWorker = await joinAndConnectWorker(dstHost, {
+			onFrame(msg, send) {
+				if (msg.type !== "rpc_req") return;
+				const ok = <T extends Parameters<typeof toBinary>[0]>(
+					schema: T,
+					val: Parameters<typeof toBinary<T>>[1],
+				) => {
+					send({ type: "rpc_msg", id: msg.id, body: encodeBase64(toBinary(schema, val)) });
+					send({ type: "rpc_end", id: msg.id });
+				};
+				switch (msg.procedure) {
+					case "/hotbed.v1.WorkspaceService/GetWorkspace":
+						if (!dstHasWorkspace) {
+							send({ type: "rpc_err", id: msg.id, code: "NOT_FOUND", message: "no workspace" });
+							return;
+						}
+						ok(
+							WorkspaceSchema,
+							create(WorkspaceSchema, {
+								id: wsId,
+								project,
+								sessionId: sess.id,
+								nodeId: `node-${dstHost}`,
+								runtime: "vm",
+								state: WorkspaceState.IDLE,
+							}),
+						);
+						break;
+					case "/hotbed.v1.WorkspaceService/ListCommands":
+						ok(ListCommandsResponseSchema, create(ListCommandsResponseSchema, { commands: [] }));
+						break;
+					default:
+						send({
+							type: "rpc_err",
+							id: msg.id,
+							code: "INTERNAL",
+							message: `unexpected dst ${msg.procedure}`,
+						});
+				}
+			},
+		});
+
+		const sess = await clients.sessions.startSession({ id: `s-rec-${suffix}`, project });
+		await clients.workspaces.createWorkspace({
+			sessionId: sess.id,
+			placement: { node: srcHost, runtime: "vm" },
+		});
+
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.CONTROLLER.getByName("default");
+
+		const seedPending = async (rec: PendingMigrationRecord) => {
+			await runInDurableObject(stub, (instance: ControllerDO) => {
+				const store = (
+					instance as unknown as { store: { meta: { set: (k: string, v: string) => void } } }
+				).store;
+				store.meta.set(PENDING_MIGRATIONS_META_KEY, JSON.stringify({ [rec.workspaceId]: rec }));
+			});
+		};
+		const runMaint = async () => {
+			await runInDurableObject(stub, async (instance: ControllerDO) => {
+				await instance.runMaintenance();
+			});
+		};
+		const checkPending = async () =>
+			runInDurableObject(stub, (instance: ControllerDO) => {
+				const store = (
+					instance as unknown as { store: { meta: Parameters<typeof hasPendingMigrations>[0] } }
+				).store;
+				return hasPendingMigrations(store.meta);
+			});
+
+		// Case 1 (#19914): DO reset during phase="importing" AFTER target imported wsId.
+		// Recovery must commit ownership to dst, finalize src, and clear pending journal.
+		dstHasWorkspace = true;
+		await seedPending({
+			workspaceId: wsId,
+			sourceId: srcWorker.nodeId,
+			sourceHost: srcHost,
+			targetId: dstWorker.nodeId,
+			targetHost: dstHost,
+			phase: "importing",
+			sessionId: sess.id,
+			startedAt: Date.now() - 2_000,
+			phaseAt: Date.now() - 1_000,
+		});
+		await runMaint();
+		expect(await checkPending()).toBe(false);
+		expect(finalizedOnSrc).toEqual([wsId]);
+		expect(abortedOnSrc).toEqual([]);
+		const gotAfterImport = await clients.workspaces.getWorkspace({ id: wsId });
+		expect(gotAfterImport.nodeId).toBe(dstWorker.nodeId);
+
+		// Case 2: DO reset during phase="importing" where target does NOT have wsId yet:
+		// inside the 10s grace window, recovery must NOT abort source prematurely; once
+		// past the grace window, recovery re-fences and aborts source.
+		const sess2 = await clients.sessions.startSession({ id: `s-rec2-${suffix}`, project });
+		const created2 = await clients.workspaces.createWorkspace({
+			sessionId: sess2.id,
+			placement: { node: srcHost, runtime: "vm" },
+		});
+		const wsId2 = created2.id;
+		dstHasWorkspace = false;
+		await seedPending({
+			workspaceId: wsId2,
+			sourceId: srcWorker.nodeId,
+			sourceHost: srcHost,
+			targetId: dstWorker.nodeId,
+			targetHost: dstHost,
+			phase: "importing",
+			sessionId: sess2.id,
+			startedAt: Date.now() - 2_000,
+			phaseAt: Date.now() - 1_000,
+		});
+		await runMaint();
+		expect(await checkPending()).toBe(true);
+		expect(abortedOnSrc).toEqual([]);
+
+		// Past 10s grace -> re-fence and abort source.
+		await seedPending({
+			workspaceId: wsId2,
+			sourceId: srcWorker.nodeId,
+			sourceHost: srcHost,
+			targetId: dstWorker.nodeId,
+			targetHost: dstHost,
+			phase: "importing",
+			sessionId: sess2.id,
+			startedAt: Date.now() - 20_000,
+			phaseAt: Date.now() - 15_000,
+		});
+		await runMaint();
+		expect(await checkPending()).toBe(false);
+		expect(abortedOnSrc).toHaveLength(1);
+		expect(abortedOnSrc[0].id).toBe(wsId2);
+		expect(abortedOnSrc[0].token).toBeGreaterThan(0n);
+
+		// Case 3: DO reset during phase="finalizing" -> retries FinalizeWorkspaceMigration.
+		await seedPending({
+			workspaceId: wsId,
+			sourceId: srcWorker.nodeId,
+			sourceHost: srcHost,
+			targetId: dstWorker.nodeId,
+			targetHost: dstHost,
+			phase: "finalizing",
+			sessionId: sess.id,
+			startedAt: Date.now() - 5_000,
+			phaseAt: Date.now() - 4_000,
+		});
+		await runMaint();
+		expect(await checkPending()).toBe(false);
+		expect(finalizedOnSrc).toEqual([wsId, wsId]);
+
+		await Promise.all([closeSocket(srcWorker.ws), closeSocket(dstWorker.ws)]);
 	});
 });
 

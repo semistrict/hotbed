@@ -366,10 +366,11 @@ func TestCloudNodeLifecycle(t *testing.T) {
 
 	var offers pb.ListCloudOffersResponse
 	c.ok(&offers, "cloud", "offers")
-	if offers.DefaultRegion != "ewr" || offers.RegionNames["ewr"] != "New Jersey" || offers.DefaultPlans["ewr"] != "vbm-6c-32gb-amd" || offers.DefaultPlans["ams"] != "vbm-6c-32gb-amd" || len(offers.Offers) != 2 || offers.Offers[1].Plan != "vbm-24c-256gb-amd" || strings.Join(offers.Offers[1].Regions, ",") != "ams" {
+	if offers.DefaultRegion != "ewr" || offers.RegionNames["ewr"] != "New Jersey" || offers.DefaultPlans["ewr"] != "vbm-6c-32gb-amd" || offers.DefaultPlans["ams"] != "vbm-6c-32gb-amd" || len(offers.Offers) != 2 || offers.Offers[1].Plan != "vbm-24c-256gb-amd" || strings.Join(offers.Offers[1].Regions, ",") != "ams" || len(offers.Omitted) != 1 || offers.Omitted[0].Plan != "vbm-8c-132gb-v2" {
 		t.Fatalf("cloud offers: %+v", &offers)
 	}
-	if code, out, stderr := c.hotbed("cloud", "offers", "--region", "ewr"); code != 0 || out != "vbm-6c-32gb-amd         EPYC 4245P      6c/12t  32G     2x960GB NVMe        $0.410/h  ewr  (default)\n" {
+	wantEwr := "vbm-6c-32gb-amd         EPYC 4245P      6c/12t  32G     2x960GB NVMe        $0.410/h  ewr  (default)\n\nomitted (cannot run VMs):\n  vbm-8c-132gb-v2         E-2388G         its E-2388G has 39 physical address bits; Firecracker's VMs need 40  (ewr)\n"
+	if code, out, stderr := c.hotbed("cloud", "offers", "--region", "ewr"); code != 0 || out != wantEwr {
 		t.Fatalf("cloud offers --region ewr: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 	if _, e := c.fails("cloud", "create"); e == nil || e.Code != api.CodeNotInitialized || e.Message != "the organization's worker config names no cladefsd for amd64: a cloud node installs the one it names" {

@@ -9,23 +9,95 @@ import {
 	FinalizeWorkspaceMigrationResponseSchema,
 	FreezeWorkspaceMigrationRequestSchema,
 	FreezeWorkspaceMigrationResponseSchema,
+	GetWorkspaceRequestSchema,
 	ImportWorkspaceMigrationRequestSchema,
 	ImportWorkspaceMigrationResponseSchema,
+	ListCommandsRequestSchema,
+	ListCommandsResponseSchema,
 	MigratedWorkspaceSchema,
 	PrepareWorkspaceMigrationRequestSchema,
 	PrepareWorkspaceMigrationResponseSchema,
+	WorkspaceSchema,
 	WorkspaceState,
 	type Command,
 	type DrainNodeResponse,
 	type MigratedWorkspace,
+	type Workspace,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { WORKER_RPC_TIMEOUT_MS, type ControllerContext } from "../context.ts";
-import { ErrorCode, fromUnknownError, hotbedError } from "../errors.ts";
+import { codeOf, ErrorCode, fromUnknownError, hotbedError } from "../errors.ts";
 import { chooseMigrationTarget, nodeTemplateFingerprint, type NodeRow } from "../placement.ts";
+import type { MetaStore } from "../store/meta.ts";
 
 const MIGRATION_PREPARE_TIMEOUT_MS = 5 * 60_000;
 const MIGRATION_FREEZE_TIMEOUT_MS = 2 * 60_000;
 const MIGRATION_IMPORT_TIMEOUT_MS = 2 * 60_000;
+
+export const PENDING_MIGRATIONS_META_KEY = "pending_migrations";
+/** Wait briefly before aborting source if target says NotFound in phase="importing", so an in-flight import isn't raced. */
+const PENDING_IMPORT_ABORT_GRACE_MS = 10_000;
+/** Stop retrying an unrecoverable pending migration after 15 minutes so a permanently dead node never leaks alarms. */
+const PENDING_MIGRATION_EXPIRE_MS = 15 * 60_000;
+
+export type PendingMigrationPhase = "preparing" | "freezing" | "importing" | "finalizing";
+
+export interface PendingMigrationRecord {
+	workspaceId: string;
+	sourceId: string;
+	sourceHost: string;
+	targetId: string;
+	targetHost: string;
+	phase: PendingMigrationPhase;
+	sessionId: string;
+	startedAt: number;
+	phaseAt: number;
+}
+
+function readPendingMigrationMap(meta: MetaStore): Record<string, PendingMigrationRecord> {
+	const raw = meta.get(PENDING_MIGRATIONS_META_KEY);
+	if (!raw) return {};
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+		return parsed as Record<string, PendingMigrationRecord>;
+	} catch {
+		return {};
+	}
+}
+
+function writePendingMigrationMap(
+	meta: MetaStore,
+	map: Record<string, PendingMigrationRecord>,
+): void {
+	if (Object.keys(map).length === 0) {
+		meta.delete(PENDING_MIGRATIONS_META_KEY);
+	} else {
+		meta.set(PENDING_MIGRATIONS_META_KEY, JSON.stringify(map));
+	}
+}
+
+export function hasPendingMigrations(meta: MetaStore): boolean {
+	return meta.get(PENDING_MIGRATIONS_META_KEY) !== null;
+}
+
+export function hasPendingMigration(meta: MetaStore, workspaceId: string): boolean {
+	if (!hasPendingMigrations(meta)) return false;
+	return Boolean(readPendingMigrationMap(meta)[workspaceId]);
+}
+
+function savePendingMigration(meta: MetaStore, rec: PendingMigrationRecord): void {
+	const map = readPendingMigrationMap(meta);
+	map[rec.workspaceId] = rec;
+	writePendingMigrationMap(meta, map);
+}
+
+function clearPendingMigration(meta: MetaStore, workspaceId: string): void {
+	if (!hasPendingMigrations(meta)) return;
+	const map = readPendingMigrationMap(meta);
+	if (!(workspaceId in map)) return;
+	delete map[workspaceId];
+	writePendingMigrationMap(meta, map);
+}
 
 export interface MigrateWorkspaceOptions {
 	targetNode?: string;
@@ -69,6 +141,14 @@ export async function migrateWorkspace(
 	}
 	if (ctrl.activeMigrations.has(workspaceId)) {
 		throw hotbedError(ErrorCode.Conflict, `workspace ${workspaceId} is already being migrated`);
+	}
+	// If an earlier migration was interrupted by a ControllerDO reset, finish
+	// reconciling it before starting a new move.
+	if (hasPendingMigration(ctrl.store.meta, workspaceId)) {
+		await reconcilePendingMigration(ctrl, workspaceId);
+		if (ctrl.activeMigrations.has(workspaceId)) {
+			throw hotbedError(ErrorCode.Conflict, `workspace ${workspaceId} is already being migrated`);
+		}
 	}
 
 	ctrl.activeMigrations.add(workspaceId);
@@ -162,22 +242,52 @@ export async function migrateWorkspace(
 			requiredCapabilities,
 		});
 
-		const sourceToken = ctrl.store.cladefs.nextFencingToken();
-		const prep = await ctrl.tunnel.callUnary(
-			sourceId,
-			sourceHost,
-			"/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration",
-			PrepareWorkspaceMigrationRequestSchema,
-			create(PrepareWorkspaceMigrationRequestSchema, {
+		const journalStartedAt = ctrl.now();
+		const recordPhase = (phase: PendingMigrationPhase, targetId = "", targetHost = ""): void => {
+			savePendingMigration(ctrl.store.meta, {
 				workspaceId,
-				fencingToken: sourceToken,
-			}),
-			PrepareWorkspaceMigrationResponseSchema,
-			MIGRATION_PREPARE_TIMEOUT_MS,
-			opts.signal,
-		);
+				sourceId,
+				sourceHost,
+				targetId,
+				targetHost,
+				phase,
+				sessionId: wsRow.session,
+				startedAt: journalStartedAt,
+				phaseAt: ctrl.now(),
+			});
+		};
 
-		const abortSource = async (reFence: boolean) => {
+		const sourceToken = ctrl.store.cladefs.nextFencingToken();
+		recordPhase("preparing");
+		let prep;
+		try {
+			prep = await ctrl.tunnel.callUnary(
+				sourceId,
+				sourceHost,
+				"/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration",
+				PrepareWorkspaceMigrationRequestSchema,
+				create(PrepareWorkspaceMigrationRequestSchema, {
+					workspaceId,
+					fencingToken: sourceToken,
+				}),
+				PrepareWorkspaceMigrationResponseSchema,
+				MIGRATION_PREPARE_TIMEOUT_MS,
+				opts.signal,
+			);
+		} catch (prepErr) {
+			const c = codeOf(prepErr);
+			if (
+				c === ErrorCode.Conflict ||
+				c === ErrorCode.NotFound ||
+				c === ErrorCode.PlatformNotSupported ||
+				c === ErrorCode.InvalidArgs
+			) {
+				clearPendingMigration(ctrl.store.meta, workspaceId);
+			}
+			throw prepErr;
+		}
+
+		const abortSource = async (reFence: boolean): Promise<boolean> => {
 			const abortToken = reFence ? ctrl.store.cladefs.nextFencingToken() : 0n;
 			try {
 				await ctrl.tunnel.callUnary(
@@ -192,7 +302,13 @@ export async function migrateWorkspace(
 					AbortWorkspaceMigrationResponseSchema,
 					WORKER_RPC_TIMEOUT_MS,
 				);
+				clearPendingMigration(ctrl.store.meta, workspaceId);
+				return true;
 			} catch (abortErr) {
+				if (codeOf(abortErr) === ErrorCode.NotFound) {
+					clearPendingMigration(ctrl.store.meta, workspaceId);
+					return true;
+				}
 				ctrl.store.daemonLogs.log(
 					DaemonLogLevel.WARN,
 					"abort workspace migration on source failed",
@@ -203,6 +319,7 @@ export async function migrateWorkspace(
 					},
 					ctrl.now(),
 				);
+				return false;
 			}
 		};
 
@@ -242,6 +359,7 @@ export async function migrateWorkspace(
 		let pauseMillis = 0n;
 		let imported;
 		try {
+			recordPhase("freezing", targetId, targetHost);
 			const freezeStart = Date.now();
 			const freezeRes = await ctrl.tunnel.callUnary(
 				sourceId,
@@ -292,6 +410,10 @@ export async function migrateWorkspace(
 				}
 			}
 			const targetToken = ctrl.store.cladefs.nextFencingToken();
+			// Persist "importing" BEFORE the irreversible target import RPC so a
+			// ControllerDO reset mid-import knows to probe target and commit or
+			// cleanly re-fence source instead of stranding the workspace (#19914).
+			recordPhase("importing", targetId, targetHost);
 			imported = await ctrl.tunnel.callUnary(
 				targetId,
 				targetHost,
@@ -319,6 +441,7 @@ export async function migrateWorkspace(
 				imported.commands,
 				cutoverNow,
 			);
+			recordPhase("finalizing", targetId, targetHost);
 			ctrl.noteWorkspaceMigrated?.(workspaceId, cutoverNow);
 			if (wsRow.session) {
 				ctrl.store.sessions.touch(wsRow.session, cutoverNow);
@@ -330,7 +453,8 @@ export async function migrateWorkspace(
 			endCutover();
 		}
 
-		// Ownership has moved to target; clean up source best-effort.
+		// Ownership has moved to target; clean up source best-effort (retried by
+		// reconcilePendingMigrations if source is unreachable or DO resets).
 		try {
 			await ctrl.tunnel.callUnary(
 				sourceId,
@@ -341,18 +465,23 @@ export async function migrateWorkspace(
 				FinalizeWorkspaceMigrationResponseSchema,
 				WORKER_RPC_TIMEOUT_MS,
 			);
+			clearPendingMigration(ctrl.store.meta, workspaceId);
 		} catch (finErr) {
-			ctrl.store.daemonLogs.log(
-				DaemonLogLevel.WARN,
-				"finalize workspace migration on source failed",
-				{
-					workspace: workspaceId,
-					source: sourceHost,
-					target: targetHost,
-					err: fromUnknownError(finErr).message,
-				},
-				ctrl.now(),
-			);
+			if (codeOf(finErr) === ErrorCode.NotFound) {
+				clearPendingMigration(ctrl.store.meta, workspaceId);
+			} else {
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"finalize workspace migration on source failed",
+					{
+						workspace: workspaceId,
+						source: sourceHost,
+						target: targetHost,
+						err: fromUnknownError(finErr).message,
+					},
+					ctrl.now(),
+				);
+			}
 		}
 
 		const nowMs = ctrl.now();
@@ -461,4 +590,276 @@ export async function drainNode(
  */
 export function capabilitiesCommandsNeed(commands: Command[]): string[] {
 	return commands.some((c) => c.filter !== undefined) ? ["output-filter"] : [];
+}
+
+/**
+ * Reconciles one pending migration interrupted by a ControllerDO reset or
+ * transient worker disconnect (#19914):
+ * - `finalizing`: retry `FinalizeWorkspaceMigration` on source.
+ * - `preparing` / `freezing`: abort on source immediately (with re-fence if frozen).
+ * - `importing`: probe target with `GetWorkspace`. If target holds the workspace,
+ *   commit `migrateWorkspaceState` to target and finalize source; if target reports
+ *   `NotFound` past the short in-flight grace window, re-fence and abort source.
+ */
+export async function reconcilePendingMigration(
+	ctrl: ControllerContext,
+	workspaceId: string,
+): Promise<void> {
+	if (ctrl.activeMigrations.has(workspaceId)) {
+		await ctrl.activeMigrationPromises?.get(workspaceId);
+		return;
+	}
+	const rec = readPendingMigrationMap(ctrl.store.meta)[workspaceId];
+	if (!rec) return;
+
+	ctrl.activeMigrations.add(workspaceId);
+	let resolveDone!: () => void;
+	const donePromise = new Promise<void>((resolve) => {
+		resolveDone = resolve;
+	});
+	ctrl.activeMigrationPromises?.set(workspaceId, donePromise);
+	try {
+		const finalizeSource = async (): Promise<boolean> => {
+			if (!ctrl.tunnel.isConnected(rec.sourceId)) return false;
+			try {
+				await ctrl.tunnel.callUnary(
+					rec.sourceId,
+					rec.sourceHost,
+					"/hotbed.v1.WorkspaceService/FinalizeWorkspaceMigration",
+					FinalizeWorkspaceMigrationRequestSchema,
+					create(FinalizeWorkspaceMigrationRequestSchema, { workspaceId }),
+					FinalizeWorkspaceMigrationResponseSchema,
+					WORKER_RPC_TIMEOUT_MS,
+				);
+				return true;
+			} catch (err) {
+				if (codeOf(err) === ErrorCode.NotFound) return true;
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"reconcile pending migration: finalize source failed",
+					{
+						workspace: workspaceId,
+						source: rec.sourceHost,
+						err: fromUnknownError(err).message,
+					},
+					ctrl.now(),
+				);
+				return false;
+			}
+		};
+
+		const abortSource = async (reFence: boolean): Promise<boolean> => {
+			if (!ctrl.tunnel.isConnected(rec.sourceId)) return false;
+			const token = reFence ? ctrl.store.cladefs.nextFencingToken() : 0n;
+			try {
+				await ctrl.tunnel.callUnary(
+					rec.sourceId,
+					rec.sourceHost,
+					"/hotbed.v1.WorkspaceService/AbortWorkspaceMigration",
+					AbortWorkspaceMigrationRequestSchema,
+					create(AbortWorkspaceMigrationRequestSchema, {
+						workspaceId,
+						fencingToken: token,
+					}),
+					AbortWorkspaceMigrationResponseSchema,
+					WORKER_RPC_TIMEOUT_MS,
+				);
+				return true;
+			} catch (err) {
+				if (codeOf(err) === ErrorCode.NotFound) return true;
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"reconcile pending migration: abort source failed",
+					{
+						workspace: workspaceId,
+						source: rec.sourceHost,
+						err: fromUnknownError(err).message,
+					},
+					ctrl.now(),
+				);
+				return false;
+			}
+		};
+
+		let wsRow;
+		try {
+			wsRow = ctrl.store.workspaces.get(workspaceId);
+		} catch (err) {
+			if (codeOf(err) !== ErrorCode.NotFound) throw err;
+		}
+		if (!wsRow || wsRow.released) {
+			// Workspace was released meanwhile; clean up source best-effort and clear.
+			if (rec.phase === "finalizing") {
+				await finalizeSource();
+			} else {
+				await abortSource(false);
+			}
+			clearPendingMigration(ctrl.store.meta, workspaceId);
+			return;
+		}
+
+		let resolved = false;
+		if (rec.phase === "finalizing") {
+			resolved = await finalizeSource();
+		} else if (rec.phase === "preparing" || rec.phase === "freezing") {
+			resolved = await abortSource(rec.phase === "freezing");
+			if (resolved) {
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.INFO,
+					"recovered interrupted workspace migration by aborting source",
+					{
+						workspace: workspaceId,
+						source: rec.sourceHost,
+						phase: rec.phase,
+					},
+					ctrl.now(),
+				);
+			}
+		} else if (rec.phase === "importing") {
+			if (wsRow.node === rec.targetId) {
+				// Ownership already moved to target before the reset; only source cleanup remains.
+				savePendingMigration(ctrl.store.meta, {
+					...rec,
+					phase: "finalizing",
+					phaseAt: ctrl.now(),
+				});
+				resolved = await finalizeSource();
+			} else if (rec.targetId && ctrl.tunnel.isConnected(rec.targetId)) {
+				let targetWs: Workspace | null = null;
+				let targetMissing = false;
+				try {
+					const got = await ctrl.tunnel.callUnary(
+						rec.targetId,
+						rec.targetHost,
+						"/hotbed.v1.WorkspaceService/GetWorkspace",
+						GetWorkspaceRequestSchema,
+						create(GetWorkspaceRequestSchema, { id: workspaceId }),
+						WorkspaceSchema,
+						WORKER_RPC_TIMEOUT_MS,
+					);
+					if (got.state === WorkspaceState.RELEASED) {
+						targetMissing = true;
+					} else {
+						targetWs = got;
+					}
+				} catch (err) {
+					if (codeOf(err) === ErrorCode.NotFound) {
+						targetMissing = true;
+					} else {
+						ctrl.store.daemonLogs.log(
+							DaemonLogLevel.WARN,
+							"reconcile pending migration: probe target failed",
+							{
+								workspace: workspaceId,
+								target: rec.targetHost,
+								err: fromUnknownError(err).message,
+							},
+							ctrl.now(),
+						);
+					}
+				}
+
+				if (targetWs) {
+					// Target already imported the workspace and owns its CladeFS cell:
+					// commit controller ownership to target, then finalize source.
+					let targetCmds: Command[] = ctrl.store.nodeState
+						.view(rec.targetId)
+						.commands.filter((c) => c.workspaceId === workspaceId);
+					try {
+						const listed = await ctrl.tunnel.callUnary(
+							rec.targetId,
+							rec.targetHost,
+							"/hotbed.v1.WorkspaceService/ListCommands",
+							ListCommandsRequestSchema,
+							create(ListCommandsRequestSchema, { sessionId: rec.sessionId }),
+							ListCommandsResponseSchema,
+							WORKER_RPC_TIMEOUT_MS,
+						);
+						targetCmds = listed.commands.filter((c) => c.workspaceId === workspaceId);
+					} catch {
+						// Fall back to nodeState view commands.
+					}
+					const nowMs = ctrl.now();
+					ctrl.store.nodeState.migrateWorkspaceState(
+						workspaceId,
+						rec.sourceId,
+						rec.targetId,
+						targetWs,
+						targetCmds,
+						nowMs,
+					);
+					savePendingMigration(ctrl.store.meta, {
+						...rec,
+						phase: "finalizing",
+						phaseAt: nowMs,
+					});
+					ctrl.noteWorkspaceMigrated?.(workspaceId, nowMs);
+					if (wsRow.session) {
+						ctrl.store.sessions.touch(wsRow.session, nowMs);
+					}
+					ctrl.nodeChanges.wake(rec.sourceHost);
+					ctrl.nodeChanges.wake(rec.targetHost);
+					ctrl.capacityChanges.wake("*");
+					ctrl.store.daemonLogs.log(
+						DaemonLogLevel.INFO,
+						"recovered interrupted workspace migration onto target",
+						{
+							workspace: workspaceId,
+							source: rec.sourceHost,
+							target: rec.targetHost,
+							commands: targetCmds.length,
+						},
+						nowMs,
+					);
+					resolved = await finalizeSource();
+				} else if (targetMissing && ctrl.now() - rec.phaseAt >= PENDING_IMPORT_ABORT_GRACE_MS) {
+					// Target has no workspace and the in-flight import grace window elapsed:
+					// safely re-fence and resume on source.
+					resolved = await abortSource(true);
+					if (resolved) {
+						ctrl.store.daemonLogs.log(
+							DaemonLogLevel.INFO,
+							"recovered interrupted workspace migration by re-fencing source",
+							{
+								workspace: workspaceId,
+								source: rec.sourceHost,
+								target: rec.targetHost,
+							},
+							ctrl.now(),
+						);
+					}
+				}
+			}
+		}
+
+		if (resolved) {
+			clearPendingMigration(ctrl.store.meta, workspaceId);
+		} else if (ctrl.now() - rec.startedAt > PENDING_MIGRATION_EXPIRE_MS) {
+			ctrl.store.daemonLogs.log(
+				DaemonLogLevel.WARN,
+				"expired unrecoverable pending workspace migration journal entry",
+				{
+					workspace: workspaceId,
+					source: rec.sourceHost,
+					target: rec.targetHost,
+					phase: rec.phase,
+				},
+				ctrl.now(),
+			);
+			clearPendingMigration(ctrl.store.meta, workspaceId);
+		}
+	} finally {
+		ctrl.activeMigrations.delete(workspaceId);
+		ctrl.activeMigrationPromises?.delete(workspaceId);
+		resolveDone();
+	}
+}
+
+/** Reconciles every pending migration left behind by a ControllerDO reset or disconnect. */
+export async function reconcilePendingMigrations(ctrl: ControllerContext): Promise<void> {
+	if (!hasPendingMigrations(ctrl.store.meta)) return;
+	const ids = Object.keys(readPendingMigrationMap(ctrl.store.meta));
+	for (const id of ids) {
+		await reconcilePendingMigration(ctrl, id);
+	}
 }

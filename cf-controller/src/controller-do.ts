@@ -62,6 +62,7 @@ import {
 } from "./services/board.ts";
 import { VULTR_API_BASE, VultrProvider } from "./cloud/vultr.ts";
 import { createCloudService, workerRelay, type CloudServiceBundle } from "./services/cloud.ts";
+import { hasPendingMigrations, reconcilePendingMigrations } from "./services/migration.ts";
 import {
 	createCloudflareAuthService,
 	type CloudflareAuthServiceBundle,
@@ -323,7 +324,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			})
 			.then(() => {
 				if (this.connectedTunnels.size > 0 || reconcileIds.length > 0) {
-					this.ctx.waitUntil(this.tunnel.reconcileConnected(reconcileIds));
+					this.ctx.waitUntil(
+						this.tunnel
+							.reconcileConnected(reconcileIds)
+							.then(() => reconcilePendingMigrations(this.ctrl)),
+					);
 				}
 			});
 	}
@@ -507,7 +512,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.store.sessions.hasLive() ||
 			this.boardSvc.store.hasPendingWork(this.ctrl.now()) ||
 			this.store.cloud.hasLive() ||
-			this.ciRunner.hasActiveWork();
+			this.ciRunner.hasActiveWork() ||
+			hasPendingMigrations(this.store.meta);
 		if (hasActiveWork) return ACTIVE_ALARM_MS;
 		const hasIdleWork = this.store.fleet.list().length > 0 || this.builds.needsBackgroundRefresh();
 		return hasIdleWork ? IDLE_ALARM_MS : null;
@@ -558,6 +564,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	async runMaintenance(): Promise<void> {
 		const steps: Array<{ name: string; level: DaemonLogLevel; fn: () => Promise<void> | void }> = [
 			{ name: "reap idle sessions", level: DaemonLogLevel.ERROR, fn: () => this.ctrl.reapIdle() },
+			{
+				name: "reconcile pending migrations",
+				level: DaemonLogLevel.WARN,
+				fn: () => reconcilePendingMigrations(this.ctrl),
+			},
 			{
 				name: "tick schedules",
 				level: DaemonLogLevel.ERROR,

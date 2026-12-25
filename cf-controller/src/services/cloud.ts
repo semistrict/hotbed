@@ -18,6 +18,7 @@ import {
 	ListCloudNodesResponseSchema,
 	ListCloudOffersResponseSchema,
 	ListCloudSecretsResponseSchema,
+	OmittedCloudOfferSchema,
 	RelayCloudRequestRequestSchema,
 	RelayCloudRequestResponseSchema,
 	ReportCloudBootResponseSchema,
@@ -689,6 +690,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 			const region = req.region.trim();
 			const [offered, regionNames] = await Promise.all([p.offers(region), p.regionNames()]);
 			const plans = offered.filter((o) => !o.unfit);
+			const omitted = offered.filter((o) => Boolean(o.unfit));
 			const defaultPlans: Record<string, string> = {};
 			for (const r of new Set(plans.flatMap((o) => o.regions))) {
 				const plan = defaultCloudPlan(plans.filter((o) => o.regions.includes(r)).map((o) => o.id));
@@ -710,6 +712,14 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 						hourlyUsd: p.hourlyUsd,
 						regions: p.regions,
 						isDefault: p.id === defaultHere,
+					}),
+				),
+				omitted: omitted.map((o) =>
+					create(OmittedCloudOfferSchema, {
+						plan: o.id,
+						cpuModel: o.cpuModel,
+						reason: o.unfit,
+						regions: o.regions,
 					}),
 				),
 			});

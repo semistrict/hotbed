@@ -1,6 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
+	unfitCpu,
 	VULTR_STOCK_CONCURRENCY,
 	VultrProvider,
 	type CloudFetch,
@@ -502,5 +503,48 @@ describe("VultrProvider offers concurrency and 429 retry", () => {
 		).rejects.toThrow("429 rate limit exceeded");
 		expect(attempts).toBe(1);
 		expect(sleeps).toEqual([]);
+	});
+
+	it("marks Intel Xeon E-2xxx and E3-1xxx client dies unfit and reports omitted plans (#19917)", async () => {
+		expect(unfitCpu("E-2388G")).toMatch(/39 physical address bits/);
+		expect(unfitCpu("Intel Xeon E-2288G")).toMatch(/39 physical address bits/);
+		expect(unfitCpu("E3-1270")).toMatch(/<= 39 physical address bits/);
+		expect(unfitCpu("Xeon E3-1270 v6")).toMatch(/<= 39 physical address bits/);
+		expect(unfitCpu("Intel Xeon E3-1230")).toMatch(/<= 39 physical address bits/);
+		expect(unfitCpu("EPYC 4245P")).toBe("");
+		expect(unfitCpu("Xeon Gold 6442Y")).toBe("");
+
+		const h = makeCloudHarness();
+		h.provider.offers = async () => [
+			{
+				id: "vbm-4c-32gb",
+				cpuModel: "E3-1270",
+				cores: 4,
+				threads: 8,
+				ramMib: 32768,
+				disks: "2x240GB SSD",
+				hourlyUsd: 0.18,
+				regions: ["sgp"],
+				unfit: unfitCpu("E3-1270"),
+			},
+			{
+				id: "vbm-6c-32gb-amd",
+				cpuModel: "EPYC 4245P",
+				cores: 6,
+				threads: 12,
+				ramMib: 32768,
+				disks: "2x480GB NVMe",
+				hourlyUsd: 0.25,
+				regions: ["ewr", "sgp"],
+				unfit: unfitCpu("EPYC 4245P"),
+			},
+		];
+		const res = await h.svc.impl.listCloudOffers({ region: "" } as never, {} as never);
+		expect(res.offers?.map((o) => o.plan)).toEqual(["vbm-6c-32gb-amd"]);
+		expect(res.omitted).toHaveLength(1);
+		expect(res.omitted?.[0]?.plan).toBe("vbm-4c-32gb");
+		expect(res.omitted?.[0]?.cpuModel).toBe("E3-1270");
+		expect(res.omitted?.[0]?.reason).toMatch(/<= 39 physical address bits/);
+		expect(res.omitted?.[0]?.regions).toEqual(["sgp"]);
 	});
 });

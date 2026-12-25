@@ -132,7 +132,7 @@ import {
 	type WorkspaceRow,
 } from "../store/index.ts";
 import type { SharedBaseWithMeta } from "../store/cladefs.ts";
-import { migrateWorkspace } from "./migration.ts";
+import { hasPendingMigration, migrateWorkspace, reconcilePendingMigration } from "./migration.ts";
 
 const DEFAULT_COMMAND_LIMIT = 50;
 const BASE_CAPTURE_MAX_AGE_MS = 6 * 3600_000;
@@ -514,6 +514,9 @@ export function createWorkspaceService(
 	 * waits for no more than the cutover (awaitMigrationCutover).
 	 */
 	async function moveOver(id: string): Promise<void> {
+		if (!ctrl.activeMigrationPromises.has(id) && hasPendingMigration(ctrl.store.meta, id)) {
+			await reconcilePendingMigration(ctrl, id);
+		}
 		await ctrl.activeMigrationPromises.get(id);
 		await ctrl.awaitMigrationCutover(id);
 	}
@@ -537,7 +540,11 @@ export function createWorkspaceService(
 			} catch (err) {
 				const failure = fromWorkerError(at.host, err);
 				if (sent >= MAX_MOVE_SENDS || !refusedByMove(id, at.row.node, failure)) throw failure;
-				await ctrl.activeMigrationPromises.get(id);
+				if (!ctrl.activeMigrationPromises.has(id) && hasPendingMigration(ctrl.store.meta, id)) {
+					await reconcilePendingMigration(ctrl, id);
+				} else {
+					await ctrl.activeMigrationPromises.get(id);
+				}
 			}
 		}
 	}

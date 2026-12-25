@@ -79,13 +79,18 @@ const UBUNTU_2404_OS_ID = 2284;
 /**
  * Why a CPU can't run Firecracker's VMs, or "". Firecracker puts device memory
  * at 512 GiB guest-physical, which KVM refuses on a CPU of under 40 physical
- * address bits (internal/vm/kvm_linux.go): Xeon E-2100/2200/2300s, client dies,
- * have 39 (Vultr's vbm-8c-132gb-v2, an E-2388G, booted no VM, 2026-11-29).
+ * address bits (internal/vm/kvm_linux.go): client-die Intel Xeon E-2100/2200/
+ * 2300/2400 and E3-1200/1500 lines have <= 39 PA bits (Vultr's vbm-8c-132gb-v2,
+ * an E-2388G, booted no VM, 2026-11-29; vbm-4c-32gb is an E3-1270, #19917).
  */
 export function unfitCpu(cpuModel: string): string {
-	return /^(Intel )?(Xeon )?E-2\d{3}/.test(cpuModel)
-		? `its ${cpuModel} has 39 physical address bits; Firecracker's VMs need 40`
-		: "";
+	if (/^(Intel )?(Xeon )?E-2\d{3}/.test(cpuModel)) {
+		return `its ${cpuModel} has 39 physical address bits; Firecracker's VMs need 40`;
+	}
+	if (/^(Intel )?(Xeon )?E3-1\d{3}/.test(cpuModel)) {
+		return `its ${cpuModel} has <= 39 physical address bits; Firecracker's VMs need 40`;
+	}
+	return "";
 }
 
 interface VultrMetalPlan {
