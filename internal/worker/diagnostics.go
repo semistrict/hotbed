@@ -84,12 +84,16 @@ func (e *Engine) resolveLiveCommand(id string) (liveCommandRoute, error) {
 		return liveCommandRoute{}, err
 	}
 	e.mu.Lock()
-	c, ok := e.commands[id]
+	c, ok := e.commandLocked(id)
 	if !ok {
 		e.mu.Unlock()
 		return liveCommandRoute{}, notFound("command", id)
 	}
 	cmd := c.cmd()
+	if cmd.Ssh && api.Live(cmd.State) {
+		e.mu.Unlock()
+		return liveCommandRoute{}, shellOnly(id, "inspected, sampled or traced")
+	}
 	state := cmd.State
 	wsID := c.runtimeTarget()
 	unitName := c.unitName()

@@ -362,7 +362,7 @@ Wait, two minutes at most, for what happens in the session: its commands admitte
 
 ### `hotbed ps`
 
-List a session's commands, live and just ended (-p for a project, --all for every session, -e for 30-day history).
+List a session's commands, those of hotbed run and hotbed shell alike, live and just ended (-p for a project, --all for every session, -e for 30-day history).
 
 *MCP tool: `ps` · uses `-s/--session`*
 
@@ -370,7 +370,7 @@ List a session's commands, live and just ended (-p for a project, --all for ever
 | --- | --- | --- |
 | `-p`, `--project` |  | Every session's commands in this project. |
 | `-e`, `--ended` |  | Commands that ended long ago too, as history keeps them (30 days), not only live and just-ended ones. |
-| `-m`, `--match` |  | Only commands whose command line holds this text, as written (case-sensitive). |
+| `-m`, `--match` |  | Only commands whose command line, description or piped-in script holds this text, as written (case-sensitive). |
 | `-n`, `--limit` |  | At most this many of the commands that ended, the newest to end (default 50); 0 for every one. Commands not yet ended are all listed. |
 | `--all` |  | Every session's commands. |
 

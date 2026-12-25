@@ -263,12 +263,13 @@ func TestLogsReadableAfterControllerAndWorkerRestartWithLostDB(t *testing.T) {
 	c.restart()
 	c.online()
 
-	// Confirm neither worker memory nor controller history holds the command.
+	// The worker has forgotten the command, and the session's history says so:
+	// it ran, and how it ended is not known.
 	if _, ok := c.engine().Command(cmd.Id); ok {
 		t.Fatalf("expected worker to have lost %s after DB wipe", cmd.Id)
 	}
-	if _, ok, err := c.store.Finished(t.Context(), cmd.Id); err != nil || ok {
-		t.Fatalf("expected %s absent from history (ok=%v err=%v)", cmd.Id, ok, err)
+	if f, ok, err := c.store.Finished(t.Context(), cmd.Id); err != nil || !ok || f.Failure != "lost" || f.SessionId != "crab-log" {
+		t.Fatalf("history of %s = %v (ok=%v err=%v), want it lost, in crab-log", cmd.Id, f, ok, err)
 	}
 
 	for _, args := range [][]string{

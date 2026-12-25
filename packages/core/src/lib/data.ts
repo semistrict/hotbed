@@ -97,6 +97,8 @@ export function finishedFromCommand(cmd: Command): FinishedCommand {
     placement: cmd.placement,
     progress: cmd.progress,
     filter: cmd.filter,
+    ssh: cmd.ssh,
+    input: cmd.input,
   });
 }
 

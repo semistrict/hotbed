@@ -513,15 +513,16 @@ service WorkspaceService {
   rpc GetCommand(GetCommandRequest) returns (Command) {
     option idempotency_level = IDEMPOTENT;
   }
-  // List a session's commands, live and just ended (-p for a project, --all
-  // for every session, -e for 30-day history).
+  // List a session's commands, those of hotbed run and hotbed shell alike,
+  // live and just ended (-p for a project, --all for every session, -e for
+  // 30-day history).
   rpc ListCommands(ListCommandsRequest) returns (ListCommandsResponse) {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "ps"
       session: true
       read_only: true
-      format: "{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .progress}}[{{progress .progress}}]  {{end}}{{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}\n{{end}}{{if .more}}(+{{.more}} older ended, not shown: --limit 0 for every one)\n{{end}}"
+      format: "{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .progress}}[{{progress .progress}}]  {{end}}{{if .description}}{{.description}} · {{short 40 .argv}}{{else if .input}}{{.argv}} < {{short 50 .input}}{{else}}{{short 60 .argv}}{{end}}\n{{end}}{{if .more}}(+{{.more}} older ended, not shown: --limit 0 for every one)\n{{end}}"
     };
   }
   // StopCommand ends a command: a queued one never starts, a started one is
@@ -2533,6 +2534,14 @@ message Command {
   CommandProgress progress = 39;
   // What of its output is shown (RunCommandRequest.filter); unset for all of it.
   OutputFilter filter = 40;
+  // It runs in hotbed shell, over SSH, not hotbed run: it started at once,
+  // past admission, and ends with its client's connection. Its output is not
+  // kept.
+  bool ssh = 41;
+  // Of a shell opened with no command and no terminal, what was piped into
+  // it: the commands it ran, the first 16 KiB of them. What is typed on a
+  // terminal is not kept.
+  string input = 42;
 }
 
 // A command that ended, as history keeps it.
@@ -2548,8 +2557,9 @@ message FinishedCommand {
   string kind = 7;
   CommandState state = 8;
   optional int32 exit_code = 9;
-  // compile, test, lint, oom, vm (its VM ended under it), signal, exit;
-  // empty when it succeeded.
+  // compile, test, lint, oom, vm (its VM ended under it), signal, exit,
+  // lost (its worker no longer has it: how it ended is not known); empty
+  // when it succeeded.
   string failure = 10;
   int64 ended_at = 11;
   double queued_seconds = 12;
@@ -2586,6 +2596,10 @@ message FinishedCommand {
   CommandProgress progress = 30;
   // What of its output is shown, as Command.filter.
   OutputFilter filter = 31;
+  // It ran in hotbed shell, as Command.ssh.
+  bool ssh = 32;
+  // What was piped into it, as Command.input.
+  string input = 33;
 }
 
 message RunCommandRequest {
@@ -2892,8 +2906,8 @@ message ListCommandsRequest {
   // Commands that ended long ago too, as history keeps them (30 days),
   // not only live and just-ended ones.
   bool ended = 3 [(param) = {short: "e"}];
-  // Only commands whose command line holds this text, as written
-  // (case-sensitive).
+  // Only commands whose command line, description or piped-in script holds
+  // this text, as written (case-sensitive).
   string match = 4 [(param) = {short: "m"}];
   // At most this many of the commands that ended, the newest to end
   // (default 50); 0 for every one. Commands not yet ended are all listed.

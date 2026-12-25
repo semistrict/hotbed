@@ -239,8 +239,8 @@ type promoCellKey struct {
 // held, the base cells retiring, and the project base build pipeline.
 type cladefsCore struct {
 	cladefsFlavor
-	peer      cladefsPeer
-	workerDir string
+	peer        cladefsPeer
+	workerDir   string
 	store       atomic.Pointer[cladefs.Store]
 	link        cladefsdLink
 	metricsWarn daemonlog.RepeatLimiter
@@ -248,9 +248,9 @@ type cladefsCore struct {
 	// none serves one (machined embeds its daemon; tests run none).
 	metricsURL string
 
-	baseMu     ctxLock   // serializes base image provisioning (context-cancelable)
-	held       heldBases  // the project bases this node hands out
-	retirer    baseRetirer
+	baseMu              ctxLock   // serializes base image provisioning (context-cancelable)
+	held                heldBases // the project bases this node hands out
+	retirer             baseRetirer
 	imagesMu            sync.Mutex
 	baseImages          map[string]cladefs.CellRef // baseKey -> R2 base image cell; guarded by imagesMu
 	baseImageMeta       map[string]baseImageMeta   // baseKey -> image slot + LRU timestamp; guarded by imagesMu
@@ -2527,6 +2527,10 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 		return nil, (&api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is already being captured", Retryable: true}).
 			WithSuggestion("wait for the in-flight capture to finish, or inspect `hotbed project bases`")
 	}
+	if err := w.moving(); err != nil {
+		e.mu.Unlock()
+		return nil, err
+	}
 	if w.snapshotting {
 		e.mu.Unlock()
 		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is currently being snapshotted", Retryable: true}
@@ -2541,12 +2545,7 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 			running = append(running, c.cmd().Id)
 		}
 	}
-	var shells []*activeShell
-	for _, sh := range e.shells {
-		if sh.workspaceID == wsID {
-			shells = append(shells, sh)
-		}
-	}
+	shells := e.shellsInLocked(wsID)
 	if (len(running) > 0 || len(shells) > 0) && !req.GetStopCommands() {
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeConflict, "workspace %s has %d live command(s) and %d open shell(s)", wsID, len(running), len(shells)).
@@ -2575,15 +2574,8 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 			return nil, err
 		}
 	}
-	for _, sh := range shells {
-		sh.cancel()
-	}
-	for _, sh := range shells {
-		select {
-		case <-sh.done:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	if err := e.stopShells(ctx, shells, "workspace captured as base", nil); err != nil {
+		return nil, err
 	}
 	if err := e.tmpsGone(ctx, wsID); err != nil {
 		return nil, err
@@ -2662,7 +2654,9 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 // client timeout or tunnel reconnect during deploy) never aborts VM teardown or
 // skips DeleteWorkspace and orphans the workspace's cladefs cell.
 func (e *Engine) teardownForDiscard(ctx context.Context, id string) error {
-	if d, ok := e.cfg.Runtime.(interface{ TeardownForDiscard(context.Context, string) error }); ok {
+	if d, ok := e.cfg.Runtime.(interface {
+		TeardownForDiscard(context.Context, string) error
+	}); ok {
 		return d.TeardownForDiscard(ctx, id)
 	}
 	return e.cfg.Runtime.Teardown(ctx, id)
@@ -2720,6 +2714,10 @@ func (e *Engine) PrepareSnapshot(ctx context.Context, req *pb.PrepareSnapshotReq
 		why := w.ws().Reason
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", wsID, why)
+	}
+	if err := w.moving(); err != nil {
+		e.mu.Unlock()
+		return nil, err
 	}
 	if w.snapshotting {
 		e.mu.Unlock()
@@ -2786,6 +2784,10 @@ func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspac
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", wsID, why)
 	}
+	if err := w.moving(); err != nil {
+		e.mu.Unlock()
+		return nil, err
+	}
 	if w.snapshotting {
 		e.mu.Unlock()
 		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is already being snapshotted", Retryable: true}
@@ -2796,12 +2798,7 @@ func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspac
 			running = append(running, c.cmd().Id)
 		}
 	}
-	var shells []*activeShell
-	for _, sh := range e.shells {
-		if sh.workspaceID == wsID {
-			shells = append(shells, sh)
-		}
-	}
+	shells := e.shellsInLocked(wsID)
 	if (len(running) > 0 || len(shells) > 0) && !req.GetStopCommands() && !req.GetRelease() {
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeConflict, "workspace %s has %d live command(s) and %d open shell(s)", wsID, len(running), len(shells)).
@@ -2841,15 +2838,8 @@ func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspac
 			return nil, err
 		}
 	}
-	for _, sh := range shells {
-		sh.cancel()
-	}
-	for _, sh := range shells {
-		select {
-		case <-sh.done:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	if err := e.stopShells(ctx, shells, "workspace snapshotted", nil); err != nil {
+		return nil, err
 	}
 	if err := e.tmpsGone(ctx, wsID); err != nil {
 		return nil, err

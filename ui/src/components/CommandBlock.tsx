@@ -38,17 +38,20 @@ export function formatRawWithEnv(raw: string, env?: readonly string[]): string {
 export function CommandBlock({
   argv,
   args,
+  input,
   env,
   variant = "hero",
   maxLines = 16,
 }: {
   argv?: string;
   args?: readonly string[];
+  /** The script piped into it, shown as what it ran. */
+  input?: string;
   env?: string[];
   variant?: "hero" | "compact";
   maxLines?: number;
 }) {
-  const parsed = useMemo(() => unwrapCommand(args, argv), [args, argv]);
+  const parsed = useMemo(() => unwrapCommand(args, argv, input), [args, argv, input]);
   const [rawView, setRawView] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const highlighter = useHighlighter();
@@ -247,8 +250,8 @@ export function ScriptBlock({ script, maxLines = 12 }: { script: string; maxLine
  * Shows a subtle language pill (`bash` / `python`) when the command is an
  * inline script, followed by a clean preview instead of raw `bash -c '...'`.
  */
-export function CommandInline({ argv, args, className = "" }: { argv: string; args?: readonly string[]; className?: string }) {
-  const { badge, text } = useMemo(() => commandSummary(argv, args), [argv, args]);
+export function CommandInline({ argv, args, input, className = "" }: { argv: string; args?: readonly string[]; input?: string; className?: string }) {
+  const { badge, text } = useMemo(() => commandSummary(argv, args, input), [argv, args, input]);
   return (
     <span className={`inline-flex max-w-full min-w-0 items-center gap-1.5 align-bottom ${className}`} title={argv}>
       {badge && (

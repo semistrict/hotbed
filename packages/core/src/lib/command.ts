@@ -110,9 +110,14 @@ function peelWrappers(words: readonly string[]): { prefix: string[]; index: numb
 /**
  * Unwrap inline shell (`bash -lc`, `sh -euo pipefail -c`) or Python (`python3 -c`)
  * invocations from `args` without rewriting code; falls back to verbatim `rawArgv`.
+ * `input` is the script piped into a shell with no command of its own
+ * (`Command.input`): what that shell ran.
  */
-export function unwrapCommand(args?: readonly string[], rawArgv?: string): ParsedCommand {
+export function unwrapCommand(args?: readonly string[], rawArgv?: string, input?: string): ParsedCommand {
   const raw = rawArgv || (args && args.length > 0 ? shellJoinWords(args) : "");
+  if (input) {
+    return { kind: "script", language: "bash", badge: "bash", interpreter: "bash", prefix: args?.length ? [...args] : raw.split(" "), script: input, display: dedent(input), trailingArgs: [], raw };
+  }
   if (args && args.length >= 2) {
     const { prefix, index } = peelWrappers(args);
     const bin = args[index];
@@ -166,8 +171,8 @@ export function unwrapCommand(args?: readonly string[], rawArgv?: string): Parse
 }
 
 /** Compact one-line summary for narrow table cells and bars. */
-export function commandSummary(argv: string, args?: readonly string[]): { badge: string | null; text: string } {
-  const parsed = unwrapCommand(args, argv);
+export function commandSummary(argv: string, args?: readonly string[], input?: string): { badge: string | null; text: string } {
+  const parsed = unwrapCommand(args, argv, input);
   if (parsed.kind === "script") {
     const lines = parsed.display.split("\n").map((l) => l.trim()).filter((l) => l.length > 0 && !l.startsWith("#"));
     return { badge: parsed.badge, text: ((lines.length > 0 ? lines.join(" ; ") : parsed.script.trim()).replace(/\s+/g, " ")) || parsed.raw };

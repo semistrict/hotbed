@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,13 +18,15 @@ import (
 	"github.com/semistrict/hotbed/internal/settle"
 )
 
-func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
-	t.Parallel()
+// newMigrationEngines are the workers on two nodes a workspace moves between,
+// with the source's VM backend and the cladefs server both share.
+func newMigrationEngines(t *testing.T) (srcEng, dstEng *Engine, srcVMB *VMBackend, capi *strictVMCladefsClient) {
+	t.Helper()
 	ctx := t.Context()
 	// Shared fake CladeFS server across source and target engines so TakeCell /
 	// PlaceCell / PromoteEphemeralCell operate on the same cell registry.
-	capi := newStrictVMCladefsClient()
-	srcVMB, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
+	capi = newStrictVMCladefsClient()
+	srcVMB, _ = newTestVMBackend(t, capi, newFakeVMLauncher())
 	dstVMB, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
 
 	// Seed a provisioned base image so scratch workspaces fork cleanly.
@@ -51,7 +54,7 @@ func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
 	}
 	t.Cleanup(func() { srcEng.Close() })
 
-	dstEng, err := NewEngine(ctx, EngineConfig{
+	dstEng, err = NewEngine(ctx, EngineConfig{
 		Dir:              t.TempDir(),
 		NodeID:           "n-dst",
 		Host:             "vm-dst",
@@ -65,6 +68,13 @@ func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
 		t.Fatalf("NewEngine dst: %v", err)
 	}
 	t.Cleanup(func() { dstEng.Close() })
+	return srcEng, dstEng, srcVMB, capi
+}
+
+func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	srcEng, dstEng, srcVMB, capi := newMigrationEngines(t)
 
 	// 1. Create a scratch workspace on source (idle, no live VM yet).
 	ws, err := srcEng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
@@ -552,5 +562,149 @@ func TestReapStaleMigrationsAbortsOrphanedPrepare(t *testing.T) {
 		Args:        []string{"echo", "recovered"},
 	}); err != nil || cmd.Id == "" {
 		t.Fatalf("Exec after stale migration reap = (%v, %v), want queued command", cmd, err)
+	}
+}
+
+// While a workspace's move is cut over, its source takes nothing new into it:
+// the target has its commands and files as they were at the freeze, so a run
+// taken later would never start, on either node, and leave no trace. All that
+// changes a workspace is refused the same way, which the controller sends
+// again to the node the move ends on.
+func TestFrozenWorkspaceTakesNothingNew(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	eng, _, _, _ := newMigrationEngines(t)
+	eng.SetShellServer(NewShellServer(eng))
+	const ws = "ws-mig-busy"
+	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id: ws, SessionId: "s-mig", Agent: "agent-1", Project: &pb.HostedProject{Name: "scratch"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, pub := genTestKey(t)
+	changes := map[string]func() error{
+		"run": func() error {
+			_, err := eng.Exec(ctx, &pb.RunCommandRequest{Id: "cmd-late", WorkspaceId: ws, Args: []string{"true"}})
+			return err
+		},
+		"shell": func() error {
+			_, err := eng.OpenShell(ctx, &pb.OpenShellRequest{WorkspaceId: ws, PublicKey: pub})
+			return err
+		},
+		"sync": func() error {
+			_, err := eng.Sync(ctx, &pb.SyncHeader{WorkspaceId: ws, Repo: "app", Commit: strings.Repeat("a", 40), Tree: strings.Repeat("b", 40)}, strings.NewReader(""))
+			return err
+		},
+		"put": func() error {
+			_, err := eng.PutFile(ctx, &pb.PutFileRequest{WorkspaceId: ws, Path: "/work/x", Data: []byte("x")})
+			return err
+		},
+		"delete": func() error {
+			_, err := eng.DeleteFile(ctx, &pb.DeleteFileRequest{WorkspaceId: ws, Path: "/work/x"})
+			return err
+		},
+	}
+	const moving = "workspace " + ws + " is migrating to another node; retry shortly"
+
+	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2}); err != nil {
+		t.Fatal(err)
+	}
+	for what, do := range changes {
+		err := do()
+		if e := api.FromConnect(err); err == nil || e.Message != moving || e.Code != api.CodeConflict || !e.Retryable {
+			t.Errorf("%s into the frozen workspace = %v, want a retryable CONFLICT: %s", what, err, moving)
+		}
+	}
+	if got := eng.Commands(); len(got) != 0 {
+		t.Errorf("the source kept commands it refused: %v", got)
+	}
+
+	if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
+		t.Fatal(err)
+	}
+	for what, do := range changes {
+		if err := do(); err != nil && api.FromConnect(err).Message == moving {
+			t.Errorf("%s after the move was aborted = %v, want it taken", what, err)
+		}
+	}
+	if _, ok := eng.Command("cmd-late"); !ok {
+		t.Error("the run sent again after the abort was not taken")
+	}
+}
+
+// A shell holds its workspace's VM and cannot follow it: a workspace with one
+// open is not moved, rather than have the cutover wait for it to be closed.
+func TestWorkspaceWithAShellOpenDoesNotMove(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	eng, _, _, _ := newMigrationEngines(t)
+	const ws = "ws-mig-shell"
+	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id: ws, SessionId: "s-mig", Agent: "agent-1", Project: &pb.HostedProject{Name: "scratch"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	close(done)
+	eng.mu.Lock()
+	eng.shells["cmd-shell"] = fakeShell("cmd-shell", ws, func() {}, done)
+	eng.mu.Unlock()
+	prepare := func(token uint64) error {
+		_, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: token})
+		return err
+	}
+	if err := prepare(1); api.CodeOf(err) != api.CodeConflict || !strings.Contains(err.Error(), "has a shell open (cmd-shell)") {
+		t.Errorf("prepare with a shell open = %v, want CONFLICT naming it", err)
+	}
+	eng.mu.Lock()
+	delete(eng.shells, "cmd-shell")
+	eng.mu.Unlock()
+	if err := prepare(2); err != nil {
+		t.Errorf("prepare once it closed = %v", err)
+	}
+}
+
+// A freeze that waited for a sync to end while its move was aborted leaves
+// the workspace as the abort did: taking commands.
+func TestFreezeAbortedAsItWaitsStaysAborted(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	eng, _, _, _ := newMigrationEngines(t)
+	const ws = "ws-mig-late"
+	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id: ws, SessionId: "s-mig", Agent: "agent-1", Project: &pb.HostedProject{Name: "scratch"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	w := eng.workspaces[ws]
+	eng.mu.Unlock()
+	refusal := func() error {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return w.cutOver()
+	}
+	w.sync.Lock() // a sync under way
+	froze := make(chan error, 1)
+	go func() {
+		_, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2})
+		froze <- err
+	}()
+	eventuallyTrue(t, "the freeze to refuse changes", func() bool { return refusal() != nil })
+	if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
+		t.Fatal(err)
+	}
+	w.sync.Unlock()
+	if err := <-froze; api.CodeOf(err) != api.CodeConflict {
+		t.Errorf("the aborted freeze = %v, want CONFLICT", err)
+	}
+	if err := refusal(); err != nil {
+		t.Errorf("after the abort the workspace refuses changes: %v", err)
 	}
 }

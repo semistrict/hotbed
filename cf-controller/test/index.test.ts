@@ -4282,6 +4282,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 					workspaceId: "ws-slim",
 					sessionId: "",
 					argv: longArgv,
+					input: longArgv,
 					kind: "shell",
 					state: CommandState.SUCCEEDED,
 					endedAt: nowMs,
@@ -4319,11 +4320,13 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		// Long argv is truncated cleanly at a UTF-8 boundary (never splits the emoji) with "…".
 		expect(entry?.argv).toBe(`${"a".repeat(510)}…`);
 		expect(entry?.argv.includes("\uFFFD")).toBe(false);
+		expect(entry?.input).toBe(entry?.argv);
 
 		// Calling GetCommand for the same finished command returns the FULL untruncated record
 		// directly from ControllerDO SQLite/cache without mutation.
 		const full = await owner.workspaces.getCommand({ id: cmdId });
 		expect(full.argv).toBe(longArgv);
+		expect(full.input).toBe(longArgv);
 		expect(full.placement?.candidates).toHaveLength(1);
 		expect(full.placement?.candidates[0]?.hostname).toBe("ubu1");
 	});

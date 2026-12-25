@@ -69,12 +69,7 @@ func vmWorkspaceSettled(w *workspace) bool {
 // shellOpenLocked reports whether an interactive shell is open in wsID.
 // Call with e.mu held.
 func (e *Engine) shellOpenLocked(wsID string) bool {
-	for _, sh := range e.shells {
-		if sh.workspaceID == wsID {
-			return true
-		}
-	}
-	return false
+	return len(e.shellsInLocked(wsID)) > 0
 }
 
 // commandInVMLocked is a command other than except that runs, is parked or
@@ -763,9 +758,12 @@ func (e *Engine) scheduleGuestCacheReclaimLocked(now time.Time, mem sysinfo.Mem,
 // hotbed-guestd over AF_VSOCK (Connect Sync stream), without touching host paths.
 func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, commit, baseCommit string, subs []gitops.SubCheckout, timings *runtime.SyncTimings) (int, error) {
 	lockStart := time.Now()
-	releaseVM := e.useVM(wsID)
+	releaseVM, err := e.useVM(wsID)
 	if timings != nil {
 		timings.VMLockWait += time.Since(lockStart)
+	}
+	if err != nil {
+		return 0, err
 	}
 	defer releaseVM()
 	_, uid, gid := e.guestIdentity()
@@ -783,7 +781,7 @@ func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, co
 	// Sync may boot a stopped VM before command admission. Never replay a
 	// sync after the guest could have received any of the bundle.
 	var changed int
-	err := retryCladefsdWhile(ctx, time.Now, func() (err error) {
+	err = retryCladefsdWhile(ctx, time.Now, func() (err error) {
 		changed, err = e.cfg.Runtime.ApplySync(ctx, wsID, spec)
 		return err
 	}, func(reason string, err error) {
@@ -799,16 +797,25 @@ func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, co
 
 // useVM holds wsID's VM up, booting it if need be, while something other
 // than a command uses it, until the returned release: retireVMs stops no VM
-// held so.
-func (e *Engine) useVM(wsID string) (release func()) {
+// held so. It refuses one whose workspace is cut over to another node, which
+// the wait for it may have outlasted: its disk is that node's now, and what
+// is written here would be lost.
+func (e *Engine) useVM(wsID string) (release func(), err error) {
 	e.mu.Lock()
 	w, ok := e.workspaces[wsID]
 	e.mu.Unlock()
 	if !ok {
-		return func() {}
+		return func() {}, nil
 	}
 	w.vm.RLock()
-	return w.vm.RUnlock
+	e.mu.Lock()
+	err = w.cutOver()
+	e.mu.Unlock()
+	if err != nil {
+		w.vm.RUnlock()
+		return func() {}, err
+	}
+	return w.vm.RUnlock, nil
 }
 
 func (e *Engine) touchWorkspaceActive(wsID string) {
@@ -820,7 +827,11 @@ func (e *Engine) touchWorkspaceActive(wsID string) {
 }
 
 func (e *Engine) filesViaRuntime(ctx context.Context, wsID string, repos []*pb.WorkspaceRepo) ([]*pb.FileEntry, error) {
-	defer e.useVM(wsID)()
+	releaseVM, err := e.useVM(wsID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseVM()
 	e.touchWorkspaceActive(wsID)
 	refs := make([]runtime.RepoRef, len(repos))
 	for i, r := range repos {
@@ -830,7 +841,11 @@ func (e *Engine) filesViaRuntime(ctx context.Context, wsID string, repos []*pb.W
 }
 
 func (e *Engine) fileViaRuntime(ctx context.Context, wsID, path string, repos []*pb.WorkspaceRepo) (*pb.FileContent, error) {
-	defer e.useVM(wsID)()
+	releaseVM, err := e.useVM(wsID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseVM()
 	e.touchWorkspaceActive(wsID)
 	r, rel, err := repoPath(path, repos)
 	if err != nil {
@@ -852,7 +867,11 @@ func (e *Engine) fileViaRuntime(ctx context.Context, wsID, path string, repos []
 }
 
 func (e *Engine) putFileViaRuntime(ctx context.Context, wsID, absPath string, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
-	defer e.useVM(wsID)()
+	releaseVM, err := e.useVM(wsID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseVM()
 	e.touchWorkspaceActive(wsID)
 	_, uid, gid := e.guestIdentity()
 	return e.cfg.Runtime.PutFile(ctx, wsID, runtime.PutFileSpec{
@@ -867,7 +886,11 @@ func (e *Engine) putFileViaRuntime(ctx context.Context, wsID, absPath string, re
 }
 
 func (e *Engine) deleteFileViaRuntime(ctx context.Context, wsID, absPath string, recursive, force bool) (*pb.DeleteFileResponse, error) {
-	defer e.useVM(wsID)()
+	releaseVM, err := e.useVM(wsID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseVM()
 	e.touchWorkspaceActive(wsID)
 	return e.cfg.Runtime.DeleteFile(ctx, wsID, absPath, recursive, force)
 }

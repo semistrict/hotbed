@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -21,6 +22,16 @@ import (
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
+
+// fakeShell is a shell open in workspace wsID (none, for ""), which cancel
+// asks to end and done says has.
+func fakeShell(id, wsID string, cancel context.CancelFunc, done chan struct{}) *activeShell {
+	return &activeShell{
+		c:      &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: id, WorkspaceId: wsID, State: running, Ssh: true}}, out: newOutput("")},
+		cancel: cancel,
+		done:   done,
+	}
+}
 
 func genTestKey(t *testing.T) (ssh.Signer, string) {
 	t.Helper()

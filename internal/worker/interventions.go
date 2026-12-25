@@ -314,7 +314,7 @@ func (e *Engine) intervene(ctx context.Context, id string, kind pb.InterventionK
 		diagCtx, cancelDiag = context.WithTimeout(ctx, diagnoseTimeout)
 	}
 	e.mu.Lock()
-	c, ok := e.commands[id]
+	c, ok := e.commandLocked(id)
 	if !ok {
 		e.mu.Unlock()
 		if cancelDiag != nil {
@@ -380,6 +380,9 @@ func (e *Engine) intervene(ctx context.Context, id string, kind pb.InterventionK
 // canTake says why a live command cannot be stopped, paused or resumed
 // (kind) by hand, if it cannot.
 func canTake(cmd *pb.Command, kind pb.InterventionKind) error {
+	if cmd.Ssh && kind != pb.InterventionKind_INTERVENTION_KIND_STOP {
+		return shellOnly(cmd.Id, "paused, resumed or started")
+	}
 	switch kind {
 	case pb.InterventionKind_INTERVENTION_KIND_PAUSE:
 		switch {
@@ -680,7 +683,7 @@ func trimToFit(fits func() bool, sample *pb.ProcessSample, inspect *pb.InspectCo
 func (e *Engine) current(id string) (*pb.Command, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	c, ok := e.commands[id]
+	c, ok := e.commandLocked(id)
 	if !ok {
 		return nil, notFound("command", id)
 	}

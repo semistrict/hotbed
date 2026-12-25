@@ -566,7 +566,8 @@ type workspace struct {
 	snapshotDone chan struct{}
 	// migrating says a cross-node workspace migration is in flight on this
 	// worker; migrationFrozen is true while the VM is paused for cutover
-	// (until FinalizeWorkspaceMigration or AbortWorkspaceMigration).
+	// (until FinalizeWorkspaceMigration or AbortWorkspaceMigration): moving
+	// and cutOver refuse what each rules out.
 	// migrationOp is true while a migration RPC is actively executing, and
 	// migratingSince records when the last migration step started/finished so
 	// reapStaleMigrations can abort migrations orphaned by a controller reset.
@@ -999,6 +1000,9 @@ func (e *Engine) load() error {
 	}); err != nil {
 		return err
 	}
+	// Before the host's boot is checked: a shell is no work a reboot could have
+	// interrupted, nor one that quarantines the node.
+	e.endLostShells()
 	if err := e.checkHostBoot(); err != nil || e.boot.Quarantine != "" {
 		return err
 	}
@@ -1077,10 +1081,6 @@ func (e *Engine) Close() error {
 	e.mu.Lock()
 	e.closing = true
 	e.bgCancel(errWorkerStopping)
-	var active []*activeShell
-	for _, sh := range e.shells {
-		active = append(active, sh)
-	}
 	var outs []*output
 	for _, c := range e.commands {
 		c.stopProgressTimerLocked()
@@ -1105,12 +1105,7 @@ func (e *Engine) Close() error {
 	for _, o := range outs {
 		o.stopTimestampWatch()
 	}
-	for _, sh := range active {
-		sh.cancel()
-	}
-	for _, sh := range active {
-		<-sh.done
-	}
+	e.stopAllShells(shellWorkerGone)
 	e.bg.Wait()
 	if e.guest != nil {
 		e.guest.Close()
@@ -1206,6 +1201,9 @@ func (e *Engine) outputTargets() []outputTarget {
 	}
 	out := make([]outputTarget, 0, len(e.commands))
 	for id, c := range e.commands {
+		if c.cmd().Ssh { // its output is not kept
+			continue
+		}
 		out = append(out, outputTarget{
 			id:      id,
 			logPath: filepath.Join(e.logsDir(), id+".log"),

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -740,17 +742,10 @@ func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, s
 			res.StoppedCommands++
 		}
 	}
-	for _, sh := range shells {
-		sh.cancel()
+	if err := e.stopShells(ctx, shells, "cladefs system upgrade", nil); err != nil {
+		return err
 	}
-	for _, sh := range shells {
-		select {
-		case <-sh.done:
-			res.ClosedShells++
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
+	res.ClosedShells += int32(len(shells))
 	for _, wsID := range wsIDs {
 		if err := e.ReleaseWorkspace(ctx, wsID); err != nil {
 			var ae *api.Error
@@ -848,9 +843,7 @@ func (e *Engine) snapshotActiveUpgradeTargets() (cmdIDs []string, shells []*acti
 		}
 	}
 	sort.Strings(cmdIDs)
-	for _, sh := range e.shells {
-		shells = append(shells, sh)
-	}
+	shells = slices.Collect(maps.Values(e.shells))
 	for id, w := range e.workspaces {
 		st := w.ws().State
 		if st == released || w.releasing {

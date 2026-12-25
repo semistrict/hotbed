@@ -177,6 +177,7 @@ func StartShell(ctx context.Context, s Spec, sio ShellIO) (ShellHandle, error) {
 	cmd.Env = env
 
 	var ptmx, pts *os.File
+	var stdin io.Reader // nil on a terminal, which is its input
 	if sio.PTY {
 		var slavePath string
 		ptmx, pts, slavePath, err = pty.Open()
@@ -201,11 +202,11 @@ func StartShell(ctx context.Context, s Spec, sio ShellIO) (ShellHandle, error) {
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = pts, pts, pts
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	} else {
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = sio.Stdin, sio.Stdout, sio.Stderr
+		stdin, cmd.Stdout, cmd.Stderr = sio.Stdin, sio.Stdout, sio.Stderr
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := StartWithStdin(cmd, stdin); err != nil {
 		if pts != nil {
 			pts.Close()
 		}

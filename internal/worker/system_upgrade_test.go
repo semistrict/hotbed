@@ -251,14 +251,10 @@ func TestUpgradeSystemDryRunAndFullLifecycle(t *testing.T) {
 	var shellOnce sync.Once
 	var shellCancelled atomic.Bool
 	eng.mu.Lock()
-	eng.shells["sh-1"] = &activeShell{
-		id: "sh-1",
-		cancel: func() {
-			shellCancelled.Store(true)
-			shellOnce.Do(func() { close(shellDone) })
-		},
-		done: shellDone,
-	}
+	eng.shells["sh-1"] = fakeShell("sh-1", "", func() {
+		shellCancelled.Store(true)
+		shellOnce.Do(func() { close(shellDone) })
+	}, shellDone)
 	eng.workspaces["ws-1"] = &workspace{rec: &pb.WorkspaceRecord{
 		Workspace: &pb.Workspace{Id: "ws-1", Project: "app", State: idle, Runtime: "cladefs"},
 		Volume:    "ws/ws-1",
@@ -573,11 +569,7 @@ func TestUpgradeSystemFirecrackerAndKernelOnlySkipsDrain(t *testing.T) {
 	shellDone := make(chan struct{})
 	var shellCancelled atomic.Bool
 	eng.mu.Lock()
-	eng.shells["sh-live"] = &activeShell{
-		id:     "sh-live",
-		cancel: func() { shellCancelled.Store(true); close(shellDone) },
-		done:   shellDone,
-	}
+	eng.shells["sh-live"] = fakeShell("sh-live", "", func() { shellCancelled.Store(true); close(shellDone) }, shellDone)
 	eng.workspaces["ws-live"] = &workspace{rec: &pb.WorkspaceRecord{
 		Workspace: &pb.Workspace{Id: "ws-live", Project: "app", State: idle, Runtime: "vm"},
 		Volume:    "ws/ws-live",

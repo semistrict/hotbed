@@ -74,6 +74,8 @@ export interface SessionCommand {
   description: string;
   argv: string;
   args?: string[];
+  /** The script piped into it (`hotbed shell < script`). */
+  input: string;
   repoId: string;
   nodeId: string;
   workspaceId: string;
@@ -107,6 +109,7 @@ export function sessionCommands(s: Snapshot, sessionId: string): SessionCommand[
     kind: f.kind,
     description: f.description,
     argv: f.argv,
+    input: f.input,
     repoId: f.repoId,
     nodeId: f.nodeId,
     workspaceId: f.workspaceId,
@@ -143,6 +146,7 @@ function fromCommand(c: Command, now: number): SessionCommand {
     description: c.description,
     argv: c.argv,
     args: c.args,
+    input: c.input,
     repoId: c.repo,
     nodeId: c.nodeId,
     workspaceId: c.workspaceId,

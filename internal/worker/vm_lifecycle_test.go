@@ -647,7 +647,7 @@ func TestMeasuredVMStopsBeforeAnotherMeasurement(t *testing.T) {
 	}
 	shellDone := make(chan struct{})
 	eng.mu.Lock()
-	eng.shells["sh-a"] = &activeShell{id: "sh-a", workspaceID: "ws-a", cancel: func() {}, done: shellDone}
+	eng.shells["sh-a"] = fakeShell("sh-a", "ws-a", func() {}, shellDone)
 	eng.mu.Unlock()
 	t.Cleanup(func() { close(shellDone) }) // before the engine closes, waiting for its shells
 	resolver.mu.Lock()
@@ -735,7 +735,10 @@ func TestVMInUseIsNotStopped(t *testing.T) {
 		return resolver.stopCount["ws-use"]
 	}
 
-	release := eng.useVM("ws-use")
+	release, err := eng.useVM("ws-use")
+	if err != nil {
+		t.Fatal(err)
+	}
 	eng.step(t.Context())
 	if n := stops(); n != 0 {
 		t.Fatalf("ws-use stopped %d times while in use, want 0", n)
@@ -756,7 +759,7 @@ func TestSizedCommandWaitsForAShellsVM(t *testing.T) {
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-sh", *now)
 	eng.mu.Lock()
-	eng.shells["sh-1"] = &activeShell{id: "sh-1", workspaceID: "ws-sh", done: make(chan struct{})}
+	eng.shells["sh-1"] = fakeShell("sh-1", "ws-sh", nil, make(chan struct{}))
 	eng.mu.Unlock()
 	t.Cleanup(func() { // the shell closes before the engine does
 		eng.mu.Lock()
@@ -837,7 +840,10 @@ func TestSizedCommandWaitsWhileItsVMIsInUse(t *testing.T) {
 	eng, resolver, _, now := newLifecycleTestEngine(t)
 	seedTestVMWorkspace(t, eng, resolver, "ws-busy", *now)
 	ctx := t.Context()
-	release := eng.useVM("ws-busy")
+	release, err := eng.useVM("ws-busy")
+	if err != nil {
+		t.Fatal(err)
+	}
 	c, err := eng.Exec(ctx, &pb.RunCommandRequest{Id: "cmd-sz2", WorkspaceId: "ws-busy", VmMemoryBytes: 1 << 30, Args: []string{"/bin/sh", "-c", "sleep 60"}})
 	if err != nil {
 		t.Fatalf("Exec: %v", err)

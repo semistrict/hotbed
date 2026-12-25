@@ -3112,8 +3112,9 @@ type WorkspaceServiceClient interface {
 	// shell (or command) in a workspace on this worker.
 	OpenShell(context.Context, *v1.OpenShellRequest) (*v1.OpenShellResponse, error)
 	GetCommand(context.Context, *v1.GetCommandRequest) (*v1.Command, error)
-	// List a session's commands, live and just ended (-p for a project, --all
-	// for every session, -e for 30-day history).
+	// List a session's commands, those of hotbed run and hotbed shell alike,
+	// live and just ended (-p for a project, --all for every session, -e for
+	// 30-day history).
 	ListCommands(context.Context, *v1.ListCommandsRequest) (*v1.ListCommandsResponse, error)
 	// StopCommand ends a command: a queued one never starts, a started one is
 	// stopped. With diagnose, what it is doing is taken first, and kept
@@ -3413,8 +3414,9 @@ type WorkspaceServiceHandler interface {
 	// shell (or command) in a workspace on this worker.
 	OpenShell(context.Context, *v1.OpenShellRequest) (*v1.OpenShellResponse, error)
 	GetCommand(context.Context, *v1.GetCommandRequest) (*v1.Command, error)
-	// List a session's commands, live and just ended (-p for a project, --all
-	// for every session, -e for 30-day history).
+	// List a session's commands, those of hotbed run and hotbed shell alike,
+	// live and just ended (-p for a project, --all for every session, -e for
+	// 30-day history).
 	ListCommands(context.Context, *v1.ListCommandsRequest) (*v1.ListCommandsResponse, error)
 	// StopCommand ends a command: a queued one never starts, a started one is
 	// stopped. With diagnose, what it is doing is taken first, and kept

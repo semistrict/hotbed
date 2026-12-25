@@ -87,6 +87,7 @@ import {
 	type OutputFilter,
 	type PlacementDecision,
 	type Project,
+	type PutFileRequest,
 	type RunCommandRequest,
 	type Session,
 	type Step,
@@ -104,7 +105,7 @@ import {
 } from "../context.ts";
 import { parseDurationMs } from "../durations.ts";
 import { waitAtMost } from "../waits.ts";
-import { ErrorCode, codeOf, fromWorkerError, hotbedError } from "../errors.ts";
+import { ErrorCode, codeOf, fromWorkerError, hotbedError, type HotbedError } from "../errors.ts";
 import { SAFE_SYNC_BUNDLE_ID_RE, syncBundleR2Key } from "../sync-bundles-route.ts";
 import { checkCommandDescription, newCommandId, newId } from "../ids.ts";
 import { DEFAULT_QUEUE_LIMIT_MS, queueExpiredError } from "../queue-limit.ts";
@@ -288,7 +289,16 @@ function commandOfHistory(f: FinishedCommand): Command {
 		placement: f.placement ? clone(PlacementDecisionSchema, f.placement) : undefined,
 		progress: f.progress ? clone(CommandProgressSchema, f.progress) : undefined,
 		filter: f.filter ? clone(OutputFilterSchema, f.filter) : undefined,
+		ssh: f.ssh,
+		input: f.input,
 	});
+}
+
+/** Whether `c`'s command line, description or piped-in script holds `match` (ListCommandsRequest.match). */
+function matchesCommand(c: Command, match: string): boolean {
+	return (
+		!match || c.argv.includes(match) || c.description.includes(match) || c.input.includes(match)
+	);
 }
 
 /**
@@ -296,6 +306,9 @@ function commandOfHistory(f: FinishedCommand): Command {
  * query's exclude and repeated grep (internal/worker/output_query.go).
  */
 const OUTPUT_FILTER_CAPABILITY = "output-filter";
+
+/** How often a call refused because its workspace is moving is sent, each after a move of it ended. */
+const MAX_MOVE_SENDS = 4;
 
 /** Whether f filters anything (outq.FilterEmpty's opposite). */
 function hasOutputFilter(f: OutputFilter | undefined): boolean {
@@ -472,6 +485,56 @@ export function createWorkspaceService(
 		const sess = ctrl.store.sessions.live(row.session, ctrl.now());
 		const { host } = ensureOnlineWorker(row.node);
 		return { host, row, project: sess.project };
+	}
+
+	/**
+	 * Whether `failure` is node `nodeId`'s worker refusing a call, with nothing
+	 * done, because workspace `id` is moving off it (workspace.moving in
+	 * internal/worker/migrate.go) or has (it knows it no more).
+	 */
+	function refusedByMove(id: string, nodeId: string, failure: HotbedError): boolean {
+		if (failure.code === ErrorCode.NotFound) {
+			return ctrl.store.workspaces.get(id).node !== nodeId;
+		}
+		return (
+			failure.code === ErrorCode.Conflict &&
+			failure.retryable &&
+			failure.message.includes("migrating")
+		);
+	}
+
+	/**
+	 * Waits until no move of workspace `id` is under way: its node starts no
+	 * work in it from the move's start. What only reads or changes its files
+	 * waits for no more than the cutover (awaitMigrationCutover).
+	 */
+	async function moveOver(id: string): Promise<void> {
+		await ctrl.activeMigrationPromises.get(id);
+		await ctrl.awaitMigrationCutover(id);
+	}
+
+	/**
+	 * Calls the worker of workspace `id`, on the node a move of it leaves it
+	 * on, once `ready` (moveOver, for what starts work). One already on its way
+	 * to the node it leaves is refused there (refusedByMove) and sent again.
+	 * One that failed any other way may have been done, so never is.
+	 */
+	async function onWorkspaceNode<T>(
+		id: string,
+		call: (at: ReturnType<typeof workspaceOf>) => Promise<T>,
+		ready = (ws: string) => ctrl.awaitMigrationCutover(ws),
+	): Promise<T> {
+		for (let sent = 1; ; sent++) {
+			await ready(id);
+			const at = workspaceOf(id);
+			try {
+				return await call(at);
+			} catch (err) {
+				const failure = fromWorkerError(at.host, err);
+				if (sent >= MAX_MOVE_SENDS || !refusedByMove(id, at.row.node, failure)) throw failure;
+				await ctrl.activeMigrationPromises.get(id);
+			}
+		}
 	}
 
 	/**
@@ -2269,106 +2332,78 @@ export function createWorkspaceService(
 	}
 
 	async function runCommandInternal(req: RunCommandRequest): Promise<Command> {
-		const desc = checkCommandDescription(req.description);
-		const cmdId = req.id || newCommandId(desc);
-		for (let attempt = 0; attempt < 3; attempt++) {
-			const inflightMig = ctrl.activeMigrationPromises?.get(req.workspaceId);
-			if (inflightMig) await inflightMig;
-			await ctrl.awaitMigrationCutover?.(req.workspaceId);
+		const fwd = clone(RunCommandRequestSchema, req);
+		fwd.description = checkCommandDescription(fwd.description);
+		if (!fwd.id) fwd.id = newCommandId(fwd.description);
+		return onWorkspaceNode(req.workspaceId, (at) => sendCommand(fwd, at, req.id !== ""), moveOver);
+	}
 
-			const { host, row, project } = workspaceOf(req.workspaceId);
-			if (hasOutputFilter(req.filter)) {
-				requireCapability(
-					row.node,
-					host,
-					OUTPUT_FILTER_CAPABILITY,
-					"output filters (--grep, --exclude, --head, --tail)",
-				);
-			}
-			const fwd = clone(RunCommandRequestSchema, req);
-			fwd.description = desc;
-			fwd.id = cmdId;
-			// Only publish confirmed commands. A worker event may register a command
-			// while its RPC is in flight. Losing the reply must never erase that route.
-			const register = () => {
-				ctrl.store.commands.add(fwd.id, row.session, row.node, row.id, ctrl.now());
-				ctrl.noteRecentWorkspaceCommand?.(row.id, fwd.id, ctrl.now());
-			};
-			ctrl.noteSessionWork(row.session);
-			const endCmd = ctrl.beginWorkspaceCommand?.(row.id, row.node);
-			let retryForMigration = false;
-			try {
-				const cmd = await ctrl.tunnel.callUnary(
-					row.node,
-					host,
-					"/hotbed.v1.WorkspaceService/RunCommand",
-					RunCommandRequestSchema,
-					fwd,
-					CommandSchema,
-					WORKER_RPC_TIMEOUT_MS,
-				);
-				register();
-				cmd.project = project;
-				return cmd;
-			} catch (err) {
-				const failure = fromWorkerError(host, err);
-				let movedAway = false;
-				if (failure.code === ErrorCode.NotFound) {
-					try {
-						movedAway = ctrl.store.workspaces.get(req.workspaceId).node !== row.node;
-					} catch {
-						movedAway = false;
-					}
-				}
-				const migratingConflict =
-					failure.code === ErrorCode.Conflict &&
-					failure.retryable &&
-					failure.message.includes("migrating");
-				if (attempt < 2 && (migratingConflict || movedAway)) {
-					retryForMigration = true;
-				} else {
-					if (failure.code === ErrorCode.Conflict && req.id) {
-						// A retry can beat the queued event. Restore routing for GetCommand
-						// and output only if this worker confirms the original workspace.
-						const existing = await ctrl.tunnel
-							.callUnary(
-								row.node,
-								host,
-								"/hotbed.v1.WorkspaceService/GetCommand",
-								GetCommandRequestSchema,
-								create(GetCommandRequestSchema, { id: fwd.id }),
-								CommandSchema,
-								WORKER_RPC_TIMEOUT_MS,
-							)
-							.catch((lookupErr: unknown) => {
-								const lookupFailure = fromWorkerError(host, lookupErr);
-								if (isUnreachable(lookupFailure)) throw lookupFailure;
-								return undefined;
-							});
-						if (
-							existing?.id === fwd.id &&
-							existing.workspaceId === row.id &&
-							existing.sessionId === row.session
-						)
-							register();
-					}
-					throw failure;
-				}
-			} finally {
-				endCmd?.();
-			}
-			if (retryForMigration) {
-				const mig = ctrl.activeMigrationPromises?.get(req.workspaceId);
-				if (mig) await mig;
-				await ctrl.awaitMigrationCutover?.(req.workspaceId);
-				continue;
-			}
+	/** Sends run `fwd` to the worker its workspace is on; `named` when its caller chose its ID, and so may be sending it again. */
+	async function sendCommand(
+		fwd: RunCommandRequest,
+		{ host, row, project }: ReturnType<typeof workspaceOf>,
+		named: boolean,
+	): Promise<Command> {
+		if (hasOutputFilter(fwd.filter)) {
+			requireCapability(
+				row.node,
+				host,
+				OUTPUT_FILTER_CAPABILITY,
+				"output filters (--grep, --exclude, --head, --tail)",
+			);
 		}
-		throw hotbedError(
-			ErrorCode.Conflict,
-			`workspace ${req.workspaceId} is migrating to another node; retry shortly`,
-			{ retryable: true },
-		);
+		// Only publish confirmed commands. A worker event may register a command
+		// while its RPC is in flight. Losing the reply must never erase that route.
+		const register = () => {
+			ctrl.store.commands.add(fwd.id, row.session, row.node, row.id, ctrl.now());
+			ctrl.noteRecentWorkspaceCommand(row.id, fwd.id, ctrl.now());
+		};
+		ctrl.noteSessionWork(row.session);
+		const endCmd = ctrl.beginWorkspaceCommand(row.id, row.node);
+		try {
+			const cmd = await ctrl.tunnel.callUnary(
+				row.node,
+				host,
+				"/hotbed.v1.WorkspaceService/RunCommand",
+				RunCommandRequestSchema,
+				fwd,
+				CommandSchema,
+				WORKER_RPC_TIMEOUT_MS,
+			);
+			register();
+			cmd.project = project;
+			return cmd;
+		} catch (err) {
+			const failure = fromWorkerError(host, err);
+			if (failure.code === ErrorCode.Conflict && named) {
+				// A retry can beat the queued event. Restore routing for GetCommand
+				// and output only if this worker confirms the original workspace.
+				const existing = await ctrl.tunnel
+					.callUnary(
+						row.node,
+						host,
+						"/hotbed.v1.WorkspaceService/GetCommand",
+						GetCommandRequestSchema,
+						create(GetCommandRequestSchema, { id: fwd.id }),
+						CommandSchema,
+						WORKER_RPC_TIMEOUT_MS,
+					)
+					.catch((lookupErr: unknown) => {
+						const lookupFailure = fromWorkerError(host, lookupErr);
+						if (isUnreachable(lookupFailure)) throw lookupFailure;
+						return undefined;
+					});
+				if (
+					existing?.id === fwd.id &&
+					existing.workspaceId === row.id &&
+					existing.sessionId === row.session
+				)
+					register();
+			}
+			throw failure;
+		} finally {
+			endCmd();
+		}
 	}
 
 	async function byHand(
@@ -2572,9 +2607,7 @@ export function createWorkspaceService(
 			}
 			const head = first.value;
 			const header = first.value.msg.value;
-			const inflightMig = ctrl.activeMigrationPromises?.get(header.workspaceId);
-			if (inflightMig) await inflightMig;
-			await ctrl.awaitMigrationCutover?.(header.workspaceId);
+			await moveOver(header.workspaceId);
 			const { host, row } = workspaceOf(header.workspaceId);
 			ctrl.noteSessionWork(row.session);
 			const endWork = ctrl.beginActiveSessionWork(row.session);
@@ -2584,6 +2617,8 @@ export function createWorkspaceService(
 			let stagedKey = "";
 			let stagedObj: R2ObjectBody | null = null;
 			let syncOk = false;
+			// Whether the client will send this sync again, staged bundle and all.
+			let willRetry = false;
 			try {
 				if (stagedId) {
 					if (!SAFE_SYNC_BUNDLE_ID_RE.test(stagedId)) {
@@ -2664,10 +2699,21 @@ export function createWorkspaceService(
 					syncOk = true;
 					return res;
 				} catch (err) {
-					throw fromWorkerError(host, err);
+					let failure = fromWorkerError(host, err);
+					// The client's stream is read once, so a sync a move refuses
+					// cannot be sent on from here: its client sends it again, as
+					// it does whenever the worker is out of reach.
+					if (refusedByMove(header.workspaceId, row.node, failure)) {
+						failure = hotbedError(ErrorCode.WorkerUnreachable, failure.message, {
+							retryable: true,
+						});
+					}
+					willRetry = failure.code === ErrorCode.WorkerUnreachable && failure.retryable;
+					throw failure;
 				}
 			} finally {
-				if (stagedKey && bucket) {
+				// One never sent again goes with its expiresAt (sweepCIObjects).
+				if (stagedKey && bucket && !willRetry) {
 					await bucket.delete(stagedKey).catch(() => {});
 				}
 				endSync?.(syncOk);
@@ -2676,9 +2722,8 @@ export function createWorkspaceService(
 		},
 
 		async listFiles(req) {
-			const { host, row } = workspaceOf(req.workspaceId);
-			try {
-				return await ctrl.tunnel.callUnary(
+			return onWorkspaceNode(req.workspaceId, ({ host, row }) =>
+				ctrl.tunnel.callUnary(
 					row.node,
 					host,
 					"/hotbed.v1.WorkspaceService/ListFiles",
@@ -2686,16 +2731,13 @@ export function createWorkspaceService(
 					req,
 					ListFilesResponseSchema,
 					FILE_RPC_TIMEOUT_MS,
-				);
-			} catch (err) {
-				throw fromWorkerError(host, err);
-			}
+				),
+			);
 		},
 
 		async getFile(req) {
-			const { host, row } = workspaceOf(req.workspaceId);
-			try {
-				return await ctrl.tunnel.callUnary(
+			return onWorkspaceNode(req.workspaceId, ({ host, row }) =>
+				ctrl.tunnel.callUnary(
 					row.node,
 					host,
 					"/hotbed.v1.WorkspaceService/GetFile",
@@ -2703,15 +2745,14 @@ export function createWorkspaceService(
 					req,
 					FileContentSchema,
 					FILE_RPC_TIMEOUT_MS,
-				);
-			} catch (err) {
-				throw fromWorkerError(host, err);
-			}
+				),
+			);
 		},
 
 		async *downloadFiles(req, ctx) {
 			// Relayed as the caller reads it (the tunnel's window): an
 			// archive of any size passes through, never kept whole.
+			await ctrl.awaitMigrationCutover(req.workspaceId);
 			const { host, row } = workspaceOf(req.workspaceId);
 			try {
 				yield* ctrl.tunnel.callServerStream(
@@ -2729,52 +2770,41 @@ export function createWorkspaceService(
 		},
 
 		async putFile(req) {
-			const { host, row } = workspaceOf(req.workspaceId);
-			try {
-				if (req.data.byteLength <= PUT_FILE_CHUNK_BYTES) {
-					return await ctrl.tunnel.callUnary(
+			const put = (part: PutFileRequest) =>
+				onWorkspaceNode(req.workspaceId, ({ host, row }) =>
+					ctrl.tunnel.callUnary(
 						row.node,
 						host,
 						"/hotbed.v1.WorkspaceService/PutFile",
 						PutFileRequestSchema,
-						req,
+						part,
 						PutFileResponseSchema,
 						FILE_RPC_TIMEOUT_MS,
-					);
-				}
-				// Transparently chunk payloads larger than 512 KiB so every tunnel
-				// WebSocket frame stays well below Cloudflare DO's 1 MiB limit.
-				let lastResp = create(PutFileResponseSchema, { path: req.path, sizeBytes: 0n });
-				for (let offset = 0; offset < req.data.byteLength; offset += PUT_FILE_CHUNK_BYTES) {
-					const end = Math.min(offset + PUT_FILE_CHUNK_BYTES, req.data.byteLength);
-					const chunkReq = create(PutFileRequestSchema, {
+					),
+				);
+			if (req.data.byteLength <= PUT_FILE_CHUNK_BYTES) return put(req);
+			// Transparently chunk payloads larger than 512 KiB so every tunnel
+			// WebSocket frame stays well below Cloudflare DO's 1 MiB limit.
+			let lastResp = create(PutFileResponseSchema, { path: req.path, sizeBytes: 0n });
+			for (let offset = 0; offset < req.data.byteLength; offset += PUT_FILE_CHUNK_BYTES) {
+				const end = Math.min(offset + PUT_FILE_CHUNK_BYTES, req.data.byteLength);
+				lastResp = await put(
+					create(PutFileRequestSchema, {
 						workspaceId: req.workspaceId,
 						path: req.path,
 						data: req.data.subarray(offset, end),
 						mode: req.mode,
 						mkdirParents: offset === 0 ? req.mkdirParents : false,
 						append: offset === 0 ? req.append : true,
-					});
-					lastResp = await ctrl.tunnel.callUnary(
-						row.node,
-						host,
-						"/hotbed.v1.WorkspaceService/PutFile",
-						PutFileRequestSchema,
-						chunkReq,
-						PutFileResponseSchema,
-						FILE_RPC_TIMEOUT_MS,
-					);
-				}
-				return lastResp;
-			} catch (err) {
-				throw fromWorkerError(host, err);
+					}),
+				);
 			}
+			return lastResp;
 		},
 
 		async deleteFile(req) {
-			const { host, row } = workspaceOf(req.workspaceId);
-			try {
-				return await ctrl.tunnel.callUnary(
+			return onWorkspaceNode(req.workspaceId, ({ host, row }) =>
+				ctrl.tunnel.callUnary(
 					row.node,
 					host,
 					"/hotbed.v1.WorkspaceService/DeleteFile",
@@ -2782,10 +2812,8 @@ export function createWorkspaceService(
 					req,
 					DeleteFileResponseSchema,
 					FILE_RPC_TIMEOUT_MS,
-				);
-			} catch (err) {
-				throw fromWorkerError(host, err);
-			}
+				),
+			);
 		},
 
 		async prepareSnapshot(req) {
@@ -3085,23 +3113,20 @@ export function createWorkspaceService(
 		},
 
 		async openShell(req) {
-			const inflightMig = ctrl.activeMigrationPromises?.get(req.workspaceId);
-			if (inflightMig) await inflightMig;
-			await ctrl.awaitMigrationCutover?.(req.workspaceId);
-			const { host, row } = workspaceOf(req.workspaceId);
-			try {
-				return await ctrl.tunnel.callUnary(
-					row.node,
-					host,
-					"/hotbed.v1.WorkspaceService/OpenShell",
-					OpenShellRequestSchema,
-					req,
-					OpenShellResponseSchema,
-					WORKER_RPC_TIMEOUT_MS,
-				);
-			} catch (err) {
-				throw fromWorkerError(host, err);
-			}
+			return onWorkspaceNode(
+				req.workspaceId,
+				({ host, row }) =>
+					ctrl.tunnel.callUnary(
+						row.node,
+						host,
+						"/hotbed.v1.WorkspaceService/OpenShell",
+						OpenShellRequestSchema,
+						req,
+						OpenShellResponseSchema,
+						WORKER_RPC_TIMEOUT_MS,
+					),
+				moveOver,
+			);
 		},
 
 		async getCommand(req, ctx) {
@@ -3260,8 +3285,7 @@ export function createWorkspaceService(
 					for (const c of liveCmds) {
 						if (req.sessionId && c.sessionId !== req.sessionId) continue;
 						if (req.project && c.project !== req.project) continue;
-						if (req.match && !c.argv.includes(req.match) && !c.description.includes(req.match))
-							continue;
+						if (!matchesCommand(c, req.match)) continue;
 						if (c.endedAt === undefined) running.push(c);
 						else endedView.push(c);
 					}
@@ -3275,8 +3299,7 @@ export function createWorkspaceService(
 					if (req.sessionId && c.sessionId !== req.sessionId) continue;
 					const proj = fallbackProj.get(c.sessionId) || c.project;
 					if (req.project && proj !== req.project) continue;
-					if (req.match && !c.argv.includes(req.match) && !c.description.includes(req.match))
-						continue;
+					if (!matchesCommand(c, req.match)) continue;
 					const hydrated = hydrateCommandView(c, nv, proj, cmdUsage);
 					if (hydrated.endedAt === undefined) running.push(hydrated);
 					else endedView.push(hydrated);
@@ -3614,9 +3637,11 @@ export function createWorkspaceService(
 				if (codeOf(err) !== ErrorCode.NotFound) return null;
 				const f = ctrl.store.commands.finished(req.id);
 				if (!f) return null;
-				const note = f.reason
-					? `no log on worker: ${f.reason}`
-					: "no log on worker (command ended without output or its log was pruned)";
+				const note = f.ssh
+					? "its output is not kept: it ran in hotbed shell"
+					: f.reason
+						? `no log on worker: ${f.reason}`
+						: "no log on worker (command ended without output or its log was pruned)";
 				return create(OutputQuerySchema, {
 					commandId: req.id,
 					state: f.state,

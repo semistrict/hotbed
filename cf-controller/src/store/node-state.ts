@@ -33,7 +33,7 @@ import { isCommandLive } from "../wakeups.ts";
 import { create, clone, type DescMessage, type MessageShape } from "@bufbuild/protobuf";
 import { idChunks, marshal, truncateUtf8, unmarshal, type SqlKernel } from "./kernel.ts";
 import type { CaptureStore } from "./captures.ts";
-import type { CommandStore } from "./commands.ts";
+import { historyOfCommand, historyOfLostCommand, type CommandStore } from "./commands.ts";
 import type { FreshenStore } from "./freshens.ts";
 import type { SessionStore } from "./sessions.ts";
 import type { WorkspaceStore } from "./workspaces.ts";
@@ -569,6 +569,9 @@ export class NodeStateStore {
 			const owner = this.commands.ownerOf(c.id);
 			if (owner !== null && owner !== nodeId) continue;
 			out.lost.push(c.id);
+			if (c.kind !== "freshen") {
+				this.commands.addHistory(nodeId, historyOfLostCommand(c, nowMs, LOST_DETAIL));
+			}
 			const lost = clone(CommandSchema, c);
 			lost.state = CommandState.CANCELLED;
 			if (
@@ -649,6 +652,12 @@ export class NodeStateStore {
 				this.freshens.upsertFromCommand(nodeId, c, "", "", nowMs);
 			}
 			this.commands.add(c.id, c.sessionId, nodeId, c.workspaceId, Number(c.queuedAt));
+			// The event of its end, which carries its history, may be one the
+			// checkpoint stands in for. History keeps no freshen: freshens do.
+			if (c.kind !== "freshen" && !isCommandLive(c.state) && c.endedAt !== undefined) {
+				const f = historyOfCommand(c, c.state === CommandState.FAILED ? "exit" : "");
+				if (this.commands.addHistory(nodeId, f)) out.finished = true;
+			}
 		}
 		for (const ps of cp.projectSteps) {
 			if (ps.project) {

@@ -60,13 +60,16 @@ const maxFeedCommandLabelRunes = 120
 
 // feedCommandLabel returns a concise, single-line label for cmd in feed events
 // (`hotbed node show`, `hotbed events`, Cockpit feed). It prefers Description
-// (e.g. a CI job name or `-d` summary) over raw Argv, collapses newlines/tabs,
-// and bounds length so multi-line inline scripts do not bloat event storage or
+// (e.g. a CI job name or `-d` summary) over raw Argv (with what was piped into
+// it, for a shell), collapses newlines/tabs, and bounds length so multi-line inline scripts do not bloat event storage or
 // CLI output.
 func feedCommandLabel(cmd *pb.Command) string {
 	raw := strings.TrimSpace(cmd.GetDescription())
 	if raw == "" {
 		raw = cmd.GetArgv()
+		if in := cmd.GetInput(); in != "" {
+			raw += " < " + in
+		}
 	}
 	s := strings.Join(strings.Fields(raw), " ")
 	if utf8.RuneCountInString(s) <= maxFeedCommandLabelRunes {
@@ -264,7 +267,7 @@ func (e *Engine) memoryCheckpoint() (*pb.Checkpoint, error) {
 	for _, w := range e.workspaces {
 		cp.Workspaces = append(cp.Workspaces, clone(w.ws()))
 	}
-	for _, c := range e.commands {
+	for _, c := range e.everyCommandLocked() {
 		cp.Commands = append(cp.Commands, clone(c.cmd()))
 	}
 	for _, ps := range e.projectSteps {

@@ -21,14 +21,14 @@ import { Crumbs } from "../components/Crumbs";
 import { commandRuntime, FAILURE } from "../components/CommandTable";
 import { ContinuousProfilePanel } from "../components/ContinuousProfilePanel";
 import { LiveDiagnosticsPanel } from "../components/LiveDiagnosticsPanel";
-import { Card, StatTile } from "../components/Panel";
+import { Card, Empty, StatTile } from "../components/Panel";
 import { BenchTag, KindTag, RuntimeBadge, StateBadge } from "../components/StateBadges";
 import { nodeName, useCommand } from "../lib/data";
 import { endedExit, endedHow } from "../lib/exit";
 import { useHeld } from "../lib/follow";
 import { ago, bytes, duration, hhmmss, hhmmssms, limit, speedup } from "../lib/format";
 import type { CommandSearch } from "../router";
-import { isLive } from "../lib/live";
+import { canInspect, isLive } from "../lib/live";
 import { searchLog, type LogMatch } from "../lib/logsearch";
 import { describeOutputFilter, hasOutputFilter } from "../lib/outputFilter";
 import { samplings, useTaking } from "../lib/sampling";
@@ -73,7 +73,7 @@ function CommandView({
   const navigate = useNavigate({ from: "/commands/$id" });
   const qc = useQueryClient();
   const running = Boolean(live && isLive(live));
-  const canSample = running && live?.state !== CommandState.QUEUED;
+  const canSample = live !== null && canInspect(live);
   // Once the command ran here, its diagnostics stay on the page after it ends.
   const [ranHere, setRanHere] = useState(running);
   if (running && !ranHere) setRanHere(true);
@@ -115,6 +115,7 @@ function CommandView({
 
   const now = Number(s.now);
   const argv = live?.argv ?? detail?.argv ?? done?.argv ?? "";
+  const input = live?.input ?? detail?.input ?? done?.input ?? "";
   const description = live?.description || done?.description || "";
   const state = live?.state ?? done?.state ?? CommandState.SUCCEEDED;
   const workspaceId = live?.workspaceId ?? done?.workspaceId ?? "";
@@ -247,7 +248,7 @@ function CommandView({
         </div>
         {live && activeAct && <ByHandForm key={`${id}-${activeAct}`} command={live} act={activeAct} onDone={() => setAct(null)} />}
         {description && <h1 className="mt-2 font-sans text-lg font-semibold text-foreground">{description}</h1>}
-        <CommandBlock key={id} argv={argv} args={live?.args} />
+        <CommandBlock key={id} argv={argv} args={live?.args} input={input} />
         <p className="mt-2 text-[13px] text-muted-foreground">
           {sessionId && (
             <>
@@ -336,7 +337,7 @@ function CommandView({
       )}
 
       {/* Opt-in Linux process inspection & active tracing (strace, perf, stacks, eBPF): zero overhead until clicked. */}
-      {ranHere && <LiveDiagnosticsPanel id={id} ended={!running} onSamplePid={canSample ? takeSample : undefined} />}
+      {ranHere && !live?.ssh && !done?.ssh && <LiveDiagnosticsPanel id={id} ended={!running} onSamplePid={canSample ? takeSample : undefined} />}
 
       {/* Always-on OpenTelemetry eBPF continuous profile: queryable both while running and after exit. */}
       <ContinuousProfilePanel id={id} live={running} />
@@ -344,7 +345,13 @@ function CommandView({
       {/* minmax(0,…) keeps long log lines from widening the column past the page: the log scrolls in its own box.
           The log keeps its place in the tree as the command ends, so its search and scroll stay. */}
       <div className={`grid grid-cols-[minmax(0,1fr)] gap-4 ${live ? "lg:grid-cols-[minmax(0,1fr)_320px]" : ""}`}>
-        <LogCard id={id} live={running} tty={Boolean(live?.tty)} filter={live?.filter ?? done?.filter} />
+        {live?.ssh || done?.ssh ? (
+          <Card title="Output" sub="Not kept">
+            <Empty>Hotbed keeps when a shell ran and how it ended, not what it printed.</Empty>
+          </Card>
+        ) : (
+          <LogCard id={id} live={running} tty={Boolean(live?.tty)} filter={live?.filter ?? done?.filter} />
+        )}
         {live && (
           <div className="space-y-4">
             {live.limits &&

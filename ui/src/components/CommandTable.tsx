@@ -14,6 +14,7 @@ import {
 import { CommandState, commandStateLabel, type Command, type FinishedCommand, type PlacementDecision, type Snapshot } from "../api";
 import { nodeName } from "../lib/data";
 import { ago, bytes, duration, limit, speedup } from "../lib/format";
+import { canInspect } from "../lib/live";
 import { useProject } from "../lib/project";
 import { commandProject } from "../lib/projects";
 import { placementRequirements } from "./Admission";
@@ -67,6 +68,7 @@ export function liveCommandSearchValues(
     c.description,
     c.argv,
     c.args.join(" "),
+    c.input,
     c.kind,
     c.bench ? "bench" : "",
     c.url,
@@ -97,6 +99,7 @@ export function finishedCommandSearchValues(
     commandStateLabel(c.state),
     c.description,
     c.argv,
+    c.input,
     c.kind,
     c.bench ? "bench" : "",
     c.sessionId,
@@ -214,7 +217,7 @@ export function LiveCommandTable({
                     {runtime && <RuntimeBadge runtime={runtime} />}
                     {c.bench && <BenchTag />}
                     {canStartNow(c) && <StartNowButton command={c} />}
-                    {c.state !== CommandState.QUEUED && (
+                    {canInspect(c) && (
                       <Link
                         to="/commands/$id"
                         params={{ id: c.id }}
@@ -229,7 +232,7 @@ export function LiveCommandTable({
 
                   <Link to="/commands/$id" params={{ id: c.id }} className="mt-2 block text-[12px] text-foreground hover:text-primary">
                     {c.description && <div className="mb-0.5 font-sans text-[12.5px] font-medium text-foreground">{c.description}</div>}
-                    <CommandInline argv={c.argv} args={c.args} className={c.description ? "text-[11px] text-muted-foreground" : undefined} />
+                    <CommandInline argv={c.argv} args={c.args} input={c.input} className={c.description ? "text-[11px] text-muted-foreground" : undefined} />
                   </Link>
 
                   <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-muted-foreground">
@@ -311,13 +314,13 @@ export function LiveCommandTable({
                       <TableCell className="max-w-[320px] px-2 py-2.5 whitespace-normal">
                         <Link to="/commands/$id" params={{ id: c.id }} className="block font-mono text-[11.5px] text-foreground hover:text-primary">
                           {c.description && <div className="mb-0.5 font-sans text-[12px] font-medium text-foreground">{c.description}</div>}
-                          <CommandInline argv={c.argv} args={c.args} className={c.description ? "text-[11px] text-muted-foreground" : undefined} />
+                          <CommandInline argv={c.argv} args={c.args} input={c.input} className={c.description ? "text-[11px] text-muted-foreground" : undefined} />
                         </Link>
                         <div className="mt-0.5 flex flex-wrap items-center gap-2">
                           <KindTag kind={c.kind} />
                           {c.bench && <BenchTag />}
                           {canStartNow(c) && <StartNowButton command={c} />}
-                          {c.state !== CommandState.QUEUED && (
+                          {canInspect(c) && (
                             <Link
                               to="/commands/$id"
                               params={{ id: c.id }}
@@ -448,7 +451,7 @@ export function HistoryTable({
 
                   <Link to="/commands/$id" params={{ id: c.id }} className="mt-1.5 block text-[11.5px] text-foreground hover:text-primary">
                     {c.description && <div className="mb-0.5 font-sans text-[12px] font-medium text-foreground">{c.description}</div>}
-                    <CommandInline argv={c.argv} className={c.description ? "text-[10.5px] text-muted-foreground" : undefined} />
+                    <CommandInline argv={c.argv} input={c.input} className={c.description ? "text-[10.5px] text-muted-foreground" : undefined} />
                   </Link>
 
                   <div className="num mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-muted-foreground">
@@ -499,7 +502,7 @@ export function HistoryTable({
                     <TableCell className="max-w-[300px] px-2 py-2 whitespace-normal">
                       <Link to="/commands/$id" params={{ id: c.id }} className="block text-foreground hover:text-primary">
                         {c.description && <div className="mb-0.5 font-sans text-[12px] font-medium text-foreground">{c.description}</div>}
-                        <CommandInline argv={c.argv} className={c.description ? "text-[10.5px] text-muted-foreground" : undefined} />
+                        <CommandInline argv={c.argv} input={c.input} className={c.description ? "text-[10.5px] text-muted-foreground" : undefined} />
                       </Link>
                       {c.bench && <BenchTag />}
                     </TableCell>
@@ -555,4 +558,5 @@ export const FAILURE: Record<string, string> = {
   vm: "its VM ended",
   signal: "killed by signal",
   exit: "non-zero exit",
+  lost: "lost by its worker",
 };

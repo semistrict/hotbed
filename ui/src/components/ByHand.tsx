@@ -65,8 +65,10 @@ export function canStartNow(c: Pick<Command, "state" | "bench"> & { intervention
 }
 
 /** What can be done by hand to a command as it is now. */
-export function actsFor(c: Pick<Command, "state" | "bench"> & { interventions?: CommandIntervention[] }): ByHandAction[] {
+export function actsFor(c: Pick<Command, "state" | "bench"> & { ssh?: boolean; interventions?: CommandIntervention[] }): ByHandAction[] {
   if (!isLive(c)) return [];
+  // A shell (`hotbed shell`) is its client's: it can only be ended.
+  if (c.ssh) return ["stop"];
   if (c.state === CommandState.PAUSED) return ["resume", "stop"];
   if (canStartNow(c)) return ["start", "stop"];
   if (c.state === CommandState.QUEUED || c.bench) return ["stop"];

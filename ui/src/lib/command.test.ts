@@ -137,6 +137,27 @@ describe("dedent", () => {
   });
 });
 
+describe("a script piped into a shell", () => {
+  it("is what the shell ran, not the shell's own command line", () => {
+    const script = "cd app\nmake test\n";
+    expect(unwrapCommand(["/bin/bash", "-l"], "/bin/bash -l", script)).toEqual({
+      kind: "script",
+      language: "bash",
+      badge: "bash",
+      interpreter: "bash",
+      prefix: ["/bin/bash", "-l"],
+      script,
+      display: "cd app\nmake test",
+      trailingArgs: [],
+      raw: "/bin/bash -l",
+    });
+    // History keeps no args.
+    expect(unwrapCommand(undefined, "/bin/bash -l", script)).toMatchObject({ prefix: ["/bin/bash", "-l"], script });
+    expect(commandSummary("/bin/bash -l", undefined, script)).toEqual({ badge: "bash", text: "cd app ; make test" });
+    expect(commandSummary("/bin/bash -l", undefined, "")).toEqual({ badge: null, text: "/bin/bash -l" });
+  });
+});
+
 describe("commandSummary", () => {
   it("produces clean single-line summaries with interpreter badges when args are present", () => {
     expect(commandSummary("", ["bash", "-c", "# header\nset -x\ncargo test"])).toEqual({

@@ -366,3 +366,25 @@ describe("CommandTable runtime column", () => {
     expect(matched.map((c) => c.id)).toEqual(["c-prog"]);
   });
 });
+
+describe("shells in the command tables", () => {
+  const shell = { id: "cmd-sh", sessionId: "s1", argv: "/bin/bash -l", input: "make deploy\n", ssh: true };
+
+  it("shows and finds a live one by the script it runs, and offers no sample of it", () => {
+    const live = create(CommandSchema, { ...shell, state: CommandState.RUNNING });
+    const s = create(SnapshotSchema, { now: 1000n, commands: [live] });
+    const html = renderLive(<LiveCommandTable s={s} commands={[live]} />);
+    expect(html).toContain("make deploy");
+    expect(html).not.toContain("Sample");
+    expect(filterTableRows([live], "deploy", (c) => liveCommandSearchValues(s, c))).toHaveLength(1);
+    const { ssh: _, ...run } = shell;
+    expect(renderLive(<LiveCommandTable s={s} commands={[create(CommandSchema, { ...run, state: CommandState.RUNNING })]} />)).toContain("Sample");
+  });
+
+  it("finds an ended one by the script it ran, and says when a worker lost one", () => {
+    const done = create(FinishedCommandSchema, { ...shell, state: CommandState.CANCELLED, failure: "lost" });
+    const s = create(SnapshotSchema, { now: 1000n, history: [done] });
+    expect(filterTableRows([done], "deploy", (c) => finishedCommandSearchValues(s, c))).toHaveLength(1);
+    expect(filterTableRows([done], "lost by its worker", (c) => finishedCommandSearchValues(s, c))).toHaveLength(1);
+  });
+});

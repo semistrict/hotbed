@@ -105,9 +105,7 @@ func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Comma
 		return nil, api.Errorf(api.CodeConflict, "workspace %s failed: %s", req.WorkspaceId, w.ws().Reason).
 			WithSuggestion("run again: the controller releases a failed workspace and gives the session a new one")
 	}
-	if w.migrating || w.migrationFrozen {
-		err := api.Errorf(api.CodeConflict, "workspace %s is migrating to another node; retry shortly", req.WorkspaceId)
-		err.Retryable = true
+	if err := w.moving(); err != nil {
 		return nil, err
 	}
 	if ran := w.rec.ThrowawayCommand; ran != "" {
@@ -132,7 +130,7 @@ func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Comma
 	if id == "" {
 		id = NewCommandID(desc)
 	}
-	if _, dup := e.commands[id]; dup {
+	if _, dup := e.commandLocked(id); dup {
 		return nil, api.Errorf(api.CodeConflict, "command ID %q is taken", id)
 	}
 	if req.Bench && e.cfg.Bench == nil {
@@ -382,6 +380,13 @@ func (e *Engine) Stop(ctx context.Context, id, why string) (*pb.Command, error) 
 // stop is Stop, of a command someone stops by hand (by) when it is one.
 func (e *Engine) stop(ctx context.Context, id, why string, by *byHand) (*pb.Command, error) {
 	e.mu.Lock()
+	if sh, ok := e.shells[id]; ok {
+		e.mu.Unlock()
+		if err := e.stopShells(ctx, []*activeShell{sh}, why, by); err != nil {
+			return nil, err
+		}
+		return e.current(id)
+	}
 	c, ok := e.commands[id]
 	if !ok {
 		e.mu.Unlock()
@@ -2667,41 +2672,17 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 		}
 	}
 	defer e.forgetLaunchLocked(cmd.Id)
-	by.record(cmd)
-	now := e.nowMs()
 	if cmd.StartedAt != nil && isFocusEligible(c) {
 		e.lastFocusSession = cmd.SessionId
 	}
-	cmd.State = state
-	cmd.EndedAt = &now
-	cmd.ExitCode = code
-	cmd.CpuCores = 0
-	c.cpuSamples = nil
-	// An ended command's memory is its peak, as history keeps it.
-	if c.rec.PeakMemoryBytes > 0 {
-		cmd.MemoryBytes = c.rec.PeakMemoryBytes
-	}
-	cmd.Reason = why
-	what, detail := "exited", "exit "+codeText(code)
-	if state == cancelled {
-		what, detail = "cancelled", why
-		if by != nil {
-			detail = conciseInterventionNote(cmd, by.iv)
-		}
-	} else if why != "" {
-		detail = why
-	}
-	cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: now, What: what, Detail: detail})
+	ch := e.markEnded(c, state, code, why, by)
+	now := cmd.GetEndedAt()
 	// Its processes are gone: the unit has exited or been stopped.
 	if !e.runsInGuest(c) {
 		e.dropTmp(c)
 	}
 
-	started := cmd.QueuedAt
-	if cmd.StartedAt != nil {
-		started = *cmd.StartedAt
-	}
-	seconds := float64(now-started) / 1000
+	seconds := float64(now-cmp.Or(cmd.GetStartedAt(), cmd.QueuedAt)) / 1000
 	units, failure := c.out.result(state, code, cmd.Kind)
 	if state == failed && c.failure != "" {
 		failure = c.failure
@@ -2716,7 +2697,7 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 		cmd.ColdSeconds = &total
 	}
 	if cmd.Kind == "freshen" {
-		e.saveCommand(c, change{what: what, detail: detail, out: outbox{diagnostics: by.diagnostics()}})
+		e.saveCommand(c, ch)
 		if mf := c.managedFreshen; mf != nil {
 			// Managed VM / cladefs-FUSE base builds finalize their R2 cell and
 			// Base record inside EnsureProjectBase once tmp cleanup finishes.
@@ -2746,40 +2727,8 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 	if est := cmd.Estimate; est != nil {
 		cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: now, What: "estimate", Detail: estimateNote(est, c.rec.PeakMemoryBytes, seconds)})
 	}
-	f := &pb.FinishedCommand{
-		Id: cmd.Id, RepoId: c.rec.RepoId, NodeId: cmd.NodeId, WorkspaceId: cmd.WorkspaceId, Agent: c.rec.Agent,
-		Argv: cmd.Argv, Kind: cmd.Kind, State: state, ExitCode: code, Failure: failure,
-		EndedAt: now, QueuedSeconds: float64(started-cmd.QueuedAt) / 1000, Seconds: seconds,
-		ColdSeconds: cmd.ColdSeconds, PeakMemoryBytes: c.rec.PeakMemoryBytes, Parks: c.rec.Parks,
-		SessionId: cmd.SessionId, Reason: why, Bench: cmd.Bench, Runtime: e.commandRuntime(c),
-		Samples: cmd.Samples, Estimate: clone(cmd.Estimate), Placement: clone(cmd.Placement),
-		Description: cmd.Description, Progress: clone(cmd.Progress), Filter: clone(cmd.Filter),
-	}
-	if len(cmd.Interventions) > 0 {
-		f.Interventions = make([]*pb.CommandIntervention, len(cmd.Interventions))
-		for i, iv := range cmd.Interventions {
-			f.Interventions[i] = clone(iv)
-		}
-	}
-	if cmd.Rebuilt != nil {
-		units, of := cmd.Rebuilt.Units, cmd.Rebuilt.Of
-		f.Rebuilt, f.Of = &units, &of
-	}
-	r := ref("command", cmd.Id)
-	var line *pb.WorkerEvent
-	label := feedCommandLabel(cmd)
-	switch state {
-	case succeeded:
-		text := fmt.Sprintf("ok %s · %s · %s", label, ranIn(c.rec), dur(seconds))
-		if cmd.ColdSeconds != nil {
-			text += fmt.Sprintf(" (cold %s, %.0f×)", dur(*cmd.ColdSeconds), *cmd.ColdSeconds/max(seconds, 0.1))
-		}
-		line = feed(feedFinish, text, r)
-	case failed:
-		line = feed(feedFail, fmt.Sprintf("fail %s · %s · %s", label, ranIn(c.rec), orDefault(why, "exit "+codeText(code))), r)
-	default:
-		line = feed(feedFinish, fmt.Sprintf("cancelled %s · %s", label, why), r)
-	}
+	ch.finished = e.finishedCommand(c, seconds, failure)
+	ch.feed = finishedLine(c, seconds)
 	var prof *pb.CommandProfile
 	isVM := cmd.WorkspaceId != "" && e.runsInGuest(c)
 	var snap *pb.CommandProfile
@@ -2805,7 +2754,8 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 			"workerCapacityEvictions", stats.WorkerCapacityEvictions, "workerSpaceEvictions", stats.WorkerSpaceEvictions)
 		c.cacheSession = nil
 	}
-	e.saveCommand(c, change{what: what, detail: detail, finished: f, feed: line, profile: prof, out: outbox{diagnostics: by.diagnostics()}})
+	ch.profile = prof
+	e.saveCommand(c, ch)
 	if prof != nil && !e.isDirty() {
 		// The event just written carries the profile to the controller.
 		if _, newest, err := e.db.eventRange(); err != nil {
@@ -2856,18 +2806,90 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 	e.stepSoon()
 }
 
+// markEnded marks c ended in state, with code, for why (or by someone's hand,
+// by, when it is one), and returns the change that says so. Call with e.mu
+// held.
+func (e *Engine) markEnded(c *command, state pb.CommandState, code *int32, why string, by *byHand) change {
+	cmd := c.cmd()
+	by.record(cmd)
+	now := e.nowMs()
+	cmd.State = state
+	cmd.EndedAt = &now
+	cmd.ExitCode = code
+	cmd.CpuCores = 0
+	c.cpuSamples = nil
+	// An ended command's memory is its peak, as history keeps it.
+	if c.rec.PeakMemoryBytes > 0 {
+		cmd.MemoryBytes = c.rec.PeakMemoryBytes
+	}
+	cmd.Reason = why
+	what, detail := "exited", "exit "+codeText(code)
+	if state == cancelled {
+		what, detail = "cancelled", why
+		if by != nil {
+			detail = conciseInterventionNote(cmd, by.iv)
+		}
+	} else if why != "" {
+		detail = why
+	}
+	cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: now, What: what, Detail: detail})
+	return change{what: what, detail: detail, out: outbox{diagnostics: by.diagnostics()}}
+}
+
+// finishedCommand is c, ended (markEnded) after seconds with failure, as
+// history keeps it. Call with e.mu held.
+func (e *Engine) finishedCommand(c *command, seconds float64, failure string) *pb.FinishedCommand {
+	cmd := c.cmd()
+	f := &pb.FinishedCommand{
+		Id: cmd.Id, RepoId: c.rec.RepoId, NodeId: cmd.NodeId, WorkspaceId: cmd.WorkspaceId, Agent: c.rec.Agent,
+		Argv: cmd.Argv, Kind: cmd.Kind, State: cmd.State, ExitCode: cmd.ExitCode, Failure: failure,
+		EndedAt: cmd.GetEndedAt(), Seconds: seconds,
+		QueuedSeconds: float64(cmp.Or(cmd.GetStartedAt(), cmd.QueuedAt)-cmd.QueuedAt) / 1000,
+		ColdSeconds:   cmd.ColdSeconds, PeakMemoryBytes: c.rec.PeakMemoryBytes, Parks: c.rec.Parks,
+		SessionId: cmd.SessionId, Reason: cmd.Reason, Bench: cmd.Bench, Runtime: e.commandRuntime(c),
+		Samples: cmd.Samples, Estimate: clone(cmd.Estimate), Placement: clone(cmd.Placement),
+		Description: cmd.Description, Progress: clone(cmd.Progress), Filter: clone(cmd.Filter),
+		Ssh: cmd.Ssh, Input: cmd.Input,
+	}
+	if len(cmd.Interventions) > 0 {
+		f.Interventions = make([]*pb.CommandIntervention, len(cmd.Interventions))
+		for i, iv := range cmd.Interventions {
+			f.Interventions[i] = clone(iv)
+		}
+	}
+	if cmd.Rebuilt != nil {
+		units, of := cmd.Rebuilt.Units, cmd.Rebuilt.Of
+		f.Rebuilt, f.Of = &units, &of
+	}
+	return f
+}
+
+// finishedLine is what the node's feed says of c, ended (markEnded) after
+// seconds. Call with e.mu held.
+func finishedLine(c *command, seconds float64) *pb.WorkerEvent {
+	cmd := c.cmd()
+	r, label := ref("command", cmd.Id), feedCommandLabel(cmd)
+	switch cmd.State {
+	case succeeded:
+		text := fmt.Sprintf("ok %s · %s · %s", label, ranIn(c.rec), dur(seconds))
+		if cmd.ColdSeconds != nil {
+			text += fmt.Sprintf(" (cold %s, %.0f×)", dur(*cmd.ColdSeconds), *cmd.ColdSeconds/max(seconds, 0.1))
+		}
+		return feed(feedFinish, text, r)
+	case failed:
+		return feed(feedFail, fmt.Sprintf("fail %s · %s · %s", label, ranIn(c.rec), orDefault(cmd.Reason, "exit "+codeText(cmd.ExitCode))), r)
+	default:
+		return feed(feedFinish, fmt.Sprintf("cancelled %s · %s", label, cmd.Reason), r)
+	}
+}
+
 func (e *Engine) workspaceBusy(id string) bool {
 	for _, c := range e.commands {
 		if c.cmd().WorkspaceId == id && api.Live(c.cmd().State) {
 			return true
 		}
 	}
-	for _, sh := range e.shells {
-		if sh.workspaceID == id {
-			return true
-		}
-	}
-	return false
+	return e.shellOpenLocked(id)
 }
 
 // unusedThrowawayGrace is how long a ready throwaway workspace waits, from

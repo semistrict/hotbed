@@ -1,8 +1,9 @@
-import { clone } from "@bufbuild/protobuf";
+import { clone, create } from "@bufbuild/protobuf";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import {
 	BaseSchema,
 	CommandSchema,
+	CommandState,
 	FinishedCommandSchema,
 	type Base,
 	type Command,
@@ -30,21 +31,22 @@ export const MAX_HISTORY_MATCH_ROWS = 1000;
  */
 export const MAX_HISTORY_MATCH_BYTES = 4 * 1024 * 1024;
 
-/** Max UTF-8 bytes of `argv` kept in GetSnapshot's history list and 24h cache. */
-export const SNAPSHOT_HISTORY_ARGV_MAX_BYTES = 512;
+/** Max UTF-8 bytes of `argv`, and of `input`, kept in GetSnapshot's history list and 24h cache. */
+export const SNAPSHOT_HISTORY_TEXT_MAX_BYTES = 512;
 
 /**
  * Slims a FinishedCommand for GetSnapshot and CommandStore's 24h in-memory
- * snapshot cache: drops heavy `placement.candidates` and truncates inline-script
- * `argv` values to 512 UTF-8 bytes. Full untruncated records stay in SQLite and
- * are returned by `finished()` / `GetCommand`.
+ * snapshot cache: drops heavy `placement.candidates` and truncates scripts, in
+ * `argv` or piped in as `input`, to 512 UTF-8 bytes. Full untruncated records
+ * stay in SQLite and are returned by `finished()` / `GetCommand`.
  */
 export function slimFinishedCommandForSnapshot(f: FinishedCommand): FinishedCommand {
 	const copy = clone(FinishedCommandSchema, f);
 	if (copy.placement && copy.placement.candidates.length > 0) {
 		copy.placement.candidates = [];
 	}
-	copy.argv = truncateUtf8(copy.argv, SNAPSHOT_HISTORY_ARGV_MAX_BYTES);
+	copy.argv = truncateUtf8(copy.argv, SNAPSHOT_HISTORY_TEXT_MAX_BYTES);
+	copy.input = truncateUtf8(copy.input, SNAPSHOT_HISTORY_TEXT_MAX_BYTES);
 	return copy;
 }
 
@@ -77,6 +79,60 @@ function firstHistoryAtOrAfter(items: FinishedCommand[], sinceMs: number): numbe
 		else hi = mid;
 	}
 	return lo;
+}
+
+/** FinishedCommand.failure of a command its worker no longer has: how it ended is not known. */
+const LOST_FAILURE = "lost";
+
+/**
+ * The history of ended command `c`, from its state alone: what history keeps
+ * of a command whose worker's own account of its end (CommandChange.finished)
+ * never came.
+ */
+export function historyOfCommand(c: Command, failure: string): FinishedCommand {
+	const ended = c.endedAt ?? 0n;
+	const started = c.startedAt ?? ended;
+	return create(FinishedCommandSchema, {
+		id: c.id,
+		repoId: c.repo,
+		nodeId: c.nodeId,
+		workspaceId: c.workspaceId,
+		argv: c.argv,
+		kind: c.kind,
+		state: c.state,
+		exitCode: c.exitCode,
+		failure,
+		endedAt: ended,
+		queuedSeconds: Math.max(0, Number(started - c.queuedAt)) / 1000,
+		seconds: Math.max(0, Number(ended - started)) / 1000,
+		coldSeconds: c.coldSeconds,
+		peakMemoryBytes: c.memoryBytes,
+		sessionId: c.sessionId,
+		reason: c.reason,
+		bench: c.bench,
+		runtime: c.runtime,
+		rebuilt: c.rebuilt?.units,
+		of: c.rebuilt?.of,
+		interventions: c.interventions,
+		samples: c.samples,
+		estimate: c.estimate,
+		placement: c.placement,
+		description: c.description,
+		progress: c.progress,
+		filter: c.filter,
+		ssh: c.ssh,
+		input: c.input,
+	});
+}
+
+/** The history of live command `c`, which its worker no longer has as of `atMs`, for `why`. */
+export function historyOfLostCommand(c: Command, atMs: number, why: string): FinishedCommand {
+	const lost = clone(CommandSchema, c);
+	lost.state = CommandState.CANCELLED;
+	lost.endedAt = BigInt(atMs);
+	lost.exitCode = undefined;
+	lost.reason = why;
+	return historyOfCommand(lost, LOST_FAILURE);
 }
 
 /** Everything known of a command: its routing row, its node_state view, the base it built, and its history once finished. */
@@ -212,7 +268,20 @@ export class CommandStore {
 		return { nodeId: str(r.node_id), base: unmarshal(BaseSchema, str(r.doc)) };
 	}
 
-	addHistory(nodeId: string, f: FinishedCommand): void {
+	/**
+	 * Keeps how a command ended. The first account of it stands, but one that
+	 * only says its worker lost it gives way to the worker's own. Returns
+	 * whether this one is kept.
+	 */
+	addHistory(nodeId: string, f: FinishedCommand): boolean {
+		if (f.failure !== LOST_FAILURE) {
+			const gone = this.sql.exec(
+				"DELETE FROM history WHERE id = ? AND json_extract(doc, '$.failure') = ?",
+				f.id,
+				LOST_FAILURE,
+			);
+			if (gone.rowsWritten > 0) this.snapshotHistoryCache = null;
+		}
 		let projectId: number | null = null;
 		let projectName = "";
 		if (f.sessionId) {
@@ -250,6 +319,7 @@ export class CommandStore {
 				}
 			}
 		}
+		return res.rowsWritten > 0;
 	}
 
 	finished(id: string): FinishedCommand | null {
@@ -330,9 +400,11 @@ export class CommandStore {
 		}
 		if (filter.match) {
 			clauses.push(
-				"(instr(COALESCE(json_extract(h.doc, '$.argv'), ''), ?) > 0 OR instr(COALESCE(json_extract(h.doc, '$.description'), ''), ?) > 0)",
+				`(${["argv", "description", "input"]
+					.map((f) => `instr(COALESCE(json_extract(h.doc, '$.${f}'), ''), ?) > 0`)
+					.join(" OR ")})`,
 			);
-			args.push(filter.match, filter.match);
+			args.push(filter.match, filter.match, filter.match);
 		}
 		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 		const maxRows = opts?.maxRows && opts.maxRows > 0 ? opts.maxRows : MAX_HISTORY_MATCH_ROWS;

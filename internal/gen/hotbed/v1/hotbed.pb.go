@@ -12836,7 +12836,15 @@ type Command struct {
 	// via HOTBED_PROGRESS_URL.
 	Progress *CommandProgress `protobuf:"bytes,39,opt,name=progress,proto3" json:"progress,omitempty"`
 	// What of its output is shown (RunCommandRequest.filter); unset for all of it.
-	Filter        *OutputFilter `protobuf:"bytes,40,opt,name=filter,proto3" json:"filter,omitempty"`
+	Filter *OutputFilter `protobuf:"bytes,40,opt,name=filter,proto3" json:"filter,omitempty"`
+	// It runs in hotbed shell, over SSH, not hotbed run: it started at once,
+	// past admission, and ends with its client's connection. Its output is not
+	// kept.
+	Ssh bool `protobuf:"varint,41,opt,name=ssh,proto3" json:"ssh,omitempty"`
+	// Of a shell opened with no command and no terminal, what was piped into
+	// it: the commands it ran, the first 16 KiB of them. What is typed on a
+	// terminal is not kept.
+	Input         string `protobuf:"bytes,42,opt,name=input,proto3" json:"input,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -13144,6 +13152,20 @@ func (x *Command) GetFilter() *OutputFilter {
 	return nil
 }
 
+func (x *Command) GetSsh() bool {
+	if x != nil {
+		return x.Ssh
+	}
+	return false
+}
+
+func (x *Command) GetInput() string {
+	if x != nil {
+		return x.Input
+	}
+	return ""
+}
+
 // A command that ended, as history keeps it.
 type FinishedCommand struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -13158,8 +13180,9 @@ type FinishedCommand struct {
 	Kind        string       `protobuf:"bytes,7,opt,name=kind,proto3" json:"kind,omitempty"`
 	State       CommandState `protobuf:"varint,8,opt,name=state,proto3,enum=hotbed.v1.CommandState" json:"state,omitempty"`
 	ExitCode    *int32       `protobuf:"varint,9,opt,name=exit_code,json=exitCode,proto3,oneof" json:"exit_code,omitempty"`
-	// compile, test, lint, oom, vm (its VM ended under it), signal, exit;
-	// empty when it succeeded.
+	// compile, test, lint, oom, vm (its VM ended under it), signal, exit,
+	// lost (its worker no longer has it: how it ended is not known); empty
+	// when it succeeded.
 	Failure         string   `protobuf:"bytes,10,opt,name=failure,proto3" json:"failure,omitempty"`
 	EndedAt         int64    `protobuf:"varint,11,opt,name=ended_at,json=endedAt,proto3" json:"ended_at,omitempty"`
 	QueuedSeconds   float64  `protobuf:"fixed64,12,opt,name=queued_seconds,json=queuedSeconds,proto3" json:"queued_seconds,omitempty"`
@@ -13195,7 +13218,11 @@ type FinishedCommand struct {
 	// Last reported progress before the command ended, if any.
 	Progress *CommandProgress `protobuf:"bytes,30,opt,name=progress,proto3" json:"progress,omitempty"`
 	// What of its output is shown, as Command.filter.
-	Filter        *OutputFilter `protobuf:"bytes,31,opt,name=filter,proto3" json:"filter,omitempty"`
+	Filter *OutputFilter `protobuf:"bytes,31,opt,name=filter,proto3" json:"filter,omitempty"`
+	// It ran in hotbed shell, as Command.ssh.
+	Ssh bool `protobuf:"varint,32,opt,name=ssh,proto3" json:"ssh,omitempty"`
+	// What was piped into it, as Command.input.
+	Input         string `protobuf:"bytes,33,opt,name=input,proto3" json:"input,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -13445,6 +13472,20 @@ func (x *FinishedCommand) GetFilter() *OutputFilter {
 		return x.Filter
 	}
 	return nil
+}
+
+func (x *FinishedCommand) GetSsh() bool {
+	if x != nil {
+		return x.Ssh
+	}
+	return false
+}
+
+func (x *FinishedCommand) GetInput() string {
+	if x != nil {
+		return x.Input
+	}
+	return ""
 }
 
 type RunCommandRequest struct {
@@ -14651,8 +14692,8 @@ type ListCommandsRequest struct {
 	// Commands that ended long ago too, as history keeps them (30 days),
 	// not only live and just-ended ones.
 	Ended bool `protobuf:"varint,3,opt,name=ended,proto3" json:"ended,omitempty"`
-	// Only commands whose command line holds this text, as written
-	// (case-sensitive).
+	// Only commands whose command line, description or piped-in script holds
+	// this text, as written (case-sensitive).
 	Match string `protobuf:"bytes,4,opt,name=match,proto3" json:"match,omitempty"`
 	// At most this many of the commands that ended, the newest to end
 	// (default 50); 0 for every one. Commands not yet ended are all listed.
@@ -62219,7 +62260,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\b_percentB\a\n" +
 	"\x05_doneB\b\n" +
 	"\x06_totalB\x0e\n" +
-	"\f_eta_seconds\"\x90\v\n" +
+	"\f_eta_seconds\"\xb8\v\n" +
 	"\aCommand\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x17\n" +
@@ -62264,12 +62305,14 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tplacement\x18% \x01(\v2\x1c.hotbed.v1.PlacementDecisionR\tplacement\x12 \n" +
 	"\vdescription\x18& \x01(\tR\vdescription\x126\n" +
 	"\bprogress\x18' \x01(\v2\x1a.hotbed.v1.CommandProgressR\bprogress\x12/\n" +
-	"\x06filter\x18( \x01(\v2\x17.hotbed.v1.OutputFilterR\x06filterB\r\n" +
+	"\x06filter\x18( \x01(\v2\x17.hotbed.v1.OutputFilterR\x06filter\x12\x10\n" +
+	"\x03ssh\x18) \x01(\bR\x03ssh\x12\x14\n" +
+	"\x05input\x18* \x01(\tR\x05inputB\r\n" +
 	"\v_started_atB\v\n" +
 	"\t_ended_atB\f\n" +
 	"\n" +
 	"_exit_codeB\x0f\n" +
-	"\r_cold_secondsJ\x04\b\x18\x10\x19R\tnode_addr\"\xcc\b\n" +
+	"\r_cold_secondsJ\x04\b\x18\x10\x19R\tnode_addr\"\xf4\b\n" +
 	"\x0fFinishedCommand\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x17\n" +
@@ -62304,7 +62347,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tplacement\x18\x1c \x01(\v2\x1c.hotbed.v1.PlacementDecisionR\tplacement\x12 \n" +
 	"\vdescription\x18\x1d \x01(\tR\vdescription\x126\n" +
 	"\bprogress\x18\x1e \x01(\v2\x1a.hotbed.v1.CommandProgressR\bprogress\x12/\n" +
-	"\x06filter\x18\x1f \x01(\v2\x17.hotbed.v1.OutputFilterR\x06filterB\f\n" +
+	"\x06filter\x18\x1f \x01(\v2\x17.hotbed.v1.OutputFilterR\x06filter\x12\x10\n" +
+	"\x03ssh\x18  \x01(\bR\x03ssh\x12\x14\n" +
+	"\x05input\x18! \x01(\tR\x05inputB\f\n" +
 	"\n" +
 	"_exit_codeB\x0f\n" +
 	"\r_cold_secondsB\n" +
@@ -67666,7 +67711,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{else}}{{if not .ended}}nothing yet ({{.live}} live)\n" +
 	"{{end}}{{end}}{{if .ended}}session ended: {{.endReason}}\n" +
 	"{{end}}{{with .reminder}}{{.}}\n" +
-	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\x9f+\n" +
+	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\xd0+\n" +
 	"\x10WorkspaceService\x12J\n" +
 	"\x0fCreateWorkspace\x12!.hotbed.v1.CreateWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\x12I\n" +
 	"\fGetWorkspace\x12\x1e.hotbed.v1.GetWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\"\x03\x90\x02\x02\x12O\n" +
@@ -67693,9 +67738,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"RunCommand\x12\x1c.hotbed.v1.RunCommandRequest\x1a\x12.hotbed.v1.Command\x12F\n" +
 	"\tOpenShell\x12\x1b.hotbed.v1.OpenShellRequest\x1a\x1c.hotbed.v1.OpenShellResponse\x12C\n" +
 	"\n" +
-	"GetCommand\x12\x1c.hotbed.v1.GetCommandRequest\x1a\x12.hotbed.v1.Command\"\x03\x90\x02\x02\x12\x9d\x03\n" +
-	"\fListCommands\x12\x1e.hotbed.v1.ListCommandsRequest\x1a\x1f.hotbed.v1.ListCommandsResponse\"\xcb\x02\x82\xb5\x18\xc3\x02\n" +
-	"\x02ps\x18\x01P\x01b\xb8\x02{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .progress}}[{{progress .progress}}]  {{end}}{{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}\n" +
+	"GetCommand\x12\x1c.hotbed.v1.GetCommandRequest\x1a\x12.hotbed.v1.Command\"\x03\x90\x02\x02\x12\xce\x03\n" +
+	"\fListCommands\x12\x1e.hotbed.v1.ListCommandsRequest\x1a\x1f.hotbed.v1.ListCommandsResponse\"\xfc\x02\x82\xb5\x18\xf4\x02\n" +
+	"\x02ps\x18\x01P\x01b\xe9\x02{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .progress}}[{{progress .progress}}]  {{end}}{{if .description}}{{.description}} · {{short 40 .argv}}{{else if .input}}{{.argv}} < {{short 50 .input}}{{else}}{{short 60 .argv}}{{end}}\n" +
 	"{{end}}{{if .more}}(+{{.more}} older ended, not shown: --limit 0 for every one)\n" +
 	"{{end}}\x90\x02\x02\x12@\n" +
 	"\vStopCommand\x12\x1d.hotbed.v1.StopCommandRequest\x1a\x12.hotbed.v1.Command\x12B\n" +

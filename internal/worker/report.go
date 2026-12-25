@@ -78,8 +78,8 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 		}
 	}
 	for _, sh := range e.shells {
-		if sh.sessionID != "" {
-			e.active[sh.sessionID] = true
+		if sh.sessionID() != "" {
+			e.active[sh.sessionID()] = true
 		}
 	}
 	for _, b := range e.bases {
@@ -133,7 +133,7 @@ func (e *Engine) usedWorkspace(id string) {
 func (e *Engine) usedCommand(id string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if c, ok := e.commands[id]; ok && c.cmd().SessionId != "" {
+	if c, ok := e.commandLocked(id); ok && c.cmd().SessionId != "" {
 		e.active[c.cmd().SessionId] = true
 	}
 }
@@ -142,20 +142,20 @@ func (e *Engine) usedCommand(id string) {
 func (e *Engine) Command(id string) (*pb.Command, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	c, ok := e.commands[id]
+	c, ok := e.commandLocked(id)
 	if !ok {
 		return nil, false
 	}
 	return clone(c.cmd()), true
 }
 
-// Commands lists the commands this node has, live or recently ended, base
-// builds included (a caller asking for one session skips them by SessionId).
+// Commands lists the commands this node has, live or recently ended, shells
+// and base builds included (a caller asking for one session skips them by SessionId).
 func (e *Engine) Commands() []*pb.Command {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	out := []*pb.Command{}
-	for _, c := range e.commands {
+	for _, c := range e.everyCommandLocked() {
 		out = append(out, clone(c.cmd()))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].QueuedAt < out[j].QueuedAt })
@@ -164,7 +164,8 @@ func (e *Engine) Commands() []*pb.Command {
 
 // Follow marks a client as reading a command's output, so an attached
 // command does not count as orphaned, and returns the log's path. Call the
-// returned func when the client stops.
+// returned func when the client stops. A shell's output is not kept, so it
+// has none to read.
 func (e *Engine) Follow(id string) (string, func(), error) {
 	path, err := e.logPath(id)
 	if err != nil {
@@ -172,7 +173,11 @@ func (e *Engine) Follow(id string) (string, func(), error) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if c, ok := e.commands[id]; ok {
+	if c, ok := e.commandLocked(id); ok {
+		if c.cmd().Ssh {
+			return "", nil, api.Errorf(api.CodeNotFound, "the output of command %s is not kept: it ran in hotbed shell", id).
+				WithSuggestion("hotbed run keeps a command's output")
+		}
 		c.followers++
 		return path, func() {
 			e.mu.Lock()

@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log/slog"
+	"maps"
 	"net"
 	"net/url"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/runtime"
+	"github.com/semistrict/hotbed/internal/shell"
 	"github.com/semistrict/hotbed/internal/unit"
 )
 
@@ -49,12 +52,90 @@ type shellTicket struct {
 	claimedBy []byte
 }
 
+// activeShell is a shell open now. Its command (c) is one of the node's
+// commands to whoever reads, follows or stops it (commandLocked,
+// everyCommandLocked), but joins Engine.commands, which the node schedules,
+// only once it has ended: a shell starts at once, on its client's word, and
+// is never queued, held, paused or measured.
 type activeShell struct {
-	id          string
-	workspaceID string
-	sessionID   string
-	cancel      context.CancelFunc
-	done        chan struct{}
+	c      *command
+	cancel context.CancelFunc
+	done   chan struct{} // closed once it has ended and its record is saved
+}
+
+func (s *activeShell) id() string          { return s.c.cmd().Id }
+func (s *activeShell) workspaceID() string { return s.c.cmd().WorkspaceId }
+func (s *activeShell) sessionID() string   { return s.c.cmd().SessionId }
+
+// stopAllShells is stopShells of every shell, however long they take.
+func (e *Engine) stopAllShells(why string) {
+	e.mu.Lock()
+	open := slices.Collect(maps.Values(e.shells))
+	e.mu.Unlock()
+	_ = e.stopShells(context.Background(), open, why, nil)
+}
+
+// commandLocked is the command called id this node has: one it runs or ran,
+// or a shell open now. Call with e.mu held.
+func (e *Engine) commandLocked(id string) (*command, bool) {
+	if c, ok := e.commands[id]; ok {
+		return c, true
+	}
+	if sh, ok := e.shells[id]; ok {
+		return sh.c, true
+	}
+	return nil, false
+}
+
+// everyCommandLocked is every command commandLocked finds, by ID. Call, and
+// range over it, with e.mu held.
+func (e *Engine) everyCommandLocked() iter.Seq2[string, *command] {
+	return func(yield func(string, *command) bool) {
+		for id, c := range e.commands {
+			if !yield(id, c) {
+				return
+			}
+		}
+		for id, sh := range e.shells {
+			if !yield(id, sh.c) {
+				return
+			}
+		}
+	}
+}
+
+// shellsInLocked are the shells open in workspace wsID. Call with e.mu held.
+func (e *Engine) shellsInLocked(wsID string) []*activeShell {
+	var in []*activeShell
+	for _, sh := range e.shells {
+		if sh.workspaceID() == wsID {
+			in = append(in, sh)
+		}
+	}
+	return in
+}
+
+// stopShells ends shells, for why, or by someone's hand (by) when it is one,
+// and waits until they have ended.
+func (e *Engine) stopShells(ctx context.Context, shells []*activeShell, why string, by *byHand) error {
+	e.mu.Lock()
+	for _, sh := range shells {
+		if !sh.c.stopping {
+			sh.c.stopping, sh.c.stopWhy, sh.c.stopBy = true, why, by
+		}
+	}
+	e.mu.Unlock()
+	for _, sh := range shells {
+		sh.cancel()
+	}
+	for _, sh := range shells {
+		select {
+		case <-sh.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func newShellHostKey() (ssh.Signer, string, error) {
@@ -170,8 +251,8 @@ func (e *Engine) OpenShell(ctx context.Context, req *pb.OpenShellRequest) (*pb.O
 	if w.snapshotting {
 		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + req.WorkspaceId + " is being snapshotted", Retryable: true}
 	}
-	if w.migrating || w.migrationFrozen {
-		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + req.WorkspaceId + " is migrating to another node; retry shortly", Retryable: true}
+	if err := w.moving(); err != nil {
+		return nil, err
 	}
 	switch w.ws().State {
 	case preparing:
@@ -351,20 +432,52 @@ func (e *Engine) makeShellTmp(vol, shellID string) error {
 	return makeTmpDirs(e.volPath(vol), "sh-"+shellID, e.cred)
 }
 
-func (e *Engine) beginShell(ctx context.Context, ticket *shellTicket, args, extraEnv []string, sio unit.ShellIO) (unit.ShellHandle, func(), error) {
-	shellID := newID()
+// shellArgs is the command a shell opened with args runs: with none, the
+// shell itself.
+func shellArgs(args []string, inGuest bool) []string {
+	switch {
+	case len(args) > 0:
+		return args
+	case inGuest:
+		return []string{"/bin/bash", "-l"}
+	default:
+		return []string{"/bin/bash"}
+	}
+}
+
+// runningShell is a shell beginShell started, whose server calls ended with
+// its exit code once it is over.
+type runningShell struct {
+	unit.ShellHandle
+	ended func(code int)
+}
+
+// beginShell starts args (or a shell, with none) for ticket's client, with
+// its stdio, and keeps it as a command of the workspace's session: its
+// command line, when it started and ended, its exit code and, for a shell
+// with no command and no terminal, the commands piped into it. Its output is
+// its client's and is not kept (Follow), nor is what is typed on a terminal,
+// which may be a password, or piped into a command, which is its data.
+func (e *Engine) beginShell(ctx context.Context, ticket *shellTicket, args, extraEnv []string, sio unit.ShellIO) (*runningShell, error) {
+	shellID := NewCommandID("")
 	e.mu.Lock()
 	w, ok := e.workspaces[ticket.workspaceID]
 	if !ok || w.ws().State == released || w.releasing {
 		e.mu.Unlock()
-		return nil, nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", ticket.workspaceID)
+		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", ticket.workspaceID)
+	}
+	if err := w.moving(); err != nil {
+		e.mu.Unlock()
+		return nil, err
 	}
 	if w.ws().State != activeWS && w.ws().State != idle {
 		state, reason := w.ws().State, w.ws().Reason
 		e.mu.Unlock()
-		return nil, nil, api.Errorf(api.CodeConflict, "workspace %s is %s (%s)", ticket.workspaceID, state, reason)
+		return nil, api.Errorf(api.CodeConflict, "workspace %s is %s (%s)", ticket.workspaceID, state, reason)
 	}
 	useRT := e.usesRuntime(ticket.workspaceID)
+	takesCommands := len(args) == 0 && !sio.PTY
+	args = shellArgs(args, useRT)
 	var (
 		spec      unit.Spec
 		guestSpec runtime.ShellSpec
@@ -375,72 +488,168 @@ func (e *Engine) beginShell(ctx context.Context, ticket *shellTicket, args, extr
 		spec, _ = e.shellSpec(shellID, w, ticket.repo, args, extraEnv, ticket.env, sio.PTY)
 	}
 	vol := w.rec.Volume
-	volPath := e.volPath(vol)
-	sessionID := w.ws().SessionId
 	shellCtx, cancel := context.WithCancel(ctx)
-	as := &activeShell{
-		id:          shellID,
-		workspaceID: ticket.workspaceID,
-		sessionID:   sessionID,
-		cancel:      cancel,
-		done:        make(chan struct{}),
+	sh := &activeShell{
+		c:      e.newShellCommand(shellID, w, ticket.repo, args, sio.PTY),
+		cancel: cancel,
+		done:   make(chan struct{}),
 	}
-	e.shells[shellID] = as
-	now := e.nowMs()
-	w.ws().LastActiveAt = now
+	e.shells[shellID] = sh
+	w.ws().LastActiveAt = e.nowMs()
 	if w.ws().State == idle {
 		w.ws().State = activeWS
 		e.saveWorkspace(w, change{what: "active", detail: "shell " + shellID})
 	}
-	if sessionID != "" {
-		e.active[sessionID] = true
+	cmd := sh.c.cmd()
+	e.saveCommand(sh.c, change{
+		what: "admitted",
+		feed: feed(feedAdmit, fmt.Sprintf("shell %s · %s", feedCommandLabel(cmd), cmd.WorkspaceId), ref("command", cmd.Id)),
+	})
+	if sh.sessionID() != "" {
+		e.active[sh.sessionID()] = true
 	}
 	e.mu.Unlock()
 
-	releaseVM := func() {}
-	if useRT {
-		releaseVM = e.useVM(ticket.workspaceID)
+	if takesCommands && sio.Stdin != nil {
+		sio.Stdin = &shellInput{src: sio.Stdin, keep: func(input string) { e.keepShellInput(sh, input) }}
 	}
-	cleanup := func() {
+
+	releaseVM := func() {}
+	// over ends the shell however it went, its processes gone: startErr says
+	// why it never started, else code is what it exited with.
+	over := func(code int, startErr error) {
+		clientLeft := ctx.Err() != nil
 		cancel()
 		releaseVM()
 		if !useRT {
-			removeTmp(volPath, "sh-"+shellID)
+			removeTmp(e.volPath(vol), "sh-"+shellID)
 		}
-		e.mu.Lock()
-		delete(e.shells, shellID)
-		if w, ok := e.workspaces[ticket.workspaceID]; ok {
-			w.ws().LastActiveAt = e.nowMs()
-			if w.ws().State == activeWS && !e.workspaceBusy(ticket.workspaceID) {
-				w.ws().State = idle
-				e.saveWorkspace(w, change{what: "idle", detail: "shell " + shellID + " ended"})
-			}
-		}
-		e.mu.Unlock()
-		close(as.done)
-	}
-
-	if !useRT {
-		if err := e.makeShellTmp(vol, shellID); err != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("make shell tmp: %w", err)
-		}
+		e.endShell(sh, code, startErr, clientLeft)
 	}
 	var (
 		handle unit.ShellHandle
 		err    error
 	)
 	if useRT {
-		handle, err = e.guest.StartShell(shellCtx, ticket.workspaceID, guestSpec, sio)
+		if releaseVM, err = e.useVM(ticket.workspaceID); err == nil {
+			handle, err = e.guest.StartShell(shellCtx, ticket.workspaceID, guestSpec, sio)
+		}
+	} else if err = e.makeShellTmp(vol, shellID); err != nil {
+		err = fmt.Errorf("make shell tmp: %w", err)
 	} else {
 		handle, err = e.host.StartShell(shellCtx, spec, sio)
 	}
 	if err != nil {
-		cleanup()
-		return nil, nil, err
+		over(0, err)
+		return nil, err
 	}
-	return handle, cleanup, nil
+	return &runningShell{ShellHandle: handle, ended: func(code int) { over(code, nil) }}, nil
 }
+
+// newShellCommand is the command shell shellID is in w, started now. Call
+// with e.mu held.
+func (e *Engine) newShellCommand(shellID string, w *workspace, repo string, args []string, tty bool) *command {
+	now, ws := e.nowMs(), w.ws()
+	shown := make([]string, len(args))
+	for i, a := range args {
+		shown[i] = validText(a)
+	}
+	return e.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{
+			Id: shellID, WorkspaceId: ws.Id, NodeId: e.cfg.NodeID, SessionId: ws.SessionId, Repo: repo,
+			Argv: shell.Join(shown), Args: shown, Kind: "shell", Ssh: true, Tty: tty,
+			State: running, QueuedAt: now, StartedAt: &now, Attached: true,
+			Limits: &pb.CommandLimits{}, Runtime: e.workspaceRuntime(w),
+			Timeline: []*pb.CommandEvent{{At: now, What: "admitted", Detail: "hotbed shell"}},
+		},
+		RepoId: repo, Project: ws.Project, Agent: ws.Agent, Volume: w.rec.Volume, Dir: shellDir(repo),
+	})
+}
+
+// keepShellInput records what has been piped into sh so far. The first of it
+// is saved at once, so a long script shows as it runs; the rest with the
+// shell's next change, its end at the latest.
+func (e *Engine) keepShellInput(sh *activeShell, input string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cmd := sh.c.cmd()
+	if !api.Live(cmd.State) {
+		return
+	}
+	first := cmd.Input == ""
+	cmd.Input = input
+	if first {
+		e.saveCommand(sh.c, change{what: "input"})
+	}
+}
+
+// endShell records how sh ended, its processes gone, and
+// leaves its workspace to idle. A shell killed because its client left
+// (clientLeft) did not fail: no one was there to see it through.
+func (e *Engine) endShell(sh *activeShell, code int, startErr error, clientLeft bool) {
+	c := sh.c
+	exit := int32(code)
+	e.mu.Lock()
+	stopped, why, by := c.stopping, c.stopWhy, c.stopBy
+	c.stopping, c.stopWhy, c.stopBy = false, "", nil
+	delete(e.shells, sh.id())
+	e.commands[sh.id()] = c
+	switch {
+	case stopped:
+		e.recordShellEnd(c, cancelled, nil, why, by)
+	case startErr != nil:
+		e.recordShellEnd(c, failed, nil, "could not start: "+startErr.Error(), nil)
+	case code == 0:
+		e.recordShellEnd(c, succeeded, &exit, "", nil)
+	case clientLeft:
+		e.recordShellEnd(c, cancelled, nil, "its client disconnected", nil)
+	default:
+		e.recordShellEnd(c, failed, &exit, "", nil)
+	}
+	if w, ok := e.workspaces[sh.workspaceID()]; ok {
+		w.ws().LastActiveAt = e.nowMs()
+		if w.ws().State == activeWS && !e.workspaceBusy(sh.workspaceID()) {
+			w.ws().State = idle
+			e.saveWorkspace(w, change{what: "idle", detail: "shell " + sh.id() + " ended"})
+		}
+	}
+	e.mu.Unlock()
+	e.stepSoon()
+	close(sh.done)
+}
+
+// recordShellEnd is endBy for a shell's command: how it ended, with none of
+// what the end of a scheduled command sets off. Call with e.mu held.
+func (e *Engine) recordShellEnd(c *command, state pb.CommandState, code *int32, why string, by *byHand) {
+	ch := e.markEnded(c, state, code, why, by)
+	_, failure := c.out.result(state, code, c.cmd().Kind)
+	seconds := float64(c.cmd().GetEndedAt()-c.cmd().GetStartedAt()) / 1000
+	ch.finished = e.finishedCommand(c, seconds, failure)
+	ch.feed = finishedLine(c, seconds)
+	e.saveCommand(c, ch)
+}
+
+// endLostShells ends the shells a worker that stopped without closing them
+// (Close does) left open: their connections went with it.
+func (e *Engine) endLostShells() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, c := range e.commands {
+		if c.cmd().Ssh && api.Live(c.cmd().State) {
+			e.recordShellEnd(c, cancelled, nil, shellWorkerGone, nil)
+		}
+	}
+}
+
+// shellOnly refuses to have shell id done to it what only a command of hotbed
+// run can be.
+func shellOnly(id, done string) error {
+	return api.Errorf(api.CodeConflict, "command %s is a shell (hotbed shell), which runs with its client: it cannot be %s", id, done).
+		WithSuggestion("stop it (hotbed stop), or run its command with hotbed run")
+}
+
+// shellWorkerGone is why a shell ended with the worker that served it.
+const shellWorkerGone = "its worker restarted"
 
 // ShellServer serves interactive workspace shells over SSH, to the
 // connections the controller relays over the worker's tunnel.
@@ -502,11 +711,16 @@ func (s *ShellServer) ServeConn(conn net.Conn) {
 	s.serveConn(conn)
 }
 
-// Close closes every listener and active SSH connection and waits for
+// Close ends every shell, closes the connections and waits for their
 // handlers to finish.
 func (s *ShellServer) Close() error {
 	s.mu.Lock()
 	s.closed = true
+	s.mu.Unlock()
+	// First, so each is recorded as ended by the worker, not by its client.
+	s.eng.stopAllShells(shellWorkerGone)
+
+	s.mu.Lock()
 	conns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
@@ -657,8 +871,7 @@ func (s *ShellServer) serveSession(ctx context.Context, ch ssh.Channel, reqs <-c
 	)
 
 	var (
-		handle  unit.ShellHandle
-		cleanup func()
+		handle  *runningShell
 		started bool
 	)
 
@@ -737,7 +950,7 @@ func (s *ShellServer) serveSession(ctx context.Context, ch ssh.Channel, reqs <-c
 				sio.Stderr = ch.Stderr()
 			}
 			var err error
-			handle, cleanup, err = s.eng.beginShell(ctx, ticket, args, extraEnv, sio)
+			handle, err = s.eng.beginShell(ctx, ticket, args, extraEnv, sio)
 			if err != nil {
 				if req.WantReply {
 					_ = req.Reply(false, nil)
@@ -813,7 +1026,7 @@ func (s *ShellServer) serveSession(ctx context.Context, ch ssh.Channel, reqs <-c
 				resizeMu.Unlock()
 				_ = handle.Close()
 			}
-			cleanup()
+			handle.ended(exitCode)
 			_ = ch.CloseWrite()
 			sendExitStatus(ch, exitCode)
 			return peerClosed

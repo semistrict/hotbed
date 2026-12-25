@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -35,7 +36,6 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		w              *workspace
 		liveCmds       int32
 		residentBytes  int64
-		shellOpen      bool
 		cpuVendor      string
 		cpuFingerprint string
 	)
@@ -95,6 +95,13 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 			e.mu.Unlock()
 			return nil, api.Errorf(api.CodeConflict, "workspace %s is already migrating", wsID)
 		}
+		// Its shell's connection ends here and cannot follow it, and holds the
+		// VM the cutover needs (useVM). beginShell opens none from here on.
+		if shells := e.shellsInLocked(wsID); len(shells) > 0 {
+			e.mu.Unlock()
+			return nil, api.Errorf(api.CodeConflict, "workspace %s has a shell open (%s), which cannot move to another node with it", wsID, shells[0].id()).
+				WithSuggestion("close it, or stop it: " + sessionScopedCmd("stop", ws.SessionId, shells[0].id()))
+		}
 		liveCmds = 0
 		residentBytes = 0
 		for _, c := range e.commands {
@@ -108,7 +115,6 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 			liveCmds++
 			residentBytes += max(c.cmd().MemoryBytes, c.rec.PeakHeldBytes)
 		}
-		shellOpen = e.shellOpenLocked(wsID)
 		w.migrating = true
 		w.migrationOp = true
 		w.migratingSince = e.now()
@@ -137,10 +143,10 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		e.mu.Unlock()
 	}
 
-	// When no command or interactive shell is using the workspace, stop any warm
-	// idle VM cleanly so the workspace cold-migrates disk-only across any
-	// same-arch node without uploading idle RAM or requiring matching CPUs.
-	if liveCmds == 0 && !shellOpen {
+	// When no command is using the workspace, stop any warm idle VM cleanly so
+	// the workspace cold-migrates disk-only across any same-arch node without
+	// uploading idle RAM or requiring matching CPUs.
+	if liveCmds == 0 {
 		w.vm.Lock()
 		e.mu.Lock()
 		for _, c := range e.commands {
@@ -156,9 +162,8 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 			liveCmds++
 			residentBytes += max(c.cmd().MemoryBytes, c.rec.PeakHeldBytes)
 		}
-		shellOpen = e.shellOpenLocked(wsID)
 		e.mu.Unlock()
-		if liveCmds == 0 && !shellOpen {
+		if liveCmds == 0 {
 			if mgr := b.Manager(); mgr != nil && mgr.Get(wsID) != nil {
 				if err := mgr.Stop(ctx, wsID, true); err != nil {
 					w.vm.Unlock()
@@ -266,6 +271,28 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 	}, nil
 }
 
+// moving refuses to start work in w (a run, a sync, a shell, a capture) while
+// it moves to another node, from the move's preparation until it is finalized
+// or aborted. Nothing refused was done: the controller sends it again, to the
+// node w is on once the move is over (refusedByMove in cf-controller's
+// workspaces.ts, which knows it by "migrating"). Call with e.mu held.
+func (w *workspace) moving() error {
+	if !w.migrating {
+		return nil
+	}
+	return &api.Error{Code: api.CodeConflict, Message: "workspace " + w.ws().Id + " is migrating to another node; retry shortly", Retryable: true}
+}
+
+// cutOver refuses, as moving does, what would change w's files, but only once
+// the move is cut over, from the freeze of it here: until then they are still
+// carried along, and from then on they would be lost. Call with e.mu held.
+func (w *workspace) cutOver() error {
+	if !w.migrationFrozen {
+		return nil
+	}
+	return w.moving()
+}
+
 // FreezeWorkspaceMigration executes the cutover pause on the source worker:
 // pauses the VM (if running), captures its final delta snapshot and memory
 // version, releases its rootfs cell while keeping Firecracker paused for abort
@@ -294,6 +321,12 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 	}
 	w.migrationOp = true
 	w.migratingSince = e.now()
+	// From here nothing changes the workspace (cutOver), so what the payload
+	// holds is all there is; then what was taken before is let finish.
+	// Waking the waiting QueryOutput callers makes the controller's retries
+	// follow their commands to the target node.
+	w.migrationFrozen = true
+	e.notify()
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
@@ -305,14 +338,16 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 	}()
 
 	freezeStart := e.now()
+	w.sync.Lock()
+	defer w.sync.Unlock()
 	w.vm.Lock()
 	defer w.vm.Unlock()
 
-	// Mark frozen and wake any waiting QueryOutput callers so controller retries
-	// transparently follow the command to the target node.
 	e.mu.Lock()
-	w.migrationFrozen = true
-	e.notify()
+	if ctx.Err() != nil || !w.migrating || !w.migrationFrozen {
+		e.mu.Unlock()
+		return nil, cmp.Or(ctx.Err(), error(api.Errorf(api.CodeConflict, "the migration of workspace %s was aborted as it waited for a sync or file transfer", wsID)))
+	}
 	var cmds []*pb.MigratedCommand
 	var startedUnits []string
 	for _, c := range e.commands {

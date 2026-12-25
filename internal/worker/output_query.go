@@ -492,7 +492,7 @@ func (e *Engine) markSyncedLocked(wsID string) {
 func (e *Engine) Detach(id string) (*pb.Command, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	c, ok := e.commands[id]
+	c, ok := e.commandLocked(id)
 	if !ok {
 		if err := validateID(id); err != nil {
 			return nil, err
@@ -503,6 +503,8 @@ func (e *Engine) Detach(id string) (*pb.Command, error) {
 	switch {
 	case !api.Live(cmd.State):
 		return nil, api.Errorf(api.CodeConflict, "command %s has ended: there is nothing to detach", id)
+	case cmd.Ssh:
+		return nil, shellOnly(id, "detached")
 	case cmd.State == paused:
 		return nil, api.Errorf(api.CodeConflict, "command %s is paused: %s", id, cmd.Reason).
 			WithSuggestion("resume it (hotbed resume), which leaves it running detached")
@@ -522,7 +524,7 @@ func (e *Engine) Detach(id string) (*pb.Command, error) {
 // SendInput writes data to the terminal of command id, run in one.
 func (e *Engine) SendInput(ctx context.Context, id string, data []byte) error {
 	e.mu.Lock()
-	c, ok := e.commands[id]
+	c, ok := e.commandLocked(id)
 	if !ok {
 		e.mu.Unlock()
 		if err := validateID(id); err != nil {
@@ -531,9 +533,11 @@ func (e *Engine) SendInput(ctx context.Context, id string, data []byte) error {
 		return notFound("command", id)
 	}
 	cmd, target := c.cmd(), c.runtimeTarget()
-	state, input := cmd.State, cmd.TtyInput
+	state, input, ssh := cmd.State, cmd.TtyInput, cmd.Ssh
 	e.mu.Unlock()
 	switch {
+	case ssh:
+		return shellOnly(id, "sent input")
 	case !input:
 		return api.Errorf(api.CodeConflict, "command %s does not read its input from a terminal: it reads no input", id).
 			WithSuggestion("run it with one: hotbed run --detach --tty")

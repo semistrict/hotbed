@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -59,6 +60,7 @@ func (u *Units) StartShell(ctx context.Context, s unit.Spec, sio unit.ShellIO) (
 	cmd.Env = append(cmd.Env, "HOTBED_PATH="+paths(s.PathPrefix))
 
 	var ptmx, pts *os.File
+	var stdin io.Reader // nil on a terminal, which is its input
 	var err error
 	if sio.PTY {
 		ptmx, pts, _, err = pty.Open()
@@ -71,11 +73,11 @@ func (u *Units) StartShell(ctx context.Context, s unit.Spec, sio unit.ShellIO) (
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = pts, pts, pts
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	} else {
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = sio.Stdin, sio.Stdout, sio.Stderr
+		stdin, cmd.Stdout, cmd.Stderr = sio.Stdin, sio.Stdout, sio.Stderr
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := unit.StartWithStdin(cmd, stdin); err != nil {
 		if pts != nil {
 			pts.Close()
 		}

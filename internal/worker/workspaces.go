@@ -489,11 +489,7 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 				running = append(running, c.cmd().Id)
 			}
 		}
-		for _, sh := range e.shells {
-			if sh.workspaceID == id {
-				shells = append(shells, sh)
-			}
-		}
+		shells = e.shellsInLocked(id)
 		e.mu.Unlock()
 		break
 	}
@@ -574,15 +570,8 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 			return err
 		}
 	}
-	for _, sh := range shells {
-		sh.cancel()
-	}
-	for _, sh := range shells {
-		select {
-		case <-sh.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if err := e.stopShells(ctx, shells, "workspace released", nil); err != nil {
+		return err
 	}
 	// A mount left in a command's tmp would keep the volume busy.
 	if err := e.tmpsGone(ctx, id); err != nil {
@@ -907,10 +896,8 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 			e.mu.Unlock()
 			return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
 		}
-		if w.migrating || w.migrationFrozen {
+		if err := w.moving(); err != nil {
 			e.mu.Unlock()
-			err := api.Errorf(api.CodeConflict, "workspace %s is migrating to another node; retry shortly", h.WorkspaceId)
-			err.Retryable = true
 			return nil, err
 		}
 		if sd := w.snapshotDone; sd != nil {
@@ -938,10 +925,8 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
 	}
-	if w.migrating || w.migrationFrozen {
+	if err := w.moving(); err != nil {
 		e.mu.Unlock()
-		err := api.Errorf(api.CodeConflict, "workspace %s is migrating to another node; retry shortly", h.WorkspaceId)
-		err.Retryable = true
 		return nil, err
 	}
 	if err := e.checkSetupSizeLocked(h.WorkspaceId, h.SetupPlacement); err != nil {
@@ -1021,7 +1006,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 			PrewarmVM(context.Context, string) error
 		}); ok {
 			e.mu.Lock()
-			canPrewarm := w.captureDone == nil && !w.capturing && w.snapshotDone == nil && !w.releasing && w.ws().State != released
+			canPrewarm := w.moving() == nil && w.captureDone == nil && !w.capturing && w.snapshotDone == nil && !w.releasing && w.ws().State != released
 			e.mu.Unlock()
 			if canPrewarm && w.vm.TryRLock() {
 				prewarmCtx, prewarmCancel := context.WithCancel(ctx)
@@ -1628,7 +1613,11 @@ func (e *Engine) DownloadFiles(ctx context.Context, id string, paths []string, s
 		return err
 	}
 	if e.usesRuntime(id) {
-		defer e.useVM(id)()
+		releaseVM, err := e.useVM(id)
+		if err != nil {
+			return err
+		}
+		defer releaseVM()
 		e.touchWorkspaceActive(id)
 		abs := make([]string, len(srcs))
 		for i, s := range srcs {
@@ -1693,6 +1682,9 @@ func (e *Engine) liveWorkspaceForFileOp(id string) (string, error) {
 	}
 	if w.snapshotting {
 		return "", &api.Error{Code: api.CodeConflict, Message: "workspace " + id + " is being snapshotted", Retryable: true}
+	}
+	if err := w.cutOver(); err != nil {
+		return "", err
 	}
 	switch w.ws().State {
 	case preparing:

@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { ControllerContext } from "../src/context.ts";
-import { ErrorCode, hotbedError } from "../src/errors.ts";
+import { ErrorCode, hotbedError, type HotbedError } from "../src/errors.ts";
 import {
 	AbortWorkspaceMigrationResponseSchema,
 	AdmissionSchema,
@@ -18,6 +18,8 @@ import {
 	ListCommandsRequestSchema,
 	MigratedCommandSchema,
 	MigrationPayloadSchema,
+	OpenShellRequestSchema,
+	OpenShellResponseSchema,
 	PrepareWorkspaceMigrationResponseSchema,
 	RunCommandRequestSchema,
 	CreateWorkspaceRequestSchema,
@@ -41,6 +43,14 @@ import { createSessionService } from "../src/services/sessions.ts";
 import { createWorkspaceService, discardRacedWorkspace } from "../src/services/workspaces.ts";
 import { Wakeups } from "../src/wakeups.ts";
 import { WorkerTunnelClient, type WorkerTunnelDO } from "../src/worker-tunnel-do.ts";
+
+/** The parts of ControllerContext that say no workspace is moving. */
+const noMoves = {
+	activeMigrationPromises: new Map<string, Promise<void>>(),
+	awaitMigrationCutover: async () => {},
+	beginWorkspaceCommand: () => () => {},
+	noteRecentWorkspaceCommand: () => {},
+};
 
 /** The parts of ControllerContext discardRacedWorkspace uses, recording what it did. */
 function fakeController(opts: { releaseFails?: unknown } = {}) {
@@ -559,6 +569,7 @@ describe("sync setupCommand registration", () => {
 		let setupCommand = "pwgehxoajv";
 		const node = create(NodeSchema, { id: "node-1", hostname: "ubu1", online: true });
 		const ctrl = {
+			...noMoves,
 			now: () => 42_000,
 			withOnline: (n: typeof node) => n,
 			noteSessionWork: () => {},
@@ -842,6 +853,7 @@ describe("command routing across a lost RunCommand reply (#17619)", () => {
 					finished: () => null,
 				};
 				const ctrl = {
+					...noMoves,
 					now: () => 1000,
 					withOnline: () => node,
 					noteSessionWork: () => {},
@@ -888,6 +900,137 @@ describe("command routing across a lost RunCommand reply (#17619)", () => {
 			},
 		);
 	}
+});
+
+describe("calls that meet their workspace moving to another node", () => {
+	/**
+	 * Workspace "ws" on node "src", whose move to "dst" starts as the first
+	 * call is on its way: src refuses that, as refusal, and then the move ends.
+	 */
+	function movingWorkspace(refusal: HotbedError) {
+		const row = { id: "ws", node: "src", session: "s", released: false };
+		const calls: string[] = [];
+		const routes: Array<{ id: string; node: string }> = [];
+		const moves = new Map<string, Promise<void>>();
+		const onNode = <T>(node: string, method: string, answer: () => T): T => {
+			calls.push(`${node}:${method.split("/").pop()}`);
+			if (node === "src") {
+				const move = Promise.resolve().then(() => {
+					row.node = "dst";
+					moves.delete("ws");
+				});
+				moves.set("ws", move);
+				throw refusal;
+			}
+			return answer();
+		};
+		const ctrl = {
+			...noMoves,
+			activeMigrationPromises: moves,
+			clusterId: "test",
+			now: () => 1000,
+			withOnline: (n: unknown) => n,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			store: {
+				commands: {
+					add: (id: string, _session: string, node: string) => routes.push({ id, node }),
+					lookup: () => {
+						throw hotbedError(ErrorCode.NotFound, "no route");
+					},
+				},
+				fleet: {
+					get: (id: string) => ({ node: create(NodeSchema, { id, hostname: id, online: true }) }),
+				},
+				sessions: { live: () => ({ project: "p" }), touch: () => {} },
+				workspaces: { get: () => ({ ...row }) },
+			},
+			tunnel: {
+				callUnary: async (node: string, _host: string, method: string, _in: unknown, req: object) =>
+					onNode(node, method, () =>
+						method.endsWith("/RunCommand")
+							? create(CommandSchema, { id: (req as { id: string }).id, nodeId: node })
+							: create(OpenShellResponseSchema, { user: `ticket-of-${node}` }),
+					),
+				callClientStream: async (node: string, _host: string, method: string) =>
+					onNode(node, method, () => create(SyncResponseSchema, { workspaceId: "ws" })),
+			},
+		} as unknown as ControllerContext;
+		return { ctrl, calls, routes };
+	}
+
+	const moving = hotbedError(
+		ErrorCode.Conflict,
+		"workspace ws is migrating to another node; retry shortly",
+		{ retryable: true },
+	);
+	const run = create(RunCommandRequestSchema, { workspaceId: "ws", args: ["make"] });
+
+	it("sends a run the node it leaves refused to the node it moved to, and routes it there", async () => {
+		const f = movingWorkspace(moving);
+		const cmd = await createWorkspaceService(f.ctrl).helpers.runCommandInternal(run);
+		expect(f.calls).toEqual(["src:RunCommand", "dst:RunCommand"]);
+		expect(cmd.nodeId).toBe("dst");
+		expect(f.routes).toEqual([{ id: cmd.id, node: "dst" }]);
+	});
+
+	it("opens a shell on the node it moved to", async () => {
+		const f = movingWorkspace(moving);
+		const { impl } = createWorkspaceService(f.ctrl);
+		const res = await impl.openShell(
+			create(OpenShellRequestSchema, { workspaceId: "ws" }),
+			{} as never,
+		);
+		expect(f.calls).toEqual(["src:OpenShell", "dst:OpenShell"]);
+		expect(res.user).toBe("ticket-of-dst");
+	});
+
+	it.each([
+		["may have been taken", hotbedError(ErrorCode.WorkerUnreachable, "gone", { retryable: true })],
+		["was refused for good", hotbedError(ErrorCode.Conflict, "workspace ws failed")],
+	])("never sends a run again that %s", async (_, refusal) => {
+		const f = movingWorkspace(refusal);
+		await expect(
+			createWorkspaceService(f.ctrl).helpers.runCommandInternal(run),
+		).rejects.toMatchObject({ code: refusal.code });
+		expect(f.calls).toEqual(["src:RunCommand"]);
+	});
+
+	it("has a refused sync sent again by its client, its staged bundle kept for it", async () => {
+		const f = movingWorkspace(moving);
+		const staged = new Map([["sync-staged12345678", "bundle"]]);
+		const nameOf = (key: string) => key.split("/").pop() ?? "";
+		const bucket = {
+			get: async (key: string) =>
+				staged.has(nameOf(key)) ? { body: new Response(staged.get(nameOf(key))).body } : null,
+			delete: async (key: string) => void staged.delete(nameOf(key)),
+		} as unknown as R2Bucket;
+		const { impl } = createWorkspaceService(f.ctrl, bucket);
+		const sync = () =>
+			impl.sync(
+				(async function* () {
+					yield create(SyncRequestSchema, {
+						msg: {
+							case: "header",
+							value: create(SyncHeaderSchema, {
+								workspaceId: "ws",
+								r2BundleId: "sync-staged12345678",
+							}),
+						},
+					});
+				})(),
+				{ signal: new AbortController().signal } as never,
+			);
+		// What cmd/hotbed/sync.go sends again after.
+		await expect(sync()).rejects.toMatchObject({
+			code: ErrorCode.WorkerUnreachable,
+			retryable: true,
+		});
+		expect(staged.size).toBe(1);
+		await expect(sync()).resolves.toMatchObject({ workspaceId: "ws" });
+		expect(f.calls).toEqual(["src:Sync", "dst:Sync"]);
+		expect(staged.size).toBe(0);
+	});
 });
 
 describe("getCommand history fallback", () => {

@@ -35,6 +35,8 @@ describe("ByHand controls", () => {
     ).toEqual(["stop"]);
     expect(actsFor({ state: CommandState.RUNNING, bench: true })).toEqual(["stop"]);
     expect(actsFor({ state: CommandState.PAUSED, bench: false })).toEqual(["resume", "stop"]);
+    // A shell runs with its client: it can only be ended.
+    expect(actsFor({ state: CommandState.RUNNING, bench: false, ssh: true })).toEqual(["stop"]);
     expect(actsFor({ state: CommandState.SUCCEEDED, bench: false })).toEqual([]);
     expect(actsFor({ state: CommandState.FAILED, bench: false })).toEqual([]);
     expect(actsFor({ state: CommandState.CANCELLED, bench: false })).toEqual([]);

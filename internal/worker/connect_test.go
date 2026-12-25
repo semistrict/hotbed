@@ -812,7 +812,7 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		done := make(chan struct{})
 		var once sync.Once
 		eng.mu.Lock()
-		eng.shells["sh-1"] = &activeShell{id: "sh-1", cancel: func() { once.Do(func() { close(done) }) }, done: done}
+		eng.shells["sh-1"] = fakeShell("sh-1", "", func() { once.Do(func() { close(done) }) }, done)
 		eng.mu.Unlock()
 
 		for range 3 {
@@ -870,7 +870,7 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 			e.workspaces["w-1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-1", State: idle, Reason: syncInProgressReason("app")}}}
 		}, func(e *Engine) { e.workspaces["w-1"].ws().Reason = "" }},
 		{"interactive shell", func(e *Engine) {
-			e.shells["sh-1"] = &activeShell{id: "sh-1"}
+			e.shells["sh-1"] = fakeShell("sh-1", "", nil, nil)
 		}, func(e *Engine) { delete(e.shells, "sh-1") }},
 		{"command start", func(e *Engine) {
 			e.commands["c-1"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-1", State: queued, Limits: &pb.CommandLimits{}}}, admitting: true}

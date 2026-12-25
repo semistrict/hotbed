@@ -229,7 +229,7 @@ export function useCommandDetailViewModel(id: string, opts: CommandDetailViewMod
       exitLabel: done ? endedExit(done) : live?.exitCode !== undefined ? String(live.exitCode) : null,
       howLabel: done && done.state === CommandState.FAILED ? endedHow(done) : null,
       canStop: running,
-      canPause: live?.state === CommandState.RUNNING,
+      canPause: live?.state === CommandState.RUNNING && !live.ssh,
       canResume: live?.state === CommandState.PAUSED || live?.state === CommandState.PARKED,
       canStart: live?.state === CommandState.QUEUED,
     };

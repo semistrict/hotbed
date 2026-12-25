@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -80,6 +81,39 @@ func TestShellCommandEndToEnd(t *testing.T) {
 	code, out, stderr = c.hotbed("shell", "-s", sess.Id, "--sync", "--", "cat", "local-edit.txt")
 	if code != 0 || strings.TrimSpace(out) != "synced-for-shell" {
 		t.Fatalf("hotbed shell --sync: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// Each of these is in the session's history, when it ran and how it ended.
+	type ran struct {
+		argv, input string
+		state       pb.CommandState
+		exit        int32
+	}
+	var got []ran
+	c.eventually("the session's history to have its shells", func() bool {
+		var ps pb.ListCommandsResponse
+		c.ok(&ps, "ps", "-e", "-s", sess.Id)
+		got = nil
+		for _, cmd := range ps.Commands {
+			if !cmd.Ssh || cmd.EndedAt == nil {
+				continue
+			}
+			if cmd.GetStartedAt() == 0 || cmd.GetEndedAt() < cmd.GetStartedAt() {
+				t.Errorf("%s ran from %d to %d", cmd.Id, cmd.GetStartedAt(), cmd.GetEndedAt())
+			}
+			got = append(got, ran{cmd.Argv, cmd.Input, cmd.State, cmd.GetExitCode()})
+		}
+		return len(got) == 4
+	})
+	for _, want := range []ran{
+		{"/bin/bash", "echo hi-from-shell\npwd\nexit 0\n", pb.CommandState_COMMAND_STATE_SUCCEEDED, 0},
+		{"sh -c 'echo $GREETING; exit 7'", "", pb.CommandState_COMMAND_STATE_FAILED, 7},
+		{"sh -c 'test ! -e local-edit.txt && echo untouched'", "", pb.CommandState_COMMAND_STATE_SUCCEEDED, 0},
+		{"cat local-edit.txt", "", pb.CommandState_COMMAND_STATE_SUCCEEDED, 0},
+	} {
+		if !slices.Contains(got, want) {
+			t.Errorf("the session's commands are %+v, want %+v among them", got, want)
+		}
 	}
 
 	// 4. Shelling into a session from an unrelated git checkout does not fail.
