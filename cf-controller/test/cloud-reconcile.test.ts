@@ -1,6 +1,12 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { CloudInstance, CloudProvider } from "../src/cloud/vultr.ts";
+import {
+	VULTR_STOCK_CONCURRENCY,
+	VultrProvider,
+	type CloudFetch,
+	type CloudInstance,
+	type CloudProvider,
+} from "../src/cloud/vultr.ts";
 import type { ControllerContext } from "../src/context.ts";
 import { ErrorCode, hotbedError } from "../src/errors.ts";
 import {
@@ -398,5 +404,103 @@ describe("workerRelay", () => {
 		const res = await fetchFn("GET", "https://api.vultr.com/v2/bare-metals", {});
 		expect(res).toEqual({ status: 200, text: "ok-attempt-2" });
 		expect(calls).toBe(2);
+	});
+});
+
+describe("VultrProvider offers concurrency and 429 retry", () => {
+	it("bounds regional availability concurrency and retries transient 429 on GET", async () => {
+		const regions = Array.from({ length: 20 }, (_, i) => `r${String(i).padStart(2, "0")}`);
+		let inFlight = 0;
+		let peakInFlight = 0;
+		let r05Attempts = 0;
+		const sleeps: number[] = [];
+
+		const fetchVia: CloudFetch = async (_method, url) => {
+			if (url.includes("/v2/plans-metal")) {
+				return {
+					status: 200,
+					text: JSON.stringify({
+						plans_metal: [
+							{
+								id: "vbm-6c-32gb-amd",
+								cpu_model: "EPYC 4245P",
+								cpu_cores: 6,
+								cpu_threads: 12,
+								ram: 32768,
+								disk: 960,
+								disk_count: 2,
+								type: "NVMe",
+								hourly_cost: 0.41,
+								locations: regions,
+								deploy_ondemand: true,
+							},
+							{
+								id: "vbm-reserved-only",
+								cpu_model: "EPYC 9254",
+								cpu_cores: 24,
+								cpu_threads: 48,
+								ram: 393216,
+								disk: 480,
+								disk_count: 2,
+								type: "SSD",
+								hourly_cost: 1.0,
+								locations: ["never-queried"],
+								deploy_ondemand: false,
+							},
+						],
+					}),
+				};
+			}
+			expect(url).not.toContain("never-queried");
+			inFlight++;
+			peakInFlight = Math.max(peakInFlight, inFlight);
+			try {
+				await Promise.resolve();
+				if (url.includes("/v2/regions/r05/availability")) {
+					r05Attempts++;
+					if (r05Attempts <= 2) {
+						return { status: 429, text: JSON.stringify({ error: "rate limit exceeded" }) };
+					}
+				}
+				return { status: 200, text: JSON.stringify({ available_plans: ["vbm-6c-32gb-amd"] }) };
+			} finally {
+				inFlight--;
+			}
+		};
+
+		const provider = new VultrProvider("key", fetchVia, "https://api.vultr.com", async (ms) => {
+			sleeps.push(ms);
+		});
+		const offers = await provider.offers("");
+		expect(offers).toHaveLength(1);
+		expect(offers[0]?.regions).toEqual(regions);
+		expect(peakInFlight).toBeLessThanOrEqual(VULTR_STOCK_CONCURRENCY);
+		expect(peakInFlight).toBeGreaterThan(1);
+		expect(r05Attempts).toBe(3);
+		expect(sleeps).toEqual([350, 700]);
+	});
+
+	it("does not retry non-idempotent POST requests on 429", async () => {
+		let attempts = 0;
+		const sleeps: number[] = [];
+		const fetchVia: CloudFetch = async () => {
+			attempts++;
+			return { status: 429, text: JSON.stringify({ error: "rate limit exceeded" }) };
+		};
+		const provider = new VultrProvider("key", fetchVia, "https://api.vultr.com", async (ms) => {
+			sleeps.push(ms);
+		});
+		await expect(
+			provider.create({
+				plan: "vbm-6c-32gb-amd",
+				region: "ord",
+				hostname: "vultr-ord-1",
+				label: "hotbed vultr-ord-1",
+				userData: "#!/bin/sh\n",
+				tags: ["hotbed-cluster:test"],
+			}),
+		).rejects.toThrow("429 rate limit exceeded");
+		expect(attempts).toBe(1);
+		expect(sleeps).toEqual([]);
 	});
 });

@@ -111,6 +111,12 @@ interface VultrBareMetal {
 	tags?: string[];
 }
 
+/** Maximum concurrent Vultr regional availability lookups in offers(""). */
+export const VULTR_STOCK_CONCURRENCY = 6;
+/** Maximum automatic retries for idempotent GET requests that hit Vultr 429. */
+const VULTR_GET_429_RETRIES = 3;
+const VULTR_GET_429_BASE_DELAY_MS = 350;
+
 export class VultrProvider implements CloudProvider {
 	readonly name = "vultr";
 
@@ -118,40 +124,56 @@ export class VultrProvider implements CloudProvider {
 		private readonly apiKey: string,
 		private readonly fetchVia: CloudFetch,
 		private readonly base = VULTR_API_BASE,
+		private readonly sleep: (ms: number) => Promise<void> = (ms) =>
+			new Promise((resolve) => setTimeout(resolve, ms)),
 	) {}
 
 	private async call<T>(method: string, path: string, body?: unknown): Promise<T | null> {
-		const res = await this.fetchVia(
-			method,
-			`${this.base}${path}`,
-			{
-				Authorization: `Bearer ${this.apiKey}`,
-				...(body === undefined ? {} : { "Content-Type": "application/json" }),
-			},
-			body === undefined ? undefined : JSON.stringify(body),
-		);
-		const text = res.text;
-		if (res.status === 404 && method !== "POST") return null;
-		if (res.status < 200 || res.status >= 300) {
-			let msg = text.trim();
-			try {
-				msg = (JSON.parse(text) as { error?: string }).error || msg;
-			} catch {
-				// Not JSON: the body as it came.
-			}
-			const denied = res.status === 401 || res.status === 403;
-			const err = hotbedError(
-				denied ? ErrorCode.NotAuthorized : ErrorCode.ProviderFailed,
-				`vultr ${method} ${path}: ${res.status} ${msg}`,
-				{ retryable: res.status === 429 || res.status >= 500 },
+		const maxAttempts = method === "GET" ? VULTR_GET_429_RETRIES + 1 : 1;
+		for (let attempt = 0; attempt < maxAttempts; attempt++) {
+			const res = await this.fetchVia(
+				method,
+				`${this.base}${path}`,
+				{
+					Authorization: `Bearer ${this.apiKey}`,
+					...(body === undefined ? {} : { "Content-Type": "application/json" }),
+				},
+				body === undefined ? undefined : JSON.stringify(body),
 			);
-			throw denied
-				? err.withSuggestion(
-						"check the Vultr API key (hotbed cloud set-secret vultr --file -) and that its access control allows any IP",
-					)
-				: err;
+			const text = res.text;
+			if (res.status === 404 && method !== "POST") return null;
+			if (res.status === 429 && attempt + 1 < maxAttempts) {
+				await this.sleep(VULTR_GET_429_BASE_DELAY_MS * 2 ** attempt);
+				continue;
+			}
+			if (res.status < 200 || res.status >= 300) {
+				let msg = text.trim();
+				try {
+					msg = (JSON.parse(text) as { error?: string }).error || msg;
+				} catch {
+					// Not JSON: the body as it came.
+				}
+				const denied = res.status === 401 || res.status === 403;
+				const err = hotbedError(
+					denied ? ErrorCode.NotAuthorized : ErrorCode.ProviderFailed,
+					`vultr ${method} ${path}: ${res.status} ${msg}`,
+					{ retryable: res.status === 429 || res.status >= 500 },
+				);
+				throw denied
+					? err.withSuggestion(
+							"check the Vultr API key (hotbed cloud set-secret vultr --file -) and that its access control allows any IP",
+						)
+					: err;
+			}
+			return text ? (JSON.parse(text) as T) : ({} as T);
 		}
-		return text ? (JSON.parse(text) as T) : ({} as T);
+		throw hotbedError(
+			ErrorCode.ProviderFailed,
+			`vultr ${method} ${path}: 429 rate limit exceeded`,
+			{
+				retryable: true,
+			},
+		);
 	}
 
 	private async stock(region: string): Promise<Set<string>> {
@@ -163,16 +185,26 @@ export class VultrProvider implements CloudProvider {
 	}
 
 	async offers(region: string): Promise<CloudPlan[]> {
-		const plans =
+		const plans = (
 			(await this.call<{ plans_metal: VultrMetalPlan[] }>("GET", "/v2/plans-metal?per_page=500"))
-				?.plans_metal ?? [];
+				?.plans_metal ?? []
+		).filter((p) => p.deploy_ondemand !== false);
 		const regions = region ? [region] : [...new Set(plans.flatMap((p) => p.locations))].sort();
-		const stock = new Map(
-			await Promise.all(regions.map(async (r) => [r, await this.stock(r)] as const)),
+		const stock = new Map<string, Set<string>>();
+		let next = 0;
+		const workers = Math.min(VULTR_STOCK_CONCURRENCY, regions.length);
+		await Promise.all(
+			Array.from({ length: workers }, async () => {
+				while (next < regions.length) {
+					const r = regions[next++];
+					if (r !== undefined) {
+						stock.set(r, await this.stock(r));
+					}
+				}
+			}),
 		);
 		const out: CloudPlan[] = [];
 		for (const p of plans) {
-			if (p.deploy_ondemand === false) continue;
 			const inStock = regions.filter((r) => stock.get(r)?.has(p.id));
 			if (inStock.length === 0) continue;
 			out.push({
