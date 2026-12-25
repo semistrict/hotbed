@@ -340,7 +340,7 @@ func (b *VMBackend) settings() cladefsSettings {
 	return cladefsSettings{tenant: cfg.TenantID, peerAddr: cfg.CladefsPeerAddr, peerSite: cfg.CladefsPeerSite}
 }
 
-// SetHostDefaults records the host's usable vCPU count and memory (MiB) to use
+// SetHostDefaults records the host's default vCPU count and guest RAM (MiB)
 // for newly booted VMs whenever no explicit per-node override (vm.vcpus /
 // vm.mem_mib) is configured.
 func (b *VMBackend) SetHostDefaults(vcpus, memMiB int) {
@@ -360,8 +360,19 @@ func (b *VMBackend) SetHostDefaults(vcpus, memMiB int) {
 	b.pushManagerConfig(cfg, effVCPUs, effMemMiB)
 }
 
+// SetMemoryBudget updates the total concurrent guest RAM budget (MiB) enforced
+// by the VM manager across all booted VMs (used on macOS HVF so the host's
+// full usable RAM budget remains available for scaled-up or --vm-mem guests
+// even when defaultVMSize caps single-VM defaults at 32 GiB).
+func (b *VMBackend) SetMemoryBudget(budgetMiB int) {
+	if b.mgr != nil && budgetMiB > 0 {
+		b.mgr.SetMemoryBudget(budgetMiB)
+	}
+}
+
 // EffectiveMemMiB returns the default guest RAM (MiB) for new VMs: an explicit
-// per-node vm.mem_mib override if set, else the host's usable memory.
+// per-node vm.mem_mib override if set, else the host's default VM memory (up
+// to defaultVMMaxMemMiB).
 func (b *VMBackend) EffectiveMemMiB() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -460,12 +471,52 @@ func darwinUsableMemory(total int64) int64 {
 	return max(total-room, minVMMemory)
 }
 
+const (
+	// defaultVMMaxMemMiB caps default guest RAM for workspace VMs on large
+	// hosts at 32 GiB so idle/typical VMs do not each reserve ~3 GiB of guest
+	// kernel struct page + dentry/inode hash tables or add ~2-3s of boot
+	// latency for 168+ GiB of guest RAM they never use. Commands with larger
+	// --mem / historical estimates automatically scale their VM above this
+	// default up to usable host RAM.
+	defaultVMMaxMemMiB = 32 * 1024
+
+	// scaledVMMemStepMiB quantizes automatically scaled-up guest RAM sizes to
+	// 8 GiB buckets so consecutive large commands with slightly different
+	// historical estimates reuse the same warm VM instead of rebooting.
+	scaledVMMemStepMiB = 8 * 1024
+
+	// scaledVMMinHeadroomBytes leaves room inside a scaled-up guest for the
+	// guest kernel, DAX struct page array (~4 GiB for a 256 GiB cell), and
+	// modest estimate overshoot.
+	scaledVMMinHeadroomBytes int64 = 8 << 30
+)
+
+// hostVMMemoryBudgetMiB returns the maximum usable guest RAM (MiB) supported on
+// a host: all usable host memory (clamped to Firecracker's 64-bit MMIO limit on
+// Linux).
+func hostVMMemoryBudgetMiB(res *pb.Resources, isDarwin bool) int {
+	if res == nil {
+		return 0
+	}
+	memBytes := res.GetMemoryBytes()
+	if memBytes <= 0 {
+		return 0
+	}
+	memMiB := max(int(memBytes>>20), int(minVMMemory>>20))
+	if !isDarwin {
+		memMiB = min(memMiB, vm.MaxFirecrackerMemMiB)
+	}
+	return memMiB
+}
+
 // defaultVMSize computes the default VM size from the host's reported
 // resources: all usable CPUs (capped at Firecracker's 64-vCPU KVM limit on
-// Linux) and all usable host memory (on Linux, res.MemoryBytes is already
-// backstop.High after deducting OS headroom, cladefsd reserve, and zram
-// footprint; on macOS, darwinSystem.Resources already deducts OS/daemon
-// headroom via darwinUsableMemory).
+// Linux) and usable host memory capped at defaultVMMaxMemMiB (32 GiB). On
+// Linux, res.MemoryBytes is already backstop.High after deducting OS headroom,
+// cladefsd reserve, and zram footprint; on macOS, darwinSystem.Resources
+// already deducts OS/daemon headroom via darwinUsableMemory. Commands with
+// larger --mem / historical estimates scale up dynamically in vmBoot up to
+// hostVMMemoryBudgetMiB.
 func defaultVMSize(res *pb.Resources, isDarwin bool) (vcpus, memMiB int) {
 	if res == nil {
 		return 0, 0
@@ -476,11 +527,8 @@ func defaultVMSize(res *pb.Resources, isDarwin bool) (vcpus, memMiB int) {
 			vcpus = min(vcpus, vm.MaxFirecrackerVCPUs)
 		}
 	}
-	if memBytes := res.GetMemoryBytes(); memBytes > 0 {
-		memMiB = max(int(memBytes>>20), int(minVMMemory>>20))
-		if !isDarwin {
-			memMiB = min(memMiB, vm.MaxFirecrackerMemMiB)
-		}
+	if budgetMiB := hostVMMemoryBudgetMiB(res, isDarwin); budgetMiB > 0 {
+		memMiB = min(budgetMiB, defaultVMMaxMemMiB)
 	}
 	return vcpus, memMiB
 }

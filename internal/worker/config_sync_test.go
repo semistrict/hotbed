@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -544,56 +545,64 @@ func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
 	t.Parallel()
 	const GiB = int64(1) << 30
 	cases := []struct {
-		name       string
-		res        *pb.Resources
-		onMachined bool
-		wantCPUs   int
-		wantMemMiB int
+		name          string
+		res           *pb.Resources
+		onMachined    bool
+		wantCPUs      int
+		wantMemMiB    int
+		wantBudgetMiB int
 	}{
 		{
-			name:       "linux ubu1 16c 18.5G",
-			res:        &pb.Resources{Cpus: 16, MemoryBytes: 18*GiB + 512<<20},
-			wantCPUs:   16,
-			wantMemMiB: 18*1024 + 512,
+			name:          "linux ubu1 16c 18.5G",
+			res:           &pb.Resources{Cpus: 16, MemoryBytes: 18*GiB + 512<<20},
+			wantCPUs:      16,
+			wantMemMiB:    18*1024 + 512,
+			wantBudgetMiB: 18*1024 + 512,
 		},
 		{
-			name:       "linux vultr 48c 188.5G uses all 48 vCPUs",
-			res:        &pb.Resources{Cpus: 48, MemoryBytes: 188*GiB + 512<<20},
-			wantCPUs:   48,
-			wantMemMiB: 188*1024 + 512,
+			name:          "linux vultr 48c 188.5G uses all 48 vCPUs and caps default RAM at 32G",
+			res:           &pb.Resources{Cpus: 48, MemoryBytes: 188*GiB + 512<<20},
+			wantCPUs:      48,
+			wantMemMiB:    defaultVMMaxMemMiB,
+			wantBudgetMiB: 188*1024 + 512,
 		},
 		{
-			name:       "linux 64c 300G uses 64 vCPUs and clamps RAM to Firecracker max",
-			res:        &pb.Resources{Cpus: 64, MemoryBytes: 300 * GiB},
-			wantCPUs:   64,
-			wantMemMiB: vm.MaxFirecrackerMemMiB,
+			name:          "linux 64c 300G caps default RAM at 32G and host budget at Firecracker max",
+			res:           &pb.Resources{Cpus: 64, MemoryBytes: 300 * GiB},
+			wantCPUs:      64,
+			wantMemMiB:    defaultVMMaxMemMiB,
+			wantBudgetMiB: vm.MaxFirecrackerMemMiB,
 		},
 		{
-			name:       "linux 96c 300G clamped to Firecracker max 64 vCPUs",
-			res:        &pb.Resources{Cpus: 96, MemoryBytes: 300 * GiB},
-			wantCPUs:   vm.MaxFirecrackerVCPUs,
-			wantMemMiB: vm.MaxFirecrackerMemMiB,
+			name:          "linux 96c 300G clamped to Firecracker max 64 vCPUs and 32G default RAM",
+			res:           &pb.Resources{Cpus: 96, MemoryBytes: 300 * GiB},
+			wantCPUs:      vm.MaxFirecrackerVCPUs,
+			wantMemMiB:    defaultVMMaxMemMiB,
+			wantBudgetMiB: vm.MaxFirecrackerMemMiB,
 		},
 		{
-			name:       "macOS 11c 18G usable budget (13.5G after 1/4 OS+daemon headroom)",
-			res:        &pb.Resources{Cpus: 11, MemoryBytes: darwinUsableMemory(18 * GiB)},
-			onMachined: true,
-			wantCPUs:   11,
-			wantMemMiB: 13824, // 18 GiB - 4.5 GiB = 13.5 GiB
+			name:          "macOS 11c 18G usable budget (13.5G after 1/4 OS+daemon headroom)",
+			res:           &pb.Resources{Cpus: 11, MemoryBytes: darwinUsableMemory(18 * GiB)},
+			onMachined:    true,
+			wantCPUs:      11,
+			wantMemMiB:    13824, // 18 GiB - 4.5 GiB = 13.5 GiB
+			wantBudgetMiB: 13824,
 		},
 		{
-			name:       "macOS 15c 48G usable budget (36G after 1/4 OS+daemon headroom)",
-			res:        &pb.Resources{Cpus: 15, MemoryBytes: darwinUsableMemory(48 * GiB)},
-			onMachined: true,
-			wantCPUs:   15,
-			wantMemMiB: 36 * 1024, // 48 GiB - 12 GiB = 36 GiB
+			name:          "macOS 15c 48G caps default RAM at 32G while keeping 36G usable host budget",
+			res:           &pb.Resources{Cpus: 15, MemoryBytes: darwinUsableMemory(48 * GiB)},
+			onMachined:    true,
+			wantCPUs:      15,
+			wantMemMiB:    defaultVMMaxMemMiB,
+			wantBudgetMiB: 36 * 1024, // 48 GiB - 12 GiB = 36 GiB
 		},
 		{
-			name:       "macOS 8G caps headroom at half (4G usable)",
-			res:        &pb.Resources{Cpus: 8, MemoryBytes: darwinUsableMemory(8 * GiB)},
-			onMachined: true,
-			wantCPUs:   8,
-			wantMemMiB: 4 * 1024,
+			name:          "macOS 8G caps headroom at half (4G usable)",
+			res:           &pb.Resources{Cpus: 8, MemoryBytes: darwinUsableMemory(8 * GiB)},
+			onMachined:    true,
+			wantCPUs:      8,
+			wantMemMiB:    4 * 1024,
+			wantBudgetMiB: 4 * 1024,
 		},
 	}
 	for _, tc := range cases {
@@ -601,6 +610,9 @@ func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
 			gotCPUs, gotMem := defaultVMSize(tc.res, tc.onMachined)
 			if gotCPUs != tc.wantCPUs || gotMem != tc.wantMemMiB {
 				t.Fatalf("defaultVMSize = (%d, %d MiB), want (%d, %d MiB)", gotCPUs, gotMem, tc.wantCPUs, tc.wantMemMiB)
+			}
+			if gotBudget := hostVMMemoryBudgetMiB(tc.res, tc.onMachined); gotBudget != tc.wantBudgetMiB {
+				t.Fatalf("hostVMMemoryBudgetMiB = %d MiB, want %d MiB", gotBudget, tc.wantBudgetMiB)
 			}
 		})
 	}
@@ -615,27 +627,137 @@ func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
 	}
 	vmb := newVMBackend(workerDir, statedir.VMConfig{Enabled: true, Default: true})
 	vmb.mgr = mgr
-	vmb.SetHostDefaults(32, 188*1024)
-	if got := vmb.EffectiveMemMiB(); got != 188*1024 {
-		t.Fatalf("EffectiveMemMiB = %d, want %d", got, 188*1024)
+	vmb.SetHostDefaults(32, defaultVMMaxMemMiB)
+	if got := vmb.EffectiveMemMiB(); got != defaultVMMaxMemMiB {
+		t.Fatalf("EffectiveMemMiB = %d, want %d", got, defaultVMMaxMemMiB)
 	}
 	mc := mgr.Config()
-	if mc.DefaultVCPUs != 32 || mc.DefaultMemMiB != 188*1024 {
-		t.Fatalf("default VM config = (%d, %d MiB), want (32, %d MiB)", mc.DefaultVCPUs, mc.DefaultMemMiB, 188*1024)
+	if mc.DefaultVCPUs != 32 || mc.DefaultMemMiB != defaultVMMaxMemMiB {
+		t.Fatalf("default VM config = (%d, %d MiB), want (32, %d MiB)", mc.DefaultVCPUs, mc.DefaultMemMiB, defaultVMMaxMemMiB)
 	}
 
 	// Hot-reloading config with unset vcpus/mem keeps host defaults.
 	vmb.UpdateConfig(statedir.VMConfig{Enabled: true, Default: true})
 	mc = mgr.Config()
-	if mc.DefaultVCPUs != 32 || mc.DefaultMemMiB != 188*1024 {
-		t.Fatalf("after empty UpdateConfig = (%d, %d MiB), want (32, %d MiB)", mc.DefaultVCPUs, mc.DefaultMemMiB, 188*1024)
+	if mc.DefaultVCPUs != 32 || mc.DefaultMemMiB != defaultVMMaxMemMiB {
+		t.Fatalf("after empty UpdateConfig = (%d, %d MiB), want (32, %d MiB)", mc.DefaultVCPUs, mc.DefaultMemMiB, defaultVMMaxMemMiB)
 	}
 
-	// Explicit per-node override (e.g. vm1 vcpus=6) takes precedence over host defaults.
-	vmb.UpdateConfig(statedir.VMConfig{Enabled: true, Default: true, VCPUs: 6})
+	// Explicit per-node override (e.g. vm1 vcpus=6, mem_mib=65536) takes precedence over host defaults.
+	vmb.UpdateConfig(statedir.VMConfig{Enabled: true, Default: true, VCPUs: 6, MemMiB: 65536})
 	mc = mgr.Config()
-	if mc.DefaultVCPUs != 6 || mc.DefaultMemMiB != 188*1024 {
-		t.Fatalf("after override UpdateConfig = (%d, %d MiB), want (6, %d MiB)", mc.DefaultVCPUs, mc.DefaultMemMiB, 188*1024)
+	if mc.DefaultVCPUs != 6 || mc.DefaultMemMiB != 65536 {
+		t.Fatalf("after override UpdateConfig = (%d, %d MiB), want (6, 65536 MiB)", mc.DefaultVCPUs, mc.DefaultMemMiB)
+	}
+}
+
+func TestVMMemoryAutoScaling(t *testing.T) {
+	t.Parallel()
+	const GiB = int64(1) << 30
+	const hostMaxMiB = 168 * 1024 // ~vultr-ord-b92f usable RAM
+
+	cases := []struct {
+		name       string
+		explicit   int64
+		need       int64
+		defaultMiB int
+		maxMiB     int
+		wantMiB    int
+	}{
+		{name: "no estimate uses default 32G", defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 0},
+		{name: "4G estimate stays on default 32G", need: 4 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 0},
+		{name: "22G estimate stays on default 32G", need: 22 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 0},
+		{name: "24G estimate fits in 32G with 8G headroom", need: 24 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 0},
+		{name: "25G estimate scales up to 40G bucket", need: 25 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 40 * 1024},
+		{name: "32G estimate scales up to 40G bucket", need: 32 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 40 * 1024},
+		{name: "40G estimate scales up to 48G bucket", need: 40 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 48 * 1024},
+		{name: "48G estimate scales up to 64G bucket", need: 48 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 64 * 1024},
+		{name: "150G estimate clamps at host usable RAM", need: 150 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: hostMaxMiB},
+		{name: "small host default==max never scales", need: 16 * GiB, defaultMiB: 18 * 1024, maxMiB: 18 * 1024, wantMiB: 0},
+		{name: "explicit --vm-mem below default honored verbatim", explicit: 16 * GiB, need: 40 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 16 * 1024},
+		{name: "explicit --vm-mem above default honored verbatim", explicit: 96 * GiB, need: 4 * GiB, defaultMiB: defaultVMMaxMemMiB, maxMiB: hostMaxMiB, wantMiB: 96 * 1024},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := scaledVMMemMiB(tc.explicit, tc.need, tc.defaultMiB, tc.maxMiB); got != tc.wantMiB {
+				t.Fatalf("scaledVMMemMiB(%d, %d, %d, %d) = %d MiB, want %d MiB",
+					tc.explicit, tc.need, tc.defaultMiB, tc.maxMiB, got, tc.wantMiB)
+			}
+		})
+	}
+
+	// Verify Engine.vmBoot, HOTBED_MEMORY_BYTES (command & shell), and
+	// Engine.workspaceInitVMBoot all agree on the scaled VM size.
+	e, _, _, _ := parkEngine(t)
+	vmb := &VMBackend{}
+	vmb.SetHostDefaults(48, defaultVMMaxMemMiB)
+	e.mu.Lock()
+	e.cfg.VM = vmb
+	runInVMs(t, e)
+	e.resources.Os = "linux"
+	e.resources.Cpus = 48
+	e.resources.MemoryBytes = 168 * GiB
+	e.vmWorkspaces.Store("ws-scale", struct{}{})
+
+	smallCmd := e.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{
+			Id: "c-small", WorkspaceId: "ws-scale", Kind: "test", Args: []string{"true"},
+			Estimate: &pb.CommandEstimate{MemoryBytes: 16 * GiB},
+		},
+		Dir: WorkPath,
+	})
+	if got := e.vmBoot(smallCmd); got.MemMiB != 0 {
+		e.mu.Unlock()
+		t.Fatalf("vmBoot(16G estimate) = %+v, want MemMiB 0 (default 32G)", got)
+	}
+	smallSpec, err := e.guestSpec(smallCmd)
+	if err != nil {
+		e.mu.Unlock()
+		t.Fatalf("guestSpec(small): %v", err)
+	}
+	if got, want := envValue(smallSpec.Env, "HOTBED_MEMORY_BYTES"), strconv.FormatInt(32*GiB, 10); got != want {
+		e.mu.Unlock()
+		t.Fatalf("small HOTBED_MEMORY_BYTES = %q, want %q (32 GiB default)", got, want)
+	}
+
+	bigCmd := e.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{
+			Id: "c-big", WorkspaceId: "ws-scale", Kind: "test", Args: []string{"true"},
+			Estimate: &pb.CommandEstimate{MemoryBytes: 40 * GiB},
+		},
+		Dir: WorkPath,
+	})
+	if got := e.vmBoot(bigCmd); got.MemMiB != 48*1024 {
+		e.mu.Unlock()
+		t.Fatalf("vmBoot(40G estimate) = %+v, want MemMiB %d (48 GiB)", got, 48*1024)
+	}
+	bigSpec, err := e.guestSpec(bigCmd)
+	if err != nil {
+		e.mu.Unlock()
+		t.Fatalf("guestSpec(big): %v", err)
+	}
+	if got, want := envValue(bigSpec.Env, "HOTBED_MEMORY_BYTES"), strconv.FormatInt(48*GiB, 10); got != want {
+		e.mu.Unlock()
+		t.Fatalf("scaled HOTBED_MEMORY_BYTES = %q, want %q (48 GiB)", got, want)
+	}
+
+	// Shells opened inside an already-booted scaled VM inherit its guest RAM budget.
+	scaledWS := &workspace{
+		rec:    &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "ws-scale", SessionId: "s1"}},
+		vmBoot: e.vmBoot(bigCmd),
+	}
+	shSpec := e.guestShellSpec(scaledWS, "", []string{"bash"}, nil, nil, false)
+	e.mu.Unlock()
+	if got, want := envValue(shSpec.Env, "HOTBED_MEMORY_BYTES"), strconv.FormatInt(48*GiB, 10); got != want {
+		t.Fatalf("scaled shell HOTBED_MEMORY_BYTES = %q, want %q (48 GiB)", got, want)
+	}
+
+	// CreateWorkspace with a 40G placement estimate boots once at 48 GiB (no double-boot).
+	initBoot, skipBoot := e.workspaceInitVMBoot(&pb.CreateWorkspaceRequest{
+		Placement: &pb.Placement{MemoryEstimateBytes: 40 * GiB},
+	})
+	if skipBoot || initBoot.MemMiB != 48*1024 {
+		t.Fatalf("workspaceInitVMBoot(40G estimate) = (%+v, %v), want (MemMiB=49152, false)", initBoot, skipBoot)
 	}
 }
 

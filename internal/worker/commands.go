@@ -315,12 +315,62 @@ func estimateNote(est *pb.CommandEstimate, peak int64, seconds float64) string {
 	return strings.Join(parts, " · ") + " (" + est.Source + ")"
 }
 
+// hostVMMemoryMaxMiBLocked returns the maximum guest RAM (MiB) a single VM on
+// this host may boot with: usable host memory, clamped to Firecracker's 64-bit
+// MMIO window on Linux. Call with e.mu held.
+func (e *Engine) hostVMMemoryMaxMiBLocked() int {
+	isDarwin := e.daemonManagedMachined() || e.resources.GetOs() == "darwin"
+	return hostVMMemoryBudgetMiB(e.resources, isDarwin)
+}
+
+// defaultVMMemMiBLocked returns the default guest RAM (MiB) a VM boots with
+// when a command does not request a larger VM. Call with e.mu held.
+func (e *Engine) defaultVMMemMiBLocked() int {
+	if e.cfg.VM != nil {
+		if mib := e.cfg.VM.EffectiveMemMiB(); mib > 0 {
+			return mib
+		}
+	}
+	maxMiB := e.hostVMMemoryMaxMiBLocked()
+	if maxMiB <= 0 {
+		return 0
+	}
+	return min(maxMiB, defaultVMMaxMemMiB)
+}
+
+// scaledVMMemMiB computes the MemMiB field for unit.VMBoot:
+//   - explicitBytes > 0 (--vm-mem or freshen cap): honored verbatim (rounded up to MiB).
+//   - otherwise, if needBytes (--mem / historical peak / setup guarantee) plus
+//     guest kernel/DAX headroom fits within defaultMiB (e.g. 32 GiB), returns 0
+//     so the command shares the default warm VM.
+//   - otherwise, scales up in 8 GiB buckets up to maxMiB so large workloads
+//     never OOM under the 32 GiB default cap.
+func scaledVMMemMiB(explicitBytes, needBytes int64, defaultMiB, maxMiB int) int {
+	if explicitBytes > 0 {
+		return int((explicitBytes + 1<<20 - 1) >> 20)
+	}
+	if needBytes <= 0 || defaultMiB <= 0 || maxMiB <= defaultMiB {
+		return 0
+	}
+	headroom := max(needBytes/5, min(needBytes/2, scaledVMMinHeadroomBytes))
+	wantMiB := int((needBytes + headroom + 1<<20 - 1) >> 20)
+	if wantMiB <= defaultMiB {
+		return 0
+	}
+	stepped := ((wantMiB + scaledVMMemStepMiB - 1) / scaledVMMemStepMiB) * scaledVMMemStepMiB
+	return min(stepped, maxMiB)
+}
+
 // vmBoot is how the VM c runs in boots, as its command asks: a
 // measurement's on the node's measurement CPUs, one vCPU on each unless it
-// asks fewer (RunCommand refuses more). Call with e.mu held.
+// asks fewer (RunCommand refuses more). When --vm-mem is omitted, commands
+// whose --mem / historical estimate exceeds the node's default VM RAM scale up
+// automatically up to usable host RAM. Call with e.mu held.
 func (e *Engine) vmBoot(c *command) unit.VMBoot {
 	cmd := c.cmd()
-	b := unit.VMBoot{VCPUs: int(cmd.VmCpus), MemMiB: int((cmd.VmMemoryBytes + 1<<20 - 1) >> 20)}
+	need := max(cmd.GetEstimate().GetMemoryBytes(), cmd.GetLimits().GetMemoryLowBytes())
+	memMiB := scaledVMMemMiB(cmd.VmMemoryBytes, need, e.defaultVMMemMiBLocked(), e.hostVMMemoryMaxMiBLocked())
+	b := unit.VMBoot{VCPUs: int(cmd.VmCpus), MemMiB: memMiB}
 	if cmd.Bench && e.cfg.Bench != nil {
 		cpus := e.cfg.Bench.CPUs()
 		b.BenchCPUs = cpus.String()
@@ -2010,7 +2060,11 @@ func (e *Engine) commandEnv(c *command) []string {
 			env = append(env, "HOTBED_CI_CACHE_URL="+u+"/cache")
 		}
 	}
-	if mem := e.memoryBudgetBytes(e.runsInGuest(c), cmd.VmMemoryBytes, cmd.Limits.GetMemoryHighBytes()); mem > 0 {
+	vmMem := cmd.VmMemoryBytes
+	if e.runsInGuest(c) {
+		vmMem = int64(e.vmBoot(c).MemMiB) << 20
+	}
+	if mem := e.memoryBudgetBytes(e.runsInGuest(c), vmMem, cmd.Limits.GetMemoryHighBytes()); mem > 0 {
 		env = append(env, "HOTBED_MEMORY_BYTES="+strconv.FormatInt(mem, 10))
 	}
 	return env

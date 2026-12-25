@@ -825,8 +825,12 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		slog.Warn("forgetting what the node knew of its projects' setups", "err", err)
 	}
 	if cfg.VM != nil {
-		vcpus, memMiB := defaultVMSize(e.resources, cfg.VM.DaemonManagedMachined())
+		isDarwin := cfg.VM.DaemonManagedMachined()
+		vcpus, memMiB := defaultVMSize(e.resources, isDarwin)
 		cfg.VM.SetHostDefaults(vcpus, memMiB)
+		if goruntime.GOOS == "darwin" {
+			cfg.VM.SetMemoryBudget(hostVMMemoryBudgetMiB(e.resources, isDarwin))
+		}
 		if cfg.Runtime == nil {
 			e.cfg.Runtime = cfg.VM.Runtime()
 		}

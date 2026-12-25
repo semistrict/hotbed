@@ -388,7 +388,11 @@ func (e *Engine) shellEnv(w *workspace, extraEnv, userEnv []string, hasPTY bool)
 	if ws.SessionId != "" {
 		env = append(env, "HOTBED_SESSION="+ws.SessionId)
 	}
-	if mem := e.memoryBudgetBytes(e.usesRuntime(ws.Id), 0, 0); mem > 0 {
+	var vmMem int64
+	if e.usesRuntime(ws.Id) {
+		vmMem = int64(w.vmBoot.MemMiB) << 20
+	}
+	if mem := e.memoryBudgetBytes(e.usesRuntime(ws.Id), vmMem, 0); mem > 0 {
 		env = append(env, "HOTBED_MEMORY_BYTES="+strconv.FormatInt(mem, 10))
 	}
 	env = append(env, extraEnv...)

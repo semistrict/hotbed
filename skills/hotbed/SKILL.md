@@ -285,7 +285,9 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   node holds new work until it has room. Stop a command by hand (`hotbed stop CMD`) if a node is
   truly overloaded.
 - On the vm runtime a workspace's commands run in its microVM, which defaults to **all usable host
-  CPUs** (up to 64 on Firecracker, all CPUs on macOS) and **all usable host RAM**. When a
+  CPUs** (up to 64 on Firecracker, all CPUs on macOS) and **up to 32 GiB of usable host RAM**
+  (automatically scaling up to usable host RAM when `--mem` or historical memory estimates exceed
+  the default). When a
   `kind="server"` command is running in a non-measurement VM, short helper commands (whose VM size
   matches or is unspecified) run concurrently inside the same live VM without tearing it down when
   they exit. `--vm-cpus N` and `--vm-mem 16G` optionally override the VM's size (and filter

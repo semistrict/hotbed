@@ -1430,6 +1430,10 @@ type vmBootCaptureResumer interface {
 // Unsynced --bench runs skip eager boot altogether because they boot on
 // isolated bench CPUs only once admitted.
 func workspaceInitVMBoot(req *pb.CreateWorkspaceRequest) (boot unit.VMBoot, skipBoot bool) {
+	return workspaceInitVMBootFor(req, 0, 0)
+}
+
+func workspaceInitVMBootFor(req *pb.CreateWorkspaceRequest, defaultMiB, maxMiB int) (boot unit.VMBoot, skipBoot bool) {
 	pl := req.GetPlacement()
 	if pl == nil {
 		return unit.VMBoot{}, false
@@ -1437,10 +1441,21 @@ func workspaceInitVMBoot(req *pb.CreateWorkspaceRequest) (boot unit.VMBoot, skip
 	if pl.GetBench() && req.GetSyncDir() == "" {
 		return unit.VMBoot{}, true
 	}
+	need := max(pl.GetMemoryEstimateBytes(), pl.GetMemoryLowBytes())
 	return unit.VMBoot{
 		VCPUs:  int(pl.GetVmCpus()),
-		MemMiB: int((pl.GetVmMemoryBytes() + 1<<20 - 1) >> 20),
+		MemMiB: scaledVMMemMiB(pl.GetVmMemoryBytes(), need, defaultMiB, maxMiB),
 	}, false
+}
+
+// workspaceInitVMBoot derives the initial VM boot size for CreateWorkspace on
+// this worker, scaling up automatically when req.Placement carries a large
+// --mem / memory estimate so the fresh workspace boots once at the target size.
+func (e *Engine) workspaceInitVMBoot(req *pb.CreateWorkspaceRequest) (boot unit.VMBoot, skipBoot bool) {
+	e.mu.Lock()
+	defaultMiB, maxMiB := e.defaultVMMemMiBLocked(), e.hostVMMemoryMaxMiBLocked()
+	e.mu.Unlock()
+	return workspaceInitVMBootFor(req, defaultMiB, maxMiB)
 }
 
 // prepareCladefsCell calls b.PrepareWorkspace, retrying with backoff while
@@ -1710,7 +1725,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		resumedTrees = maps.Clone(meta.GetRepoTrees())
 		resumedCommitTime = meta.GetBaseCommitTime()
 	}
-	initBoot, skipBoot := workspaceInitVMBoot(req)
+	initBoot, skipBoot := e.workspaceInitVMBoot(req)
 	if customBaseErr != nil {
 		err = customBaseErr
 	} else if capTarget := req.GetResumeCaptureTarget(); capTarget != nil {
