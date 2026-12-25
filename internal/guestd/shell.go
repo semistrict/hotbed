@@ -60,6 +60,11 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 		return writeFrame(conn, typ, payload)
 	}
 
+	if err := checkWorkDir(dir); err != nil {
+		_ = send(frameError, []byte("start shell: "+err.Error()))
+		return
+	}
+
 	uid, gid := s.resolveIdentity(req.User, req.UID, req.GID)
 	runtimeDir := s.ensureRuntimeDir(uid, gid)
 	env := append([]string(nil), req.Env...)

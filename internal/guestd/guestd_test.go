@@ -1360,4 +1360,42 @@ func TestStartCommandUserExecErrors(t *testing.T) {
 	if !strings.Contains(err.Error(), "sh -c") {
 		t.Fatalf("StartCommand(long shell script) err = %q, want sh -c hint", err.Error())
 	}
+
+	// Missing working directory must report the directory rather than Go's
+	// misleading "fork/exec /bin/sh: no such file or directory" (#19816).
+	missingDir := filepath.Join(workDir, "no-such-repo")
+	_, err = client.StartCommand(ctx, &guestdv1.StartCommandRequest{
+		Id:   "missing-dir-1",
+		Argv: []string{"sh", "-c", "true"},
+		Dir:  missingDir,
+	})
+	if err == nil {
+		t.Fatal("StartCommand with missing dir succeeded, want error")
+	}
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("StartCommand(missing dir) code = %v, want FailedPrecondition (err=%v)", connect.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "working directory "+missingDir+" does not exist") {
+		t.Fatalf("StartCommand(missing dir) err = %q, want missing working directory message", err.Error())
+	}
+
+	// File path as working directory must report "is not a directory".
+	fileAsDir := filepath.Join(workDir, "regular-file")
+	if err := os.WriteFile(fileAsDir, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.StartCommand(ctx, &guestdv1.StartCommandRequest{
+		Id:   "file-dir-1",
+		Argv: []string{"sh", "-c", "true"},
+		Dir:  fileAsDir,
+	})
+	if err == nil {
+		t.Fatal("StartCommand with file as dir succeeded, want error")
+	}
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("StartCommand(file dir) code = %v, want FailedPrecondition (err=%v)", connect.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "working directory "+fileAsDir+" is not a directory") {
+		t.Fatalf("StartCommand(file dir) err = %q, want not-a-directory message", err.Error())
+	}
 }

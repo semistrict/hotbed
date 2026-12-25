@@ -309,7 +309,7 @@ type runCmd struct {
 	NoCapture     bool     `name:"no-capture" xor:"capture" help:"Do not auto-capture this run's disk state as the project's shared warm base."`
 	CaptureBase   bool     `name:"capture-base" xor:"capture" help:"Start a persistent bucket-backed capture workspace that uploads incrementally to R2 and publishes its disk as the project's shared warm base once this run succeeds. If it fails or crashes partway through, prints a --resume-capture command to pick up where it left off."`
 	ResumeCapture string   `name:"resume-capture" help:"Resume an interrupted persistent capture workspace (by its capture ID, as printed on failure or listed by hotbed workspace captures) on any compatible node and capture it as the project's shared warm base once this run succeeds."`
-	Fresh         bool     `help:"Ignore the project's cached warm base and start from the bare OS base image."`
+	Fresh         bool     `help:"Ignore the project's cached warm base and start from the bare OS base image (no setup steps; use 'hotbed project rebuild' to rebuild a project's warm base from scratch)."`
 	FromSnapshot  string   `name:"from-snapshot" help:"Fork a new ephemeral workspace from this durable workspace snapshot ID (hotbed workspace snapshots lists them)."`
 	Workspace     string   `name:"workspace" short:"w" xor:"where" help:"Run in this workspace of the session's (its ID, as hotbed run printed it): keeps the same workspace and its files, moving it automatically across compatible nodes when idle if another node is a better fit."`
 	Fork          bool     `xor:"where" help:"Run in a throwaway workspace of its own: a new one, forked from the project's base with this checkout synced in, and deleted, with whatever the command left in it, once the command ends. It neither waits for the session's workspace nor changes it."`
@@ -446,6 +446,10 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	repo, err := c.runRepo(ctx, d, session)
 	if err != nil {
 		return 0, false, err
+	}
+	if c.Fresh && c.NoSync && repo != "" {
+		return 0, false, api.Errorf(api.CodeInvalidArgs, "--fresh with --no-sync cannot run in repo %s: a --fresh workspace starts from the bare OS base image without /work/%s or project setup steps", repo, repo).
+			WithSuggestion("drop --no-sync to sync your local checkout into the fresh workspace, or run `hotbed project rebuild` to rebuild the project's warm base from scratch (cloning repos and running .hotbed/steps)")
 	}
 	var dir string
 	var baseCommit string

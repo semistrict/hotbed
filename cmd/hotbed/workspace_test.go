@@ -406,6 +406,9 @@ func TestWorkspacePutRmAndSnapshotsCLI(t *testing.T) {
 	if _, e := c.fails("run", "-s", S, "--resume-capture", "cap-missing", "--fresh", "--", "true"); e.Code != api.CodeInvalidArgs {
 		t.Fatalf("run --resume-capture --fresh = %+v, want InvalidArgs", e)
 	}
+	if _, e := c.fails("run", "-s", S, "-r", "app", "--fresh", "--no-sync", "--", "true"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Suggestion, "hotbed project rebuild") {
+		t.Fatalf("run -r app --fresh --no-sync = %+v, want InvalidArgs suggesting hotbed project rebuild", e)
+	}
 	if _, e := c.fails("run", "-s", S, "--resume-capture", "cap-missing", "--", "true"); e.Code != api.CodeNotFound {
 		t.Fatalf("run --resume-capture missing = %+v, want NotFound", e)
 	}

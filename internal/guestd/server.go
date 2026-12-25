@@ -383,6 +383,11 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 	}
 
 	dir := s.resolveWorkDir(req.Dir)
+	if err := checkWorkDir(dir); err != nil {
+		_ = logFile.Close()
+		s.mu.Unlock()
+		return nil, connect.NewError(connect.CodeFailedPrecondition, "start command: "+err.Error())
+	}
 	uid, gid := s.resolveIdentity(req.GetUser(), int(req.Uid), int(req.Gid))
 	runtimeDir := s.ensureRuntimeDir(uid, gid)
 	env := s.withResolvedRuntimeEnv(req.Env, int(req.Uid), uid, runtimeDir)
@@ -1147,6 +1152,23 @@ func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*
 func exitCodeOf(err error) int {
 	code, _ := exitStatusOf(err)
 	return code
+}
+
+// checkWorkDir validates cmd.Dir before fork/exec so a missing or non-directory
+// working directory reports that directly instead of Go's misleading
+// "fork/exec <binary>: no such file or directory" from chdir(2) ENOENT.
+func checkWorkDir(dir string) error {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("working directory %s does not exist", dir)
+		}
+		return fmt.Errorf("working directory %s: %w", dir, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("working directory %s is not a directory", dir)
+	}
+	return nil
 }
 
 // commandWithEnv constructs an *exec.Cmd resolving a bare argv[0] against the

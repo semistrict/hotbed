@@ -101,6 +101,29 @@ func (n *nativeHostExecutor) Start(_ context.Context, l launch) error {
 		logWriter = tw
 	}
 
+	if spec.Dir != "" {
+		if fi, err := os.Stat(spec.Dir); err != nil {
+			if tsWriter != nil {
+				_ = tsWriter.Close()
+			}
+			if logFile != nil {
+				_ = logFile.Close()
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("start native host command: working directory %s does not exist", spec.Dir)
+			}
+			return fmt.Errorf("start native host command: working directory %s: %w", spec.Dir, err)
+		} else if !fi.IsDir() {
+			if tsWriter != nil {
+				_ = tsWriter.Close()
+			}
+			if logFile != nil {
+				_ = logFile.Close()
+			}
+			return fmt.Errorf("start native host command: working directory %s is not a directory", spec.Dir)
+		}
+	}
+
 	exe, err := lookPathInEnv(spec.Argv[0], spec.Env)
 	if err != nil {
 		if tsWriter != nil {
