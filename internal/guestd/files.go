@@ -126,7 +126,7 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, "create main bundle file: "+err.Error())
 	}
-	_, copyErr := io.Copy(bf, reader)
+	mainBytes, copyErr := io.Copy(bf, reader)
 	closeErr := bf.Close()
 	if copyErr != nil || closeErr != nil {
 		if errors.Is(copyErr, errSyncTooLarge) {
@@ -140,6 +140,27 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 	}
 
 	repoDir := filepath.Join(s.workDir, meta.Repo)
+	// When a workspace forks a warm base built before a repo rename, move the
+	// pre-rename checkout (/work/<alias>) to /work/<repo> in place so git
+	// objects and build caches carry over without a re-clone.
+	if _, statErr := os.Stat(repoDir); errors.Is(statErr, os.ErrNotExist) {
+		for _, alias := range meta.GetAliasRepos() {
+			if alias == "" || alias == meta.Repo || strings.ContainsAny(alias, "/\\") || alias == "." || alias == ".." {
+				continue
+			}
+			aliasDir := filepath.Join(s.workDir, alias)
+			if st, err := os.Stat(filepath.Join(aliasDir, ".git")); err == nil && st.IsDir() {
+				if err := os.Rename(aliasDir, repoDir); err == nil {
+					break
+				}
+			}
+		}
+	}
+	streamMs := time.Since(streamStart).Milliseconds()
+	if mainBytes == 0 && len(subs) == 0 {
+		return &guestdv1.SyncResponse{StreamMs: streamMs}, nil
+	}
+
 	g := gitops.Git{Dir: repoDir, Env: meta.Env}
 	syncUID, syncGID := s.resolveIdentity("", int(meta.Uid), int(meta.Gid))
 	if (syncUID > 0 || syncGID > 0) && os.Geteuid() == 0 {
@@ -173,7 +194,6 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 		}
 	}
 
-	streamMs := time.Since(streamStart).Milliseconds()
 	changed, timings, applyErr := gitops.ApplyWithTimings(ctx, g, mainBundle, meta.Commit, meta.Base, subs)
 	resp := &guestdv1.SyncResponse{
 		FilesChanged: int32(changed),

@@ -86,6 +86,7 @@ type SyncTimings struct {
 // SyncSpec carries local bundle files to apply inside a workspace repo.
 type SyncSpec struct {
 	Repo       string
+	AliasRepos []string
 	BundlePath string
 	Commit     string
 	BaseCommit string

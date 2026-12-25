@@ -89,6 +89,12 @@ export class ProjectStore {
 		const repoRows = this.sql
 			.exec("SELECT project_id, remote FROM project_repos ORDER BY project_id, remote")
 			.toArray();
+		const aliasRows = this.sql
+			.exec("SELECT project_id, alias FROM project_aliases ORDER BY project_id, alias")
+			.toArray();
+		const repoAliasRows = this.sql
+			.exec("SELECT project_id, remote FROM project_repo_aliases ORDER BY project_id, remote")
+			.toArray();
 		const byPid = new Map<number, string[]>();
 		for (const r of repoRows) {
 			const pid = num(r.project_id);
@@ -99,6 +105,26 @@ export class ProjectStore {
 			}
 			list.push(str(r.remote));
 		}
+		const aliasesByPid = new Map<number, string[]>();
+		for (const r of aliasRows) {
+			const pid = num(r.project_id);
+			let list = aliasesByPid.get(pid);
+			if (!list) {
+				list = [];
+				aliasesByPid.set(pid, list);
+			}
+			list.push(str(r.alias));
+		}
+		const repoAliasesByPid = new Map<number, string[]>();
+		for (const r of repoAliasRows) {
+			const pid = num(r.project_id);
+			let list = repoAliasesByPid.get(pid);
+			if (!list) {
+				list = [];
+				repoAliasesByPid.set(pid, list);
+			}
+			list.push(str(r.remote));
+		}
 		const list: Project[] = [];
 		const byName = new Map<string, Project>();
 		const idsByName = new Map<string, number>();
@@ -106,7 +132,9 @@ export class ProjectStore {
 		for (const r of rows) {
 			const pid = num(r.id);
 			const remotes = byPid.get(pid) ?? [];
-			const p = this.fromRow(r, remotes);
+			const aliases = aliasesByPid.get(pid) ?? [];
+			const repoAliases = repoAliasesByPid.get(pid) ?? [];
+			const p = this.fromRow(r, remotes, aliases, repoAliases);
 			list.push(p);
 			byName.set(p.name, p);
 			idsByName.set(p.name, pid);
@@ -117,6 +145,29 @@ export class ProjectStore {
 					byRemote.set(remote, holders);
 				}
 				holders.push(p);
+			}
+		}
+		// Register project name aliases and remote aliases after primary names so
+		// an exact project name always wins if ever shadowed.
+		for (const r of rows) {
+			const pid = num(r.id);
+			const p = byName.get(str(r.name));
+			if (!p) continue;
+			for (const alias of p.aliases) {
+				if (!byName.has(alias)) {
+					byName.set(alias, p);
+					idsByName.set(alias, pid);
+				}
+			}
+			for (const remote of p.repoAliases) {
+				let holders = byRemote.get(remote);
+				if (!holders) {
+					holders = [];
+					byRemote.set(remote, holders);
+				}
+				if (!holders.includes(p)) {
+					holders.push(p);
+				}
 			}
 		}
 		this.projectsCache = list;
@@ -157,6 +208,12 @@ export class ProjectStore {
 
 	listRepos(): Repo[] {
 		return this.loadRepos().map((r) => clone(RepoSchema, r));
+	}
+
+	/** Look up a project by canonical name or alias without throwing. */
+	find(name: string): Project | undefined {
+		const p = this.loadProjects().byName.get(name);
+		return p ? clone(ProjectSchema, p) : undefined;
 	}
 
 	/**
@@ -248,15 +305,16 @@ export class ProjectStore {
 	add(name: string, remotes: string[], by: Stamp): Project {
 		try {
 			return this.sql.tx(() => {
+				const canonical = this.loadProjects().byName.get(name)?.name ?? name;
 				const ins = this.sql.exec(
 					"INSERT INTO projects (name, created_at) VALUES (?, ?) ON CONFLICT (name) DO NOTHING",
-					name,
+					canonical,
 					by.at,
 				);
 				if (ins.rowsWritten > 0) {
 					this.invalidateProjects();
 				}
-				const pid = this.idByName(name);
+				const pid = this.idByName(canonical);
 				if (ins.rowsWritten > 0) {
 					this.recordChange(pid, "created", "", by);
 				}
@@ -271,7 +329,7 @@ export class ProjectStore {
 					}
 				}
 				this.invalidateProjects();
-				return this.get(name);
+				return this.get(canonical);
 			});
 		} catch (err) {
 			this.invalidateProjects();
@@ -410,11 +468,13 @@ export class ProjectStore {
 			);
 	}
 
-	private fromRow(r: Row, remotes: string[]): Project {
+	private fromRow(r: Row, remotes: string[], aliases: string[], repoAliases: string[]): Project {
 		const setup = unmarshal(ProjectSchema, str(r.setup) || "{}");
 		return create(ProjectSchema, {
 			name: str(r.name),
 			repos: remotes,
+			aliases,
+			repoAliases,
 			createdAt: big(r.created_at),
 			steps: setup.steps,
 			hosts: setup.hosts,

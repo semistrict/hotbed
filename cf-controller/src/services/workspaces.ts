@@ -96,7 +96,7 @@ import {
 	type HostedProject,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { getCaller } from "../connect-adapter.ts";
-import { hostedProject } from "../project-scope.ts";
+import { canonicalizeSharedBase, hostedProject } from "../project-scope.ts";
 import {
 	WORKER_RPC_TIMEOUT_MS,
 	hydrateCommandView,
@@ -1827,7 +1827,10 @@ export function createWorkspaceService(
 				const cur = getSession();
 				const p = ctrl.store.projects.get(project);
 				const hosted = hostedProject(ctrl, p);
-				if (req.repo && !hosted.repos.some((r) => r.id === req.repo)) {
+				if (
+					req.repo &&
+					!hosted.repos.some((r) => r.id === req.repo || r.aliasIds.includes(req.repo))
+				) {
 					throw hotbedError(
 						ErrorCode.InvalidArgs,
 						`session ${cur?.id || req.sessionId} works on project ${p.name}, which holds no repo ${req.repo}`,
@@ -2536,7 +2539,7 @@ export function createWorkspaceService(
 
 		async listWorkspaces(req) {
 			const sess = req.sessionId ? ctrl.store.sessions.live(req.sessionId, ctrl.now()) : null;
-			if (req.project) ctrl.store.projects.get(req.project);
+			const filterProject = req.project ? ctrl.store.projects.get(req.project).name : "";
 			const nvs = ctrl.readonlyViews();
 			const viewIds: string[] = [];
 			const sessIds: string[] = [];
@@ -2561,7 +2564,7 @@ export function createWorkspaceService(
 					if (ws.state === WorkspaceState.RELEASED || releasedWS.has(ws.id)) continue;
 					if (req.sessionId && ws.sessionId !== req.sessionId) continue;
 					const proj = sessProj.get(ws.sessionId) || ws.project;
-					if (req.project && proj !== req.project) continue;
+					if (filterProject && proj !== filterProject) continue;
 					out.push(hydrateWorkspaceView(ws, nv, proj, wsUsage));
 					seen.add(ws.id);
 				}
@@ -2586,7 +2589,7 @@ export function createWorkspaceService(
 				);
 				for (const ws of fetched) {
 					if (!ws) continue;
-					if (req.project && ws.project !== req.project) continue;
+					if (filterProject && ws.project !== filterProject) continue;
 					out.push(ws);
 				}
 			}
@@ -2908,9 +2911,12 @@ export function createWorkspaceService(
 		},
 
 		async listWorkspaceSnapshots(req) {
+			const project = req.project
+				? (ctrl.store.projects.find(req.project)?.name ?? req.project)
+				: undefined;
 			return create(ListWorkspaceSnapshotsResponseSchema, {
 				snapshots: ctrl.store.snapshots.list({
-					project: req.project || undefined,
+					project,
 					workspaceId: req.workspaceId || undefined,
 					sessionId: req.sessionId || undefined,
 				}),
@@ -3007,12 +3013,13 @@ export function createWorkspaceService(
 			if (base.cell && base.cell.fencingToken === 0n) {
 				base.cell.fencingToken = fwd.fencingToken;
 			}
+			const canonBase = canonicalizeSharedBase(ctrl, base);
 			const nodeRow = ctrl.store.fleet.tryGetActive(row.node);
 			const arch = nodeRow?.hb?.resources?.arch ?? nodeRow?.node.resources?.arch ?? "";
 			const recorded = ctrl.store.cladefs.recordCapturedBase(
 				row.node,
 				arch,
-				base,
+				canonBase,
 				ctrl.now(),
 				ctrl.cladefsTenantId,
 			);
@@ -3024,17 +3031,20 @@ export function createWorkspaceService(
 					recorded.tenant,
 				);
 			}
-			if (base.cell && base.cell.cell > 0n) {
-				ctrl.store.captures.completeByCell(base.cell.tenant, base.cell.cell);
+			if (canonBase.cell && canonBase.cell.cell > 0n) {
+				ctrl.store.captures.completeByCell(canonBase.cell.tenant, canonBase.cell.cell);
 			}
 			ctrl.store.captures.completeByWorkspace(row.id);
-			return base;
+			return canonBase;
 		},
 
 		async listWorkspaceCaptures(req) {
+			const project = req.project
+				? (ctrl.store.projects.find(req.project)?.name ?? req.project)
+				: undefined;
 			return create(ListWorkspaceCapturesResponseSchema, {
 				captures: ctrl.store.captures.list({
-					project: req.project || undefined,
+					project,
 					sessionId: req.sessionId || undefined,
 				}),
 			});
@@ -3255,7 +3265,7 @@ export function createWorkspaceService(
 				ctrl.store.sessions.touch(req.sessionId, ctrl.now());
 				sess = ctrl.store.sessions.tryGet(req.sessionId);
 			}
-			if (req.project) ctrl.store.projects.get(req.project);
+			const filterProject = req.project ? ctrl.store.projects.get(req.project).name : "";
 			const nvs = ctrl.readonlyViews();
 			let targetNodes: Set<string> | null = null;
 			if (req.sessionId) {
@@ -3299,7 +3309,7 @@ export function createWorkspaceService(
 				if (liveCmds) {
 					for (const c of liveCmds) {
 						if (req.sessionId && c.sessionId !== req.sessionId) continue;
-						if (req.project && c.project !== req.project) continue;
+						if (filterProject && c.project !== filterProject) continue;
 						if (!matchesCommand(c, req.match)) continue;
 						if (c.endedAt === undefined) running.push(c);
 						else endedView.push(c);
@@ -3313,7 +3323,7 @@ export function createWorkspaceService(
 				for (const c of nv.commands) {
 					if (req.sessionId && c.sessionId !== req.sessionId) continue;
 					const proj = fallbackProj.get(c.sessionId) || c.project;
-					if (req.project && proj !== req.project) continue;
+					if (filterProject && proj !== filterProject) continue;
 					if (!matchesCommand(c, req.match)) continue;
 					const hydrated = hydrateCommandView(c, nv, proj, cmdUsage);
 					if (hydrated.endedAt === undefined) running.push(hydrated);
@@ -3325,7 +3335,7 @@ export function createWorkspaceService(
 			let total = endedView.length;
 			if (req.ended) {
 				const { items, total: kept } = ctrl.store.commands.historyMatching(
-					{ project: req.project, session: req.sessionId, match: req.match },
+					{ project: filterProject, session: req.sessionId, match: req.match },
 					limit,
 				);
 				const viewIds = endedView.map((c) => c.id);

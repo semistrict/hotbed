@@ -100,6 +100,9 @@ const (
 	// ClusterServiceRemoveProjectReposProcedure is the procedure name of the ClusterService's
 	// RemoveProjectRepos RPC.
 	ClusterServiceRemoveProjectReposProcedure = "/hotbed.v1.ClusterService/RemoveProjectRepos"
+	// ClusterServiceRenameProjectProcedure is the procedure name of the ClusterService's RenameProject
+	// RPC.
+	ClusterServiceRenameProjectProcedure = "/hotbed.v1.ClusterService/RenameProject"
 	// ClusterServiceListProjectsProcedure is the procedure name of the ClusterService's ListProjects
 	// RPC.
 	ClusterServiceListProjectsProcedure = "/hotbed.v1.ClusterService/ListProjects"
@@ -858,6 +861,13 @@ var (
 			Procedure:  ClusterServiceRemoveProjectReposProcedure,
 		}
 	})
+	clusterServiceRenameProjectSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("RenameProject"),
+			Procedure:  ClusterServiceRenameProjectProcedure,
+		}
+	})
 	clusterServiceListProjectsSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -1099,6 +1109,12 @@ type ClusterServiceClient interface {
 	AddProject(context.Context, *v1.AddProjectRequest) (*v1.Project, error)
 	// Take repos out of a project; sessions already in it stay.
 	RemoveProjectRepos(context.Context, *v1.RemoveProjectReposRequest) (*v1.Project, error)
+	// Rename a project, carrying over its board, memories, skills, history,
+	// schedules, reviews, questions, sessions, CI runs, benchmarks, and warm
+	// bases. Optionally renames its repo and updates its git URL (--repo-url /
+	// --new-repo). The old project name and old remote URL remain aliases unless
+	// --no-alias is passed.
+	RenameProject(context.Context, *v1.RenameProjectRequest) (*v1.Project, error)
 	// List the projects, the repos each holds and their setup steps.
 	ListProjects(context.Context, *v1.ListProjectsRequest) (*v1.ListProjectsResponse, error)
 	// A project, with every change made to it: who made it, and who added or
@@ -1249,6 +1265,12 @@ type ClusterServiceHandler interface {
 	AddProject(context.Context, *v1.AddProjectRequest) (*v1.Project, error)
 	// Take repos out of a project; sessions already in it stay.
 	RemoveProjectRepos(context.Context, *v1.RemoveProjectReposRequest) (*v1.Project, error)
+	// Rename a project, carrying over its board, memories, skills, history,
+	// schedules, reviews, questions, sessions, CI runs, benchmarks, and warm
+	// bases. Optionally renames its repo and updates its git URL (--repo-url /
+	// --new-repo). The old project name and old remote URL remain aliases unless
+	// --no-alias is passed.
+	RenameProject(context.Context, *v1.RenameProjectRequest) (*v1.Project, error)
 	// List the projects, the repos each holds and their setup steps.
 	ListProjects(context.Context, *v1.ListProjectsRequest) (*v1.ListProjectsResponse, error)
 	// A project, with every change made to it: who made it, and who added or
@@ -1352,6 +1374,7 @@ func RegisterClusterServiceHandler(server *connect.Server, svc ClusterServiceHan
 		connect.Method{Spec: clusterServiceListStepsSpec(), Handler: adapter.listSteps},
 		connect.Method{Spec: clusterServiceAddProjectSpec(), Handler: adapter.addProject},
 		connect.Method{Spec: clusterServiceRemoveProjectReposSpec(), Handler: adapter.removeProjectRepos},
+		connect.Method{Spec: clusterServiceRenameProjectSpec(), Handler: adapter.renameProject},
 		connect.Method{Spec: clusterServiceListProjectsSpec(), Handler: adapter.listProjects},
 		connect.Method{Spec: clusterServiceGetProjectSpec(), Handler: adapter.getProject},
 		connect.Method{Spec: clusterServiceListBasesSpec(), Handler: adapter.listBases},
@@ -1447,6 +1470,10 @@ func (UnimplementedClusterServiceHandler) AddProject(context.Context, *v1.AddPro
 
 func (UnimplementedClusterServiceHandler) RemoveProjectRepos(context.Context, *v1.RemoveProjectReposRequest) (*v1.Project, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.RemoveProjectRepos is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) RenameProject(context.Context, *v1.RenameProjectRequest) (*v1.Project, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.RenameProject is not implemented")
 }
 
 func (UnimplementedClusterServiceHandler) ListProjects(context.Context, *v1.ListProjectsRequest) (*v1.ListProjectsResponse, error) {
@@ -1676,6 +1703,14 @@ func (c *clusterServiceClient) AddProject(ctx context.Context, req *v1.AddProjec
 func (c *clusterServiceClient) RemoveProjectRepos(ctx context.Context, req *v1.RemoveProjectReposRequest) (*v1.Project, error) {
 	var res v1.Project
 	if err := c.client.CallUnary(ctx, clusterServiceRemoveProjectReposSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) RenameProject(ctx context.Context, req *v1.RenameProjectRequest) (*v1.Project, error) {
+	var res v1.Project
+	if err := c.client.CallUnary(ctx, clusterServiceRenameProjectSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -2065,6 +2100,18 @@ func (h clusterServiceHandler) removeProjectRepos(ctx context.Context, _ connect
 		return err
 	}
 	res, err := h.svc.RemoveProjectRepos(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) renameProject(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.RenameProjectRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.RenameProject(ctx, &req)
 	if err != nil {
 		return err
 	}

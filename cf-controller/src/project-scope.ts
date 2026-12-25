@@ -1,17 +1,65 @@
 // Which project a request means, and what of a project a node hosts: the
 // project resolution every service shares, over ControllerContext.
-import { create } from "@bufbuild/protobuf";
+import { clone, create } from "@bufbuild/protobuf";
 import type { CallerIdentity } from "./auth.ts";
 import { PROJECT_NAME_RE, type ControllerContext, type ScopedRequest } from "./context.ts";
 import { codeOf, ErrorCode, hotbedError } from "./errors.ts";
 import {
 	HostedProjectSchema,
 	RepoSchema,
+	SharedBaseSchema,
 	type HostedProject,
 	type Project,
 	type Repo,
+	type SharedBase,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { canonicalRemote, projectNameFor } from "./gitops.ts";
+
+/**
+ * Canonicalizes a worker-reported SharedBase whose project or repo IDs still
+ * reference a pre-rename alias (e.g. a live pre-rename workspace auto-capturing
+ * or an older worker heartbeating before receiving the updated HostedProject).
+ */
+export function canonicalizeSharedBase(ctrl: ControllerContext, sb: SharedBase): SharedBase {
+	const rawProj = sb.cell?.project?.trim() ?? "";
+	if (!rawProj) return sb;
+	const proj = ctrl.store.projects.find(rawProj);
+	if (!proj) return sb;
+
+	const repoAliases = new Map<string, string>();
+	for (const r of ctrl.store.projects.listRepos()) {
+		if (!proj.repos.includes(canonicalRemote(r.url))) continue;
+		for (const alias of r.aliasIds) {
+			if (alias && alias !== r.id) repoAliases.set(alias, r.id);
+		}
+	}
+
+	const needsProjRename = proj.name !== rawProj;
+	let needsRepoRemap = false;
+	for (const k of Object.keys(sb.repos)) {
+		if (repoAliases.has(k)) {
+			needsRepoRemap = true;
+			break;
+		}
+	}
+	if (!needsProjRename && !needsRepoRemap) return sb;
+
+	const out = clone(SharedBaseSchema, sb);
+	if (out.cell && needsProjRename) {
+		out.cell.project = proj.name;
+	}
+	if (needsRepoRemap) {
+		const nextRepos: Record<string, string> = {};
+		for (const [k, v] of Object.entries(out.repos)) {
+			const mapped = repoAliases.get(k) ?? k;
+			if (!(mapped in nextRepos) || mapped === k) {
+				nextRepos[mapped] = v;
+			}
+		}
+		out.repos = nextRepos;
+	}
+	return out;
+}
 
 /** Projects enriched with live session, schedule, question, and review counts. */
 export function projectsWithCounts(
@@ -68,6 +116,7 @@ export function hostedOf(
 		scratchEpoch: p.scratchEpoch,
 		setupRevision: p.setupRevision,
 		configRepo,
+		aliases: p.aliases,
 	});
 	const missing: string[] = [];
 	for (const remote of p.repos) {
@@ -118,7 +167,8 @@ export function hostingFor(
 }
 
 export function repoById(ctrl: ControllerContext, id: string): Repo {
-	const r = ctrl.store.projects.listRepos().find((x) => x.id === id);
+	const all = ctrl.store.projects.listRepos();
+	const r = all.find((x) => x.id === id) ?? all.find((x) => x.aliasIds.includes(id));
 	if (!r) {
 		throw hotbedError(ErrorCode.NotFound, `no repo ${id}`).withSuggestion("hotbed repo ls");
 	}
@@ -129,8 +179,7 @@ export function listedProject(ctrl: ControllerContext, req: ScopedRequest): stri
 	const sess = req.sessionId ? ctrl.store.sessions.get(req.sessionId) : null;
 	if (req.scope.case === "allProjects" && req.scope.value) return "";
 	if (req.scope.case === "project" && req.scope.value) {
-		ctrl.store.projects.get(req.scope.value);
-		return req.scope.value;
+		return ctrl.store.projects.get(req.scope.value).name;
 	}
 	if (!sess && req.remote) {
 		const remote = canonicalRemote(req.remote);

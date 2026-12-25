@@ -140,9 +140,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 	}): string {
 		if (opts.global) return "";
 		if (opts.project?.trim()) {
-			const name = opts.project.trim();
-			ctrl.store.projects.get(name);
-			return name;
+			return ctrl.store.projects.get(opts.project.trim()).name;
 		}
 		if (opts.sessionId) {
 			const sess = ctrl.store.sessions.tryGet(opts.sessionId);
@@ -386,9 +384,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 					if (req.global) {
 						a.project = "";
 					} else if (req.project.trim()) {
-						const p = req.project.trim();
-						ctrl.store.projects.get(p);
-						a.project = p;
+						a.project = ctrl.store.projects.get(req.project.trim()).name;
 					}
 					if (t3.url) a.t3codeThreadUrl = t3.url;
 					a.sessionId = sess.id;
@@ -493,8 +489,8 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 		},
 
 		listAgents(req) {
-			const project = req.project.trim();
-			if (project) ctrl.store.projects.get(project);
+			let project = req.project.trim();
+			if (project) project = ctrl.store.projects.get(project).name;
 			const { agents, total } = ctrl.store.agents.list({
 				states: req.states,
 				project: project || undefined,
@@ -534,9 +530,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 				if (req.global) {
 					a.project = "";
 				} else if (req.project.trim()) {
-					const p = req.project.trim();
-					ctrl.store.projects.get(p);
-					a.project = p;
+					a.project = ctrl.store.projects.get(req.project.trim()).name;
 				}
 				a.edited = by;
 			});

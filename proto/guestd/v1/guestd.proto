@@ -245,6 +245,10 @@ message SyncHeader {
   // Submodule bundles precede the main repo bundle in the chunk stream, each
   // exactly bundle_bytes long, followed by the main repo bundle until EOF.
   repeated SyncSubmodule subs = 8;
+  // Previous repo directory names under /work (from repo renames): if
+  // /work/<repo> does not exist yet and /work/<alias>/.git exists, guestd
+  // renames /work/<alias> to /work/<repo> before applying the bundle.
+  repeated string alias_repos = 9;
 }
 
 message SyncRequest {

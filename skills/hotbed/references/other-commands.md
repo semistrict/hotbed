@@ -67,6 +67,7 @@
 | `hotbed auth cf api PATH [-X METHOD] [--body JSON]` | Proxy a Cloudflare v4 API call through the controller's credentials |
 | `hotbed step add\|ls\|show [-p PROJECT]` | Setup steps: `add` tries one and writes it to this checkout's `.hotbed/steps`; `ls` lists the project's (default: the session's) and this checkout's, and which each node's newest base ran. `set`/`rm` edit the project's own steps |
 | `hotbed project rebuild PROJECT` | Every node builds the project's next base from nothing |
+| `hotbed project rename OLD NEW [--repo-url URL] [--repo ID] [--new-repo ID]` | Rename a project (and its single repo/remote URL when `--repo-url` is given), carrying over board tasks, memories, skills, history, sessions, and warm bases without forcing a rebuild while keeping old names and remotes resolving as aliases |
 | `hotbed project hosts PROJECT [HOST...]` | The nodes that keep the project's bases (none: every worker) |
 | `hotbed nodes` | The cluster's machines, and the build each runs |
 | `hotbed node show HOST` | Whether the node starts new work or holds it, and why: each signal (CPU pressure, memory pressure, memory reserved, disk free) against its limit, the work it held or made wait, and the placements that weighed it |

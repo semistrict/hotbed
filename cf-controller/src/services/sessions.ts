@@ -463,8 +463,8 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 					"pass a T3 Code thread ID: hotbed session search THREAD_ID",
 				);
 			}
-			const project = req.project.trim();
-			if (project) ctrl.store.projects.get(project);
+			let project = req.project.trim();
+			if (project) project = ctrl.store.projects.get(project).name;
 			let limit = DEFAULT_SESSION_SEARCH_LIMIT;
 			if (req.limit !== undefined) {
 				if (req.limit < 0) {

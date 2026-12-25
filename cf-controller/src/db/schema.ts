@@ -142,6 +142,30 @@ export const projectRepos = sqliteTable(
 	],
 );
 
+export const projectAliases = sqliteTable(
+	"project_aliases",
+	{
+		alias: text("alias").primaryKey(),
+		projectId: integer("project_id")
+			.notNull()
+			.references(() => projects.id, { onDelete: "cascade" }),
+		createdAt: integer("created_at").notNull(),
+	},
+	(t) => [index("project_aliases_project").on(t.projectId)],
+);
+
+export const projectRepoAliases = sqliteTable(
+	"project_repo_aliases",
+	{
+		remote: text("remote").primaryKey(),
+		projectId: integer("project_id")
+			.notNull()
+			.references(() => projects.id, { onDelete: "cascade" }),
+		createdAt: integer("created_at").notNull(),
+	},
+	(t) => [index("project_repo_aliases_project").on(t.projectId)],
+);
+
 export const projectChanges = sqliteTable(
 	"project_changes",
 	{

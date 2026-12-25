@@ -449,6 +449,56 @@ func (h *heldBases) saveLocked(project string, b *projectBase) {
 	}
 }
 
+// renameProject re-keys a warm held base when the controller announces that
+// oldName was renamed to newName (via HostedProject.Aliases), remapping any
+// renamed repo IDs in b.Repos so subsequent forks keep the warm base without
+// triggering a cold rebuild.
+func (h *heldBases) renameProject(oldName, newName string, repoRenames map[string]string) bool {
+	if oldName == "" || newName == "" || oldName == newName {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	b := h.bases[oldName]
+	if b == nil || h.bases[newName] != nil {
+		return false
+	}
+	next := b.clone()
+	if len(repoRenames) > 0 && len(next.Repos) > 0 {
+		remapped := make(map[string]string, len(next.Repos))
+		for k, v := range next.Repos {
+			if nk, ok := repoRenames[k]; ok && nk != "" {
+				if _, exists := remapped[nk]; !exists {
+					remapped[nk] = v
+				}
+			} else {
+				remapped[k] = v
+			}
+		}
+		next.Repos = remapped
+	}
+	if h.bases == nil {
+		h.bases = map[string]*projectBase{}
+	}
+	h.bases[newName] = next
+	delete(h.bases, oldName)
+	if h.fresh[oldName] {
+		if h.fresh == nil {
+			h.fresh = map[string]bool{}
+		}
+		h.fresh[newName] = true
+		delete(h.fresh, oldName)
+	}
+	h.saveLocked(newName, next)
+	if h.dir != "" {
+		if err := os.Remove(filepath.Join(h.dir, "project-"+oldName+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("remove renamed cached project base", "project", oldName, "err", err)
+		}
+	}
+	slog.Info("re-keyed held project base after project rename", "from", oldName, "to", newName, "base", next.BaseID)
+	return true
+}
+
 func (h *heldBases) holds(tenant, cell uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()

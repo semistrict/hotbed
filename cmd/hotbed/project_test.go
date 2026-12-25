@@ -579,3 +579,95 @@ func TestSetupStepsReminder(t *testing.T) {
 		t.Errorf("schedule show persisted reminder: %q", shownSched.GetReminder())
 	}
 }
+
+// project rename renames a project and its single repo/URL in place, carrying
+// over sessions, board posts, and memories while keeping old names and remotes
+// resolving as aliases.
+func TestProjectRename(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.setenv("HOTBED_PROJECT", "")
+
+	c.ok(nil, "repo", "add", "falsum", "https://github.com/o/falsum.git")
+	c.checkout("git@github.com:o/falsum.git")
+	sess := &pb.Session{}
+	c.ok(sess, "session", "start", "live-one")
+	if sess.Project != "falsum" {
+		t.Fatalf("session start project = %q, want falsum", sess.Project)
+	}
+	c.ok(nil, "board", "task", "create", "-s", "live-one", "-p", "falsum", "# Carry over")
+	c.ok(nil, "memory", "add", "-s", "live-one", "-p", "falsum",
+		"--slug", "falsum-rule", "--summary", "Applies to falsum/falsim", "--body", "Keep me", "--rationale", "test")
+
+	renamed := &pb.Project{}
+	c.ok(renamed, "project", "rename", "falsum", "falsim", "--repo-url", "https://github.com/o/falsim.git")
+	if renamed.Name != "falsim" {
+		t.Fatalf("renamed.Name = %q, want falsim", renamed.Name)
+	}
+	if !slices.Equal(renamed.Repos, []string{"github.com/o/falsim"}) {
+		t.Errorf("renamed.Repos = %v, want [github.com/o/falsim]", renamed.Repos)
+	}
+	if !slices.Equal(renamed.Aliases, []string{"falsum"}) {
+		t.Errorf("renamed.Aliases = %v, want [falsum]", renamed.Aliases)
+	}
+	if !slices.Equal(renamed.RepoAliases, []string{"github.com/o/falsum"}) {
+		t.Errorf("renamed.RepoAliases = %v, want [github.com/o/falsum]", renamed.RepoAliases)
+	}
+	if renamed.LiveSessions != 1 || renamed.OpenBoardTasks != 1 {
+		t.Errorf("renamed counts = liveSessions:%d openBoardTasks:%d, want 1/1", renamed.LiveSessions, renamed.OpenBoardTasks)
+	}
+
+	// project show resolves both the new name and the old alias.
+	shown := &pb.Project{}
+	c.ok(shown, "project", "show", "falsum")
+	if shown.Name != "falsim" {
+		t.Errorf("project show falsum -> %q, want falsim", shown.Name)
+	}
+
+	// project ls lists falsim once, not falsum.
+	ls := &pb.ListProjectsResponse{}
+	c.ok(ls, "project", "ls")
+	var names []string
+	for _, p := range ls.Projects {
+		names = append(names, p.Name)
+	}
+	if !slices.Contains(names, "falsim") || slices.Contains(names, "falsum") {
+		t.Errorf("project ls = %v, want falsim and not falsum", names)
+	}
+
+	// repo ls shows falsim with old aliases preserved.
+	repos := &pb.ListReposResponse{}
+	c.ok(repos, "repo", "ls")
+	var found *pb.Repo
+	for _, r := range repos.Repos {
+		if r.Id == "falsim" {
+			found = r
+		}
+		if r.Id == "falsum" {
+			t.Errorf("repo ls still lists old repo id falsum")
+		}
+	}
+	if found == nil || found.Url != "https://github.com/o/falsim.git" || !slices.Equal(found.AliasIds, []string{"falsum"}) {
+		t.Fatalf("repo falsim = %+v, want url https://github.com/o/falsim.git and aliasIds [falsum]", found)
+	}
+
+	// Both old and new checkouts infer project falsim without creating a duplicate.
+	c.checkout("https://github.com/o/falsum.git")
+	sOld := &pb.Session{}
+	c.ok(sOld, "session", "start", "old-url-sess")
+	if sOld.Project != "falsim" {
+		t.Errorf("session from old URL = %q, want falsim", sOld.Project)
+	}
+	c.checkout("git@github.com:o/falsim.git")
+	sNew := &pb.Session{}
+	c.ok(sNew, "session", "start", "new-url-sess")
+	if sNew.Project != "falsim" {
+		t.Errorf("session from new URL = %q, want falsim", sNew.Project)
+	}
+
+	// Collision with an existing project name is refused.
+	c.ok(nil, "project", "add", "taken")
+	if _, e := c.fails("project", "rename", "falsim", "taken"); e.Code != api.CodeConflict {
+		t.Errorf("rename onto existing project = %v, want CONFLICT", e)
+	}
+}

@@ -352,8 +352,7 @@ export function createSkillService(ctrl: ControllerContext): ServiceImpl<typeof 
 		remote: string;
 	}): string {
 		if (req.project) {
-			ctrl.store.projects.get(req.project);
-			return req.project;
+			return ctrl.store.projects.get(req.project).name;
 		}
 		if (req.sessionId) {
 			const sess = ctrl.store.sessions.get(req.sessionId);
@@ -421,8 +420,8 @@ export function createSkillService(ctrl: ControllerContext): ServiceImpl<typeof 
 			if (!namePart) {
 				throw hotbedError(ErrorCode.InvalidArgs, `invalid skill reference "${rawRef}"`);
 			}
-			const scopeKey = scopePart === "global" ? "" : scopePart;
-			if (scopeKey) ctrl.store.projects.get(scopeKey);
+			let scopeKey = scopePart === "global" ? "" : scopePart;
+			if (scopeKey) scopeKey = ctrl.store.projects.get(scopeKey).name;
 			const found = ctrl.store.skills.findActiveByScopeName(scopeKey, namePart);
 			if (!found) {
 				throw hotbedError(

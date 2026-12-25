@@ -432,15 +432,16 @@ func (c *Client) ApplySync(ctx context.Context, repo, mainBundlePath, commit, ba
 
 // ApplySyncWithTimings is ApplySync, also returning guest-side sub-phase
 // timings and packfile counts.
-func (c *Client) ApplySyncWithTimings(ctx context.Context, repo, mainBundlePath, commit, base string, subs []gitops.SubCheckout, env []string, uid, gid int) (int, SyncTimings, error) {
+func (c *Client) ApplySyncWithTimings(ctx context.Context, repo, mainBundlePath, commit, base string, subs []gitops.SubCheckout, env []string, uid, gid int, aliasRepos ...string) (int, SyncTimings, error) {
 	var timings SyncTimings
 	header := &guestdv1.SyncHeader{
-		Repo:   repo,
-		Commit: commit,
-		Base:   base,
-		Uid:    int32(uid),
-		Gid:    int32(gid),
-		Env:    env,
+		Repo:       repo,
+		Commit:     commit,
+		Base:       base,
+		Uid:        int32(uid),
+		Gid:        int32(gid),
+		Env:        env,
+		AliasRepos: aliasRepos,
 	}
 	type subFile struct {
 		path string

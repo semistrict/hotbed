@@ -158,6 +158,18 @@ service ClusterService {
       format: "{{.name}}  repos={{if .repos}}{{join \", \" .repos}}{{else}}(none){{end}}"
     };
   }
+  // Rename a project, carrying over its board, memories, skills, history,
+  // schedules, reviews, questions, sessions, CI runs, benchmarks, and warm
+  // bases. Optionally renames its repo and updates its git URL (--repo-url /
+  // --new-repo). The old project name and old remote URL remain aliases unless
+  // --no-alias is passed.
+  rpc RenameProject(RenameProjectRequest) returns (Project) {
+    option (command) = {
+      name: "project rename"
+      session: true
+      format: "{{.name}}{{if .repos}}  repos={{join \", \" .repos}}{{end}}{{if .aliases}}  aliases={{join \", \" .aliases}}{{end}}"
+    };
+  }
   // List the projects, the repos each holds and their setup steps.
   rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse) {
     option idempotency_level = IDEMPOTENT;
@@ -1403,6 +1415,10 @@ message Repo {
   optional string reminder = 9;
   // Cached file fingerprint from the repo's most recently seen Git tree.
   RepoFileFingerprint file_fingerprint = 10;
+  // Previous canonical git remotes that still resolve to this repo after a rename.
+  repeated string alias_urls = 11;
+  // Previous repo IDs (checkout directory names under /work) after a rename.
+  repeated string alias_ids = 12;
 }
 
 // A setup step: an idempotent bash script, run with -eo pipefail in /work,
@@ -1573,6 +1589,8 @@ message HostedProject {
   // ".hotbed"; unset for none. Never checked out: a base reads its base
   // image and the project's steps from it.
   Repo config_repo = 7;
+  // Previous names of this project that workers re-key local warm bases from.
+  repeated string aliases = 8;
 }
 
 enum BaseState {
@@ -3223,6 +3241,10 @@ message Project {
   int32 open_board_tasks = 19;
   int32 ready_board_tasks = 20;
   int32 blocked_board_tasks = 21;
+  // Previous names that still resolve to this project.
+  repeated string aliases = 22;
+  // Previous canonical git remotes that still resolve to this project.
+  repeated string repo_aliases = 23;
 }
 
 // One change to a project: created, added or removed (a repo).
@@ -3262,6 +3284,30 @@ message RemoveProjectReposRequest {
     required: true
   }];
   string session_id = 3 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message RenameProjectRequest {
+  // Current project name.
+  string name = 1 [(param) = {positional: true}];
+  // New project name (lowercase letters, digits and dashes).
+  string new_name = 2 [(param) = {positional: true}];
+  // New git remote URL for the project's renamed repo (e.g.
+  // https://github.com/semistrict/falsim.git). Also renames that repo's ID to
+  // --new-repo (or NEW_NAME by default).
+  string repo_url = 3;
+  // Existing repo ID in this project to rename (default: the repo named after
+  // NAME, or the project's sole repo when --repo-url or --new-repo is set).
+  string repo = 4;
+  // New repo ID (checkout directory under /work; defaults to NEW_NAME when
+  // --repo-url or --repo is set).
+  string new_repo = 5;
+  // Do not keep the old project name or old remote URL as aliases resolving to
+  // the renamed project.
+  bool no_alias = 6;
+  string session_id = 7 [(param) = {
     hidden: true
     default: "named_session"
   }];

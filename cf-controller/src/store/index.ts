@@ -25,6 +25,7 @@ import { MemoryStore } from "./memories.ts";
 import { MetaStore } from "./meta.ts";
 import { NodeStateStore } from "./node-state.ts";
 import { ProjectStore } from "./projects.ts";
+import { renameProjectTx, type RenameProjectInput } from "./project-rename.ts";
 import { QuestionStore } from "./questions.ts";
 import { ReviewStore } from "./reviews.ts";
 import { ScheduleStore } from "./schedules.ts";
@@ -154,6 +155,14 @@ export class ControllerStore {
 				this.failureWatches.recordFailure({ project: wf.project, workflow: wf.name }, failure);
 			}
 		});
+	}
+
+	/**
+	 * Atomically renames a project (and optionally one of its repos + git remote)
+	 * across every store table and invalidates all in-memory caches.
+	 */
+	renameProject(input: RenameProjectInput) {
+		return renameProjectTx(this.kernel, this.projects, input);
 	}
 
 	/**

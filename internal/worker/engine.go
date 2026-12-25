@@ -1292,13 +1292,54 @@ func (e *Engine) setProjects(projects []*pb.HostedProject, asOf time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	next := map[string]*pb.HostedProject{}
+	aliasToProject := map[string]*pb.HostedProject{}
 	for _, p := range projects {
 		next[p.Name] = p
+		for _, alias := range p.GetAliases() {
+			if alias != "" && alias != p.Name {
+				aliasToProject[alias] = p
+			}
+		}
 	}
 	e.projects = next
 	for name, at := range e.vouched {
 		if next[name] != nil || at.Before(asOf) {
 			delete(e.vouched, name) // the reply is the newer word
+		}
+	}
+	// Carry warm bases across project renames before marking removed projects stale.
+	if len(aliasToProject) > 0 {
+		cb := e.cladefs()
+		for oldName, p := range aliasToProject {
+			if next[oldName] != nil {
+				continue
+			}
+			repoRenames := map[string]string{}
+			for _, r := range p.GetRepos() {
+				for _, alias := range r.GetAliasIds() {
+					if alias != "" && alias != r.GetId() {
+						repoRenames[alias] = r.GetId()
+					}
+				}
+			}
+			if cb != nil {
+				cb.heldBases().renameProject(oldName, p.Name, repoRenames)
+			}
+			for _, b := range e.bases {
+				if b.Project != oldName || b.State == stale {
+					continue
+				}
+				b.Project = p.Name
+				if b.CladefsCell != nil && b.CladefsCell.Project == oldName {
+					b.CladefsCell.Project = p.Name
+				}
+				for _, br := range b.Repos {
+					if mapped, ok := repoRenames[br.Repo]; ok {
+						br.Repo = mapped
+					}
+				}
+				e.saveBase(b, change{what: "renamed", detail: oldName + " -> " + p.Name})
+			}
 		}
 	}
 	removed := false
@@ -1312,6 +1353,44 @@ func (e *Engine) setProjects(projects []*pb.HostedProject, asOf time.Time) {
 	if removed {
 		e.collectSoon()
 	}
+}
+
+// repoAliasesLocked returns any pre-rename repo IDs aliased to repo in project.
+// Call with e.mu held.
+func (e *Engine) repoAliasesLocked(project, repo string) []string {
+	p := e.projects[project]
+	if p == nil {
+		for _, cand := range e.projects {
+			if slices.Contains(cand.GetAliases(), project) {
+				p = cand
+				break
+			}
+		}
+	}
+	if p == nil {
+		return nil
+	}
+	for _, r := range p.GetRepos() {
+		if r.GetId() == repo {
+			if len(r.GetAliasIds()) == 0 {
+				return nil
+			}
+			return slices.Clone(r.GetAliasIds())
+		}
+	}
+	return nil
+}
+
+// repoAliasesForWorkspace returns any pre-rename repo IDs aliased to repo in
+// workspace wsID's project.
+func (e *Engine) repoAliasesForWorkspace(wsID, repo string) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	w := e.workspaces[wsID]
+	if w == nil {
+		return nil
+	}
+	return e.repoAliasesLocked(w.ws().Project, repo)
 }
 
 // projectRemoved says whether the controller has said this node no longer

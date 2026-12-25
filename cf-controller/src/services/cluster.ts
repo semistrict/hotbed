@@ -79,7 +79,13 @@ import { getCaller } from "../connect-adapter.ts";
 import { formatOrgToken } from "../orgs.ts";
 import { linkCloudNode } from "./cloud.ts";
 import { cladefsStoreMismatch } from "../cloud/cladefs-secrets.ts";
-import { ensureRepoProject, hostingFor, projectsWithCounts, repoById } from "../project-scope.ts";
+import {
+	canonicalizeSharedBase,
+	ensureRepoProject,
+	hostingFor,
+	projectsWithCounts,
+	repoById,
+} from "../project-scope.ts";
 import {
 	hydrateBaseView,
 	hydrateCommandView,
@@ -613,10 +619,11 @@ export function createClusterService(
 			const onClusterStore = !req.cladefsStore?.mismatch;
 			const holdsBases = onClusterStore && reportsHeldBases(req, ctrl.follows(req.resources));
 			if (holdsBases) {
+				const canonHeld = req.heldBases.map((hb) => canonicalizeSharedBase(ctrl, hb));
 				const recorded = ctrl.store.cladefs.recordHeldBases(
 					caller.nodeId,
 					req.resources?.arch ?? "",
-					req.heldBases,
+					canonHeld,
 					req.retiredBases,
 					nowMs,
 					ctrl.cladefsTenantId,
@@ -624,7 +631,7 @@ export function createClusterService(
 				ctrl.store.snapshots.confirmRetired(req.retiredBases);
 				ctrl.store.captures.confirmRetired(req.retiredBases);
 				ctrl.store.cladefs.confirmOrphanRetired(req.retiredBases);
-				for (const hb of req.heldBases) {
+				for (const hb of canonHeld) {
 					if (hb.cell && hb.cell.cell > 0n) {
 						ctrl.store.captures.completeByCell(hb.cell.tenant, hb.cell.cell);
 					}
@@ -1047,13 +1054,32 @@ export function createClusterService(
 			return ctrl.store.projects.removeRepos(req.name, remotes, by);
 		},
 
+		renameProject(req, ctx) {
+			const { by } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
+			const p = ctrl.store.renameProject({
+				name: req.name,
+				newName: req.newName,
+				repoId: req.repo,
+				newRepoId: req.newRepo,
+				newRepoUrl: req.repoUrl,
+				noAlias: req.noAlias,
+				by,
+				allowLocalRepos: ctrl.allowLocalRepos,
+			});
+			const ps = projectsWithCounts(ctrl);
+			const enriched = ps.find((x) => x.name === p.name) ?? p;
+			enriched.history = ctrl.store.projects.history(enriched.name);
+			return enriched;
+		},
+
 		listProjects() {
 			return create(ListProjectsResponseSchema, { projects: projectsWithCounts(ctrl) });
 		},
 
 		getProject(req) {
+			const canonical = ctrl.store.projects.get(req.name).name;
 			const ps = projectsWithCounts(ctrl);
-			const match = ps.find((p) => p.name === req.name);
+			const match = ps.find((p) => p.name === canonical);
 			if (!match) {
 				throw hotbedError(ErrorCode.NotFound, `no project ${req.name}`).withSuggestion(
 					"hotbed project ls",

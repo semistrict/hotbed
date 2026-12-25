@@ -498,6 +498,13 @@
 			"when": 1798197309574,
 			"tag": "0070_fair_gressill",
 			"breakpoints": true
+		},
+		{
+			"idx": 71,
+			"version": "6",
+			"when": 1798226272054,
+			"tag": "0071_mean_clint_barton",
+			"breakpoints": true
 		}
 	]
 }

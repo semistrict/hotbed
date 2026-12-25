@@ -1209,7 +1209,11 @@ type SyncHeader struct {
 	Env    []string               `protobuf:"bytes,7,rep,name=env,proto3" json:"env,omitempty"`
 	// Submodule bundles precede the main repo bundle in the chunk stream, each
 	// exactly bundle_bytes long, followed by the main repo bundle until EOF.
-	Subs          []*SyncSubmodule `protobuf:"bytes,8,rep,name=subs,proto3" json:"subs,omitempty"`
+	Subs []*SyncSubmodule `protobuf:"bytes,8,rep,name=subs,proto3" json:"subs,omitempty"`
+	// Previous repo directory names under /work (from repo renames): if
+	// /work/<repo> does not exist yet and /work/<alias>/.git exists, guestd
+	// renames /work/<alias> to /work/<repo> before applying the bundle.
+	AliasRepos    []string `protobuf:"bytes,9,rep,name=alias_repos,json=aliasRepos,proto3" json:"alias_repos,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1296,6 +1300,13 @@ func (x *SyncHeader) GetEnv() []string {
 func (x *SyncHeader) GetSubs() []*SyncSubmodule {
 	if x != nil {
 		return x.Subs
+	}
+	return nil
+}
+
+func (x *SyncHeader) GetAliasRepos() []string {
+	if x != nil {
+		return x.AliasRepos
 	}
 	return nil
 }
@@ -2421,7 +2432,7 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\rSyncSubmodule\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
 	"\x06commit\x18\x02 \x01(\tR\x06commit\x12!\n" +
-	"\fbundle_bytes\x18\x03 \x01(\x03R\vbundleBytes\"\xc4\x01\n" +
+	"\fbundle_bytes\x18\x03 \x01(\x03R\vbundleBytes\"\xe5\x01\n" +
 	"\n" +
 	"SyncHeader\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x16\n" +
@@ -2431,7 +2442,9 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x03uid\x18\x05 \x01(\x05R\x03uid\x12\x10\n" +
 	"\x03gid\x18\x06 \x01(\x05R\x03gid\x12\x10\n" +
 	"\x03env\x18\a \x03(\tR\x03env\x12,\n" +
-	"\x04subs\x18\b \x03(\v2\x18.guestd.v1.SyncSubmoduleR\x04subs\"]\n" +
+	"\x04subs\x18\b \x03(\v2\x18.guestd.v1.SyncSubmoduleR\x04subs\x12\x1f\n" +
+	"\valias_repos\x18\t \x03(\tR\n" +
+	"aliasRepos\"]\n" +
 	"\vSyncRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x15.guestd.v1.SyncHeaderH\x00R\x06header\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\x05\n" +

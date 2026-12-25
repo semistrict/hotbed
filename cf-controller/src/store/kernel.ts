@@ -63,6 +63,11 @@ export class SqlKernel {
 		this.rollbackHooks.push(fn);
 	}
 
+	/** Clears every store's in-memory cache after a cross-store bulk mutation (e.g. project rename). */
+	invalidateAllCaches(): void {
+		for (const hook of this.rollbackHooks) hook();
+	}
+
 	exec<T extends Row = Row>(query: string, ...bindings: unknown[]): SqlStorageCursor<T> {
 		return this.storage.sql.exec<T>(query, ...bindings.map(bindValue));
 	}

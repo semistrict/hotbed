@@ -74,15 +74,37 @@ func (f controllerClient) resolveRepo(ctx context.Context, d deps, session, expl
 				}
 			}
 		}
+		for _, rem := range remotes {
+			normRem := gitops.CanonicalRemote(rem)
+			if normRem == "" {
+				continue
+			}
+			for _, r := range repos.Repos {
+				for _, alias := range r.AliasUrls {
+					if gitops.CanonicalRemote(alias) == normRem {
+						return r.Id, nil
+					}
+				}
+			}
+		}
 	}
 
 	// 3. Fall back to matching the checkout's directory name (and common git dir
-	// parent for linked worktrees) against registered repo IDs.
+	// parent for linked worktrees) against registered repo IDs (and aliases).
 	names := gitRepoCandidateNames(ctx, root)
 	for _, name := range names {
 		for _, r := range repos.Repos {
 			if r.Id == name {
 				return r.Id, nil
+			}
+		}
+	}
+	for _, name := range names {
+		for _, r := range repos.Repos {
+			for _, alias := range r.AliasIds {
+				if alias == name {
+					return r.Id, nil
+				}
 			}
 		}
 	}

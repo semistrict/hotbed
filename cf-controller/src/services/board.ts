@@ -224,8 +224,7 @@ export function createBoardService(
 		remote: string,
 	): string {
 		if (explicitProject.trim()) {
-			ctrl.store.projects.get(explicitProject.trim());
-			return explicitProject.trim();
+			return ctrl.store.projects.get(explicitProject.trim()).name;
 		}
 		if (sessionProject) return sessionProject;
 		if (remote.trim()) {

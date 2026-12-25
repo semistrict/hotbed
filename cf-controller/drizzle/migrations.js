@@ -70,6 +70,7 @@ import m0067 from "./0067_silky_invisible_woman.sql";
 import m0068 from "./0068_elite_silver_fox.sql";
 import m0069 from "./0069_nostalgic_polaris.sql";
 import m0070 from "./0070_fair_gressill.sql";
+import m0071 from "./0071_mean_clint_barton.sql";
 
 export default {
 	journal,
@@ -145,5 +146,6 @@ export default {
 		m0068,
 		m0069,
 		m0070,
+		m0071,
 	},
 };

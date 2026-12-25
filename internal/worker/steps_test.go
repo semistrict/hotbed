@@ -373,3 +373,60 @@ func TestOutputParsesGitPhaseAndCarriageProgress(t *testing.T) {
 		t.Fatalf("after phase-done git: got (%q, hasPct=%v), want empty", status, hasPct)
 	}
 }
+
+func TestFreshenScriptRenamesAliasCheckoutBeforeRemove(t *testing.T) {
+	t.Parallel()
+	script := freshenScript(
+		[]*pb.Repo{{Id: "falsim", Url: "https://github.com/o/falsim.git", AliasIds: []string{"falsum"}}},
+		heads{"falsim": "abc1234"},
+		[]string{"falsum"},
+		nil,
+	)
+	mvLine := "if [ ! -e '/work/falsim' ] && [ -d '/work/falsum'/.git ]; then mv '/work/falsum' '/work/falsim'; fi"
+	rmLine := "rm -rf '/work/falsum'"
+	mvIdx := strings.Index(script, mvLine)
+	rmIdx := strings.Index(script, rmLine)
+	if mvIdx < 0 {
+		t.Fatalf("freshenScript missing alias rename:\n%s", script)
+	}
+	if rmIdx < 0 {
+		t.Fatalf("freshenScript missing retired dir cleanup:\n%s", script)
+	}
+	if mvIdx >= rmIdx {
+		t.Fatalf("alias rename (idx %d) must precede rm -rf (idx %d):\n%s", mvIdx, rmIdx, script)
+	}
+}
+
+func TestHeldBasesRenameProject(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	var hb heldBases
+	hb.load(dir, 0)
+	orig := &projectBase{
+		BaseID: "falsum-vm-abc",
+		Repos:  map[string]string{"falsum": "deadbeef"},
+	}
+	orig.Ref.Cell = 123
+	orig.Ref.Version = 456
+	hb.hold("falsum", orig, true, true)
+
+	if !hb.renameProject("falsum", "falsim", map[string]string{"falsum": "falsim"}) {
+		t.Fatal("renameProject returned false, want true")
+	}
+	if got, _ := hb.get("falsum"); got != nil {
+		t.Fatalf("old key falsum still present: %+v", got)
+	}
+	got, fresh := hb.get("falsim")
+	if got == nil || !fresh {
+		t.Fatalf("new key falsim = (%+v, fresh=%v), want non-nil and fresh", got, fresh)
+	}
+	if got.Repos["falsim"] != "deadbeef" || got.Repos["falsum"] != "" {
+		t.Fatalf("remapped repos = %v, want map[falsim:deadbeef]", got.Repos)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "project-falsim.json")); err != nil {
+		t.Fatalf("expected project-falsim.json cached: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "project-falsum.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected project-falsum.json removed, err=%v", err)
+	}
+}

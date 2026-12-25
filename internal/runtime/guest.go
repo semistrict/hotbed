@@ -321,7 +321,7 @@ func (g *GuestRuntime) ApplySync(ctx context.Context, wsID string, spec SyncSpec
 		return 0, err
 	}
 	applyStart := time.Now()
-	changed, gt, err := c.ApplySyncWithTimings(ctx, spec.Repo, spec.BundlePath, spec.Commit, spec.BaseCommit, spec.Subs, spec.Env, spec.UID, spec.GID)
+	changed, gt, err := c.ApplySyncWithTimings(ctx, spec.Repo, spec.BundlePath, spec.Commit, spec.BaseCommit, spec.Subs, spec.Env, spec.UID, spec.GID, spec.AliasRepos...)
 	if spec.Timings != nil {
 		spec.Timings.GuestApply += time.Since(applyStart)
 		spec.Timings.GuestStream += gt.Stream

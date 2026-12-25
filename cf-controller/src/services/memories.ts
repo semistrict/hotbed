@@ -172,8 +172,7 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 		remote: string;
 	}): string {
 		if (req.project) {
-			ctrl.store.projects.get(req.project);
-			return req.project;
+			return ctrl.store.projects.get(req.project).name;
 		}
 		if (req.sessionId) {
 			const sess = ctrl.store.sessions.get(req.sessionId);
@@ -310,8 +309,8 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				}
 				return found;
 			}
-			const scopeKey = scopePart === "global" ? "" : scopePart;
-			if (scopeKey) ctrl.store.projects.get(scopeKey);
+			let scopeKey = scopePart === "global" ? "" : scopePart;
+			if (scopeKey) scopeKey = ctrl.store.projects.get(scopeKey).name;
 			const found = ctrl.store.memories.findApprovedByScopeSlug(scopeKey, slugPart);
 			if (!found) {
 				throw hotbedError(

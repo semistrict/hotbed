@@ -1102,6 +1102,8 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		dir = filepath.Join(e.workRoot(w.rec.Volume), r.Repo)
 		volPath = e.volPath(w.rec.Volume)
 	}
+	aliasRepos := e.repoAliasesLocked(ws.Project, r.Repo)
+	needsAliasRename := len(aliasRepos) > 0 && r.Head == ""
 	var prevTree, prevReason string
 	if n > 0 {
 		// Re-check under e.mu before setting sync-in-progress and mutating disk,
@@ -1137,12 +1139,15 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	}
 	e.mu.Unlock()
 	commit, changed := h.Commit, 0
-	if n > 0 {
+	if n > 0 || needsAliasRename {
 		applyStart := time.Now()
 		var c int
 		var err error
 		if isHost {
-			c, err = e.applyNativeHost(ctx, dir, f, commit, r.BaseCommit, subs)
+			renameLocalRepoAlias(dir, aliasRepos)
+			if n > 0 {
+				c, err = e.applyNativeHost(ctx, dir, f, commit, r.BaseCommit, subs)
+			}
 		} else if e.usesRuntime(ws.Id) {
 			if prewarmDone != nil {
 				pwWait := time.Now()
@@ -1151,7 +1156,10 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 			}
 			c, err = e.applyViaRuntime(ctx, ws.Id, r.Repo, f, commit, r.BaseCommit, subs, &syncTimings)
 		} else {
-			c, err = e.apply(ctx, volPath, dir, f, commit, r.BaseCommit, subs)
+			renameLocalRepoAlias(dir, aliasRepos)
+			if n > 0 {
+				c, err = e.apply(ctx, volPath, dir, f, commit, r.BaseCommit, subs)
+			}
 		}
 		applyDur = time.Since(applyStart)
 		if err != nil {
@@ -1953,6 +1961,30 @@ func (e *Engine) collectWorkspaces(ctx context.Context) {
 			e.saveWorkspace(w, change{what: "volume freed"})
 		}
 		e.mu.Unlock()
+	}
+}
+
+// renameLocalRepoAlias moves a pre-rename checkout (<parent>/<alias>) into dir
+// when dir does not exist yet and <parent>/<alias>/.git is a directory.
+func renameLocalRepoAlias(dir string, aliasRepos []string) {
+	if len(aliasRepos) == 0 {
+		return
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	parent := filepath.Dir(dir)
+	targetBase := filepath.Base(dir)
+	for _, alias := range aliasRepos {
+		if alias == "" || alias == targetBase || validateID(alias) != nil {
+			continue
+		}
+		aliasDir := filepath.Join(parent, alias)
+		if st, err := os.Stat(filepath.Join(aliasDir, ".git")); err == nil && st.IsDir() {
+			if err := os.Rename(aliasDir, dir); err == nil {
+				return
+			}
+		}
 	}
 }
 

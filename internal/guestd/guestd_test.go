@@ -1399,3 +1399,36 @@ func TestStartCommandUserExecErrors(t *testing.T) {
 		t.Fatalf("StartCommand(file dir) err = %q, want not-a-directory message", err.Error())
 	}
 }
+
+func TestSyncRenamesAliasRepoInPlace(t *testing.T) {
+	workDir := t.TempDir()
+	client, _ := startTestGuestd(t, workDir)
+	ctx := context.Background()
+
+	// Seed a pre-rename checkout at /work/falsum with a marker file representing
+	// build cache / git state that must survive the rename.
+	oldDir := filepath.Join(workDir, "falsum")
+	if err := os.MkdirAll(filepath.Join(oldDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "cached.o"), []byte("warm"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty bundle sync with AliasRepos=["falsum"] renames /work/falsum -> /work/falsim
+	// in place without touching the existing checkout contents.
+	emptyBundle := filepath.Join(t.TempDir(), "empty.bundle")
+	if err := os.WriteFile(emptyBundle, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.ApplySyncWithTimings(ctx, "falsim", emptyBundle, "", "", nil, nil, 0, 0, "falsum"); err != nil {
+		t.Fatalf("ApplySyncWithTimings(empty + alias): %v", err)
+	}
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("old dir %s still exists (err=%v)", oldDir, err)
+	}
+	got, err := os.ReadFile(filepath.Join(workDir, "falsim", "cached.o"))
+	if err != nil || string(got) != "warm" {
+		t.Fatalf("renamed dir cached.o = (%q, %v), want warm", string(got), err)
+	}
+}

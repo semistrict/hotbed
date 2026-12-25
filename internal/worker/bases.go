@@ -596,6 +596,19 @@ func freshenScript(repos []*pb.Repo, h heads, had []string, run []*pb.Step) stri
 	held := map[string]bool{}
 	for _, r := range repos {
 		held[r.GetId()] = true
+		if validateID(r.GetId()) != nil {
+			continue
+		}
+		for _, alias := range r.GetAliasIds() {
+			if alias == "" || alias == r.GetId() || validateID(alias) != nil {
+				continue
+			}
+			// Preserve an existing checkout under a pre-rename repo ID (keeping
+			// its git objects and build cache) before removing retired dirs.
+			oldDir := q(WorkPath + "/" + alias)
+			newDir := q(WorkPath + "/" + r.GetId())
+			fmt.Fprintf(&b, "if [ ! -e %s ] && [ -d %s/.git ]; then mv %s %s; fi\n", newDir, oldDir, oldDir, newDir)
+		}
 	}
 	for _, id := range had {
 		// A repo ID is one path element (validateID); never let one that is

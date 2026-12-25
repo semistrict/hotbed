@@ -108,6 +108,21 @@ Take repos out of a project; sessions already in it stay.
 | `NAME` |  | The project. |
 | `--repo` |  | A git remote it holds, in any form (git@github.com:o/r.git, https://github.com/o/r, github.com/o/r). Repeatable. |
 
+### `hotbed project rename NAME NEW-NAME`
+
+Rename a project, carrying over its board, memories, skills, history, schedules, reviews, questions, sessions, CI runs, benchmarks, and warm bases. Optionally renames its repo and updates its git URL (--repo-url / --new-repo). The old project name and old remote URL remain aliases unless --no-alias is passed.
+
+*MCP tool: `project_rename` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | Current project name. |
+| `NEW-NAME` |  | New project name (lowercase letters, digits and dashes). |
+| `--repo-url` |  | New git remote URL for the project's renamed repo (e.g. https://github.com/semistrict/falsim.git). Also renames that repo's ID to --new-repo (or NEW_NAME by default). |
+| `--repo` |  | Existing repo ID in this project to rename (default: the repo named after NAME, or the project's sole repo when --repo-url or --new-repo is set). |
+| `--new-repo` |  | New repo ID (checkout directory under /work; defaults to NEW_NAME when --repo-url or --repo is set). |
+| `--no-alias` |  | Do not keep the old project name or old remote URL as aliases resolving to the renamed project. |
+
 ### `hotbed project ls`
 
 List the projects, the repos each holds and their setup steps.

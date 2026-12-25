@@ -529,9 +529,7 @@ export function createBenchmarkService(
 		gitRepo?: string;
 	}): string {
 		if (opts.project?.trim()) {
-			const name = opts.project.trim();
-			ctrl.store.projects.get(name);
-			return name;
+			return ctrl.store.projects.get(opts.project.trim()).name;
 		}
 		if (opts.sessionId) {
 			const sess = ctrl.store.sessions.tryGet(opts.sessionId);

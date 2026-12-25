@@ -825,6 +825,7 @@ func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, co
 	_, uid, gid := e.guestIdentity()
 	spec := runtime.SyncSpec{
 		Repo:       repo,
+		AliasRepos: e.repoAliasesForWorkspace(wsID, repo),
 		BundlePath: bundlePath,
 		Commit:     commit,
 		BaseCommit: baseCommit,
