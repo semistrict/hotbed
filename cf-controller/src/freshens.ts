@@ -193,6 +193,7 @@ export function mergeBaseIntoFreshen(
 	what: string,
 	detail: string,
 	eventAtMs: number,
+	nodeHost = "",
 ): BaseFreshen {
 	const f = existing
 		? clone(BaseFreshenSchema, existing)
@@ -200,6 +201,7 @@ export function mergeBaseIntoFreshen(
 				id: freshenIdForBase(nodeId, b),
 				baseId: b.id,
 				nodeId,
+				node: nodeHost,
 				project: b.project,
 				generation: b.generation,
 				runtime: runtimeOfBase(b),
@@ -208,6 +210,7 @@ export function mergeBaseIntoFreshen(
 
 	f.baseId = b.id || f.baseId;
 	f.nodeId = nodeId || f.nodeId;
+	if (nodeHost) f.node = nodeHost;
 	f.project = b.project || f.project;
 	if (b.generation > 0) f.generation = b.generation;
 	f.runtime = runtimeOfBase(b);
@@ -323,6 +326,7 @@ export function mergeCommandIntoFreshen(
 	what: string,
 	detail: string,
 	eventAtMs: number,
+	nodeHost = "",
 ): BaseFreshen {
 	const parsed = parseProjectBaseFromArgv(c.argv);
 	const f = existing
@@ -331,6 +335,7 @@ export function mergeCommandIntoFreshen(
 				id: c.id,
 				baseId: parsed.baseId,
 				nodeId,
+				node: nodeHost,
 				project: c.project || parsed.project,
 				generation: parsed.generation,
 				runtime:
@@ -342,6 +347,8 @@ export function mergeCommandIntoFreshen(
 							: ""),
 				createdAt: c.queuedAt > 0n ? c.queuedAt : BigInt(eventAtMs),
 			});
+
+	if (nodeHost) f.node = nodeHost;
 
 	if (!f.project && (c.project || parsed.project)) f.project = c.project || parsed.project;
 	if (!f.baseId && parsed.baseId) f.baseId = parsed.baseId;
@@ -506,8 +513,10 @@ export function withLiveState(
 	stored: readonly BaseFreshen[],
 	views: readonly ReadonlyNodeView[],
 	nowMs: number,
+	hostLookup?: (nodeId: string) => string,
 ): BaseFreshen[] {
 	const hostById = new Map<string, string>();
+	const lookedUp = new Set<string>();
 	const cmdById = new Map<string, Command>();
 	const baseByKey = new Map<string, Base>();
 	const hbCmdById = new Map<string, CommandUsage>();
@@ -548,9 +557,15 @@ export function withLiveState(
 			if (!f.reason) f.reason = "ended before telemetry recorded (base no longer on node)";
 			if (f.endedAt === undefined) f.endedAt = f.createdAt;
 		}
+		let host = hostById.get(f.nodeId) || f.node;
+		if (!host && hostLookup && f.nodeId && !lookedUp.has(f.nodeId)) {
+			lookedUp.add(f.nodeId);
+			host = hostLookup(f.nodeId);
+			if (host) hostById.set(f.nodeId, host);
+		}
 		return enrichFreshenLive(
 			f,
-			hostById.get(f.nodeId) ?? f.node,
+			host,
 			nowMs,
 			liveBase,
 			liveCmd,

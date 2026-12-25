@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -230,7 +231,7 @@ func formatFreshenListReport(res *pb.ListFreshensResponse) string {
 
 			fmt.Fprintf(&b, "  %-24s %-10s %-10s %-7s %-10s %-24s %s\n",
 				f.GetId(),
-				f.GetNode(),
+				cmp.Or(f.GetNode(), f.GetNodeId()),
 				f.GetProject(),
 				f.GetRuntime(),
 				enumWord(f.GetState()),
@@ -262,7 +263,7 @@ func formatFreshenShowReport(res *pb.GetFreshenResponse) string {
 	} else if f.GetFromBaseId() != "" {
 		mode += " from " + f.GetFromBaseId()
 	}
-	fmt.Fprintf(&b, "  Node:     %s (%s)\n", f.GetNode(), f.GetRuntime())
+	fmt.Fprintf(&b, "  Node:     %s (%s)\n", cmp.Or(f.GetNode(), f.GetNodeId()), f.GetRuntime())
 	fmt.Fprintf(&b, "  Project:  %s", f.GetProject())
 	if f.GetGeneration() > 0 {
 		fmt.Fprintf(&b, " (g%d)", f.GetGeneration())

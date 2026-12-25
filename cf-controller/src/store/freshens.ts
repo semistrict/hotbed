@@ -76,13 +76,20 @@ export class FreshenStore {
 		this.listCache = null;
 	}
 
-	upsertFromBase(nodeId: string, b: Base, what: string, detail: string, eventAtMs: number): void {
+	upsertFromBase(
+		nodeId: string,
+		b: Base,
+		what: string,
+		detail: string,
+		eventAtMs: number,
+		nodeHost = "",
+	): void {
 		const id = freshenIdForBase(nodeId, b);
 		const existing = this.get(id);
 		if (!existing && isNonFreshenBaseEvent(b, what)) {
 			return;
 		}
-		const merged = mergeBaseIntoFreshen(existing, nodeId, b, what, detail, eventAtMs);
+		const merged = mergeBaseIntoFreshen(existing, nodeId, b, what, detail, eventAtMs, nodeHost);
 		this.save(merged);
 	}
 
@@ -92,9 +99,10 @@ export class FreshenStore {
 		what: string,
 		detail: string,
 		eventAtMs: number,
+		nodeHost = "",
 	): void {
 		const existing = this.get(c.id);
-		const merged = mergeCommandIntoFreshen(existing, nodeId, c, what, detail, eventAtMs);
+		const merged = mergeCommandIntoFreshen(existing, nodeId, c, what, detail, eventAtMs, nodeHost);
 		this.save(merged);
 	}
 

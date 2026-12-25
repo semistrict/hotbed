@@ -508,6 +508,7 @@ export function createClusterService(
 				req,
 				nowMs,
 				ctrl.creatingWorkspacesSet(),
+				caller.hostname,
 			);
 			// Persist per-command profiles/diagnostics to CommandDO and feed events
 			// to WorkerDO in waitUntil (matching heartbeat's recordSample) so a single
@@ -1242,18 +1243,30 @@ export function createClusterService(
 				}
 			}
 
+			const hostLookup = (id: string): string => {
+				try {
+					return ctrl.store.fleet.get(id).node.hostname;
+				} catch {
+					return "";
+				}
+			};
+			const all = withLiveState(ctrl.store.freshens.listReadonly(sinceMs), nvs, nowMs, hostLookup);
+
 			let nodeId = "";
 			if (req.node) {
 				const found = nvs.find((nv) => nv.node.hostname === req.node || nv.node.id === req.node);
-				if (!found) {
-					throw hotbedError(ErrorCode.NotFound, `no node is called ${req.node}`).withSuggestion(
-						"hotbed nodes lists the nodes",
-					);
+				if (found) {
+					nodeId = found.node.id;
+				} else {
+					const historical = all.find((f) => f.node === req.node || f.nodeId === req.node);
+					if (!historical) {
+						throw hotbedError(ErrorCode.NotFound, `no node is called ${req.node}`).withSuggestion(
+							"hotbed nodes lists the nodes",
+						);
+					}
+					nodeId = historical.nodeId;
 				}
-				nodeId = found.node.id;
 			}
-
-			const all = withLiveState(ctrl.store.freshens.listReadonly(sinceMs), nvs, nowMs);
 
 			if (target && matchProjects && matchProjects.size === 0) {
 				if (all.some((f) => f.project === target)) {
@@ -1314,27 +1327,41 @@ export function createClusterService(
 			}
 			const nowMs = ctrl.now();
 			const nvs = ctrl.readonlyViews();
+			const hostLookup = (nid: string): string => {
+				try {
+					return ctrl.store.fleet.get(nid).node.hostname;
+				} catch {
+					return "";
+				}
+			};
 			let nodeId = "";
+			const byId = ctrl.store.freshens.get(id);
+			let rawHits = byId ? [byId] : ctrl.store.freshens.ofBase(id);
 			if (req.node) {
 				const found = nvs.find((nv) => nv.node.hostname === req.node || nv.node.id === req.node);
-				if (!found) {
-					throw hotbedError(ErrorCode.NotFound, `no node is called ${req.node}`).withSuggestion(
-						"hotbed nodes lists the nodes",
-					);
+				if (found) {
+					nodeId = found.node.id;
+				} else {
+					const enriched = withLiveState(rawHits, nvs, nowMs, hostLookup);
+					const historical = enriched.find((f) => f.node === req.node || f.nodeId === req.node);
+					if (!historical) {
+						throw hotbedError(ErrorCode.NotFound, `no node is called ${req.node}`).withSuggestion(
+							"hotbed nodes lists the nodes",
+						);
+					}
+					nodeId = historical.nodeId;
 				}
-				nodeId = found.node.id;
 			}
 			const onNode = (f: BaseFreshen) => !nodeId || f.nodeId === nodeId;
-			const byId = ctrl.store.freshens.get(id);
-			let hits = byId && onNode(byId) ? [byId] : [];
-			if (hits.length === 0) hits = ctrl.store.freshens.ofBase(id).filter(onNode);
+			const hits = rawHits.filter(onNode);
 			if (hits.length === 0) {
 				throw hotbedError(ErrorCode.NotFound, `no base freshen ${id}`).withSuggestion(
 					"hotbed freshen ls lists recent and active base freshens",
 				);
 			}
-			if (hits.length > 1) {
-				const nodes = [...new Set(hits.map((h) => h.node || h.nodeId))].sort();
+			const enrichedHits = withLiveState(hits, nvs, nowMs, hostLookup);
+			if (enrichedHits.length > 1) {
+				const nodes = [...new Set(enrichedHits.map((h) => h.node || h.nodeId))].sort();
 				if (nodes.length > 1) {
 					throw hotbedError(
 						ErrorCode.Conflict,
@@ -1342,13 +1369,13 @@ export function createClusterService(
 					).withSuggestion(`pass --node HOST, or use the freshen command ID (e.g. ${hits[0].id})`);
 				}
 			}
-			const [freshen] = withLiveState([hits[0]], nvs, nowMs);
+			const freshen = enrichedHits[0];
 			const nv = nvs.find((v) => v.node.id === freshen.nodeId);
 			const nodeAdmission =
 				nv && nv.online && isFreshenActive(freshen.state) ? nv.node.admission : undefined;
 
 			const hostById = new Map(nvs.map((v) => [v.node.id, v.node.hostname]));
-			const host = hostById.get(freshen.nodeId) ?? freshen.node;
+			const host = freshen.node || hostById.get(freshen.nodeId) || "";
 			const genPhrase =
 				freshen.generation > 0 ? `base ${freshen.project} g${freshen.generation} ` : "";
 			const candidates = await ctrl.workers.recentEvents(freshen.nodeId, host, { limit: 400 });

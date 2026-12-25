@@ -276,7 +276,13 @@ export class NodeStateStore {
 		this.toReleaseCache.clear();
 	}
 
-	push(nodeId: string, req: PushEventsRequest, nowMs: number, creating: Set<string>): PushResult {
+	push(
+		nodeId: string,
+		req: PushEventsRequest,
+		nowMs: number,
+		creating: Set<string>,
+		nodeHost = "",
+	): PushResult {
 		return this.sql.tx(() => {
 			const out: PushResult = {
 				applied: 0n,
@@ -313,8 +319,8 @@ export class NodeStateStore {
 				if (req.epoch !== epoch) {
 					out.applied = 0n;
 				}
-				this.applyEvents(nodeId, req.events, out);
-				this.applyCheckpoint(nodeId, req.epoch, req.checkpoint, nowMs, creating, out);
+				this.applyEvents(nodeId, req.events, out, nodeHost);
+				this.applyCheckpoint(nodeId, req.epoch, req.checkpoint, nowMs, creating, out, nodeHost);
 				epoch = req.epoch;
 				out.applied = req.checkpoint.seq;
 				if (
@@ -328,7 +334,7 @@ export class NodeStateStore {
 			} else if (!this.follows(req, out)) {
 				return { ...out, checkpointNeeded: true };
 			} else {
-				this.applyEvents(nodeId, req.events, out);
+				this.applyEvents(nodeId, req.events, out, nodeHost);
 			}
 
 			if (epoch !== prevEpoch || out.applied !== prevApplied || out.appliedAt !== prevAppliedAt) {
@@ -362,7 +368,7 @@ export class NodeStateStore {
 		return true;
 	}
 
-	private applyEvents(nodeId: string, events: Event[], out: PushResult): void {
+	private applyEvents(nodeId: string, events: Event[], out: PushResult, nodeHost = ""): void {
 		for (const ev of events) {
 			if (ev.seq <= out.applied) continue;
 			if (ev.feed) {
@@ -382,7 +388,14 @@ export class NodeStateStore {
 							this.dropState(nodeId, "base", bc.base.id);
 						} else {
 							this.putState(nodeId, "base", bc.base.id, BaseSchema, bc.base);
-							this.freshens.upsertFromBase(nodeId, bc.base, bc.what, bc.detail, Number(ev.at));
+							this.freshens.upsertFromBase(
+								nodeId,
+								bc.base,
+								bc.what,
+								bc.detail,
+								Number(ev.at),
+								nodeHost,
+							);
 						}
 					}
 					break;
@@ -457,7 +470,14 @@ export class NodeStateStore {
 						} else {
 							this.putState(nodeId, "command", cmd.id, CommandSchema, cmd);
 							if (cmd.kind === "freshen") {
-								this.freshens.upsertFromCommand(nodeId, cmd, cc.what, cc.detail, Number(ev.at));
+								this.freshens.upsertFromCommand(
+									nodeId,
+									cmd,
+									cc.what,
+									cc.detail,
+									Number(ev.at),
+									nodeHost,
+								);
 							}
 							this.commands.add(cmd.id, cmd.sessionId, nodeId, cmd.workspaceId, Number(ev.at));
 							if (cc.finished) {
@@ -495,6 +515,7 @@ export class NodeStateStore {
 		nowMs: number,
 		creating: Set<string>,
 		out: PushResult,
+		nodeHost = "",
 	): void {
 		const old = this.cachedView(nodeId);
 		const keptWS = new Set(cp.workspaces.map((w) => w.id));
@@ -633,7 +654,7 @@ export class NodeStateStore {
 		this.dirtyNodes.delete(nodeId);
 		for (const b of cp.bases) {
 			this.putState(nodeId, "base", b.id, BaseSchema, b);
-			this.freshens.upsertFromBase(nodeId, b, "", "", nowMs);
+			this.freshens.upsertFromBase(nodeId, b, "", "", nowMs, nodeHost);
 		}
 		for (const w of cp.workspaces) {
 			const owner = this.workspaces.ownerOf(w.id);
@@ -649,7 +670,7 @@ export class NodeStateStore {
 			if (owner !== null && owner !== nodeId) continue;
 			this.putState(nodeId, "command", c.id, CommandSchema, c);
 			if (c.kind === "freshen") {
-				this.freshens.upsertFromCommand(nodeId, c, "", "", nowMs);
+				this.freshens.upsertFromCommand(nodeId, c, "", "", nowMs, nodeHost);
 			}
 			this.commands.add(c.id, c.sessionId, nodeId, c.workspaceId, Number(c.queuedAt));
 			// The event of its end, which carries its history, may be one the

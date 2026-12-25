@@ -1,14 +1,19 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vite-plus/test";
 import {
+	buildFreshenSummary,
 	isNonFreshenBaseEvent,
 	isSyntheticWarmBaseFreshen,
 	mergeBaseIntoFreshen,
+	mergeCommandIntoFreshen,
+	withLiveState,
 } from "../src/freshens.ts";
 import {
 	AppliedStepSchema,
 	BaseSchema,
 	BaseState,
+	CommandSchema,
+	CommandState,
 	FreshenPhaseSchema,
 	FreshenState,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
@@ -101,5 +106,73 @@ describe("mergeBaseIntoFreshen", () => {
 			failureReason: "fork failed",
 		});
 		expect(isNonFreshenBaseEvent(failedPrep, "failed")).toBe(false);
+	});
+
+	it("persists node hostname and resolves retired cloud node hostnames via hostLookup", () => {
+		const base = create(BaseSchema, {
+			id: "hotbed-vm-abc",
+			project: "hotbed",
+			state: BaseState.WARM,
+			command: "f-hotbed-vm-abc-1",
+			createdAt: 1000n,
+			builtAt: 5000n,
+		});
+		const withHost = mergeBaseIntoFreshen(
+			null,
+			"node-aws-1",
+			base,
+			"warm",
+			"",
+			5000,
+			"aws-us-east-2-520c",
+		);
+		expect(withHost.node).toBe("aws-us-east-2-520c");
+
+		const cmd = create(CommandSchema, {
+			id: "f-hotbed-vm-abc-2",
+			project: "hotbed",
+			kind: "freshen",
+			state: CommandState.SUCCEEDED,
+			queuedAt: 1000n,
+			endedAt: 6000n,
+		});
+		const fromCmd = mergeCommandIntoFreshen(
+			null,
+			"node-aws-1",
+			cmd,
+			"exited",
+			"",
+			6000,
+			"aws-us-east-2-520c",
+		);
+		expect(fromCmd.node).toBe("aws-us-east-2-520c");
+
+		// Legacy stored freshens without f.node resolve retired nodes once via hostLookup.
+		const legacy1 = mergeBaseIntoFreshen(null, "node-retired", base, "warm", "", 5000);
+		const legacy2 = mergeBaseIntoFreshen(
+			null,
+			"node-retired",
+			create(BaseSchema, { ...base, id: "hotbed-vm-def", command: "f-hotbed-vm-def-1" }),
+			"warm",
+			"",
+			7000,
+		);
+		expect(legacy1.node).toBe("");
+		let lookups = 0;
+		const enriched = withLiveState([withHost, legacy1, legacy2], [], 10000, (id) => {
+			lookups++;
+			return id === "node-retired" ? "vultr-retired-01" : "";
+		});
+		expect(lookups).toBe(1);
+		expect(enriched.map((f) => f.node)).toEqual([
+			"aws-us-east-2-520c",
+			"vultr-retired-01",
+			"vultr-retired-01",
+		]);
+		const sum = buildFreshenSummary(enriched, 0);
+		expect(sum.byNodeProject.map((np) => np.node).sort()).toEqual([
+			"aws-us-east-2-520c",
+			"vultr-retired-01",
+		]);
 	});
 });
