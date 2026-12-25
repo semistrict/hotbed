@@ -116,6 +116,7 @@ import {
 	isWorkspaceSyncingCheckout,
 	supportsGuestKvm,
 	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
+	MIGRATION_COOLDOWN_MS,
 	type Candidate,
 	type CIPlacementWait,
 	type MovableWorkspace,
@@ -1789,6 +1790,9 @@ export function createWorkspaceService(
 			arch,
 			os: sourceView.hb.resources?.os ?? "",
 			runtime: "vm",
+			sourceSite: sourceView.hb.cladefsPeerSite?.trim() || undefined,
+			recentlyMoved:
+				ctrl.wasWorkspaceMigratedRecently?.(w.id, ctrl.now(), MIGRATION_COOLDOWN_MS) ?? false,
 		};
 	}
 

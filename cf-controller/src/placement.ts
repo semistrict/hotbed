@@ -23,6 +23,15 @@ import {
 import { ErrorCode, HotbedError, hotbedError } from "./errors.ts";
 
 const MOVE_COST = 0.3;
+// Extra soft cost for moving an existing workspace across distinct peer sites
+// (e.g. home-lan <-> vultr-ord via shared R2 bucket + cold VM boot, ~10-25s)
+// so minor CPU noise does not bounce workspaces across the WAN while genuinely
+// overloaded/memory-full nodes still shed work cleanly.
+const CROSS_SITE_MOVE_COST = 0.25;
+// Anti-ping-pong hysteresis applied for MIGRATION_COOLDOWN_MS after a workspace
+// completes a migration so it does not bounce back and forth on every command.
+export const MIGRATION_COOLDOWN_MS = 5 * 60_000;
+const RECENT_MIGRATION_COST = 0.45;
 const COLD_COST = 0.5;
 const STALE_FRESHEN_COST = 2;
 const DUPLICATE_COLD_BUILD_COST = 2.5;
@@ -125,6 +134,10 @@ export interface MovableWorkspace {
 	arch: string;
 	os: string;
 	runtime: "vm" | "cladefs";
+	/** Source node's cladefsPeerSite (empty when unspecified). */
+	sourceSite?: string;
+	/** True when this workspace completed a migration within MIGRATION_COOLDOWN_MS. */
+	recentlyMoved?: boolean;
 }
 
 export interface Candidate {
@@ -414,6 +427,22 @@ export function candidateParts(
 				MOVE_COST,
 				`will move workspace ${c.moveFrom.wsId} from ${c.moveFrom.sourceHost}`,
 			);
+			const sourceSite = c.moveFrom.sourceSite?.trim() ?? "";
+			const targetSite = c.view.hb?.cladefsPeerSite?.trim() ?? "";
+			if (sourceSite && targetSite && sourceSite !== targetSite) {
+				add(
+					"cross-site",
+					CROSS_SITE_MOVE_COST,
+					`moves across sites (${sourceSite} -> ${targetSite}) via shared bucket`,
+				);
+			}
+			if (c.moveFrom.recentlyMoved) {
+				add(
+					"recent-move",
+					RECENT_MIGRATION_COST,
+					`workspace ${c.moveFrom.wsId} was moved recently`,
+				);
+			}
 		} else {
 			add("move", MOVE_COST, "the session has no workspace here");
 			if (!c.warm) {

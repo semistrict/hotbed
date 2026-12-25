@@ -230,6 +230,12 @@ export class ControllerContext {
 	/** In-flight migration completion promises so concurrent placement waits cleanly. */
 	readonly activeMigrationPromises = new Map<string, Promise<void>>();
 	/**
+	 * Last completed migration timestamp per workspace (unix ms) so automatic
+	 * placement applies soft anti-ping-pong hysteresis for a few minutes after a
+	 * move instead of bouncing a workspace across nodes on minor load noise.
+	 */
+	private readonly recentMigrations = new Map<string, number>();
+	/**
 	 * Cutover gates held while a workspace is frozen during migration so
 	 * incoming /proxy and /ws/pipe requests wait for ownership cutover instead
 	 * of failing against the frozen source VM.
@@ -509,6 +515,27 @@ export class ControllerContext {
 				claim.expiresAtMs = bridgeUntil;
 			}
 		}
+	}
+
+	noteWorkspaceMigrated(wsId: string, nowMs: number): void {
+		if (!wsId) return;
+		this.recentMigrations.set(wsId, nowMs);
+		if (this.recentMigrations.size > 512) {
+			const cutoff = nowMs - 10 * 60_000;
+			for (const [id, at] of this.recentMigrations) {
+				if (at < cutoff) this.recentMigrations.delete(id);
+			}
+		}
+	}
+
+	wasWorkspaceMigratedRecently(wsId: string, nowMs: number, windowMs: number): boolean {
+		const at = this.recentMigrations.get(wsId);
+		if (at === undefined) return false;
+		if (nowMs - at >= windowMs) {
+			this.recentMigrations.delete(wsId);
+			return false;
+		}
+		return true;
 	}
 
 	beginWorkspaceSync(wsId: string, nodeId: string): (ok: boolean) => void {

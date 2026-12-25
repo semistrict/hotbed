@@ -2395,4 +2395,146 @@ describe("syncing workspace placement reservations (#19275)", () => {
 			}),
 		).toContain("does not support workspace migration");
 	});
+
+	it("applies soft cross-site and recent-move hysteresis to prevent WAN ping-pong while still shedding full nodes", () => {
+		const vultr = mkVmView("n-vultr", "vultr-ord-b92f", 48, 168n, {
+			workspaces: [
+				create(WorkspaceSchema, {
+					id: "ws-dcn",
+					state: WorkspaceState.IDLE,
+					runtime: "vm",
+				}),
+			],
+		});
+		vultr.hb!.resources!.capabilities = ["cold-migrate"];
+		vultr.hb!.cladefsPeerSite = "vultr-ord";
+		vultr.hb!.usage!.cpuBusy = 0.85;
+
+		const ubu1 = mkVmView("n-ubu1", "ubu1", 16, 18n);
+		ubu1.hb!.resources!.capabilities = ["cold-migrate"];
+		ubu1.hb!.cladefsPeerSite = "home-lan";
+		ubu1.hb!.usage!.cpuBusy = 0.3;
+
+		const ubu2 = mkVmView("n-ubu2", "ubu2", 8, 8n);
+		ubu2.hb!.resources!.capabilities = ["cold-migrate"];
+		ubu2.hb!.cladefsPeerSite = "home-lan";
+		ubu2.hb!.usage!.cpuBusy = 0.05;
+
+		// 1. Cross-site move (vultr-ord -> home-lan) carries cross-site cost so mild
+		//    CPU differences keep the workspace warm on vultr-ord-b92f.
+		const movableCrossSite = [
+			{
+				wsId: "ws-dcn",
+				sourceNodeId: "n-vultr",
+				sourceHost: "vultr-ord-b92f",
+				arch: "amd64",
+				os: "linux",
+				runtime: "vm" as const,
+				sourceSite: "vultr-ord",
+			},
+		];
+		const mineVultr = new Map([["n-vultr", { id: "ws-dcn", state: WorkspaceState.IDLE }]]);
+		const csCross = buildCandidates(
+			[vultr, ubu1],
+			"cladefs",
+			mineVultr,
+			undefined,
+			0n,
+			undefined,
+			movableCrossSite,
+		);
+		const ubu1Cand = csCross.find((c) => c.host === "ubu1")!;
+		expect(candidateParts(ubu1Cand).some((pt) => pt.name === "cross-site")).toBe(true);
+		expect(
+			chooseCandidate(csCross, undefined, [], true, { waitForCapacity: false }).chosen?.host,
+		).toBe("vultr-ord-b92f");
+
+		// 2. When vultr is genuinely memory-full (+1.00), cross-site migration still happens.
+		vultr.hb!.usage!.memoryUsedBytes = 166n << 30n;
+		const csFull = buildCandidates(
+			[vultr, ubu1],
+			"cladefs",
+			mineVultr,
+			undefined,
+			0n,
+			undefined,
+			movableCrossSite,
+		);
+		expect(
+			chooseCandidate(csFull, undefined, [], true, { waitForCapacity: false }).chosen?.host,
+		).toBe("ubu1");
+		vultr.hb!.usage!.memoryUsedBytes = 0n;
+
+		// 3. Same-site LAN move (home-lan -> home-lan) adds NO cross-site cost.
+		const ubu1WithWs = mkVmView("n-ubu1", "ubu1", 16, 18n, {
+			workspaces: [
+				create(WorkspaceSchema, {
+					id: "ws-lan",
+					state: WorkspaceState.IDLE,
+					runtime: "vm",
+				}),
+			],
+		});
+		ubu1WithWs.hb!.resources!.capabilities = ["cold-migrate"];
+		ubu1WithWs.hb!.cladefsPeerSite = "home-lan";
+		ubu1WithWs.hb!.usage!.cpuBusy = 0.9;
+		const movableSameSite = [
+			{
+				wsId: "ws-lan",
+				sourceNodeId: "n-ubu1",
+				sourceHost: "ubu1",
+				arch: "amd64",
+				os: "linux",
+				runtime: "vm" as const,
+				sourceSite: "home-lan",
+			},
+		];
+		const mineUbu1 = new Map([["n-ubu1", { id: "ws-lan", state: WorkspaceState.IDLE }]]);
+		const csSame = buildCandidates(
+			[ubu1WithWs, ubu2],
+			"cladefs",
+			mineUbu1,
+			undefined,
+			0n,
+			undefined,
+			movableSameSite,
+		);
+		const ubu2Cand = csSame.find((c) => c.host === "ubu2")!;
+		expect(candidateParts(ubu2Cand).some((pt) => pt.name === "cross-site")).toBe(false);
+		expect(
+			chooseCandidate(csSame, undefined, [], true, { waitForCapacity: false }).chosen?.host,
+		).toBe("ubu2");
+
+		// 4. Recent-move cooldown prevents immediate ping-pong on mild load swings,
+		//    while still allowing moves when the source node is ruled out by --vm-cpus.
+		const movableRecent = [{ ...movableSameSite[0]!, recentlyMoved: true }];
+		const csRecent = buildCandidates(
+			[ubu1WithWs, ubu2],
+			"cladefs",
+			mineUbu1,
+			undefined,
+			0n,
+			undefined,
+			movableRecent,
+		);
+		const ubu2Recent = csRecent.find((c) => c.host === "ubu2")!;
+		expect(candidateParts(ubu2Recent).some((pt) => pt.name === "recent-move")).toBe(true);
+		expect(
+			chooseCandidate(csRecent, undefined, [], true, { waitForCapacity: false }).chosen?.host,
+		).toBe("ubu1");
+		const csRecentForced = buildCandidates(
+			[ubu1WithWs, vultr],
+			"cladefs",
+			mineUbu1,
+			undefined,
+			0n,
+			undefined,
+			movableRecent,
+		);
+		const bigPlacement = create(PlacementSchema, { vmCpus: 32 });
+		expect(
+			chooseCandidate(csRecentForced, bigPlacement, [], true, { waitForCapacity: false }).chosen
+				?.host,
+		).toBe("vultr-ord-b92f");
+	});
 });

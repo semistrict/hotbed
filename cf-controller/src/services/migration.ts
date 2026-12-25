@@ -310,16 +310,18 @@ export async function migrateWorkspace(
 			}
 
 			// Atomic ownership cutover in controller SQLite.
+			const cutoverNow = ctrl.now();
 			ctrl.store.nodeState.migrateWorkspaceState(
 				workspaceId,
 				sourceId,
 				targetId,
 				imported.workspace,
 				imported.commands,
-				ctrl.now(),
+				cutoverNow,
 			);
+			ctrl.noteWorkspaceMigrated?.(workspaceId, cutoverNow);
 			if (wsRow.session) {
-				ctrl.store.sessions.touch(wsRow.session, ctrl.now());
+				ctrl.store.sessions.touch(wsRow.session, cutoverNow);
 			}
 		} catch (err) {
 			await abortSource(frozen);
