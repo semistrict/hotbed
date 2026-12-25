@@ -37,7 +37,13 @@ import type { CloudFetch, CloudInstance, CloudProvider } from "../cloud/vultr.ts
 import { ORIGIN_KEY, getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
 import { parseDurationMs } from "../durations.ts";
-import { ErrorCode, HotbedError, fromUnknownError, hotbedError } from "../errors.ts";
+import {
+	ErrorCode,
+	HotbedError,
+	fromUnknownError,
+	fromWorkerError,
+	hotbedError,
+} from "../errors.ts";
 import { randomHex } from "../ids.ts";
 import { LIVE_CLOUD_STATES } from "../store/cloud.ts";
 import { formatOrgToken } from "../orgs.ts";
@@ -182,6 +188,16 @@ export const NO_RELAY_WORKER_MSG =
  * their WebSocket tunnels instead of logging a spurious ERROR on the first tick.
  */
 const STARTUP_RELAY_GRACE_MS = 60_000;
+/**
+ * Post-startup grace window for transient home-LAN / relay outages: routine
+ * 10-minute stray sweeps (when all live cloud nodes are healthy and online)
+ * wait up to 5 minutes with a single WARN; urgent polls (booting, destroying,
+ * offline, or past-idle nodes) escalate to ERROR after 60s.
+ */
+const TRANSIENT_SWEEP_RELAY_GRACE_MS = 5 * 60_000;
+const TRANSIENT_URGENT_RELAY_GRACE_MS = 60_000;
+/** Minimum interval between repeated escalated relay-outage ERRORs. */
+const RELAY_ERROR_INTERVAL_MS = 60_000;
 
 const relayTextEncoder = new TextEncoder();
 const relayTextDecoder = new TextDecoder();
@@ -223,26 +239,41 @@ export function workerRelay(ctrl: ControllerContext): CloudFetch {
 		const candidates = safeToFailover ? relays : [relays[0]];
 		let lastErr: unknown;
 		for (const relay of candidates) {
-			try {
-				const res = await ctrl.tunnel.callUnary(
-					relay.id,
-					relay.hostname,
-					"/hotbed.v1.WorkspaceService/RelayCloudRequest",
-					RelayCloudRequestRequestSchema,
-					create(RelayCloudRequestRequestSchema, {
-						method,
-						url,
-						headers,
-						body: encodedBody,
-					}),
-					RelayCloudRequestResponseSchema,
-					RELAY_TIMEOUT_MS,
-				);
-				return { status: res.status, text: relayTextDecoder.decode(res.body) };
-			} catch (err) {
-				lastErr = err;
-				if (!(err instanceof HotbedError && err.code === ErrorCode.WorkerUnreachable)) {
-					throw err;
+			for (let attempt = 0; attempt < 2; attempt++) {
+				try {
+					const res = await ctrl.tunnel.callUnary(
+						relay.id,
+						relay.hostname,
+						"/hotbed.v1.WorkspaceService/RelayCloudRequest",
+						RelayCloudRequestRequestSchema,
+						create(RelayCloudRequestRequestSchema, {
+							method,
+							url,
+							headers,
+							body: encodedBody,
+						}),
+						RelayCloudRequestResponseSchema,
+						RELAY_TIMEOUT_MS,
+					);
+					return { status: res.status, text: relayTextDecoder.decode(res.body) };
+				} catch (err) {
+					const he = fromWorkerError(relay.hostname, err);
+					lastErr = he;
+					if (he.code !== ErrorCode.WorkerUnreachable) {
+						throw err;
+					}
+					// If the relay's tunnel was replaced mid-GET ("<host> reconnected"),
+					// retry once on the fresh tunnel if it is already connected again
+					// before failing over or giving up.
+					if (
+						safeToFailover &&
+						attempt === 0 &&
+						he.message.includes("reconnected") &&
+						ctrl.tunnel.isConnected(relay.id)
+					) {
+						continue;
+					}
+					break;
 				}
 			}
 		}
@@ -463,6 +494,9 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 	const CLOUD_LAST_SWEEP_AT_META_KEY = "cloud_last_sweep_at";
 	const storedLastSweep = Number(ctrl.store.meta?.get(CLOUD_LAST_SWEEP_AT_META_KEY) ?? "0");
 	let lastSweepAt = Number.isFinite(storedLastSweep) && storedLastSweep > 0 ? storedLastSweep : 0;
+	let relayOutageSince = 0;
+	let relayWarnLoggedAt = 0;
+	let lastRelayErrorAt = 0;
 	const LAST_WORK_WRITE_MIN_INTERVAL_MS = 60_000;
 
 	const reconcile = async (): Promise<void> => {
@@ -483,14 +517,15 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 		// steady-state READY/DRAINING, online, has its instanceId, and has not
 		// reached idleDestroyAfter. Still track lastWorkAt locally so idle timers
 		// stay accurate without burning a multi-second Vultr poll every 15s.
-		let needsProviderPoll = lastSweepAt === 0 || nowMs - lastSweepAt >= SWEEP_EVERY_MS;
-		if (!needsProviderPoll && liveNodes.length > 0) {
+		const sweepDue = lastSweepAt === 0 || nowMs - lastSweepAt >= SWEEP_EVERY_MS;
+		let urgentProviderPoll = false;
+		if (liveNodes.length > 0) {
 			for (const n of liveNodes) {
 				if (
 					!n.instanceId ||
 					(n.state !== CloudNodeState.READY && n.state !== CloudNodeState.DRAINING)
 				) {
-					needsProviderPoll = true;
+					urgentProviderPoll = true;
 					break;
 				}
 				if (n.state === CloudNodeState.DRAINING) {
@@ -503,7 +538,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				}
 				const { row, online } = joinedRow(n);
 				if (!online) {
-					needsProviderPoll = true;
+					urgentProviderPoll = true;
 					break;
 				}
 				const idle = idleDestroyMs(n.idleDestroyAfter);
@@ -522,29 +557,58 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				const createdAt = Number(n.created?.at ?? 0n);
 				const since = Number(n.lastWorkAt ?? n.readyAt ?? BigInt(createdAt));
 				if (idle > 0 && nowMs - since >= idle) {
-					needsProviderPoll = true;
+					urgentProviderPoll = true;
 					break;
 				}
 			}
 		}
-		if (!needsProviderPoll) return;
+		if (!sweepDue && !urgentProviderPoll) return;
 		const p = provider();
 		let servers: CloudInstance[];
 		try {
 			servers = await p.list(tag);
 		} catch (err) {
-			const isTransientStartupRelayErr =
+			const isTransientRelayErr =
 				(err instanceof HotbedError && err.code === ErrorCode.WorkerUnreachable) ||
 				(err instanceof Error && err.message.includes(NO_RELAY_WORKER_MSG));
-			if (
-				lastSweepAt === 0 &&
-				nowMs - startedAt < STARTUP_RELAY_GRACE_MS &&
-				isTransientStartupRelayErr
-			) {
-				return;
+			if (isTransientRelayErr) {
+				if (lastSweepAt === 0) {
+					if (nowMs - startedAt < STARTUP_RELAY_GRACE_MS) {
+						return;
+					}
+				} else {
+					if (relayOutageSince === 0) {
+						relayOutageSince = nowMs;
+					}
+					const graceMs = urgentProviderPoll
+						? TRANSIENT_URGENT_RELAY_GRACE_MS
+						: TRANSIENT_SWEEP_RELAY_GRACE_MS;
+					if (nowMs - relayOutageSince < graceMs) {
+						if (relayWarnLoggedAt === 0) {
+							relayWarnLoggedAt = nowMs;
+							ctrl.store.daemonLogs.log(
+								DaemonLogLevel.WARN,
+								"deferring cloud reconcile poll; no non-cloud relay reachable",
+								{
+									urgent: urgentProviderPoll,
+									err: err instanceof Error ? err.message : String(err),
+								},
+								nowMs,
+							);
+						}
+						return;
+					}
+					if (lastRelayErrorAt > 0 && nowMs - lastRelayErrorAt < RELAY_ERROR_INTERVAL_MS) {
+						return;
+					}
+					lastRelayErrorAt = nowMs;
+				}
 			}
 			throw err;
 		}
+		relayOutageSince = 0;
+		relayWarnLoggedAt = 0;
+		lastRelayErrorAt = 0;
 		lastSweepAt = nowMs;
 		ctrl.store.meta?.set(CLOUD_LAST_SWEEP_AT_META_KEY, String(nowMs));
 		const byId = new Map(servers.map((s) => [s.id, s]));

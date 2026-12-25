@@ -62,6 +62,7 @@ function makeCloudHarness() {
 	});
 
 	const meta = new Map<string, string>();
+	const daemonLogMock = vi.fn();
 	const ctrl = {
 		clusterId: "test-cluster",
 		now: () => nowMs,
@@ -103,7 +104,7 @@ function makeCloudHarness() {
 				hasActiveWork: () => hasActiveCommand,
 			},
 			workerConfigs: { delete: () => {} },
-			daemonLogs: { log: () => {} },
+			daemonLogs: { log: daemonLogMock },
 		},
 	} as unknown as ControllerContext;
 
@@ -114,6 +115,7 @@ function makeCloudHarness() {
 		provider,
 		listMock,
 		destroyMock,
+		daemonLogMock,
 		getNode: () => cloudNodes.get(hostname)!,
 		setOnline: (v: boolean) => {
 			online = v;
@@ -252,6 +254,54 @@ describe("cloud reconcile polling", () => {
 		await restarted.reconcile();
 		expect(h.listMock).toHaveBeenCalledTimes(2);
 	});
+
+	it("defers routine post-startup sweeps on brief relay outages with one WARN before escalating and rate-limiting ERRORs", async () => {
+		const h = makeCloudHarness();
+		// Establish baseline sweep so lastSweepAt > 0.
+		await h.svc.reconcile();
+		expect(h.listMock).toHaveBeenCalledTimes(1);
+
+		// 10m later, routine sweep is due while home-LAN relays briefly drop.
+		h.advanceMs(10 * 60_000);
+		h.listMock.mockRejectedValue(new Error(NO_RELAY_WORKER_MSG));
+
+		// Multiple 15s ticks during a 2m blip defer quietly with a single WARN.
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+		h.advanceMs(60_000);
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+		h.advanceMs(60_000);
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+		expect(h.daemonLogMock).toHaveBeenCalledTimes(1);
+
+		// Past the 5m routine grace window, it escalates to an error, then
+		// rate-limits repeated throws to once per 60s.
+		h.advanceMs(3 * 60_000);
+		await expect(h.svc.reconcile()).rejects.toThrow(NO_RELAY_WORKER_MSG);
+		h.advanceMs(15_000);
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+		h.advanceMs(45_000);
+		await expect(h.svc.reconcile()).rejects.toThrow(NO_RELAY_WORKER_MSG);
+
+		// Once a relay comes back, the sweep succeeds and resets outage state.
+		h.listMock.mockResolvedValue([]);
+		h.advanceMs(15_000);
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+	});
+
+	it("escalates urgent post-startup polls faster (60s) when a cloud node is offline", async () => {
+		const h = makeCloudHarness();
+		await h.svc.reconcile();
+
+		// Node goes offline -> urgent poll needed immediately.
+		h.setOnline(false);
+		h.listMock.mockRejectedValue(new Error(NO_RELAY_WORKER_MSG));
+
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+		h.advanceMs(30_000);
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+		h.advanceMs(30_000);
+		await expect(h.svc.reconcile()).rejects.toThrow(NO_RELAY_WORKER_MSG);
+	});
 });
 
 describe("workerRelay", () => {
@@ -325,5 +375,28 @@ describe("workerRelay", () => {
 			"ubu1 disconnected",
 		);
 		expect(tried).toEqual(["ubu1"]);
+	});
+
+	it("retries GET once on a freshly reconnected single relay and fails over on raw transport errors", async () => {
+		let calls = 0;
+		const callUnary = vi.fn(async (_id: string, host: string) => {
+			calls++;
+			if (calls === 1) {
+				throw hotbedError(ErrorCode.WorkerUnreachable, `${host} reconnected`, { retryable: true });
+			}
+			return create(RelayCloudRequestResponseSchema, {
+				status: 200,
+				body: new TextEncoder().encode(`ok-attempt-${calls}`),
+			});
+		});
+		const ctrl = makeRelayCtrl({
+			nodes: [{ id: "n-2", hostname: "ubu2", online: true }],
+			callUnary,
+		});
+
+		const fetchFn = workerRelay(ctrl);
+		const res = await fetchFn("GET", "https://api.vultr.com/v2/bare-metals", {});
+		expect(res).toEqual({ status: 200, text: "ok-attempt-2" });
+		expect(calls).toBe(2);
 	});
 });
