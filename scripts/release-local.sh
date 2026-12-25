@@ -167,6 +167,22 @@ if [[ -n "$LIVE_SHA" && "$LIVE_SHA" != "$SHA" ]]; then
   fi
 fi
 
+# Keep local cf-controller/node_modules in sync with cf-controller/pnpm-lock.yaml
+# BEFORE claiming a build number or uploading 250+ MiB of Go binaries to R2, so
+# a newly added dependency on main never fails `cf deploy` after upload.
+CF_DEPS_STAMP_FILE="cf-controller/.cloudflare/.cf-deps-stamp"
+CF_DEPS_STAMP="$(git rev-parse HEAD:cf-controller/pnpm-lock.yaml HEAD:cf-controller/package.json 2>/dev/null | tr '\n' ':' || true)"
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  if [[ ! -d cf-controller/node_modules || ! -f cf-controller/node_modules/.modules.yaml || ( -n "$CF_DEPS_STAMP" && "$(cat "$CF_DEPS_STAMP_FILE" 2>/dev/null || true)" != "$CF_DEPS_STAMP" ) ]]; then
+    echo "==> Syncing cf-controller dependencies (pnpm-lock.yaml changed or node_modules missing)..."
+    pnpm -C cf-controller install --frozen-lockfile
+    if [[ -n "$CF_DEPS_STAMP" ]]; then
+      mkdir -p "$(dirname "$CF_DEPS_STAMP_FILE")"
+      printf '%s\n' "$CF_DEPS_STAMP" > "$CF_DEPS_STAMP_FILE"
+    fi
+  fi
+fi
+
 # 2. Pick a strictly monotonic build number above live controller, R2 builds/, and local build-* tags.
 MAX_BUILD="$LIVE_BUILD"
 
@@ -303,9 +319,15 @@ UI_BUILD_LOG=""
 if [[ "$NEED_UI_BUILD" -eq 1 ]]; then
   echo "==> Building ui/dist (desktop + mobile web) in parallel with Go binaries..."
   UI_BUILD_LOG="${OUT_DIR}/ui-build.log"
+  UI_DEPS_STAMP_FILE="cf-controller/.cloudflare/.ui-deps-stamp"
+  UI_DEPS_STAMP="$(git rev-parse HEAD:pnpm-lock.yaml 2>/dev/null || true)"
   (
-    if [[ ! -d node_modules || ! -d ui/node_modules || ! -d mobile/node_modules ]]; then
+    if [[ ! -d node_modules || ! -d ui/node_modules || ! -d mobile/node_modules || ! -f node_modules/.modules.yaml || ( -n "$UI_DEPS_STAMP" && "$(cat "$UI_DEPS_STAMP_FILE" 2>/dev/null || true)" != "$UI_DEPS_STAMP" ) ]]; then
       pnpm install --frozen-lockfile --filter @hotbed/ui... --filter @hotbed/mobile...
+      if [[ -n "$UI_DEPS_STAMP" ]]; then
+        mkdir -p "$(dirname "$UI_DEPS_STAMP_FILE")"
+        printf '%s\n' "$UI_DEPS_STAMP" > "$UI_DEPS_STAMP_FILE"
+      fi
     fi
     node scripts/bundle-web-assets.mjs
     if [[ -n "$UI_TREE_STAMP" ]]; then
@@ -410,10 +432,7 @@ fi
 
 # 6. Deploy cf-controller with stamped build metadata and deferred DO rollout.
 echo "==> Deploying ${WORKER} announcing build-${BUILD_NUM} (${SHORT_SHA})..."
-if [[ ! -d cf-controller/node_modules ]]; then
-  pnpm -C cf-controller install --frozen-lockfile
-fi
-DEPLOY_OUT="$(mktemp)"
+DEPLOY_OUT="${OUT_DIR}/deploy.out"
 (
   cd cf-controller
   HOTBED_BUILD_NUMBER="${BUILD_NUM}" \
@@ -426,7 +445,6 @@ DEPLOY_OUT="$(mktemp)"
 # never race Cloudflare's eventually-consistent `deployments list` and roll back
 # to the previous build.
 VID="$(sed -n 's/.*Current Version ID:[[:space:]]*\([0-9a-f-]\{36\}\).*/\1/p' "$DEPLOY_OUT" | tail -n 1)"
-rm -f "$DEPLOY_OUT"
 if [[ -z "$VID" ]]; then
   VID="$(cf workers deployments list --worker "$WORKER" | jq -r '.deployments[0].versions[0].version_id')"
 fi
