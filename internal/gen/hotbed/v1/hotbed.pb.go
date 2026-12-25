@@ -16728,8 +16728,14 @@ type RenameProjectRequest struct {
 	NewRepo string `protobuf:"bytes,5,opt,name=new_repo,json=newRepo,proto3" json:"new_repo,omitempty"`
 	// Do not keep the old project name or old remote URL as aliases resolving to
 	// the renamed project.
-	NoAlias       bool   `protobuf:"varint,6,opt,name=no_alias,json=noAlias,proto3" json:"no_alias,omitempty"`
-	SessionId     string `protobuf:"bytes,7,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	NoAlias   bool   `protobuf:"varint,6,opt,name=no_alias,json=noAlias,proto3" json:"no_alias,omitempty"`
+	SessionId string `protobuf:"bytes,7,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Absorb an empty target project named NEW_NAME (e.g. an auto-created stub
+	// from a session started after a GitHub repo rename), moving any ended
+	// sessions/history into the renamed project. Refused if NEW_NAME holds live
+	// sessions, board threads, memories, skills, schedules, reviews, questions,
+	// warm bases, CI runs, or other repos.
+	MergeEmpty    bool `protobuf:"varint,8,opt,name=merge_empty,json=mergeEmpty,proto3" json:"merge_empty,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -16811,6 +16817,13 @@ func (x *RenameProjectRequest) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *RenameProjectRequest) GetMergeEmpty() bool {
+	if x != nil {
+		return x.MergeEmpty
+	}
+	return false
 }
 
 type GetProjectRequest struct {
@@ -63740,7 +63753,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x05repos\x18\x02 \x03(\tB\f\x82\xb5\x18\b\n" +
 	"\x04repoX\x01R\x05repos\x124\n" +
 	"\n" +
-	"session_id\x18\x03 \x01(\tB\x15\x82\xb5\x18\x11*\rnamed_session8\x01R\tsessionId\"\xf0\x01\n" +
+	"session_id\x18\x03 \x01(\tB\x15\x82\xb5\x18\x11*\rnamed_session8\x01R\tsessionId\"\x91\x02\n" +
 	"\x14RenameProjectRequest\x12\x1a\n" +
 	"\x04name\x18\x01 \x01(\tB\x06\x82\xb5\x18\x02\x18\x01R\x04name\x12!\n" +
 	"\bnew_name\x18\x02 \x01(\tB\x06\x82\xb5\x18\x02\x18\x01R\anewName\x12\x19\n" +
@@ -63749,7 +63762,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\bnew_repo\x18\x05 \x01(\tR\anewRepo\x12\x19\n" +
 	"\bno_alias\x18\x06 \x01(\bR\anoAlias\x124\n" +
 	"\n" +
-	"session_id\x18\a \x01(\tB\x15\x82\xb5\x18\x11*\rnamed_session8\x01R\tsessionId\"/\n" +
+	"session_id\x18\a \x01(\tB\x15\x82\xb5\x18\x11*\rnamed_session8\x01R\tsessionId\x12\x1f\n" +
+	"\vmerge_empty\x18\b \x01(\bR\n" +
+	"mergeEmpty\"/\n" +
 	"\x11GetProjectRequest\x12\x1a\n" +
 	"\x04name\x18\x01 \x01(\tB\x06\x82\xb5\x18\x02\x18\x01R\x04name\"\x15\n" +
 	"\x13ListProjectsRequest\"F\n" +

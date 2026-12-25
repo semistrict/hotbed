@@ -122,6 +122,7 @@ Rename a project, carrying over its board, memories, skills, history, schedules,
 | `--repo` |  | Existing repo ID in this project to rename (default: the repo named after NAME, or the project's sole repo when --repo-url or --new-repo is set). |
 | `--new-repo` |  | New repo ID (checkout directory under /work; defaults to NEW_NAME when --repo-url or --repo is set). |
 | `--no-alias` |  | Do not keep the old project name or old remote URL as aliases resolving to the renamed project. |
+| `--merge-empty` |  | Absorb an empty target project named NEW_NAME (e.g. an auto-created stub from a session started after a GitHub repo rename), moving any ended sessions/history into the renamed project. Refused if NEW_NAME holds live sessions, board threads, memories, skills, schedules, reviews, questions, warm bases, CI runs, or other repos. |
 
 ### `hotbed project ls`
 

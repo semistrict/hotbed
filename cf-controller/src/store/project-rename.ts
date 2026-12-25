@@ -35,8 +35,114 @@ export interface RenameProjectInput {
 	newRepoId?: string;
 	newRepoUrl?: string;
 	noAlias?: boolean;
+	mergeEmpty?: boolean;
 	by: Stamp;
 	allowLocalRepos: boolean;
+}
+
+function countQuery(sql: SqlKernel, query: string, ...args: unknown[]): number {
+	const row = sql.exec(query, ...args).one();
+	return num(row?.c ?? 0);
+}
+
+/**
+ * Returns non-empty reasons preventing `targetProj` from being absorbed as an
+ * empty auto-created stub project during `RenameProject --merge-empty`.
+ */
+function targetProjectNonEmptyReasons(
+	sql: SqlKernel,
+	targetPid: number,
+	targetProj: Project,
+	allowedRemote: string,
+): string[] {
+	const reasons: string[] = [];
+	const extraRepos = targetProj.repos.filter((r) => r !== allowedRemote);
+	if (extraRepos.length > 0) reasons.push(`repos: ${extraRepos.join(", ")}`);
+	if (targetProj.steps.length > 0) reasons.push(`${targetProj.steps.length} setup step(s)`);
+	const liveSessions = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM sessions WHERE project_id = ? AND ended_at IS NULL",
+		targetPid,
+	);
+	if (liveSessions > 0) reasons.push(`${liveSessions} live session(s)`);
+	const boardMsgs = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM board_messages WHERE project_id = ?",
+		targetPid,
+	);
+	if (boardMsgs > 0) reasons.push(`${boardMsgs} board message(s)`);
+	const scopeKey = `project:${targetProj.name}`;
+	const mems = countQuery(sql, "SELECT COUNT(*) AS c FROM memories WHERE scope_key = ?", scopeKey);
+	if (mems > 0) reasons.push(`${mems} memory(ies)`);
+	const skills = countQuery(sql, "SELECT COUNT(*) AS c FROM skills WHERE scope_key = ?", scopeKey);
+	if (skills > 0) reasons.push(`${skills} skill(s)`);
+	const questions = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM questions WHERE project_id = ?",
+		targetPid,
+	);
+	if (questions > 0) reasons.push(`${questions} question(s)`);
+	const schedules = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM schedules WHERE project_id = ?",
+		targetPid,
+	);
+	if (schedules > 0) reasons.push(`${schedules} schedule(s)`);
+	const reviews = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM reviews WHERE project_id = ?",
+		targetPid,
+	);
+	if (reviews > 0) reasons.push(`${reviews} review(s)`);
+	const benches = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM benchmarks WHERE project_id = ?",
+		targetPid,
+	);
+	if (benches > 0) reasons.push(`${benches} benchmark(s)`);
+	const agents = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM persistent_agents WHERE project_id = ?",
+		targetPid,
+	);
+	if (agents > 0) reasons.push(`${agents} persistent agent(s)`);
+	const bases = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM shared_bases WHERE project = ?",
+		targetProj.name,
+	);
+	if (bases > 0) reasons.push(`${bases} shared base(s)`);
+	const snaps = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM workspace_snapshots WHERE project = ?",
+		targetProj.name,
+	);
+	if (snaps > 0) reasons.push(`${snaps} snapshot(s)`);
+	const caps = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM workspace_captures WHERE project = ?",
+		targetProj.name,
+	);
+	if (caps > 0) reasons.push(`${caps} capture(s)`);
+	const ciRuns = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM ci_runs WHERE project = ?",
+		targetProj.name,
+	);
+	if (ciRuns > 0) reasons.push(`${ciRuns} CI run(s)`);
+	const ciWf = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM ci_workflows WHERE project = ?",
+		targetProj.name,
+	);
+	if (ciWf > 0) reasons.push(`${ciWf} CI workflow(s)`);
+	const watches = countQuery(
+		sql,
+		"SELECT COUNT(*) AS c FROM failure_watches WHERE project = ?",
+		targetProj.name,
+	);
+	if (watches > 0) reasons.push(`${watches} failure watch(es)`);
+	return reasons;
 }
 
 function remapRecordKey<T>(map: Record<string, T>, oldKey: string, newKey: string): boolean {
@@ -93,27 +199,18 @@ export function renameProjectTx(
 	const oldName = oldProj.name;
 	const pid = projects.idByName(oldName);
 	const noAlias = Boolean(input.noAlias);
+	const mergeEmpty = Boolean(input.mergeEmpty);
 	const wantRepoRename = Boolean(
 		input.repoId?.trim() || input.newRepoId?.trim() || input.newRepoUrl?.trim(),
 	);
-
-	const targetPid = projects.tryIdByName(newName);
-	if (targetPid !== undefined && targetPid !== pid) {
-		const holder = projects.get(newName);
-		const detail =
-			holder.name === newName
-				? `project ${newName} already exists`
-				: `${newName} is already an alias for project ${holder.name}`;
-		throw hotbedError(ErrorCode.Conflict, detail).withSuggestion("hotbed project ls");
-	}
 
 	let oldRepo: Repo | undefined;
 	let newRepoId = "";
 	let newRepoUrl = "";
 	let oldRemote = "";
 	let newRemote = "";
+	const allRepos = wantRepoRename ? projects.listRepos() : [];
 	if (wantRepoRename) {
-		const allRepos = projects.listRepos();
 		const projRemotes = new Set([...oldProj.repos, ...oldProj.repoAliases]);
 		const projRepos = allRepos.filter((r) => projRemotes.has(canonicalRemote(r.url)));
 		const reqRepo = input.repoId?.trim() ?? "";
@@ -143,21 +240,64 @@ export function renameProjectTx(
 				`repo name "${newRepoId}" must be lowercase letters, digits and dashes`,
 			);
 		}
-		const collideRepo = allRepos.find((r) => r.id === newRepoId && r.id !== oldRepo!.id);
-		if (collideRepo) {
-			throw hotbedError(
-				ErrorCode.Conflict,
-				`repo ${newRepoId} already exists (${collideRepo.url})`,
-			).withSuggestion("pass --new-repo with a free repo name, or check `hotbed repo ls`");
-		}
 		newRepoUrl = input.newRepoUrl?.trim() || oldRepo.url;
 		validateRepoURL(newRepoUrl, input.allowLocalRepos);
 		oldRemote = canonicalRemote(oldRepo.url);
 		newRemote = canonicalRemote(newRepoUrl);
+	}
+
+	let absorbTargetPid: number | undefined;
+	let absorbStubRepoId = "";
+	const targetPid = projects.tryIdByName(newName);
+	if (targetPid !== undefined && targetPid !== pid) {
+		const holder = projects.get(newName);
+		if (holder.name !== newName) {
+			throw hotbedError(
+				ErrorCode.Conflict,
+				`${newName} is already an alias for project ${holder.name}`,
+			).withSuggestion("hotbed project ls");
+		}
+		const reasons = targetProjectNonEmptyReasons(sql, targetPid, holder, newRemote);
+		if (!mergeEmpty) {
+			const suggestion =
+				reasons.length === 0
+					? `project ${newName} is an empty stub; re-run with --merge-empty to absorb it`
+					: "hotbed project ls";
+			throw hotbedError(ErrorCode.Conflict, `project ${newName} already exists`).withSuggestion(
+				suggestion,
+			);
+		}
+		if (reasons.length > 0) {
+			throw hotbedError(
+				ErrorCode.Conflict,
+				`cannot --merge-empty into ${newName}: target project is not empty (${reasons.join(", ")})`,
+			).withSuggestion(`hotbed project show ${newName}`);
+		}
+		absorbTargetPid = targetPid;
+	}
+
+	if (wantRepoRename && oldRepo) {
+		const collideRepo = allRepos.find((r) => r.id === newRepoId && r.id !== oldRepo!.id);
+		if (collideRepo) {
+			const collideRemote = canonicalRemote(collideRepo.url);
+			const collideHolders = projects
+				.holding(collideRemote)
+				.filter(
+					(p) => p.name !== oldName && !(absorbTargetPid !== undefined && p.name === newName),
+				);
+			if (mergeEmpty && collideRemote === newRemote && collideHolders.length === 0) {
+				absorbStubRepoId = collideRepo.id;
+			} else {
+				throw hotbedError(
+					ErrorCode.Conflict,
+					`repo ${newRepoId} already exists (${collideRepo.url})`,
+				).withSuggestion("pass --new-repo with a free repo name, or check `hotbed repo ls`");
+			}
+		}
 		if (newRemote && newRemote !== oldRemote) {
 			const otherHolders = projects
 				.holding(newRemote)
-				.filter((p) => p.name !== oldName)
+				.filter((p) => p.name !== oldName && !(absorbTargetPid !== undefined && p.name === newName))
 				.map((p) => p.name);
 			if (otherHolders.length > 0) {
 				throw hotbedError(
@@ -198,6 +338,21 @@ export function renameProjectTx(
 	};
 
 	sql.tx(() => {
+		// 0. Absorb empty target stub project (if --merge-empty) before taking its name.
+		if (absorbTargetPid !== undefined) {
+			sql.exec("UPDATE sessions SET project_id = ? WHERE project_id = ?", pid, absorbTargetPid);
+			sql.exec("UPDATE history SET project_id = ? WHERE project_id = ?", pid, absorbTargetPid);
+			sql.exec("DELETE FROM project_repos WHERE project_id = ?", absorbTargetPid);
+			sql.exec("DELETE FROM project_aliases WHERE project_id = ?", absorbTargetPid);
+			sql.exec("DELETE FROM project_repo_aliases WHERE project_id = ?", absorbTargetPid);
+			sql.exec("DELETE FROM project_changes WHERE project_id = ?", absorbTargetPid);
+			sql.exec("DELETE FROM projects WHERE id = ?", absorbTargetPid);
+			recordChange("merged-empty", newName);
+		}
+		if (absorbStubRepoId) {
+			sql.exec("DELETE FROM repos WHERE id = ?", absorbStubRepoId);
+		}
+
 		// 1. Update projects & project_aliases.
 		if (projectRenamed) {
 			sql.exec("UPDATE projects SET name = ? WHERE id = ?", newName, pid);

@@ -1063,6 +1063,7 @@ export function createClusterService(
 				newRepoId: req.newRepo,
 				newRepoUrl: req.repoUrl,
 				noAlias: req.noAlias,
+				mergeEmpty: req.mergeEmpty,
 				by,
 				allowLocalRepos: ctrl.allowLocalRepos,
 			});

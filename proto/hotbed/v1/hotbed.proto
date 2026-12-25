@@ -3311,6 +3311,12 @@ message RenameProjectRequest {
     hidden: true
     default: "named_session"
   }];
+  // Absorb an empty target project named NEW_NAME (e.g. an auto-created stub
+  // from a session started after a GitHub repo rename), moving any ended
+  // sessions/history into the renamed project. Refused if NEW_NAME holds live
+  // sessions, board threads, memories, skills, schedules, reviews, questions,
+  // warm bases, CI runs, or other repos.
+  bool merge_empty = 8;
 }
 
 message GetProjectRequest {

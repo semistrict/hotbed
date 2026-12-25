@@ -353,9 +353,20 @@ describe("ClusterService.RenameProject", () => {
 			expect(store.cladefs.latestSharedBase("falsum", "amd64", tenantId, "vm")).toBeUndefined();
 		});
 
-		// 11. Refuses collision with another project name.
+		// 11. Refuses collision with another project name, and supports --merge-empty
+		// for absorbing an auto-created empty stub project (while refusing non-empty targets).
 		expect(
 			(await rpc(doName, "/hotbed.v1.ClusterService/AddProject", { name: "taken" }, admin)).status,
+		).toBe(200);
+		expect(
+			(
+				await rpc(
+					doName,
+					"/hotbed.v1.BoardService/CreateBoardTask",
+					{ project: "taken", text: "# Not empty" },
+					admin,
+				)
+			).status,
 		).toBe(200);
 		const collide = await rpc<{ message?: string }>(
 			doName,
@@ -365,5 +376,46 @@ describe("ClusterService.RenameProject", () => {
 		);
 		expect(collide.status).not.toBe(200);
 		expect(collide.data.message).toMatch(/already exists/i);
+		const mergeNonEmpty = await rpc<{ message?: string }>(
+			doName,
+			"/hotbed.v1.ClusterService/RenameProject",
+			{ name: "falsim", newName: "taken", mergeEmpty: true },
+			admin,
+		);
+		expect(mergeNonEmpty.status).not.toBe(200);
+		expect(mergeNonEmpty.data.message).toMatch(/not empty/i);
+
+		// Auto-created empty stub with an ended session can be absorbed via --merge-empty.
+		const stubSess = await rpc<{ id: string; project: string }>(
+			doName,
+			"/hotbed.v1.SessionService/StartSession",
+			{
+				id: "stub-ended",
+				agent: "codex",
+				remote: "https://github.com/semistrict/falsim2.git",
+			},
+			admin,
+		);
+		expect(stubSess.status).toBe(200);
+		expect(stubSess.data.project).toBe("falsim2");
+		expect(
+			(await rpc(doName, "/hotbed.v1.SessionService/EndSession", { id: "stub-ended" }, admin))
+				.status,
+		).toBe(200);
+		const merged = await rpc<{ name: string; repos: string[]; openBoardTasks?: number }>(
+			doName,
+			"/hotbed.v1.ClusterService/RenameProject",
+			{
+				name: "falsim",
+				newName: "falsim2",
+				repoUrl: "https://github.com/semistrict/falsim2.git",
+				mergeEmpty: true,
+			},
+			admin,
+		);
+		expect(merged.status).toBe(200);
+		expect(merged.data.name).toBe("falsim2");
+		expect(merged.data.repos).toEqual(["github.com/semistrict/falsim2"]);
+		expect(merged.data.openBoardTasks).toBe(1);
 	});
 });
