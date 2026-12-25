@@ -99,29 +99,28 @@ func TestMeasureCellsSkipsGoneWorkspacesOnNotFound(t *testing.T) {
 	}
 }
 
-func TestMeasureCellsSkipsSwappedOrFailedWorkspaceCell(t *testing.T) {
+func TestMeasureCellsSkipsSwappedOrInFlightTransitionWorkspaceCell(t *testing.T) {
 	t.Parallel()
-	// Workspace "swapped" moved from cell 10 -> cell 11 (e.g. after capture or
-	// snapshot replaced its ephemeral cell); workspace "failed" transitioned to
-	// failedWS. Measuring their stale cell IDs returns ErrNotFound and must be
-	// treated as gone rather than logged as a measurement failure.
+	// Workspaces whose cell was swapped, failed, or dropped mid-capture /
+	// snapshot / migration return ErrNotFound from CellDiskBytes and must be
+	// suppressed via Engine.cellDisappearedLocked rather than logged as warnings.
+	e := &Engine{
+		workspaces: map[string]*workspace{
+			"swapped":      {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "swapped", State: idle, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 11}}}},
+			"failed":       {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "failed", State: failedWS, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 20}}}},
+			"capturing":    {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "capturing", State: idle, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 21}}}, capturing: true},
+			"snapshotting": {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "snapshotting", State: idle, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 22}}}, snapshotting: true},
+			"migrating":    {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "migrating", State: idle, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 23}}}, migrating: true},
+			"live":         {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "live", State: idle, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 30}}}},
+		},
+	}
 	cells := map[string]*pb.CladefsCell{
-		"swapped": {Tenant: 0, Cell: 10},
-		"failed":  {Tenant: 0, Cell: 20},
-		"live":    {Tenant: 0, Cell: 30},
-	}
-	cur := map[string]*workspace{
-		"swapped": {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "swapped", State: idle, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 11}}}},
-		"failed":  {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "failed", State: failedWS, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 20}}}},
-		"live":    {rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "live", State: idle, CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: 30}}}},
-	}
-	isGone := func(id string, cell *pb.CladefsCell) bool {
-		w, ok := cur[id]
-		if !ok || w.ws().State == released || w.ws().State == failedWS || w.releasing {
-			return true
-		}
-		c := w.ws().GetCladefsCell()
-		return c == nil || c.GetTenant() != cell.GetTenant() || c.GetCell() != cell.GetCell()
+		"swapped":      {Tenant: 0, Cell: 10},
+		"failed":       {Tenant: 0, Cell: 20},
+		"capturing":    {Tenant: 0, Cell: 21},
+		"snapshotting": {Tenant: 0, Cell: 22},
+		"migrating":    {Tenant: 0, Cell: 23},
+		"live":         {Tenant: 0, Cell: 30},
 	}
 	var suppressed int
 	got := measureCellsWith(
@@ -134,17 +133,20 @@ func TestMeasureCellsSkipsSwappedOrFailedWorkspaceCell(t *testing.T) {
 			return 0, fmt.Errorf("cladefs get disk usage: %w", storage.ErrNotFound)
 		},
 		func(id string, cell *pb.CladefsCell) bool {
-			if isGone(id, cell) {
+			if e.cellDisappearedLocked(id, cell) {
 				suppressed++
 				return true
 			}
 			return false
 		},
 	)
-	if suppressed != 2 {
-		t.Fatalf("suppressed = %d, want 2 (swapped + failed)", suppressed)
+	if suppressed != 5 {
+		t.Fatalf("suppressed = %d, want 5 (swapped + failed + capturing + snapshotting + migrating)", suppressed)
 	}
 	if len(got) != 1 || got["live"] != 8192 {
 		t.Fatalf("got = %v, want only live=8192", got)
+	}
+	if e.cellDisappearedLocked("live", &pb.CladefsCell{Tenant: 0, Cell: 30}) {
+		t.Fatal("cellDisappearedLocked returned true for steady live workspace cell")
 	}
 }

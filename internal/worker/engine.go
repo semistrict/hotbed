@@ -1521,6 +1521,19 @@ var cellMeasureWait = 5 * time.Second
 
 const cellMeasureConcurrency = 8
 
+// cellDisappearedLocked reports whether a NotFound error from CellDiskBytes
+// for (id, cell) is expected because the workspace was removed, failed,
+// swapped onto another cell, or is mid-capture/snapshot/migration (which drops
+// the old cell before publishing the replacement cell ID). Call with e.mu held.
+func (e *Engine) cellDisappearedLocked(id string, cell *pb.CladefsCell) bool {
+	w, exists := e.workspaces[id]
+	if !exists || w.ws().State == released || w.ws().State == failedWS || w.releasing || w.capturing || w.snapshotting || w.migrating {
+		return true
+	}
+	cur := w.ws().GetCladefsCell()
+	return cur == nil || cur.GetTenant() != cell.GetTenant() || cur.GetCell() != cell.GetCell()
+}
+
 // measureCells asks cladefsd what each workspace's cell takes of the disk
 // (CellDiskBytes), by workspace ID; one it cannot measure is left out, and
 // the first failure logged, with how many failed. Queries run concurrently
@@ -1534,12 +1547,7 @@ func (e *Engine) measureCells(ctx context.Context, cells map[string]*pb.CladefsC
 	isGone := func(id string, cell *pb.CladefsCell) bool {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		w, exists := e.workspaces[id]
-		if !exists || w.ws().State == released || w.ws().State == failedWS || w.releasing {
-			return true
-		}
-		cur := w.ws().GetCladefsCell()
-		return cur == nil || cur.GetTenant() != cell.GetTenant() || cur.GetCell() != cell.GetCell()
+		return e.cellDisappearedLocked(id, cell)
 	}
 	return measureCellsWith(ctx, cells, b.CellDiskBytes, isGone)
 }
