@@ -30,5 +30,8 @@ hotbed schedule run nightly                 # a run now; prints its session, for
 - **Cron** has five fields in the controller's time zone (`CRON_TZ=Europe/Lisbon 0 2 * * *` for
   another). Runs never overlap: a slot that comes while the previous run is still going is
   `skipped`. A slot that passes while the controller is down is `missed`, not run late.
+  A run the controller was starting when it stopped is taken up again, in the same session, once
+  it is back, if that is within its queue limit (15 minutes, or `--queue-limit`)
+  and the schedule was not changed meanwhile.
 - `schedule add` with an existing name replaces it. `schedule ls [-p PROJECT | --all-projects]`
   lists the active project's schedules by default. `schedule pause`, `resume`, `rm`.

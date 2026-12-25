@@ -2,9 +2,14 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -474,34 +479,177 @@ func (c *cluster) admitted(session string) {
 	})
 }
 
-// A run a controller recorded and stopped before its command started is
-// recorded as not started by the next, and its session ended.
-func TestInterruptedStartIsNotStarted(t *testing.T) {
+// losesReply leaves the worker's first call of method without a reply (made
+// says whether the worker carries it out all the same), as when the
+// controller stops while waiting for it. The next call, of any method, is
+// refused, as by a worker that has not reconnected yet; later ones go
+// through. The channel closes once the first call has come.
+//
+// answer ends the first call, with an error, as a timeout would.
+func (nd *node) losesReply(t *testing.T, method string, made bool) (reached <-chan struct{}, answer func()) {
+	t.Helper()
+	came, done := make(chan struct{}), make(chan struct{})
+	answer = sync.OnceFunc(func() { close(done) })
+	t.Cleanup(answer) // before the worker's halt, which waits for its calls
+	var lost, refused atomic.Bool
+	unavailable := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"code":"unavailable","message":"network is unreachable"}`))
+	}
+	hook := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, method) && lost.CompareAndSwap(false, true):
+				if made {
+					next.ServeHTTP(httptest.NewRecorder(), r)
+				}
+				close(came)
+				<-done
+				unavailable(w)
+			case lost.Load() && refused.CompareAndSwap(false, true):
+				unavailable(w)
+			default:
+				next.ServeHTTP(w, r)
+			}
+		})
+	}
+	nd.tunnelHook.Store(&hook)
+	return came, answer
+}
+
+// A run whose start the controller's restart interrupts, however far it got,
+// is taken up again by the next one: in the same session, and its command
+// runs once, even if a worker had it already.
+func TestInterruptedStartIsTakenUpAgain(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method string
+		made         bool
+	}{
+		{"before its workspace is made", "/CreateWorkspace", false},
+		{"after its workspace is made", "/CreateWorkspace", true},
+		{"before its command is queued", "/RunCommand", false},
+		{"after its command is queued", "/RunCommand", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t)
+			c.addRepo(upstream(t))
+			dir := t.TempDir()
+			log, flag := filepath.Join(dir, "log"), filepath.Join(dir, "go")
+			slot := tomorrowAt(2, 0)
+			c.at(slot.Add(-time.Minute))
+			c.ok(nil, "schedule", "add", "half", "-r", "app", "--cron", nightly, "--",
+				"sh", "-c", fmt.Sprintf("echo ran >> %q; ", log)+waitFor(flag, "true"))
+			reached, answer := c.nodes[0].losesReply(t, tc.method, tc.made)
+
+			c.at(slot.Add(5 * time.Second))
+			c.tick()
+			select {
+			case <-reached:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("the start never called %s", tc.method)
+			}
+			before := c.schedule("half").Runs[0]
+			if before.CommandId != "" || before.Outcome != pb.RunOutcome_RUN_OUTCOME_RUNNING {
+				t.Fatalf("run in mid-start = %v", before)
+			}
+
+			// Later than a slot may be seen late, as on 2026-12-19 and 24.
+			c.at(slot.Add(7 * time.Minute))
+			c.restart()
+			c.eventually("the start to be taken up again", func() bool {
+				c.tick()
+				run := c.schedule("half").Runs[0]
+				if run.Outcome != pb.RunOutcome_RUN_OUTCOME_RUNNING {
+					t.Fatalf("interrupted run = %v", run)
+				}
+				return run.CommandId != ""
+			})
+			// The stopped controller's call ending changes nothing.
+			answer()
+			c.tick()
+			if run := c.schedule("half").Runs[0]; run.Outcome != pb.RunOutcome_RUN_OUTCOME_RUNNING {
+				t.Fatalf("resumed run = %v", run)
+			}
+			write(t, flag, "")
+			c.eventually("the run to succeed", func() bool {
+				return c.schedule("half").Runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_SUCCEEDED
+			})
+			runs := c.schedule("half").Runs
+			if len(runs) != 1 || runs[0].SessionId != before.SessionId || runs[0].GetSlotAt() != slot.UnixMilli() || runs[0].StartingCommandId != "" {
+				t.Errorf("runs = %v, want just the interrupted one, in session %s", runs, before.SessionId)
+			}
+			if got, err := os.ReadFile(log); err != nil || string(got) != "ran\n" {
+				t.Errorf("the command's runs = %q, %v, want one", got, err)
+			}
+		})
+	}
+}
+
+// An interrupted start is not taken up again once it is too late, or its
+// schedule was paused or deleted meanwhile: the run is recorded as not
+// started, and its session ends. It is too late once its queue limit, 15
+// minutes unless the schedule says longer, has passed.
+func TestInterruptedStartIsGivenUp(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t)
 	c.addRepo(upstream(t))
-	c.ok(nil, "schedule", "add", "half", "-r", "app", "--cron", nightly, "--", "true")
 	store, now := c.store, c.clock.Now()
 	if _, err := store.AddProject(t.Context(), "app", nil, &pb.Stamp{At: now.UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.StartSession(t.Context(), "half-20261122-0200", "schedule:half", "app", "", now); err != nil {
-		t.Fatal(err)
+	interrupted := func(name string, flags ...string) {
+		t.Helper()
+		sc := &pb.ScheduledCommand{}
+		c.ok(sc, slices.Concat([]string{"schedule", "add", name, "-r", "app", "--cron", nightly}, flags, []string{"--", "true"})...)
+		if _, err := store.StartSession(t.Context(), name+"-1", "schedule:"+name, "app", "", now); err != nil {
+			t.Fatal(err)
+		}
+		at := sc.CreatedAt
+		if err := store.AddRun(t.Context(), &pb.ScheduledRun{
+			Schedule: name, SlotAt: &at, StartedAt: at, Outcome: pb.RunOutcome_RUN_OUTCOME_RUNNING, SessionId: name + "-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := store.AddRun(t.Context(), &pb.ScheduledRun{
-		Schedule: "half", StartedAt: now.UnixMilli(), Outcome: pb.RunOutcome_RUN_OUTCOME_RUNNING, SessionId: "half-20261122-0200",
-	}); err != nil {
-		t.Fatal(err)
+	givenUp := func(name, reason string) {
+		t.Helper()
+		run := c.schedule(name).Runs[0]
+		if run.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || run.Reason != reason || run.EndedAt == nil {
+			t.Errorf("%s = %v, want it not started: %s", name, run, reason)
+		}
+		if s := c.session(name + "-1"); s.EndedAt == nil || s.EndReason != "its scheduled run could not start" || s.ScheduleRunning {
+			t.Errorf("the session of %s = %v", name, s)
+		}
 	}
+
+	interrupted("paused")
+	interrupted("deleted")
+	interrupted("replaced")
+	c.later(time.Second)
+	c.restart()
+	c.ok(nil, "schedule", "pause", "paused")
+	c.ok(nil, "schedule", "rm", "deleted")
+	c.ok(nil, "schedule", "rm", "replaced")
+	c.ok(nil, "schedule", "add", "replaced", "-r", "app", "--cron", nightly, "--", "false")
+	c.tick()
+	givenUp("replaced", "schedule replaced was deleted while starting")
+	givenUp("paused", "schedule paused was paused while starting")
+	if s := c.session("deleted-1"); s.EndedAt == nil {
+		t.Errorf("the deleted schedule's session = %v", s)
+	}
+
+	interrupted("late")
+	interrupted("patient", "--queue-limit", "3h")
+	c.later(16 * time.Minute)
 	c.restart()
 	c.tick()
-	run := c.schedule("half").Runs[0]
-	if run.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || run.Reason != "the controller stopped while starting it" || run.EndedAt == nil {
-		t.Fatalf("interrupted run = %v", run)
-	}
-	if s := c.session("half-20261122-0200"); s.EndedAt == nil || s.EndReason != "its scheduled run could not start" || s.ScheduleRunning {
-		t.Errorf("its session = %v", s)
-	}
+	givenUp("late", "the controller stopped while starting it, and was not back within its queue limit")
+	c.eventually("the start with a longer queue limit to be taken up again", func() bool {
+		return c.schedule("patient").Runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_SUCCEEDED
+	})
 }
 
 // A schedule keeps the project it was added in, so a repo that another

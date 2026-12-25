@@ -540,8 +540,13 @@ come.
 - **A session that ends under its run** (`hotbed session end`, or a worker gone for good, whose
   command's end would never arrive) ends the run as cancelled, so the next slot can run.
 - **Restarts.** A schedule's next slot is recorded before its run starts, so a controller that
-  stops halfway loses that slot rather than running it twice. A run is recorded before its
-  workspace and command; one left with no command is recorded as not started by the next tick.
+  stops halfway never starts that slot a second time. The run is recorded before its workspace and
+  command, and the next controller's tick takes one left with no command up again: in the same
+  session, with the workspace it already has if it got one, for as long as its queue limit lets it
+  wait (counted from its first start). After that, or if the schedule was paused, changed or deleted
+  meanwhile, it is recorded as not started. The command's ID and
+  workspace are recorded before the command is sent, and a worker takes an ID only once, so a command
+  whose reply the stopped controller never read is found, not run twice.
 - A schedule keeps its last 200 runs, however old.
 
 ## Board, CI, Cloud, Memories, Skills & Persistent Agents

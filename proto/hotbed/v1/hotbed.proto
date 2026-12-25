@@ -4491,7 +4491,7 @@ service ScheduleService {
         {
           field: "schedule.cron"
           required: true
-          help: "When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late, and a slot that comes while the previous run is in progress is skipped."
+          help: "When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late (a run that was already starting is taken up again), and a slot that comes while the previous run is in progress is skipped."
         },
         {
           field: "schedule.command.args"
@@ -4643,6 +4643,11 @@ message ScheduledRun {
   optional int32 exit_code = 11;
   // Why it failed, was skipped or missed, or did not start.
   string reason = 12;
+  // While it starts: the ID its command will have, recorded with
+  // workspace_id before the command is sent there. A controller that stopped
+  // in between sends it again under this ID, which a worker takes only once.
+  // command_id replaces it once the worker has the command.
+  string starting_command_id = 13;
 }
 
 message PutScheduleRequest {

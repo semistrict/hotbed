@@ -85,7 +85,7 @@ import { createWorkspaceService } from "./services/workspaces.ts";
 import { ControllerStore, workspaceReleasedError } from "./store/index.ts";
 import { idChunks } from "./store/kernel.ts";
 import type { TenantRegistryDO } from "./tenant-registry-do.ts";
-import { handleTestHarness, TestOverrides } from "./test-harness.ts";
+import { handleTestHarness, MortalTunnelClient, TestOverrides } from "./test-harness.ts";
 import { parseProxyPath } from "./tunnel.ts";
 import {
 	WorkerTunnelClient,
@@ -399,7 +399,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		const cladefsTenantId =
 			rawTenant !== null && /^\d+$/.test(rawTenant) ? BigInt(rawTenant) : null;
 
-		this.tunnel = new WorkerTunnelClient({
+		if (this.tunnel instanceof MortalTunnelClient) this.tunnel.kill();
+		const Tunnel = this.env.TEST_HARNESS === "1" ? MortalTunnelClient : WorkerTunnelClient;
+		this.tunnel = new Tunnel({
 			ns: this.env.WORKER_TUNNEL,
 			clusterId,
 			presence: this.tunnelPresenceRegistry(),
