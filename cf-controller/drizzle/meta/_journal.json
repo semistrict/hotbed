@@ -484,6 +484,13 @@
 			"when": 1798187167130,
 			"tag": "0068_elite_silver_fox",
 			"breakpoints": true
+		},
+		{
+			"idx": 69,
+			"version": "6",
+			"when": 1798193028167,
+			"tag": "0069_nostalgic_polaris",
+			"breakpoints": true
 		}
 	]
 }

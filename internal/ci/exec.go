@@ -167,6 +167,9 @@ type JobResult struct {
 	Annotations   []Annotation      `json:"annotations,omitempty"`
 	Summary       string            `json:"summary,omitempty"`
 	ErrorMsg      string            `json:"error_msg,omitempty"`
+	// ReadsRun is whether an action the job ran may read its run's context
+	// (actionReadsRun). Always there: without it the controller must assume so.
+	ReadsRun bool `json:"reads_run"`
 }
 
 // ActionMeta models a GitHub Action's `action.yml` / `action.yaml`.
@@ -238,21 +241,21 @@ func RunExecMain(args []string) int {
 }
 
 type jobRunner struct {
-	spec        JobSpec
-	wf          *Workflow
-	jobDef      *Job
-	workDir     string
-	tempDir     string
-	cacheDir    string
-	artDir      string
-	actionDir   string
-	stdout      io.Writer
-	stderr      io.Writer
-	outMu       sync.Mutex
-	masker      *SecretMasker
-	evalCtx     *EvalContext
-	jobEnv      map[string]string
-	extraPath   []string
+	spec              JobSpec
+	wf                *Workflow
+	jobDef            *Job
+	workDir           string
+	tempDir           string
+	cacheDir          string
+	artDir            string
+	actionDir         string
+	stdout            io.Writer
+	stderr            io.Writer
+	outMu             sync.Mutex
+	masker            *SecretMasker
+	evalCtx           *EvalContext
+	jobEnv            map[string]string
+	extraPath         []string
 	stepStates        map[string]string
 	stepsData         map[string]any
 	anns              []Annotation
@@ -261,10 +264,11 @@ type jobRunner struct {
 	summaryTotalBytes int64
 	summaryTruncated  bool
 	postHooks         []func(context.Context) error
-	jobStatus      string
-	resolvedSHA    string
-	cloneActionRef func(ctx context.Context, url, ref, dest string) error
-	retryBackoffs  []time.Duration
+	jobStatus         string
+	resolvedSHA       string
+	readsRun          bool // an action it ran may read the run's context or exchanges artifacts
+	cloneActionRef    func(ctx context.Context, url, ref, dest string) error
+	retryBackoffs     []time.Duration
 }
 
 // ExecuteJob runs one GitHub Actions job node inside the workspace and returns its structured result.
@@ -552,6 +556,7 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 	}
 	res.Conclusion = jr.jobStatus
 	res.SHA = jr.resolvedSHA
+	res.ReadsRun = jr.readsRun
 	res.Steps = stepResults
 	res.Annotations = jr.finalAnnotations()
 	res.Summary = jr.finalSummary()
@@ -872,6 +877,7 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 		return true, nil
 
 	case "actions/upload-artifact":
+		jr.readsRun = true // An artifact stays with its run.
 		artName := firstNonEmpty(with["name"], "artifact")
 		ifNoFiles := strings.ToLower(strings.TrimSpace(firstNonEmpty(with["if-no-files-found"], "warn")))
 		includes, excludes := splitActionPaths(with["path"], jr.workDir, home)
@@ -916,6 +922,7 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 		return true, nil
 
 	case "actions/download-artifact":
+		jr.readsRun = true
 		artName := firstNonEmpty(with["name"], "artifact")
 		dest := resolveActionPath(jr.workDir, home, firstNonEmpty(with["path"], "."))
 		src := filepath.Join(jr.artDir, sanitizeKey(artName))
@@ -1098,6 +1105,7 @@ func (jr *jobRunner) runUsesAction(ctx context.Context, uses string, with, stepE
 		dir = filepath.Join(jr.workDir, uses)
 	} else if strings.HasPrefix(uses, "docker://") {
 		img := strings.TrimPrefix(uses, "docker://")
+		jr.readsRun = true
 		return jr.runDockerAction(ctx, img, nil, with, stepEnv)
 	} else {
 		var err error
@@ -1107,10 +1115,11 @@ func (jr *jobRunner) runUsesAction(ctx context.Context, uses string, with, stepE
 		}
 	}
 
-	meta, err := loadActionMeta(dir)
+	meta, source, err := loadActionMeta(dir)
 	if err != nil {
 		return err
 	}
+	jr.readsRun = jr.readsRun || actionReadsRun(uses, source)
 	actionEvalCtx := &EvalContext{
 		Data:      cloneAnyMap(jr.evalCtx.Data),
 		WorkDir:   jr.evalCtx.WorkDir,
@@ -1907,17 +1916,17 @@ func resolveCheckoutTarget(ctx context.Context, dir, target string) string {
 	return ""
 }
 
-func loadActionMeta(dir string) (*ActionMeta, error) {
+func loadActionMeta(dir string) (*ActionMeta, []byte, error) {
 	for _, n := range []string{"action.yml", "action.yaml"} {
 		if data, err := os.ReadFile(filepath.Join(dir, n)); err == nil {
 			var m ActionMeta
 			if err := yaml.Unmarshal(data, &m); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return &m, nil
+			return &m, data, nil
 		}
 	}
-	return nil, fmt.Errorf("no action.yml found in %s", dir)
+	return nil, nil, fmt.Errorf("no action.yml found in %s", dir)
 }
 
 func (jr *jobRunner) runCompositeAction(ctx context.Context, actionDir string, meta *ActionMeta, inputs, parentEnv map[string]string, sf *StepFiles, stepOutputs map[string]string) error {

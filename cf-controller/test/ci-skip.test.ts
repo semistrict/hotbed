@@ -442,11 +442,8 @@ jobs:
 			pull_request: {
 				number: 42,
 				head: { sha, ref: "feat/wh", repo: { full_name: "acme/skip-wh" } },
-				base: {
-					ref: "main",
-					sha: "0123456789abcdef0123456789abcdef01234567",
-					repo: { full_name: "acme/skip-wh" },
-				},
+				// Without a commit to merge into, the run tests the head as preRun did.
+				base: { ref: "main", repo: { full_name: "acme/skip-wh" } },
 			},
 		});
 		const sig = await signGitHubWebhookBody(createdWh.secret, payload);

@@ -32,11 +32,10 @@
 
 import { evalExprTemplate, evalJobIf, type JobIfContext } from "./ci-expr.ts";
 import {
-	computeUpstreamSet,
+	boundToRun,
 	interpolateMatrixExpr,
 	type ParsedWorkflow,
 	type ParsedWorkflowTriggers,
-	usesRunContext,
 } from "./ci-yaml.ts";
 
 /** A GitHub event CI runs a workflow on before a change lands, as its expressions see it. */
@@ -543,13 +542,6 @@ export function coveringJobs(
 ): CoveringJob[] {
 	const want = argvCommands(args);
 	if (!want || want.length === 0 || events.length === 0) return [];
-	const readsContext = new Map<string, boolean>();
-	for (const [key, job] of plan.jobs) {
-		readsContext.set(
-			key,
-			usesRunContext(JSON.stringify([plan.workflowEnv, plan.workflowDefaults, job.rawJob])),
-		);
-	}
 	// A cell runs once every job its job needs certainly ran (and passed, which
 	// a failing change reports anyway) and its `if:` holds for it; a job with a
 	// dynamic matrix may expand to no cells and be skipped, and its dependents
@@ -594,7 +586,7 @@ export function coveringJobs(
 					.map(({ index, name, run }) => ({ index, name, run }))
 					.sort((a, b) => a.index - b.index),
 				events: found.events,
-				reusable: ![...computeUpstreamSet(plan, key)].some((k) => readsContext.get(k)),
+				reusable: !boundToRun(plan, key),
 			});
 		});
 	}

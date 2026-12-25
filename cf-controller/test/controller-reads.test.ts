@@ -279,6 +279,44 @@ describe("ControllerDO SQLite reads", () => {
 		expect(rowsRead).toBeLessThan(5);
 	});
 
+	it("records no pass for a run that does not say which source it tests", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-attempt-source");
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const { ci } = (instance as unknown as { store: ControllerStore }).store;
+			for (const source of ["", "tree"]) {
+				const runId = `run-${source}`;
+				ci.insertRun({
+					id: runId,
+					project: "app",
+					repo: "repo",
+					workflowName: "CI",
+					workflowYaml: "",
+					sha: "sha",
+					treeSha: "tree",
+					source,
+					status: "running",
+					createdAt: 1,
+				});
+				ci.upsertJob({
+					id: `${runId}/job`,
+					runId,
+					jobKey: "job",
+					name: "job",
+					sha: "sha",
+					specHash: "spec",
+					status: "running",
+					attempt: 1,
+					reusable: 1,
+				});
+				ci.updateJob(`${runId}/job`, { status: "completed", conclusion: "success" });
+				expect(ci.findReusablePassingJob("app", "repo", "sha", "spec")).toBeUndefined();
+				expect(ci.findReusablePassingJob("app", "repo", "tree", "spec")?.runId).toBe(
+					source ? runId : undefined,
+				);
+			}
+		});
+	});
+
 	it("seeks to the latest eligible CI attempt even after many reruns", async () => {
 		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-attempt-reads");
 		await runInDurableObject(stub, (instance: ControllerDO) => {
@@ -290,6 +328,7 @@ describe("ControllerDO SQLite reads", () => {
 				workflowName: "CI",
 				workflowYaml: "",
 				treeSha: "tree",
+				source: "tree",
 				status: "running",
 				createdAt: 1,
 			});

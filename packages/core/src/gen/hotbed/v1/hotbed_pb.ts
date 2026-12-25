@@ -25673,7 +25673,8 @@ export type CIRun = Message<"hotbed.v1.CIRun"> & {
   clean: boolean;
 
   /**
-   * Number of jobs in this run satisfied by reusing prior passing results for the same SHA + spec hash.
+   * Number of jobs in this run satisfied by a pass of an earlier run: the same source
+   * tree, the same work, and the same values consumed from the jobs they need.
    *
    * @generated from field: int32 jobs_reused = 27;
    */
@@ -25954,7 +25955,10 @@ export type CIJob = Message<"hotbed.v1.CIJob"> & {
   githubCheckRunId: string;
 
   /**
-   * Merkle-DAG SHA-256 fingerprint of the job's YAML spec, matrix cell, and upstream needs specs.
+   * SHA-256 fingerprint of what the job executes and consumes: its YAML, matrix cell, runner,
+   * and the results and outputs it takes from the jobs it needs. A job that reads its run's
+   * context (github.sha and the like) or exchanges artifacts has one of its run's own. Empty
+   * until every job it needs has completed.
    *
    * @generated from field: string spec_hash = 28;
    */
@@ -28524,9 +28528,9 @@ export type CoveringCIJob = Message<"hotbed.v1.CoveringCIJob"> & {
 
   /**
    * A pass of hotbed ci trigger WORKFLOW --job JOB_KEY from a clean commit is
-   * reused by the run CI starts for the same Git tree: neither the job nor
-   * what it needs reads run context (github.sha and the like), which ties a
-   * pass to its own run.
+   * reused by the run CI starts for the same Git tree: the job neither reads
+   * run context (github.sha and the like) nor exchanges artifacts, which ties a
+   * pass to its own run, nor takes an output from a job that does.
    *
    * @generated from field: bool reusable = 8;
    */

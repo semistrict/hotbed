@@ -1,0 +1,1 @@
+ALTER TABLE `ci_runs` ADD `source` text DEFAULT '' NOT NULL;

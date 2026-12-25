@@ -1,6 +1,11 @@
 import { create, fromJson, fromJsonString, toJsonString, type JsonValue } from "@bufbuild/protobuf";
 import { CIMergeGroupSchema, type CIMergeGroup } from "./gen/hotbed/v1/hotbed_pb.ts";
-import { usesRunContext, type ParsedWorkflow, type ParsedWorkflowJob } from "./ci-yaml.ts";
+import {
+	usesRunContext,
+	yamlText,
+	type ParsedWorkflow,
+	type ParsedWorkflowJob,
+} from "./ci-yaml.ts";
 import type { CIJobRow, CIRunRow, CIStore } from "./store/ci.ts";
 
 const WINDOW_MS = 5_000;
@@ -65,8 +70,8 @@ function isCheck(def: ParsedWorkflowJob): boolean {
 		);
 }
 
-// Dynamic legs have run-specific spec hashes because selection can depend
-// on the PR diff. Only compare their execution inputs after selection. Never
+// Legs of different PRs are of different trees, and one that stamps its commit
+// has a run-specific spec hash. Compare only their execution inputs. Never
 // grant an individual pass, or feed shared outputs to a downstream job.
 function mergeableLeg(plan: ParsedWorkflow, def: ParsedWorkflowJob): boolean {
 	if ([...plan.jobs.values()].some((j) => j.needs.includes(def.key))) return false;
@@ -74,7 +79,7 @@ function mergeableLeg(plan: ParsedWorkflow, def: ParsedWorkflowJob): boolean {
 	delete execution.strategy;
 	delete execution.if;
 	delete execution.name;
-	const inputs = JSON.stringify([plan.workflowEnv, plan.workflowDefaults, execution]).replace(
+	const inputs = yamlText([plan.workflowEnv, plan.workflowDefaults, execution]).replace(
 		/\$\{\{\s*github\.sha\s*\}\}/gi,
 		"",
 	);

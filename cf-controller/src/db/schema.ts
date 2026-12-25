@@ -1014,6 +1014,9 @@ export const ciRuns = sqliteTable(
 		ref: text("ref").notNull().default("refs/heads/main"),
 		sha: text("sha").notNull().default(""),
 		treeSha: text("tree_sha").notNull().default(""),
+		// What the run's jobs check out, as ci_attempts names it: a Git tree where
+		// one is known, else the commit, or a head and the base merged into it.
+		source: text("source").notNull().default(""),
 		fresh: integer("fresh").notNull().default(0),
 		event: text("event").notNull().default("workflow_dispatch"),
 		actor: text("actor").notNull().default(""),

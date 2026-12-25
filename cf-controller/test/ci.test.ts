@@ -7,7 +7,6 @@ import { estimateRunTiming, medianDurationMs } from "../src/ci-timing.ts";
 import {
 	computeCriticalPath,
 	computeDownstreamSet,
-	computeJobSpecHashes,
 	defaultWorkflowDispatchInputs,
 	interpolateMatrixExpr,
 	parseWorkflowPlan,
@@ -544,6 +543,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 			githubDeliveryId: "",
 			clean: 1,
 			bundleObjectKey: "",
+			source: "",
 			treeSha: "",
 			fresh: 0,
 			startedAt: 1000,
@@ -1671,6 +1671,7 @@ function mkRun(id: string, createdAt: number): CIRunRow {
 		githubDeliveryId: "",
 		clean: 1,
 		bundleObjectKey: "",
+		source: "",
 		treeSha: "",
 		fresh: 0,
 		startedAt: createdAt,
@@ -2152,6 +2153,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				extraEnvJson: "{}",
 				inputsJson: "{}",
 				bundleObjectKey: "",
+				source: "",
 				treeSha: "",
 				fresh: 0,
 				webhookId: "",
@@ -2356,6 +2358,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				extraEnvJson: "{}",
 				inputsJson: "{}",
 				bundleObjectKey: "",
+				source: "",
 				treeSha: "",
 				fresh: 0,
 				webhookId: "",
@@ -2578,6 +2581,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				extraEnvJson: "{}",
 				inputsJson: "{}",
 				bundleObjectKey: "",
+				source: "",
 				treeSha: "",
 				fresh: 0,
 				webhookId: "",
@@ -2768,6 +2772,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			githubDeliveryId: "",
 			clean: 1,
 			bundleObjectKey: "",
+			source: "",
 			treeSha: "",
 			fresh: 0,
 			startedAt: 1000,
@@ -2911,6 +2916,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				extraEnvJson: "{}",
 				inputsJson: "{}",
 				bundleObjectKey: "",
+				source: "",
 				treeSha: "",
 				fresh: 0,
 				webhookId: "",
@@ -3066,6 +3072,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			extraEnvJson: JSON.stringify({ GITHUB_PR_IS_FORK: "false" }),
 			inputsJson: "{}",
 			bundleObjectKey: "",
+			source: "",
 			fresh: 0,
 			webhookId: "",
 			githubRepo: "semistrict/cladefs",
@@ -3236,6 +3243,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			githubDeliveryId: "",
 			clean: 1,
 			bundleObjectKey: "",
+			source: "",
 			treeSha: "",
 			fresh: 0,
 			startedAt: 1000,
@@ -3798,14 +3806,6 @@ jobs:
 		).toEqual({
 			target: "prod",
 		});
-
-		// Distinct workflow_dispatch inputs yield distinct spec hashes; empty inputs preserve default hash.
-		const hashesNoInputs = await computeJobSpecHashes(plan, "r1");
-		const hashesEmptyInputs = await computeJobSpecHashes(plan, "r1", {});
-		expect(hashesEmptyInputs).toEqual(hashesNoInputs);
-		const hashesA = await computeJobSpecHashes(plan, "r1", defaults.inputs);
-		const hashesB = await computeJobSpecHashes(plan, "r1", overridden.inputs);
-		expect(hashesA.get("cladefsd\0{}")).not.toBe(hashesB.get("cladefsd\0{}"));
 	});
 
 	it("evaluates job if: against typed defaults/--input overrides and forwards inputs in HOTBED_CI_JOB_SPEC", async () => {
@@ -4084,6 +4084,7 @@ jobs:
 			extraEnvJson: "{}",
 			inputsJson: "{}",
 			bundleObjectKey: "",
+			source: "",
 			treeSha: "",
 			fresh: 1,
 			webhookId: "",

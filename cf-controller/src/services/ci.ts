@@ -65,22 +65,24 @@ import {
 	canonicalJson,
 	computeCriticalPath,
 	computeDownstreamSet,
-	computeDynamicJobLegSpecHashes,
-	computeJobSpecHashes,
 	computeUpstreamSet,
 	defaultWorkflowDispatchInputs,
 	expandDynamicMatrix,
 	formatMatrixLabel,
 	interpolateMatrixExpr,
+	jobSpecHash,
 	parseWorkflowPlan,
 	resolveWorkflowDispatchInputs,
 	stringifyWorkflowInputs,
+	runsOpaqueAction,
+	usesRunContext,
+	type JobNeeds,
 	type ParsedWorkflow,
 } from "../ci-yaml.ts";
 import { getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
 import { parseCron } from "../cron.ts";
-import { ErrorCode, codeOf, fromUnknownError, hotbedError } from "../errors.ts";
+import { ErrorCode, HotbedError, codeOf, fromUnknownError, hotbedError } from "../errors.ts";
 import { GC_BUCKET_NAME } from "../gc-schedule.ts";
 import {
 	CIAnnotationSchema,
@@ -662,6 +664,23 @@ interface StoredAnnotation {
 	col?: number;
 }
 
+/** The job a launch was for is no longer queued as it was. If it is queued still, it launches again. */
+class LaunchSuperseded extends Error {
+	constructor(reason: string) {
+		super(`CI job is no longer queued (${reason})`);
+	}
+}
+
+/** A large output that storage holds no more, or never could give back. */
+class LostOutput extends HotbedError {
+	constructor(name: string, why: string) {
+		super(ErrorCode.NotFound, `CI output "${name}" is lost: ${why}`);
+	}
+}
+
+/** Storage did not answer. It may the next time. */
+class StorageUnavailable extends Error {}
+
 interface ExecResultEnvelope {
 	merge_conflict?: JsonValue;
 	run_id?: string;
@@ -670,6 +689,8 @@ interface ExecResultEnvelope {
 	conclusion?: string;
 	sha?: string;
 	outputs?: Record<string, string>;
+	/** Whether an action read the run's context. Absent from a runner that does not say. */
+	reads_run?: boolean;
 	steps?: Array<{
 		index: number;
 		step_id?: string;
@@ -1673,29 +1694,34 @@ export function createCIService(
 		return out;
 	}
 
+	/**
+	 * Reads back what offloadLargeOutputs stored. It never answers with less:
+	 * a job must not take a reference for the value, nor pass on it.
+	 */
 	async function hydrateOutputs(outputs: Record<string, string>): Promise<Record<string, string>> {
 		const out: Record<string, string> = {};
 		const dec = new TextDecoder();
-		const toFetch: Array<{ name: string; rawValue: string; key: string }> = [];
+		const toFetch: Array<{ name: string; key: string }> = [];
 		for (const [k, v] of Object.entries(outputs)) {
 			if (!v.startsWith(CI_R2_OUTPUT_PREFIX) || !gcBucket) {
 				out[k] = v;
 				continue;
 			}
-			toFetch.push({ name: k, rawValue: v, key: v.slice(CI_R2_OUTPUT_PREFIX.length) });
+			toFetch.push({ name: k, key: v.slice(CI_R2_OUTPUT_PREFIX.length) });
 		}
-		await runBounded(toFetch, R2_CONCURRENCY, async ({ name, rawValue, key }) => {
+		await runBounded(toFetch, R2_CONCURRENCY, async ({ name, key }) => {
 			try {
 				const obj = await gcBucket!.get(key);
-				if (!obj) {
-					out[name] = rawValue;
-					return;
-				}
+				if (!obj) throw new LostOutput(name, "expired or deleted");
 				const src = obj.body ?? new Uint8Array(await obj.arrayBuffer());
 				const plain = await readGzippedR2Bytes(src, MAX_CI_OUTPUT_HYDRATE_BYTES);
 				out[name] = dec.decode(plain);
-			} catch {
-				out[name] = rawValue;
+			} catch (err) {
+				if (err instanceof LostOutput) throw err;
+				if (err instanceof GzippedBodyTooLargeError) throw new LostOutput(name, err.message);
+				throw new StorageUnavailable(
+					`cannot read CI output "${name}": ${fromUnknownError(err).message}`,
+				);
 			}
 		});
 		return out;
@@ -1824,11 +1850,10 @@ export function createCIService(
 	}
 
 	async function buildNeedsPayload(
-		runId: string,
 		needs: string[],
-	): Promise<Record<string, { result: string; outputs: Record<string, string> }>> {
+		allJobs: readonly CIJobRow[],
+	): Promise<JobNeeds> {
 		if (needs.length === 0) return {};
-		const allJobs = ctrl.store.ci.listJobs(runId);
 		const entries = await Promise.all(
 			needs.map(async (depKey) => {
 				const depLegs = allJobs.filter((j) => j.jobKey === depKey);
@@ -2143,7 +2168,7 @@ export function createCIService(
 				}
 			}
 
-			const needsPayload = await buildNeedsPayload(run.id, needs);
+			const needsPayload = await buildNeedsPayload(needs, ctrl.store.ci.listJobs(run.id));
 
 			const inferred = placementFromRunsOn(job.runsOn);
 			overrides.vmMemoryBytes ??= jobVMMemoryBytes(
@@ -2346,12 +2371,14 @@ export function createCIService(
 					: ctrl.store.ci.getRun?.(run.id);
 				if (latestRun && latestRun.status !== "running") return true;
 				const latestJob = ctrl.store.ci.getJob?.(job.id);
-				return Boolean(latestJob?.status && latestJob.status !== "queued");
+				if (!latestJob?.status) return false;
+				// Another hash, or none: something it needs has run again meanwhile.
+				return latestJob.status !== "queued" || latestJob.specHash !== job.specHash;
 			};
 			if (group && currentMembers(ctrl.store.ci, job).length !== group.members.length)
 				throw new Error("merge group changed during placement");
 			if (jobCancelledDuringLaunch()) {
-				throw new Error("CI job is no longer queued (skipped or cancelled during placement)");
+				throw new LaunchSuperseded("skipped, cancelled or changed during placement");
 			}
 			const cmd = await ws.runCommandInternal(cmdReq);
 			if (jobCancelledDuringLaunch()) {
@@ -2366,7 +2393,7 @@ export function createCIService(
 				} catch {
 					// best effort cleanup
 				}
-				throw new Error("CI job is no longer queued (skipped or cancelled during launch)");
+				throw new LaunchSuperseded("skipped, cancelled or changed during launch");
 			}
 			if (group && !currentMembers(ctrl.store.ci, job).some((m) => m.id === job.id)) {
 				// Cancellation or a rerun won the race with placement.
@@ -2390,6 +2417,8 @@ export function createCIService(
 			const retryable =
 				code === ErrorCode.NodesBusy ||
 				code === ErrorCode.WorkerUnreachable ||
+				err instanceof LaunchSuperseded ||
+				err instanceof StorageUnavailable ||
 				msg.includes("is offline") ||
 				msg.includes("placement canceled") ||
 				(err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"));
@@ -2563,7 +2592,7 @@ export function createCIService(
 
 	function jobDepsReady(
 		job: CIJobRow,
-		allJobs: CIJobRow[],
+		allJobs: readonly CIJobRow[],
 	): {
 		ready: boolean;
 		upstreamFailed: boolean;
@@ -2627,10 +2656,11 @@ export function createCIService(
 		job: CIJobRow,
 		plan: ParsedWorkflow | null,
 		deps: { upstreamFailed: boolean; upstreamCancelled: boolean; upstreamSkipped: boolean },
+		allJobs: readonly CIJobRow[],
 	): Promise<JobIfContext> {
 		const jobDef = plan?.jobs.get(job.jobKey);
 		const needs = parseJsonObject<string[]>(job.needsJson, []);
-		const needsPayload = await buildNeedsPayload(run.id, needs);
+		const needsPayload = await buildNeedsPayload(needs, allJobs);
 		const matrix = parseJsonObject<Record<string, unknown>>(job.matrixJson, {});
 		const runEnv = parseJsonObject<Record<string, string>>(run.extraEnvJson, {});
 		const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
@@ -2667,14 +2697,112 @@ export function createCIService(
 		job: CIJobRow,
 		plan: ParsedWorkflow | null,
 		deps: { upstreamFailed: boolean; upstreamCancelled: boolean; upstreamSkipped: boolean },
+		allJobs: readonly CIJobRow[],
 	): Promise<boolean | null> {
 		const jobDef = plan?.jobs.get(job.jobKey);
 		const ifExpr = jobDef?.ifExpr ?? "";
 		if (!ifExpr) {
 			return !deps.upstreamFailed && !deps.upstreamCancelled && !deps.upstreamSkipped;
 		}
-		const ctx = await buildJobEvalContext(run, job, plan, deps);
+		const ctx = await buildJobEvalContext(run, job, plan, deps, allJobs);
 		return evalJobIf(ifExpr, ctx);
+	}
+
+	/**
+	 * Names what a queued job is about to execute, now that all it needs is
+	 * known, and finds the pass of an earlier run that already covers it.
+	 * Every job goes through here once, before it can launch.
+	 */
+	async function resolveJob(
+		run: CIRunRow,
+		plan: ParsedWorkflow,
+		job: CIJobRow,
+		allJobs: readonly CIJobRow[],
+		decided: boolean,
+	): Promise<{ specHash: string; pass?: CIJobRow }> {
+		const def = plan.jobs.get(job.jobKey)!;
+		const specHash = await jobSpecHash(plan, def, {
+			runId: run.id,
+			runsOn: job.runsOn,
+			matrix: parseJsonObject<Record<string, unknown>>(job.matrixJson, {}),
+			// A cell's ID ends in its index; an only cell's has none.
+			index: Number(job.id.slice(`${run.id}/${job.jobKey}-`.length)),
+			total: allJobs.filter((j) => j.jobKey === job.jobKey).length,
+			runInputs: resolveRunInputs(run, plan),
+			needs: await buildNeedsPayload(def.needs, allJobs),
+			decided,
+		});
+		const canReuse =
+			!run.fresh &&
+			run.clean &&
+			job.reusable &&
+			// A rerun asks for the job itself, not for an earlier pass of it.
+			job.attempt === 1 &&
+			FULL_SHA_RE.test(run.sha.trim().toLowerCase());
+		const pass = canReuse
+			? ctrl.store.ci.findReusablePassingJob(run.project, run.repo, run.source, specHash)
+			: undefined;
+		return pass && (await outputsAtHand(pass)) ? { specHash, pass } : { specHash };
+	}
+
+	/** Whether the large outputs of a pass can be read back. If not, the job runs itself. */
+	async function outputsAtHand(pass: CIJobRow): Promise<boolean> {
+		try {
+			await hydrateOutputs(parseJsonObject<Record<string, string>>(pass.outputsJson, {}));
+			return true;
+		} catch (err) {
+			ctrl.store.daemonLogs.log(
+				DaemonLogLevel.WARN,
+				"cannot reuse a CI pass",
+				{ pass: pass.id, error: fromUnknownError(err).message },
+				ctrl.now(),
+			);
+			return false;
+		}
+	}
+
+	function reusedPatch(pass: CIJobRow, now: number): Partial<CIJobRow> {
+		return {
+			status: "completed",
+			conclusion: "success",
+			nodeId: pass.nodeId,
+			outputsJson: pass.outputsJson,
+			stepsJson: pass.stepsJson,
+			annotationsJson: pass.annotationsJson,
+			summary: pass.summary || `Reused passing result from ${pass.runId} (${pass.sha.slice(0, 8)})`,
+			logObjectKey: pass.logObjectKey,
+			logBytesRaw: pass.logBytesRaw,
+			logExpiresAt: pass.logExpiresAt,
+			keepWorkspace: 0,
+			reusedFromJobId: pass.id,
+			reusedFromRunId: pass.runId,
+			startedAt: now,
+			endedAt: now,
+			durationMs: pass.durationMs,
+			errorMsg: "",
+		};
+	}
+
+	function ruleSkippedPatch(rule: CIJobSkipRow, now: number): Partial<CIJobRow> {
+		return {
+			status: "completed",
+			conclusion: "skipped",
+			summary: formatSkipSummary(rule),
+			keepWorkspace: 0,
+			reusable: 0,
+			skipReason: rule.reason,
+			skippedBy: formatSkippedBy(rule),
+			skipId: rule.id,
+			startedAt: now,
+			endedAt: now,
+			durationMs: 0,
+		};
+	}
+
+	/** The skip rules (`hotbed ci skip`) for the run's commit or tree. */
+	function skipRulesFor(run: CIRunRow): readonly CIJobSkipRow[] {
+		if (run.fresh || !(FULL_SHA_RE.test(run.sha) || FULL_SHA_RE.test(run.treeSha))) return [];
+		return ctrl.store.ci.findMatchingSkips?.(run.project, run.repo, run.sha, run.treeSha) ?? [];
 	}
 
 	async function settleRun(run: CIRunRow): Promise<boolean> {
@@ -2930,6 +3058,9 @@ export function createCIService(
 								: archived.envelope?.error_msg || finished.reason || "",
 				),
 			};
+			const def = getPlan()?.jobs.get(job.jobKey);
+			// A runner from before reads_run leaves its actions unknown.
+			if (archived.envelope?.reads_run ?? (!def || runsOpaqueAction(def))) patch.reusable = 0;
 			if (archived.envelope?.steps) {
 				patch.stepsJson = JSON.stringify(archived.envelope.steps);
 			}
@@ -3036,6 +3167,18 @@ export function createCIService(
 			ghStateForRun = await getGitHubCommitCIStateForWebhook(webhook, run.sha);
 			return ghStateForRun;
 		};
+		// Resolving a job yields to cancellation, skips and reruns, of it and of
+		// what it needs: the answer counts only if all of them stand as they did.
+		const unchangedSince = (job: CIJobRow, seen: readonly CIJobRow[]): boolean => {
+			const keys = planForIf ? computeUpstreamSet(planForIf, job.jobKey) : new Set<string>();
+			const state = (rows: readonly CIJobRow[]) =>
+				rows
+					.filter((j) => j.id === job.id || (j.jobKey !== job.jobKey && keys.has(j.jobKey)))
+					.map((j) => `${j.id}#${j.attempt} ${j.status} ${j.id === job.id ? j.specHash : ""}`)
+					.sort()
+					.join();
+			return state(ctrl.store.ci.listJobs(run.id)) === state(seen);
+		};
 		let mutatedAny = true;
 		while (mutatedAny) {
 			mutatedAny = false;
@@ -3069,7 +3212,25 @@ export function createCIService(
 				}
 				const deps = jobDepsReady(job, updatedJobs);
 				if (!deps.ready) continue;
-				const cond = await evaluateJobIfCondition(run, job, planForIf, deps);
+				if (!job.specHash) {
+					try {
+						await buildNeedsPayload(parseJsonObject<string[]>(job.needsJson, []), updatedJobs);
+					} catch (err) {
+						if (!(err instanceof LostOutput)) throw err;
+						const endedAt = ctrl.now();
+						ctrl.store.ci.updateJob(job.id, {
+							status: "completed",
+							conclusion: "failure",
+							startedAt: endedAt,
+							endedAt,
+							errorMsg: err.message,
+						});
+						changedGitHubJobs.push(job.id);
+						mutatedAny = true;
+						continue;
+					}
+				}
+				const cond = await evaluateJobIfCondition(run, job, planForIf, deps, updatedJobs);
 				const shouldSkip =
 					cond === false ||
 					(cond === null &&
@@ -3093,7 +3254,7 @@ export function createCIService(
 				let cachedEvalCtx: JobIfContext | undefined;
 				const mpCacheKey = `${run.id}/${job.jobKey}`;
 				if (typeof jobDef?.maxParallel === "string" && !resolvedMaxParallel.has(mpCacheKey)) {
-					cachedEvalCtx = await buildJobEvalContext(run, job, planForIf, deps);
+					cachedEvalCtx = await buildJobEvalContext(run, job, planForIf, deps, updatedJobs);
 					const evaluated = coercePositiveInt(evalExprValue(jobDef.maxParallel, cachedEvalCtx));
 					if (evaluated !== undefined) {
 						resolvedMaxParallel.set(mpCacheKey, evaluated);
@@ -3115,7 +3276,8 @@ export function createCIService(
 							? (jobDef.rawJob.strategy as Record<string, unknown>)
 							: undefined;
 					if (strategy) {
-						const evalCtx = cachedEvalCtx ?? (await buildJobEvalContext(run, job, planForIf, deps));
+						const evalCtx =
+							cachedEvalCtx ?? (await buildJobEvalContext(run, job, planForIf, deps, updatedJobs));
 						const combos = expandDynamicMatrix(strategy, (expr) => evalExprValue(expr, evalCtx));
 						if (combos !== null) {
 							if (combos.length === 0) {
@@ -3131,151 +3293,70 @@ export function createCIService(
 								mutatedAny = true;
 								break;
 							}
-							const legSpecHashes = await computeDynamicJobLegSpecHashes(
-								planForIf!,
-								job.jobKey,
-								combos,
-								run.id,
-								resolveRunInputs(run, planForIf),
-							);
-							const normSha = run.sha.trim().toLowerCase();
-							const canReuseDynamic = Boolean(
-								!run.fresh && run.clean && job.reusable && FULL_SHA_RE.test(normSha),
-							);
-							const dynamicSkipRules =
-								!run.fresh && (FULL_SHA_RE.test(normSha) || FULL_SHA_RE.test(run.treeSha))
-									? (ctrl.store.ci.findMatchingSkips?.(
-											run.project,
-											run.repo,
-											normSha,
-											run.treeSha,
-										) ?? [])
-									: [];
-							const reusedSourceRuns = new Set<string>();
-							const expandNow = ctrl.now();
-							ctrl.store.ci.deleteJob(job.id);
-							for (let i = 0; i < combos.length; i++) {
-								const mat = combos[i]!;
-								const legId = `${run.id}/${job.jobKey}-${i}`;
+							const legs = combos.map((mat, i): CIJobRow => {
 								const interpolated = interpolateMatrixExpr(jobDef.name, mat, combos.length, i);
-								const displayName =
-									Object.keys(mat).length > 0 && interpolated === jobDef.name
-										? `${jobDef.name} (${formatMatrixLabel(mat)})`
-										: interpolated;
-								const resolvedRunsOn = jobDef.runsOn
-									.map((r) => interpolateMatrixExpr(r, mat, combos.length, i))
-									.join(",");
-								const legSpecHash = legSpecHashes[i] ?? "";
-								const reused =
-									canReuseDynamic && legSpecHash
-										? ctrl.store.ci.findReusablePassingJob?.(
-												run.project,
-												run.repo,
-												run.treeSha || normSha,
-												legSpecHash,
-											)
-										: undefined;
-								const skippedByRule =
-									!reused && dynamicSkipRules.length > 0
-										? findMatchingSkipRule(dynamicSkipRules, run.workflowName, {
-												id: legId,
-												jobKey: job.jobKey,
-												name: displayName,
-											})
-										: undefined;
-								if (reused) {
-									reusedSourceRuns.add(reused.runId);
-									ctrl.store.ci.upsertJob({
-										...job,
-										id: legId,
-										name: displayName,
-										status: "completed",
-										conclusion: "success",
-										runsOn: resolvedRunsOn,
-										matrixJson: JSON.stringify(mat),
-										workspaceId: "",
-										commandId: "",
-										nodeId: reused.nodeId,
-										outputsJson: reused.outputsJson,
-										stepsJson: reused.stepsJson,
-										annotationsJson: reused.annotationsJson,
-										summary:
-											reused.summary ||
-											`Reused passing result from ${reused.runId} (${reused.sha.slice(0, 8)})`,
-										logObjectKey: reused.logObjectKey,
-										logBytesRaw: reused.logBytesRaw,
-										logExpiresAt: reused.logExpiresAt,
-										keepWorkspace: 0,
-										githubCheckRunId: "",
-										specHash: legSpecHash,
-										sha: normSha,
-										reusable: 1,
-										reusedFromJobId: reused.id,
-										reusedFromRunId: reused.runId,
-										skipReason: "",
-										skippedBy: "",
-										skipId: "",
-										startedAt: expandNow,
-										endedAt: expandNow,
-										durationMs: reused.durationMs,
-										errorMsg: "",
-									});
-								} else if (skippedByRule) {
-									ctrl.store.ci.upsertJob({
-										...job,
-										id: legId,
-										name: displayName,
-										status: "completed",
-										conclusion: "skipped",
-										runsOn: resolvedRunsOn,
-										matrixJson: JSON.stringify(mat),
-										workspaceId: "",
-										commandId: "",
-										nodeId: "",
-										outputsJson: "{}",
-										stepsJson: "[]",
-										annotationsJson: "[]",
-										summary: formatSkipSummary(skippedByRule),
-										logObjectKey: "",
-										logBytesRaw: 0,
-										logExpiresAt: 0,
-										keepWorkspace: 0,
-										githubCheckRunId: "",
-										specHash: legSpecHash,
-										sha: normSha || job.sha,
-										reusable: 0,
-										mergeGroup: "",
-										reusedFromJobId: "",
-										reusedFromRunId: "",
-										skipReason: skippedByRule.reason,
-										skippedBy: formatSkippedBy(skippedByRule),
-										skipId: skippedByRule.id,
-										startedAt: expandNow,
-										endedAt: expandNow,
-										durationMs: 0,
-										errorMsg: "",
-									});
-								} else {
-									ctrl.store.ci.upsertJob({
-										...job,
-										id: legId,
-										name: displayName,
-										runsOn: resolvedRunsOn,
-										matrixJson: JSON.stringify(mat),
-										githubCheckRunId: "",
-										specHash: legSpecHash,
-										sha: normSha || job.sha,
-									});
-								}
-								changedGitHubJobs.push(legId);
+								return {
+									...job,
+									id: `${run.id}/${job.jobKey}-${i}`,
+									name:
+										Object.keys(mat).length > 0 && interpolated === jobDef.name
+											? `${jobDef.name} (${formatMatrixLabel(mat)})`
+											: interpolated,
+									runsOn: jobDef.runsOn
+										.map((r) => interpolateMatrixExpr(r, mat, combos.length, i))
+										.join(","),
+									matrixJson: JSON.stringify(mat),
+									githubCheckRunId: "",
+									sha: run.sha.trim().toLowerCase() || job.sha,
+								};
+							});
+							const others = updatedJobs.filter((j) => j.id !== job.id);
+							const rules = skipRulesFor(run);
+							const expandNow = ctrl.now();
+							for (const leg of legs) {
+								const { specHash, pass } = await resolveJob(
+									run,
+									planForIf!,
+									leg,
+									[...others, ...legs],
+									cond !== null,
+								);
+								const rule = pass ? undefined : findMatchingSkipRule(rules, run.workflowName, leg);
+								Object.assign(
+									leg,
+									{ specHash },
+									pass && reusedPatch(pass, expandNow),
+									rule && ruleSkippedPatch(rule, expandNow),
+								);
 							}
-							if (reusedSourceRuns.size > 0 && gcBucket) {
-								await copyReusedArtifacts(reusedSourceRuns, run.id);
+							if (unchangedSince(job, updatedJobs)) {
+								ctrl.store.ci.deleteJob(job.id);
+								for (const leg of legs) {
+									ctrl.store.ci.upsertJob(leg);
+									changedGitHubJobs.push(leg.id);
+								}
 							}
 							mutatedAny = true;
 							break;
 						}
 					}
+				}
+				if (job.specHash || !jobDef) continue;
+				const { specHash, pass } = await resolveJob(
+					run,
+					planForIf!,
+					job,
+					updatedJobs,
+					cond !== null && !isUnexpandedDynamicMatrixPlaceholder(planForIf, run.id, job),
+				);
+				if (!unchangedSince(job, updatedJobs)) continue;
+				ctrl.store.ci.updateJob(job.id, {
+					specHash,
+					...(pass && reusedPatch(pass, ctrl.now())),
+				});
+				if (pass) {
+					changedGitHubJobs.push(job.id);
+					mutatedAny = true;
 				}
 			}
 		}
@@ -3594,6 +3675,8 @@ export function createCIService(
 				const ifExpr = getDispatchPlan()?.jobs.get(job.jobKey)?.ifExpr ?? "";
 				if (!ifExpr) continue;
 			}
+			// Settling has yet to look for a pass of it.
+			if (!job.specHash && getDispatchPlan()?.jobs.has(job.jobKey)) continue;
 			// A busy PR keeps its place through retry backoff and asynchronous
 			// placement. Sorting alone would let a smaller nightly job grab the
 			// newly freed worker before the PR could retry. Empty arch matches all.
@@ -4208,79 +4291,13 @@ export function createCIService(
 		});
 	}
 
-	async function copyReusedArtifacts(sourceRunIds: Set<string>, destRunId: string): Promise<void> {
-		if (!gcBucket || sourceRunIds.size === 0) return;
-		const destPrefix = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/artifacts/${sanitizeKey(destRunId)}/`;
-		const uniqueSources = [...sourceRunIds].filter((id) => id !== destRunId);
-		if (uniqueSources.length === 0) return;
-
-		const listedBySource: Array<Array<{ key: string; name: string }>> = Array.from(
-			{ length: uniqueSources.length },
-			() => [],
-		);
-		await runBounded(
-			uniqueSources.map((srcRunId, idx) => ({ srcRunId, idx })),
-			R2_CONCURRENCY,
-			async ({ srcRunId, idx }) => {
-				const srcPrefix = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/artifacts/${sanitizeKey(srcRunId)}/`;
-				const items: Array<{ key: string; name: string }> = [];
-				let cursor: string | undefined;
-				try {
-					for (;;) {
-						const listed = await gcBucket.list({ prefix: srcPrefix, limit: 1000, cursor });
-						for (const obj of listed.objects) {
-							const name = obj.key.slice(srcPrefix.length);
-							if (!name || name === `${GIT_BUNDLE_ARTIFACT_NAME}.tar`) continue;
-							items.push({ key: obj.key, name });
-						}
-						if (!listed.truncated || !listed.cursor) break;
-						cursor = listed.cursor;
-					}
-				} catch {
-					// best effort; downstream job will report missing artifact if needed
-				}
-				listedBySource[idx] = items;
-			},
-		);
-
-		const seenNames = new Set<string>();
-		const toCopy: Array<{ key: string; name: string }> = [];
-		for (const items of listedBySource) {
-			if (!items) continue;
-			for (const item of items) {
-				if (seenNames.has(item.name)) continue;
-				seenNames.add(item.name);
-				toCopy.push(item);
-			}
-		}
-
-		await runBounded(toCopy, R2_CONCURRENCY, async ({ key, name }) => {
-			try {
-				const srcObj = await gcBucket.get(key);
-				if (!srcObj?.body) return;
-				try {
-					await gcBucket.put(`${destPrefix}${name}`, srcObj.body, {
-						httpMetadata: srcObj.httpMetadata,
-						customMetadata: {
-							...srcObj.customMetadata,
-							runId: destRunId,
-							expiresAt: String(ctrl.now() + DEFAULT_TTL_MS),
-						},
-					});
-				} catch {
-					await srcObj.body.cancel().catch(() => {});
-				}
-			} catch {
-				// best effort; downstream job will report missing artifact if needed
-			}
-		});
-	}
-
 	async function tryAdoptActiveRunForSHA(opts: {
 		plan: ParsedWorkflow;
 		project: string;
 		repo: string;
 		sha: string;
+		/** As for createAndLaunchRun. */
+		mergeBase?: string;
 		excludeJobs?: readonly string[];
 		webhookId: string;
 		githubRepo: string;
@@ -4296,6 +4313,9 @@ export function createCIService(
 			normSha,
 		);
 		if (!active) return null;
+		// Of one commit, but merged into another base (or into none): other files.
+		if (!active.source || (active.source.split("+")[1] ?? "") !== (opts.mergeBase ?? ""))
+			return null;
 		// Never steal a run already attached to a different PR.
 		if (
 			opts.githubPrNumber > 0 &&
@@ -4305,41 +4325,36 @@ export function createCIService(
 			return null;
 		}
 		const excluded = new Set(normalizeExcludeJobs(opts.plan, opts.excludeJobs ?? []));
-		const specHashes = await computeJobSpecHashes(opts.plan);
-		const activeJobs = ctrl.store.ci.listJobs(active.id);
-		const activeBySpec = new Map<string, CIJobRow>();
-		const activeJobKeys = new Set<string>();
-		for (const j of activeJobs) {
-			activeJobKeys.add(j.jobKey);
-			if (j.specHash) activeBySpec.set(`${j.jobKey}\0${j.specHash}`, j);
-		}
-		let activePlan: ParsedWorkflow | null = null;
+		let activePlan: ParsedWorkflow;
 		try {
 			activePlan = parseWorkflowPlan(active.workflowYaml, active.workflowName);
 		} catch {
-			// Best-effort; fall back to exact specHash matching below.
+			return null;
 		}
+		const activeInputs = parseJsonObject<Record<string, unknown>>(active.inputsJson, {});
+		const shared = (p: ParsedWorkflow) => canonicalJson([p.workflowEnv, p.workflowDefaults]);
+		if (Object.keys(activeInputs).length > 0 || shared(activePlan) !== shared(opts.plan)) {
+			return null;
+		}
+		// The active run must hold every job of this one, defined the same, and
+		// none may read what differs between the two events.
+		const activeJobs = ctrl.store.ci.listJobs(active.id);
 		for (const jobKey of opts.plan.jobOrder) {
 			if (excluded.has(jobKey)) continue;
 			const jDef = opts.plan.jobs.get(jobKey)!;
-			if (jDef.hasDynamicMatrix) {
-				// Dynamic matrix placeholders may already have expanded into per-leg spec hashes;
-				// verify the job key is present in the active run and its YAML definition matches.
-				const activeDef = activePlan?.jobs.get(jobKey);
-				if (
-					!activeJobKeys.has(jobKey) ||
-					!activeDef ||
-					canonicalJson(activeDef.rawJob) !== canonicalJson(jDef.rawJob)
-				) {
-					return null;
-				}
-				continue;
-			}
-			for (const mat of jDef.matrixCombos) {
-				const sh = specHashes.get(`${jobKey}\0${canonicalJson(mat)}`) ?? "";
-				if (!sh || !activeBySpec.has(`${jobKey}\0${sh}`)) {
-					return null;
-				}
+			const activeDef = activePlan.jobs.get(jobKey);
+			const cells = activeJobs.filter((j) => j.jobKey === jobKey);
+			if (
+				!activeDef ||
+				canonicalJson(activeDef.rawJob) !== canonicalJson(jDef.rawJob) ||
+				usesRunContext(jDef.rawJob, opts.plan.workflowEnv, opts.plan.workflowDefaults) ||
+				// Only a finished cell says whether its actions read the event.
+				(runsOpaqueAction(jDef) &&
+					!cells.every((j) => j.status === "completed" && Boolean(j.reusable))) ||
+				// A dynamic matrix may have expanded into any number of cells.
+				cells.length < (jDef.hasDynamicMatrix ? 1 : jDef.matrixCombos.length)
+			) {
+				return null;
 			}
 		}
 		const patch: Partial<CIRunRow> = {};
@@ -4379,6 +4394,8 @@ export function createCIService(
 		keepWorkspace: boolean;
 		fresh?: boolean;
 		treeSha?: string;
+		/** The base commit the checkout merges sha into, when that changes the tree. */
+		mergeBase?: string;
 		dirty?: boolean;
 		localGitBundle?: Uint8Array;
 		webhookId?: string;
@@ -4435,8 +4452,6 @@ export function createCIService(
 			FULL_SHA_RE.test(normSha) && opts.treeSha && FULL_SHA_RE.test(opts.treeSha)
 				? opts.treeSha.toLowerCase()
 				: "";
-		const canReuse = !opts.fresh && isClean && FULL_SHA_RE.test(normSha);
-		const specHashes = await computeJobSpecHashes(plan, runId, resolvedInputs);
 
 		let bundleObjectKey = "";
 		if (bundle && bundle.byteLength > 0 && gcBucket) {
@@ -4464,6 +4479,7 @@ export function createCIService(
 			ref: opts.ref || "refs/heads/main",
 			sha: normSha,
 			treeSha,
+			source: opts.mergeBase ? `${normSha}+${opts.mergeBase}` : treeSha || normSha,
 			fresh: opts.fresh ? 1 : 0,
 			event,
 			actor: opts.actor || "hotbed",
@@ -4485,158 +4501,32 @@ export function createCIService(
 			durationMs: 0,
 			createdAt: nowMs,
 		};
-		ctrl.store.ci.insertRun(runRow);
 
-		const reusedSourceRuns = new Set<string>();
-		const skipRules =
-			!opts.fresh && (FULL_SHA_RE.test(normSha) || FULL_SHA_RE.test(treeSha))
-				? (ctrl.store.ci.findMatchingSkips?.(opts.project, opts.repo, normSha, treeSha) ?? [])
-				: [];
-		let totalJobs = 0;
-		let reusedJobs = 0;
-		let skippedJobs = 0;
-
-		// Materialize every DAG node and matrix cell, reusing prior passing results for the same clean SHA + specHash
-		// and honoring thread/user skip rules (`hotbed ci skip`) for the commit or Git tree.
+		// Materialize every DAG node and matrix cell.
+		const rows: CIJobRow[] = [];
 		for (const jobKey of plan.jobOrder) {
 			if (!allowedKeys.has(jobKey)) continue;
 			const jDef = plan.jobs.get(jobKey)!;
 			const combos = jDef.matrixCombos;
 			for (let idx = 0; idx < combos.length; idx++) {
-				totalJobs++;
 				const mat = combos[idx];
 				const hasMatrix = Object.keys(mat).length > 0 && combos.length > 1;
-				const jobId = hasMatrix ? `${runId}/${jobKey}-${idx}` : `${runId}/${jobKey}`;
 				const interpolated = interpolateMatrixExpr(jDef.name, mat, combos.length, idx);
-				const displayName =
-					hasMatrix && interpolated === jDef.name
-						? `${jDef.name} (${formatMatrixLabel(mat)})`
-						: interpolated;
-				const resolvedRunsOn = jDef.runsOn
-					.map((r) => interpolateMatrixExpr(r, mat, combos.length, idx))
-					.join(",");
-				const specHash = specHashes.get(`${jobKey}\0${canonicalJson(mat)}`) ?? "";
-
-				const reused =
-					canReuse && specHash && !jDef.hasDynamicMatrix
-						? ctrl.store.ci.findReusablePassingJob(
-								opts.project,
-								opts.repo,
-								treeSha || normSha,
-								specHash,
-							)
-						: undefined;
-
-				if (reused) {
-					reusedJobs++;
-					reusedSourceRuns.add(reused.runId);
-					ctrl.store.ci.upsertJob({
-						id: jobId,
-						runId,
-						jobKey,
-						name: displayName,
-						attempt: 1,
-						layer: jDef.layer,
-						status: "completed",
-						conclusion: "success",
-						runsOn: resolvedRunsOn,
-						needsJson: JSON.stringify(jDef.needs),
-						matrixJson: JSON.stringify(mat),
-						workspaceId: "",
-						commandId: "",
-						nodeId: reused.nodeId,
-						outputsJson: reused.outputsJson,
-						stepsJson: reused.stepsJson,
-						annotationsJson: reused.annotationsJson,
-						summary:
-							reused.summary ||
-							`Reused passing result from ${reused.runId} (${reused.sha.slice(0, 8)})`,
-						logObjectKey: reused.logObjectKey,
-						logBytesRaw: reused.logBytesRaw,
-						logExpiresAt: reused.logExpiresAt,
-						keepWorkspace: 0,
-						overridesJson: "{}",
-						githubCheckRunId: "",
-						specHash,
-						sha: normSha,
-						reusable: 1,
-						reusedFromJobId: reused.id,
-						reusedFromRunId: reused.runId,
-						skipReason: "",
-						skippedBy: "",
-						skipId: "",
-						startedAt: nowMs,
-						endedAt: nowMs,
-						durationMs: reused.durationMs,
-						errorMsg: "",
-					});
-					continue;
-				}
-
-				const skippedByRule =
-					skipRules.length > 0
-						? findMatchingSkipRule(
-								skipRules,
-								plan.name,
-								{ id: jobId, jobKey, name: displayName },
-								jDef.hasDynamicMatrix,
-							)
-						: undefined;
-
-				if (skippedByRule) {
-					skippedJobs++;
-					ctrl.store.ci.upsertJob({
-						id: jobId,
-						runId,
-						jobKey,
-						name: displayName,
-						attempt: 1,
-						layer: jDef.layer,
-						status: "completed",
-						conclusion: "skipped",
-						runsOn: resolvedRunsOn,
-						needsJson: JSON.stringify(jDef.needs),
-						matrixJson: JSON.stringify(mat),
-						workspaceId: "",
-						commandId: "",
-						nodeId: "",
-						outputsJson: "{}",
-						stepsJson: "[]",
-						annotationsJson: "[]",
-						summary: formatSkipSummary(skippedByRule),
-						logObjectKey: "",
-						logBytesRaw: 0,
-						logExpiresAt: 0,
-						keepWorkspace: 0,
-						overridesJson: "{}",
-						githubCheckRunId: "",
-						specHash,
-						sha: normSha,
-						reusable: 0,
-						mergeGroup: "",
-						reusedFromJobId: "",
-						reusedFromRunId: "",
-						skipReason: skippedByRule.reason,
-						skippedBy: formatSkippedBy(skippedByRule),
-						skipId: skippedByRule.id,
-						startedAt: nowMs,
-						endedAt: nowMs,
-						durationMs: 0,
-						errorMsg: "",
-					});
-					continue;
-				}
-
-				ctrl.store.ci.upsertJob({
-					id: jobId,
+				rows.push({
+					id: hasMatrix ? `${runId}/${jobKey}-${idx}` : `${runId}/${jobKey}`,
 					runId,
 					jobKey,
-					name: displayName,
+					name:
+						hasMatrix && interpolated === jDef.name
+							? `${jDef.name} (${formatMatrixLabel(mat)})`
+							: interpolated,
 					attempt: 1,
 					layer: jDef.layer,
 					status: "queued",
 					conclusion: "",
-					runsOn: resolvedRunsOn,
+					runsOn: jDef.runsOn
+						.map((r) => interpolateMatrixExpr(r, mat, combos.length, idx))
+						.join(","),
 					needsJson: JSON.stringify(jDef.needs),
 					matrixJson: JSON.stringify(mat),
 					workspaceId: "",
@@ -4652,7 +4542,7 @@ export function createCIService(
 					keepWorkspace: opts.keepWorkspace ? 1 : 0,
 					overridesJson: "{}",
 					githubCheckRunId: "",
-					specHash,
+					specHash: "",
 					sha: normSha,
 					reusable: isClean ? 1 : 0,
 					mergeGroup: "",
@@ -4668,6 +4558,52 @@ export function createCIService(
 				});
 			}
 		}
+
+		// Take what earlier passes already cover, down the DAG until a job has to
+		// run, or its matrix is known only later. Settling goes on from there.
+		let reusedJobs = 0;
+		for (let progressed = true; progressed;) {
+			progressed = false;
+			for (const row of rows) {
+				if (row.status !== "queued" || row.specHash) continue;
+				if (isUnexpandedDynamicMatrixPlaceholder(plan, runId, row)) continue;
+				const deps = jobDepsReady(row, rows);
+				if (!deps.ready) continue;
+				let resolved: Awaited<ReturnType<typeof resolveJob>>;
+				try {
+					if ((await evaluateJobIfCondition(runRow, row, plan, deps, rows)) !== true) continue;
+					resolved = await resolveJob(runRow, plan, row, rows, true);
+				} catch {
+					continue; // Settling meets the same error, and says it or tries again.
+				}
+				const { specHash, pass } = resolved;
+				row.specHash = specHash;
+				if (!pass) continue;
+				Object.assign(row, reusedPatch(pass, nowMs));
+				reusedJobs++;
+				progressed = true;
+			}
+		}
+
+		// Then honor the skip rules (`hotbed ci skip`) for the commit or Git tree.
+		const skipRules = skipRulesFor(runRow);
+		for (const row of rows) {
+			if (row.status !== "queued") continue;
+			const rule = findMatchingSkipRule(
+				skipRules,
+				plan.name,
+				row,
+				plan.jobs.get(row.jobKey)!.hasDynamicMatrix,
+			);
+			if (rule) Object.assign(row, ruleSkippedPatch(rule, nowMs));
+		}
+		const totalJobs = rows.length;
+		const skippedJobs = rows.filter((row) => row.skipId).length;
+
+		// The run appears whole, with no await before its last job: a settle or
+		// dispatch in between would act on a part of it.
+		ctrl.store.ci.insertRun(runRow);
+		for (const row of rows) ctrl.store.ci.upsertJob(row);
 
 		// If every job in the run was satisfied from the SHA ledger or skip rules, complete immediately!
 		if (totalJobs > 0 && reusedJobs + skippedJobs === totalJobs) {
@@ -4693,11 +4629,6 @@ export function createCIService(
 				}
 			}
 			return completedRun;
-		}
-
-		// Copy cross-job R2 artifacts from reused source runs before advancing downstream jobs.
-		if (reusedSourceRuns.size > 0 && gcBucket) {
-			await copyReusedArtifacts(reusedSourceRuns, runId);
 		}
 
 		// Claim the commit before cancelling older runs. Their cancellation must
@@ -4753,9 +4684,11 @@ export function createCIService(
 		}
 		forgetRetries(job.id);
 		const overrides = opts.overrides ?? {};
-		const hasBehaviorOverride =
-			Object.keys(overrides.extraEnv ?? {}).length > 0 ||
-			Object.keys(overrides.stepOverrides ?? {}).length > 0;
+		// Another environment, script, architecture or size: a pass so made is not
+		// one of the job as its workflow defines it.
+		const overridden = Object.values(overrides).some((value) =>
+			typeof value === "object" ? Object.keys(value).length > 0 : value !== undefined,
+		);
 		ctrl.store.ci.updateJob(job.id, {
 			attempt: job.attempt + 1,
 			status: "queued",
@@ -4771,7 +4704,9 @@ export function createCIService(
 			logObjectKey: "",
 			logBytesRaw: 0,
 			logExpiresAt: 0,
-			reusable: run.clean && !hasBehaviorOverride ? 1 : 0,
+			// What it needs may have run again too and say something else now.
+			specHash: "",
+			reusable: run.clean && !overridden ? 1 : 0,
 			mergeGroup: "",
 			reusedFromJobId: "",
 			reusedFromRunId: "",
@@ -4783,6 +4718,26 @@ export function createCIService(
 			durationMs: 0,
 			errorMsg: "",
 		});
+		releaseDependents(run, job.jobKey);
+	}
+
+	// Once a job runs again, those after it that are still to finish no longer
+	// consume what their hashes say: queued ones are resolved anew, and what
+	// running ones find is good for this run alone.
+	function releaseDependents(run: CIRunRow, jobKey: string): void {
+		let dependents: Set<string>;
+		try {
+			const plan = parseWorkflowPlan(run.workflowYaml, run.workflowName);
+			dependents = computeDownstreamSet(plan, [jobKey]);
+		} catch {
+			return; // Without a plan no job is resolved, so none has a pass to look for.
+		}
+		for (const leg of ctrl.store.ci.listJobs(run.id)) {
+			if (leg.jobKey === jobKey || !dependents.has(leg.jobKey)) continue;
+			if (leg.status === "queued" && leg.specHash)
+				ctrl.store.ci.updateJob(leg.id, { specHash: "", mergeGroup: "" });
+			if (leg.status === "running") ctrl.store.ci.updateJob(leg.id, { reusable: 0 });
+		}
 	}
 
 	async function cancelRunInternal(runId: string, reason = "CI run cancelled"): Promise<CIRunRow> {
@@ -4897,14 +4852,15 @@ export function createCIService(
 
 	// A signed push normally includes the root tree. PRs supply only the head
 	// commit. Resolve it once per delivery and never guess from a moving ref.
-	async function resolveTree(webhook: CIGithubWebhookRow, sha: string): Promise<string> {
+	/** What the webhook's repository answers at path of GitHub's API, or null without an answer. */
+	async function githubRepoJson<T>(webhook: CIGithubWebhookRow, path: string): Promise<T | null> {
 		const parsed = parseGitHubOwnerRepo(webhook.githubRepo, webhook.githubHost || "github.com");
-		if (!parsed || !FULL_SHA_RE.test(sha)) return "";
+		if (!parsed) return null;
 		try {
 			const auth = await resolveWebhookApiAuth(webhook, { preferApp: true });
-			if (!auth) return "";
+			if (!auth) return null;
 			const response = await fetch(
-				`${auth.apiBase.replace(/\/+$/, "")}/repos/${parsed.fullName}/git/commits/${sha}`,
+				`${auth.apiBase.replace(/\/+$/, "")}/repos/${parsed.fullName}/${path}`,
 				{
 					headers: {
 						Authorization: `Bearer ${auth.token}`,
@@ -4913,13 +4869,38 @@ export function createCIService(
 					},
 				},
 			);
-			if (!response.ok) return "";
-			const commit = await response.json<{ sha?: string; tree?: { sha?: string } }>();
-			if (commit.sha?.toLowerCase() === sha.toLowerCase()) return commit.tree?.sha ?? "";
+			return response.ok ? await response.json<T>() : null;
 		} catch {
-			// Without a verified tree only the exact commit is eligible.
+			// Without an answer only runs of the exact commits share passes.
+			return null;
 		}
-		return "";
+	}
+
+	async function resolveTree(webhook: CIGithubWebhookRow, sha: string): Promise<string> {
+		if (!FULL_SHA_RE.test(sha)) return "";
+		const commit = await githubRepoJson<{ sha?: string; tree?: { sha?: string } }>(
+			webhook,
+			`git/commits/${sha}`,
+		);
+		return commit?.sha?.toLowerCase() === sha.toLowerCase() ? (commit.tree?.sha ?? "") : "";
+	}
+
+	/**
+	 * Whether merging head into base, as a pull request's checkout does, yields
+	 * head's own tree: base is already in head's history.
+	 */
+	async function headContainsBase(
+		webhook: CIGithubWebhookRow,
+		baseSha: string,
+		headSha: string,
+	): Promise<boolean> {
+		if (baseSha === headSha) return true;
+		// The second page has no commit or changed file of the comparison, only its summary.
+		const comparison = await githubRepoJson<{ behind_by?: number }>(
+			webhook,
+			`compare/${baseSha}...${headSha}?per_page=1&page=2`,
+		);
+		return comparison?.behind_by === 0;
 	}
 
 	async function fetchWorkflowYamlFromGitHub(
@@ -5599,6 +5580,7 @@ export function createCIService(
 			const ref = `refs/pull/${prNumber}/merge`;
 			const actor = sender || pr?.user?.login || "github";
 			let treeSha: string | undefined;
+			let mergeBase: string | undefined;
 			const triggeredRuns: string[] = [];
 			const skippedWorkflows: Array<{ workflow: string; reason: string }> = [];
 			let ghStateFetched = false;
@@ -5653,11 +5635,16 @@ export function createCIService(
 				}
 
 				const wfExcludeJobs = parseJsonObject<string[]>(wf.excludeJobsJson, []);
+				mergeBase ??=
+					FULL_SHA_RE.test(baseSha) && !(await headContainsBase(webhook, baseSha, sha))
+						? baseSha.toLowerCase()
+						: "";
 				const adopted = await tryAdoptActiveRunForSHA({
 					plan,
 					project: wf.project,
 					repo: wf.repo || webhook.repo,
 					sha,
+					mergeBase,
 					excludeJobs: wfExcludeJobs,
 					webhookId: webhook.id,
 					githubRepo: webhook.githubRepo,
@@ -5702,6 +5689,7 @@ export function createCIService(
 						ref,
 						sha,
 						treeSha: (treeSha ??= await resolveTree(webhook, sha)),
+						mergeBase,
 						event: "pull_request",
 						actor,
 						jobFilter: "",

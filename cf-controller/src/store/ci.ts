@@ -385,7 +385,7 @@ export class CIStore {
 		const job = this.getJob(id);
 		if (job.mergeGroup || job.reusedFromJobId || job.conclusion === "skipped") return;
 		const run = this.getRun(job.runId);
-		this.recordAttempt(run, job, run.treeSha || job.sha);
+		this.recordAttempt(run, job, run.source);
 	}
 
 	// Record only the command owner's trial. The temporary commit may have

@@ -10026,7 +10026,8 @@ message CIRun {
   int32 github_pr_number = 25;
   // True when this run tested a clean committed SHA with no custom env/overrides (eligible for SHA reuse).
   bool clean = 26;
-  // Number of jobs in this run satisfied by reusing prior passing results for the same SHA + spec hash.
+  // Number of jobs in this run satisfied by a pass of an earlier run: the same source
+  // tree, the same work, and the same values consumed from the jobs they need.
   int32 jobs_reused = 27;
   // Root Git tree for the pinned commit, independent of its parents and metadata.
   string tree_sha = 28;
@@ -10087,7 +10088,10 @@ message CIJob {
   int64 estimated_duration_ms = 26;
   // GitHub Check Run ID when reported via the Checks API (empty otherwise).
   string github_check_run_id = 27;
-  // Merkle-DAG SHA-256 fingerprint of the job's YAML spec, matrix cell, and upstream needs specs.
+  // SHA-256 fingerprint of what the job executes and consumes: its YAML, matrix cell, runner,
+  // and the results and outputs it takes from the jobs it needs. A job that reads its run's
+  // context (github.sha and the like) or exchanges artifacts has one of its run's own. Empty
+  // until every job it needs has completed.
   string spec_hash = 28;
   // True when this job's passing result is eligible for source-based reuse by future runs.
   bool reusable = 29;
@@ -10955,9 +10959,9 @@ message CoveringCIJob {
   // any branch), push (to any branch).
   repeated string events = 7;
   // A pass of hotbed ci trigger WORKFLOW --job JOB_KEY from a clean commit is
-  // reused by the run CI starts for the same Git tree: neither the job nor
-  // what it needs reads run context (github.sha and the like), which ties a
-  // pass to its own run.
+  // reused by the run CI starts for the same Git tree: the job neither reads
+  // run context (github.sha and the like) nor exchanges artifacts, which ties a
+  // pass to its own run, nor takes an output from a job that does.
   bool reusable = 8;
   // The checkout changes this workflow from its registered copy: CI runs the
   // changed one on the change, but hotbed ci trigger of a commit not yet

@@ -86,120 +86,195 @@ async function sha256Hex16(input: string): Promise<string> {
 	return hex;
 }
 
-function stripJobForSpecHash(rawJob: Record<string, unknown>): Record<string, unknown> {
-	const stripped: Record<string, unknown> = {};
-	for (const [k, v] of Object.entries(rawJob)) {
-		if (k === "name" || k === "strategy" || k === "runs-on") continue;
-		stripped[k] = v;
-	}
-	return stripped;
+/** A finished `needs:` dependency as a dependent job sees it. */
+export type JobNeeds = Record<string, { result: string; outputs: Record<string, string> }>;
+
+/**
+ * Everything a job's result can depend on besides the source tree and its own
+ * definition, resolved. Known only once every job it needs has completed.
+ */
+export interface JobInputs {
+	runId: string;
+	runsOn: string;
+	matrix: Record<string, unknown>;
+	/** Where the cell stands among its job's cells. */
+	index: number;
+	total: number;
+	runInputs: Record<string, unknown>;
+	needs: JobNeeds;
+	/** Whether the controller itself decided that the job runs, and over which matrix. */
+	decided: boolean;
 }
 
-export function usesRunContext(inputs: string): boolean {
-	return /\bgithub\s*(?:\[|\.(?!com\b))|\bGITHUB_(?:SHA|REF|EVENT|ACTOR|HEAD|BASE|PR|RUN|WORKFLOW|REPOSITORY)(?:_\w+)?\b|\btoJSON\(\s*github\s*\)/i.test(
-		inputs,
+// What a cell executes. Its name is cosmetic. Its matrix values, runner and
+// condition count as resolved, so that a new sibling cell, or another way to
+// reach the same decision to run, leaves the cell the same.
+function execution(job: ParsedWorkflowJob): Record<string, unknown> {
+	const { name: _name, strategy: _strategy, if: _if, "runs-on": _runsOn, ...rest } = job.rawJob;
+	return rest;
+}
+
+/**
+ * Every key and value in the YAML, one to a line. Serializing it instead would
+ * hide a word behind an escape: a newline before `github` reads `\ngithub`.
+ */
+export function yamlText(value: unknown): string {
+	if (value === null || value === undefined) return "";
+	if (typeof value !== "object") return String(value as string | number | boolean);
+	if (Array.isArray(value)) return value.map(yamlText).join("\n");
+	return Object.entries(value)
+		.map(([key, v]) => `${key}\n${yamlText(v)}`)
+		.join("\n");
+}
+
+// What YAML evaluates: its `${{ }}` and bare `if:` conditions, one to a line,
+// with string literals emptied and `x['y']` written `x.y`.
+function expressions(yaml: unknown): string {
+	const found = [...yamlText(yaml).matchAll(/\$\{\{((?:'[^']*'|[^'])*?)\}\}/g)].map((m) => m[1]!);
+	const conditions = (value: unknown): void => {
+		if (value === null || typeof value !== "object") return;
+		for (const [key, v] of Object.entries(value)) {
+			if (key === "if") found.push(yamlText(v));
+			else conditions(v);
+		}
+	};
+	conditions(yaml);
+	return found
+		.join("\n")
+		.replace(/\[\s*'([\w-]+)'\s*\]/g, ".$1")
+		.replace(/'[^']*'/g, "''");
+}
+
+// Whether expressions name a context: `needs`, but not `x.needs` or `my-needs`.
+function readsContext(expressions: string, context: string, unless = ""): boolean {
+	return new RegExp(`(?<![\\w.-])${context}(?![\\w-])${unless}`, "i").test(expressions);
+}
+
+/**
+ * Whether YAML reads the commit, ref, event or another fact of the run it is
+ * in. The runner asks the same of an action's own YAML (internal/ci/runcontext.go).
+ */
+export function usesRunContext(...yaml: unknown[]): boolean {
+	const evaluated = expressions(yaml);
+	return (
+		// Our parser leaves an anchor or alias as text, so it may stand for any of it.
+		/^[*&][\w-]+(?:\s|$)/m.test(yamlText(yaml)) ||
+		readsContext(evaluated, "github") ||
+		// All of `env` holds the run's variables too.
+		readsContext(evaluated, "env", "(?!\\s*\\.\\s*[\\w-])") ||
+		/\bgithub\s*(?:\[|\.(?!com\b))|\bGITHUB_(?:SHA|REF|EVENT|ACTOR|HEAD|BASE|PR|RUN|WORKFLOW|REPOSITORY)(?:_\w+)?\b|\bHOTBED_CI_(?:RUN|JOB)_ID\b/i.test(
+			yamlText(yaml),
+		)
 	);
 }
 
-// GitHub context and runner variables are inputs outside the source tree.
-// Bind explicit references to this run. Its digest also reaches every dependent.
-function jobSpec(
+const NEED_VALUE =
+	/(?<![\w.-])needs\s*\.\s*([\w-]+)\s*\.\s*(?:result(?![\w-])|outputs\s*\.\s*([\w-]+))/gi;
+
+// The values of `needs` that expressions name, or all of `needs` if they read
+// it any other way (toJSON(needs), needs.*.result, a computed name). An output
+// that is missing is null, which an expression tells from an empty one.
+function consumedNeeds(expressions: string, needs: JobNeeds): Record<string, unknown> {
+	if (readsContext(expressions.replace(NEED_VALUE, ""), "needs")) return needs;
+	// As the runner finds it: the exact name, else one that differs in case. Of
+	// several such it takes any, so all of them count.
+	const named = <T>(values: Record<string, T>, name: string): T | null | Record<string, T> => {
+		if (Object.hasOwn(values, name)) return values[name]!;
+		const alike = Object.entries(values).filter(
+			([key]) => key.toLowerCase() === name.toLowerCase(),
+		);
+		return alike.length > 1 ? Object.fromEntries(alike) : (alike[0]?.[1] ?? null);
+	};
+	const consumed: Record<string, unknown> = {};
+	for (const [, dep, output] of expressions.matchAll(NEED_VALUE)) {
+		// Job keys that differ in case alone are too odd to tell apart.
+		const need = named(needs, dep!) as JobNeeds[string] | null;
+		if (need && !need.outputs) return needs;
+		consumed[`${dep}.${output ?? ""}`] =
+			need && (output ? named(need.outputs, output) : need.result);
+	}
+	return consumed;
+}
+
+// Actions that the runner knows or that set up a tool: they take nothing from
+// the run but what the job's YAML gives them.
+const PLAIN_ACTION =
+	/^(?:actions\/(?:checkout|cache|setup-[\w-]+)(?:\/[\w-]+)*|pnpm\/action-setup)@/i;
+const ARTIFACT_ACTION = /^actions\/(?:upload|download)-artifact@/i;
+
+function runsAction(job: ParsedWorkflowJob, matches: (uses: string) => boolean): boolean {
+	const { steps, uses } = job.rawJob;
+	if (uses) return true;
+	return Array.isArray(steps) && steps.some((step) => step?.uses && matches(String(step.uses)));
+}
+
+/**
+ * Whether the job may upload or download artifacts. They stay with their run, so
+ * a pass of the job elsewhere left or took others.
+ */
+function exchangesArtifacts(job: ParsedWorkflowJob): boolean {
+	return runsAction(job, (uses) => ARTIFACT_ACTION.test(uses));
+}
+
+/**
+ * Whether the job runs an action whose own YAML or code, which only the runner
+ * sees, may read the run's context.
+ */
+export function runsOpaqueAction(job: ParsedWorkflowJob): boolean {
+	return runsAction(job, (uses) => !PLAIN_ACTION.test(uses));
+}
+
+/**
+ * Whether a pass of the job counts for its own run alone, as far as its YAML
+ * tells: it reads the run's context, exchanges artifacts, or takes an output
+ * from a job that does.
+ */
+export function boundToRun(plan: ParsedWorkflow, key: string): boolean {
+	const job = plan.jobs.get(key);
+	if (!job) return false;
+	const yaml = [plan.workflowEnv, plan.workflowDefaults, execution(job), job.runsOn];
+	if (usesRunContext(yaml) || exchangesArtifacts(job)) return true;
+	return readsContext(expressions(yaml), "needs") && job.needs.some((dep) => boundToRun(plan, dep));
+}
+
+/**
+ * Names what one cell of a job executes and all it consumes, so that two cells
+ * of one hash on one source tree do the same work.
+ *
+ * It holds the values the cell takes from its `needs:`, never the identity of
+ * the jobs that made them: a dependency that must run every time (it reads the
+ * commit, say) leaves its dependents reusable while it tells them the same.
+ * A cell that reads its run's context or is not resolved gets a hash of its
+ * run's own. What its actions do shows only once it ran: the runner reports it,
+ * and a pass that read its run or exchanged artifacts is not kept for others.
+ */
+export async function jobSpecHash(
 	plan: ParsedWorkflow,
 	job: ParsedWorkflowJob,
-	runId: string,
-	aggregates: Map<string, string>,
-	runInputs?: Record<string, unknown>,
-) {
-	const inputs = JSON.stringify([plan.workflowEnv, plan.workflowDefaults, job.rawJob]);
-	return {
-		v: 2,
-		workflowEnv: plan.workflowEnv ?? null,
-		workflowDefaults: plan.workflowDefaults ?? null,
-		jobKey: job.key,
-		job: stripJobForSpecHash(job.rawJob),
-		context: usesRunContext(inputs) ? runId : "",
-		upstream: [...job.needs].sort().map((dep) => `${dep}:${aggregates.get(dep) ?? ""}`),
-		...(runInputs && Object.keys(runInputs).length > 0 ? { inputs: runInputs } : {}),
-	};
-}
-
-async function computePlanSpecHashMaps(
-	plan: ParsedWorkflow,
-	runId: string,
-	runInputs?: Record<string, unknown>,
-): Promise<{
-	cellHashes: Map<string, string>;
-	jobAggregateHashes: Map<string, string>;
-}> {
-	// Sort job keys by topological layer so upstream needs hashes are computed first.
-	const byLayer = [...plan.jobOrder].sort(
-		(a, b) => (plan.jobs.get(a)?.layer ?? 0) - (plan.jobs.get(b)?.layer ?? 0),
+	inputs: JobInputs,
+): Promise<string> {
+	const { runId, runsOn, matrix, index, total, runInputs, needs } = inputs;
+	const executed = execution(job);
+	const yaml = [plan.workflowEnv, plan.workflowDefaults, executed, runsOn, matrix];
+	const evaluated = expressions(yaml);
+	const unresolved = !inputs.decided || yamlText([runsOn, matrix]).includes("${{");
+	return sha256Hex16(
+		canonicalJson({
+			v: 3,
+			workflowEnv: plan.workflowEnv ?? null,
+			workflowDefaults: plan.workflowDefaults ?? null,
+			jobKey: job.key,
+			job: executed,
+			runsOn,
+			matrix,
+			context: unresolved || usesRunContext(yaml) ? runId : "",
+			needs: consumedNeeds(evaluated, needs),
+			...(readsContext(evaluated, "strategy")
+				? { strategy: { index, total, definition: job.rawJob.strategy } }
+				: {}),
+			...(Object.keys(runInputs).length > 0 ? { inputs: runInputs } : {}),
+		}),
 	);
-	const cellHashes = new Map<string, string>();
-	const jobAggregateHashes = new Map<string, string>();
-
-	for (const key of byLayer) {
-		const job = plan.jobs.get(key)!;
-		const spec = jobSpec(plan, job, runId, jobAggregateHashes, runInputs);
-
-		const legDigests: string[] = [];
-		for (let idx = 0; idx < job.matrixCombos.length; idx++) {
-			const combo = job.matrixCombos[idx]!;
-			const resolvedRunsOn = job.runsOn.map((r) =>
-				interpolateMatrixExpr(r, combo, job.matrixCombos.length, idx),
-			);
-			const payload = canonicalJson({ ...spec, runsOn: resolvedRunsOn, matrix: combo });
-			const h = await sha256Hex16(payload);
-			cellHashes.set(`${key}\0${canonicalJson(combo)}`, h);
-			legDigests.push(h);
-		}
-		jobAggregateHashes.set(key, await sha256Hex16(legDigests.sort().join(",")));
-	}
-	return { cellHashes, jobAggregateHashes };
-}
-
-/**
- * Computes a Merkle-DAG SHA-256 spec hash for every expanded `(jobKey, matrixCombo)` cell.
- * Key format in the returned map: `${jobKey}\0${canonicalJson(matrixCombo)}`.
- *
- * Includes workflow-level `env`/`defaults`, the job's execution fields (omitting cosmetic `name`
- * and `strategy` so adding a new matrix leg doesn't invalidate sibling legs), the expanded
- * `matrixCombo` and interpolated `runs-on`, plus the sorted spec hashes of all upstream `needs:`
- * cells (so modifying an upstream build job invalidates downstream test jobs).
- */
-export async function computeJobSpecHashes(
-	plan: ParsedWorkflow,
-	runId = "",
-	runInputs?: Record<string, unknown>,
-): Promise<Map<string, string>> {
-	return (await computePlanSpecHashMaps(plan, runId, runInputs)).cellHashes;
-}
-
-/**
- * Computes distinct Merkle-DAG SHA-256 spec hashes for dynamically expanded matrix legs
- * (after `expandDynamicMatrix` resolves `fromJson(needs.*.outputs.*)`).
- */
-export async function computeDynamicJobLegSpecHashes(
-	plan: ParsedWorkflow,
-	jobKey: string,
-	combos: Array<Record<string, unknown>>,
-	runId = "",
-	runInputs?: Record<string, unknown>,
-): Promise<string[]> {
-	const job = plan.jobs.get(jobKey);
-	if (!job) return combos.map(() => "");
-	const { jobAggregateHashes } = await computePlanSpecHashMaps(plan, runId, runInputs);
-	const spec = jobSpec(plan, job, runId, jobAggregateHashes, runInputs);
-	const out: string[] = [];
-	for (let idx = 0; idx < combos.length; idx++) {
-		const combo = combos[idx]!;
-		const resolvedRunsOn = job.runsOn.map((r) =>
-			interpolateMatrixExpr(r, combo, combos.length, idx),
-		);
-		const payload = canonicalJson({ ...spec, runsOn: resolvedRunsOn, matrix: combo });
-		out.push(await sha256Hex16(payload));
-	}
-	return out;
 }
 
 /**

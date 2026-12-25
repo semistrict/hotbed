@@ -20,10 +20,10 @@ import {
 	readGzippedR2Slice,
 } from "../src/ci-gc.ts";
 import {
-	canonicalJson,
-	computeJobSpecHashes,
 	interpolateMatrixExpr,
+	jobSpecHash,
 	parseWorkflowPlan,
+	type JobInputs,
 } from "../src/ci-yaml.ts";
 import { CALLER_KEY } from "../src/connect-adapter.ts";
 import type { ControllerContext } from "../src/context.ts";
@@ -173,6 +173,9 @@ function makeMemoryR2() {
 					return hit.bytes.slice().buffer;
 				},
 			};
+		},
+		async delete(keys: string | string[]) {
+			for (const key of [keys].flat()) objects.delete(key);
 		},
 		async list(opts?: { prefix?: string; limit?: number }) {
 			const prefix = opts?.prefix ?? "";
@@ -379,15 +382,20 @@ function makeInMemoryCIHarness(
 					const cur = jobs.get(id);
 					if (cur) Object.assign(cur, patch);
 				},
-				findReusablePassingJob: (project: string, repo: string, sha: string, specHash: string) => {
-					const normSha = sha.trim().toLowerCase();
+				findReusablePassingJob: (
+					project: string,
+					repo: string,
+					source: string,
+					specHash: string,
+				) => {
 					const matches = [...jobs.values()]
 						.filter((j) => {
 							if (j.status !== "completed" || j.conclusion !== "success") return false;
-							if (!j.reusable || j.sha.toLowerCase() !== normSha || j.specHash !== specHash)
-								return false;
+							if (!j.reusable || j.reusedFromJobId || j.specHash !== specHash) return false;
 							const r = runs.get(j.runId);
-							return Boolean(r && r.project === project && r.repo === repo && r.clean);
+							return Boolean(
+								r && r.project === project && r.repo === repo && r.source === source && r.clean,
+							);
 						})
 						.sort((a, b) => b.endedAt - a.endedAt);
 					return matches[0] ? { ...matches[0] } : undefined;
@@ -488,7 +496,12 @@ function makeInMemoryCIHarness(
 		},
 		launched,
 		trials,
-		finish: (j: CIJobRow, conclusion: string, conflict?: CIJobRow) => {
+		finish: (
+			j: CIJobRow,
+			conclusion: string,
+			conflict?: CIJobRow,
+			reported: { outputs?: Record<string, string>; reads_run?: boolean } = {},
+		) => {
 			const marker = btoa(
 				JSON.stringify({
 					run_id: j.runId,
@@ -496,6 +509,7 @@ function makeInMemoryCIHarness(
 					attempt: j.attempt,
 					merge_conflict: conflict && { members: [{ job_id: conflict.id, sha: conflict.sha }] },
 					conclusion,
+					...reported,
 					sha: "c".repeat(40),
 				}),
 			);
@@ -1312,19 +1326,11 @@ jobs:
 	});
 });
 
-describe("computeJobSpecHashes (Merkle DAG job identity)", () => {
-	it("is invariant to cosmetic job name changes and unrelated matrix additions, but propagates upstream edits", async () => {
-		const baseYaml = `
+describe("jobSpecHash", () => {
+	const yaml = `
 name: CI
 on: [push, pull_request]
-env:
-  GO_ENV: prod
 jobs:
-  lint:
-    name: Lint
-    runs-on: ubuntu-24.04
-    steps:
-      - run: go vet ./...
   build:
     name: Build
     runs-on: ubuntu-24.04
@@ -1332,6 +1338,7 @@ jobs:
       - run: go build ./...
   test:
     needs: build
+    if: success()
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -1339,38 +1346,650 @@ jobs:
     steps:
       - run: go test -run \${{ matrix.slot }} ./...
 `;
-		const cosmeticYaml = baseYaml
-			.replace("name: Lint", "name: Static Lint (renamed)")
-			.replace("slot: [a, b]", "slot: [a, b, c]");
+	function hash(text: string, slot: string, changed: Partial<JobInputs> = {}) {
+		const plan = parseWorkflowPlan(text);
+		return jobSpecHash(plan, plan.jobs.get("test")!, {
+			runId: "run",
+			runsOn: "ubuntu-24.04",
+			matrix: { slot },
+			index: 0,
+			total: 2,
+			runInputs: {},
+			needs: { build: { result: "success", outputs: {} } },
+			decided: true,
+			...changed,
+		});
+	}
 
-		const upstreamChangedYaml = baseYaml.replace("go build ./...", "go build -tags extra ./...");
+	it("leaves out what a cell does not execute, and tells apart all it does", async () => {
+		const base = await hash(yaml, "a");
+		const same: Array<[string, Partial<JobInputs>?]> = [
+			[yaml.replace("needs: build", "name: Renamed\n    needs: build")],
+			[yaml.replace("slot: [a, b]", "slot: [a, b, c]"), { total: 3 }],
+			[yaml.replace("if: success()", "if: always()")],
+			// How an upstream is defined does not matter, only what it says.
+			[yaml.replace("go build", "go build -v")],
+			[yaml, { runId: "another" }],
+		];
+		for (const [text, inputs] of same) expect(await hash(text, "a", inputs), text).toBe(base);
+		const other: Array<[string, string, Partial<JobInputs>?]> = [
+			[yaml, "b"],
+			[yaml.replace("go test", "go test -v"), "a"],
+			[yaml.replace("jobs:", "env:\n  GO_ENV: prod\njobs:"), "a"],
+			[yaml, "a", { runsOn: "macos-15" }],
+			[yaml, "a", { runInputs: { fuzz: true } }],
+		];
+		for (const [text, slot, inputs] of other)
+			expect(await hash(text, slot, inputs), text + JSON.stringify(inputs)).not.toBe(base);
+	});
 
-		const contextual = parseWorkflowPlan(
-			baseYaml.replace("go build ./...", "echo ${{ github.sha }}"),
+	it("tells an output that is missing from an empty one", async () => {
+		const text = yaml.replace("go test", "go test -tags '${{ toJSON(needs.build.outputs.tag) }}'");
+		const needs = (outputs: Record<string, string>) => ({
+			needs: { build: { result: "success", outputs } },
+		});
+		expect(await hash(text, "a", needs({}))).not.toBe(await hash(text, "a", needs({ tag: "" })));
+		const same = async (a: Record<string, string>, b: Record<string, string>) =>
+			(await hash(text, "a", needs(a))) === (await hash(text, "a", needs(b)));
+		expect(await same({ Tag: "x", other: "1" }, { Tag: "x", other: "2" })).toBe(true);
+		expect(await same({ Tag: "x" }, { Tag: "y" })).toBe(false);
+		// The exact name wins. Without it any of those alike may.
+		expect(await same({ Tag: "1", tag: "x" }, { Tag: "2", tag: "x" })).toBe(true);
+		expect(await same({ Tag: "1", tag: "x" }, { Tag: "1", tag: "y" })).toBe(false);
+		expect(await same({ Tag: "1", TAG: "x" }, { Tag: "1", TAG: "y" })).toBe(false);
+	});
+
+	it("belongs to its run when anything it depends on is not resolved", async () => {
+		for (const unresolved of [
+			{ decided: false },
+			{ matrix: { slot: "${{ needs.build.outputs.slot }}" } },
+			{ runsOn: "${{ needs.build.outputs.runner }}" },
+		]) {
+			expect(await hash(yaml, "a", { ...unresolved, runId: "first" })).not.toBe(
+				await hash(yaml, "a", { ...unresolved, runId: "second" }),
+			);
+		}
+	});
+});
+
+/**
+ * Lets a run go to its end, each job passing with its outputs, and names the
+ * jobs that ran.
+ */
+async function runToEnd(
+	h: ReturnType<typeof makeInMemoryCIHarness>,
+	runId: string,
+	outputs: Record<string, Record<string, string>> = {},
+	opts: { reads_run?: boolean } = {},
+): Promise<string[]> {
+	const ran = new Set<string>();
+	for (let tick = 0; tick < 20 && h.runs.get(runId)!.status !== "completed"; tick++) {
+		h.elapse(5000);
+		await h.runner.tickCI();
+		await h.flush();
+		for (const j of h.jobs.values()) {
+			if (j.runId !== runId || j.status !== "running" || ran.has(j.id)) continue;
+			ran.add(j.id);
+			h.finish(j, "success", undefined, {
+				outputs: outputs[j.jobKey],
+				reads_run: opts.reads_run,
+			});
+		}
+	}
+	expect(h.runs.get(runId)).toMatchObject({ status: "completed", conclusion: "success" });
+	return [...ran].map((id) => id.slice(runId.length + 1)).sort();
+}
+
+describe("reuse of a pass across runs of one source", () => {
+	const ctx = makeFakeHandlerCtx();
+	const treeSha = "7".repeat(40);
+	// `changes` and `stamp` read their run, so each run has them again. All else
+	// is as reusable as what it takes from them.
+	const yaml = `
+name: CI
+on: [push, pull_request]
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: \${{ steps.plan.outputs.targets }}
+      code: \${{ steps.plan.outputs.code }}
+      note: \${{ steps.plan.outputs.note }}
+    steps:
+      - id: plan
+        run: plan \${{ github.event.pull_request.base.sha || github.event.before }}
+  unit:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: \${{ fromJson(needs.changes.outputs.targets) }}
+    steps:
+      - run: bazel test \${{ matrix.target }}
+  lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: make lint
+  report:
+    needs: [changes, lint]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo \${{ needs.changes.outputs.note }}
+  stamp:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: make release COMMIT=\${{ github.sha }}
+`;
+	const plan = (targets: string[], note = "all", code = "true") => ({
+		changes: { targets: JSON.stringify(targets), note, code },
+	});
+
+	let commit = 0;
+	/** Runs a new commit of the same tree to its end. */
+	async function run(
+		h: ReturnType<typeof makeInMemoryCIHarness>,
+		outputs: Record<string, Record<string, string>>,
+		workflowYaml = yaml,
+		request: { fresh?: boolean; event?: string } = {},
+		opts: Parameters<typeof runToEnd>[3] = {},
+	) {
+		const { id } = await start(h, workflowYaml, request);
+		const ran = await runToEnd(h, id, outputs, opts);
+		const jobs = [...h.jobs.values()].filter((j) => j.runId === id);
+		const reused = jobs
+			.filter((j) => j.reusedFromJobId)
+			.map((j) => j.id.slice(id.length + 1))
+			.sort();
+		return { id, ran, reused, jobs };
+	}
+
+	/** Starts a run of a new commit of the same tree. */
+	async function start(
+		h: ReturnType<typeof makeInMemoryCIHarness>,
+		workflowYaml = yaml,
+		request: { fresh?: boolean; event?: string } = {},
+	) {
+		return h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml,
+				sha: (++commit).toString(16).padStart(40, "0"),
+				treeSha,
+				event: "push",
+				...request,
+			}),
+			ctx,
+		) as Promise<{ id: string }>;
+	}
+
+	it("runs again what reads its run, and reuses what takes the same from it", async () => {
+		const h = makeInMemoryCIHarness();
+		const outputs = plan(["//a", "//b"]);
+		const first = await run(h, outputs);
+		expect(first.ran).toEqual(["changes", "lint", "report", "stamp", "unit-0", "unit-1"]);
+		const second = await run(h, outputs);
+		expect(second.ran).toEqual(["changes", "stamp"]);
+		expect(second.reused).toEqual(["lint", "report", "unit-0", "unit-1"]);
+		// A third takes them from the run that executed them, never from a copy.
+		const third = await run(h, outputs);
+		expect(third.ran).toEqual(["changes", "stamp"]);
+		for (const j of third.jobs.filter((j) => j.reusedFromJobId))
+			expect(j.reusedFromRunId).toBe(first.id);
+	});
+
+	it("runs exactly what takes something else from an upstream", async () => {
+		const h = makeInMemoryCIHarness();
+		await run(h, plan(["//a", "//b"]));
+		const other = await run(h, plan(["//new", "//b", "//a"], "some"));
+		// //a and //b moved to other places in the matrix and are still the same cells.
+		expect(other.ran).toEqual(["changes", "report", "stamp", "unit-0"]);
+		expect(other.reused).toEqual(["lint", "unit-1", "unit-2"]);
+		const none = await run(h, plan(["//a"], "all", "false"));
+		expect(none.ran).toEqual(["changes", "stamp"]);
+		expect(none.reused).toEqual([]);
+		expect(none.jobs.find((j) => j.jobKey === "lint")?.conclusion).toBe("skipped");
+	});
+
+	it("follows every way a job can read its run or its upstreams", async () => {
+		// What lint runs, and whether a pass of it counts when `changes` says the
+		// same again, and when it says something else in an output.
+		const cases: Array<[step: string, same: boolean, noteChanged: boolean]> = [
+			["run: make lint", true, true],
+			["run: echo ${{ needs.changes.outputs.code }} ${{ needs.changes.result }}", true, true],
+			["run: echo ${{ needs.changes.outputs.note }}", true, false],
+			["run: echo ${{ needs.Changes.outputs.NOTE }}", true, false],
+			["run: echo '${{ toJSON(needs) }}'", true, false],
+			["run: echo '${{ toJSON(needs.changes) }}'", true, false],
+			["run: echo ${{ needs['changes'].outputs.note }}", true, false],
+			["run: echo ${{ join(needs.*.outputs.note) }}", true, false],
+			["run: echo '${{ toJSON( needs ) }}'", true, false],
+			["run: echo '${{ needs }}'", true, false],
+			["run: echo my needs (all of them) ${{ env.HOME }} ${{ env['HOME'] }}", true, true],
+			["if: contains(needs.changes.outputs.note, 'a')\n        run: make lint", true, false],
+			["run: echo ${{ github.sha }}", false, false],
+			["run: echo '${{ toJSON (github) }}'", false, false],
+			["run: echo '${{ toJSON(env) }}'", false, false],
+			["run: echo ${{ env[format('{0}_SHA', 'GITHUB')] }}", false, false],
+			["if: github.ref_protected\n        run: make lint", false, false],
+			["run: echo ${{ github['sha'] }}", false, false],
+			["run: echo '${{ toJSON(github) }}'", false, false],
+			["run: echo $GITHUB_SHA", false, false],
+			["run: git diff $GITHUB_BASE_SHA", false, false],
+			["run: echo $GITHUB_RUN_ID", false, false],
+			["run: echo $HOTBED_CI_RUN_ID", false, false],
+			// The word starts a line, which an escaped newline would hide.
+			['run: |\n          test "${{\n          github.sha }}"', false, false],
+		];
+		// Unread by the controller's parser, so it may hold any of these.
+		cases.push(["&lint {run: make lint}", false, false], ["*lint", false, false]);
+		for (const [step, same, noteChanged] of cases) {
+			const h = makeInMemoryCIHarness();
+			const text = yaml.replace("run: make lint", step);
+			await run(h, plan(["//a"]), text);
+			expect((await run(h, plan(["//a"]), text)).reused.includes("lint"), step).toBe(same);
+			expect((await run(h, plan(["//a"], "new"), text)).reused.includes("lint"), step).toBe(
+				noteChanged,
+			);
+		}
+	});
+
+	it("runs every job that exchanges artifacts, and reuses those behind it", async () => {
+		const text = `
+name: Release
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: make build
+      - uses: actions/upload-artifact@v4
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: make package
+  lint:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: make lint
+`;
+		const h = makeInMemoryCIHarness();
+		await run(h, {}, text);
+		const again = await run(h, {}, text);
+		expect(again.ran).toEqual(["build", "package"]);
+		expect(again.reused).toEqual(["lint"]);
+	});
+
+	it("reuses a pass only while its large outputs can be read", async () => {
+		const text = `
+name: CI
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      log: \${{ steps.b.outputs.log }}
+    steps:
+      - id: b
+        run: make
+  use:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - run: use '\${{ needs.build.outputs.log }}'
+`;
+		const outputs = { build: { log: "long ".repeat(2000) } };
+		for (const [broken, reused] of [
+			["nothing", ["build", "use"]],
+			// `build` runs and says the same again, so `use` is still covered.
+			["gone", ["use"]],
+			["unreadable", ["use"]],
+		] as const) {
+			const h = makeInMemoryCIHarness();
+			await run(h, outputs, text);
+			const get = h.r2.bucket.get.bind(h.r2.bucket);
+			const output = [...h.r2.objects.keys()].find((key) => key.includes("/outputs/"))!;
+			if (broken === "gone") h.r2.objects.delete(output);
+			if (broken === "unreadable")
+				h.r2.bucket.get = (async (key: string) => {
+					if (key === output) throw new Error("storage is down");
+					return get(key);
+				}) as typeof get;
+			expect((await run(h, outputs, text)).reused, broken).toEqual(reused);
+		}
+	});
+
+	it("fails a job whose upstream output is lost instead of running it on a reference", async () => {
+		const text = `
+name: CI
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-24.04
+    outputs:
+      v: \${{ steps.v.outputs.v }}
+    steps:
+      - id: v
+        run: compute
+  b:
+    needs: a
+    runs-on: ubuntu-24.04
+    steps:
+      - run: use \${{ needs.a.outputs.v }}
+`;
+		const h = makeInMemoryCIHarness();
+		const { id } = await start(h, text);
+		await h.runner.tickCI();
+		await h.flush();
+		h.finish(h.jobs.get(`${id}/a`)!, "success", undefined, { outputs: { v: "x".repeat(9000) } });
+		const put = h.r2.bucket.put.bind(h.r2.bucket);
+		h.r2.bucket.put = (async (key: string, ...rest: [never]) =>
+			key.includes("/outputs/") ? { key, size: 1 } : put(key, ...rest)) as typeof put;
+		for (let i = 0; i < 3; i++) {
+			await h.runner.tickCI();
+			await h.flush();
+		}
+		expect(h.jobs.get(`${id}/b`)).toMatchObject({
+			status: "completed",
+			conclusion: "failure",
+			commandId: "",
+			errorMsg: expect.stringContaining("is lost"),
+		});
+	});
+
+	it("reuses a job with an action of its own only once the runner has read the action", async () => {
+		const text = yaml.replace("run: make lint", "uses: ./.github/actions/lint");
+		for (const [reads_run, reused] of [
+			[undefined, ["report", "unit-0"]],
+			// What the runner saw counts for a job without an action too.
+			[true, []],
+			[false, ["lint", "report", "unit-0"]],
+		] as const) {
+			const h = makeInMemoryCIHarness();
+			await run(h, plan(["//a"]), text, {}, { reads_run });
+			const again = await run(h, plan(["//a"]), text, {}, { reads_run });
+			expect(again.reused, String(reads_run)).toEqual(reused);
+		}
+	});
+
+	it("keeps a pass of a rerun only if the rerun changed nothing", async () => {
+		for (const [change, reused] of [
+			[{}, true],
+			[{ arch: "arm64" }, false],
+			[{ vmMemoryBytes: 64n << 30n }, false],
+			[{ env: ["CI_SKIP_SLOW=1"] }, false],
+		] as const) {
+			const h = makeInMemoryCIHarness();
+			const { id } = await run(h, plan(["//a"]));
+			await h.impl.rerunCINodes(
+				create(RerunCINodesRequestSchema, {
+					runId: id,
+					jobId: `${id}/lint`,
+					mode: CIRerunMode.CI_RERUN_MODE_SINGLE,
+					...change,
+					env: "env" in change ? [...change.env] : [],
+				}),
+				ctx,
+			);
+			expect(await runToEnd(h, id)).toEqual(["lint"]);
+			const again = await run(h, plan(["//a"]));
+			expect(again.reused.includes("lint"), Object.keys(change).join()).toBe(reused);
+		}
+	});
+
+	it("resolves a waiting job anew when what it needs runs again", async () => {
+		const text = `
+name: CI
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-24.04
+    outputs:
+      v: \${{ steps.v.outputs.v }}
+    steps:
+      - id: v
+        run: compute \${{ github.sha }}
+  b:
+    needs: a
+    runs-on: ubuntu-24.04
+    steps:
+      - run: use \${{ needs.a.outputs.v }}
+`;
+		const h = makeInMemoryCIHarness();
+		const { id } = await start(h, text);
+		const tick = async () => {
+			h.elapse(120_000);
+			await h.runner.tickCI();
+			await h.flush();
+		};
+		const rerunA = () =>
+			h.impl.rerunCINodes(
+				create(RerunCINodesRequestSchema, {
+					runId: id,
+					jobId: `${id}/a`,
+					mode: CIRerunMode.CI_RERUN_MODE_SINGLE,
+				}),
+				ctx,
+			);
+		await tick();
+		h.finish(h.jobs.get(`${id}/a`)!, "success", undefined, { outputs: { v: "X" } });
+		// b is resolved for X, and finds no room.
+		h.worker.busy = true;
+		await tick();
+		expect(h.jobs.get(`${id}/b`)).toMatchObject({ status: "queued", specHash: /./ });
+		await rerunA();
+		h.worker.busy = false;
+		h.elapse(120_000);
+		await runToEnd(h, id, { a: { v: "Y" } });
+		// What b did was for Y.
+		expect((await run(h, { a: { v: "Y" } }, text)).reused).toEqual(["b"]);
+		expect((await run(h, { a: { v: "X" } }, text)).reused).toEqual([]);
+
+		// While b runs it is too late: what it reads of a is of either execution.
+		const running = await start(h, text);
+		await tick();
+		h.finish(h.jobs.get(`${running.id}/a`)!, "success", undefined, { outputs: { v: "Z" } });
+		await tick();
+		const b = h.jobs.get(`${running.id}/b`)!;
+		expect(b).toMatchObject({ status: "running", reusable: 1 });
+		await h.impl.rerunCINodes(
+			create(RerunCINodesRequestSchema, {
+				runId: running.id,
+				jobId: `${running.id}/a`,
+				mode: CIRerunMode.CI_RERUN_MODE_SINGLE,
+			}),
+			ctx,
 		);
-		const first = await computeJobSpecHashes(contextual, "first");
-		const second = await computeJobSpecHashes(contextual, "second");
-		for (const [key, digest] of first)
-			expect(second.get(key) === digest).toBe(key.startsWith("lint\0"));
-		const hBase = await computeJobSpecHashes(parseWorkflowPlan(baseYaml));
-		const hCosmetic = await computeJobSpecHashes(parseWorkflowPlan(cosmeticYaml));
-		const hUpstream = await computeJobSpecHashes(parseWorkflowPlan(upstreamChangedYaml));
+		expect(h.jobs.get(b.id)).toMatchObject({ status: "running", reusable: 0 });
+	});
 
-		const emptyKey = (k: string) => `${k}\0${canonicalJson({})}`;
-		const matKey = (k: string, slot: string) => `${k}\0${canonicalJson({ slot })}`;
+	it("expands a matrix of a run from before jobs were resolved, and a rerun one without reuse", async () => {
+		const h = makeInMemoryCIHarness();
+		const outputs = plan(["//a", "//b"]);
+		await run(h, outputs);
+		for (const [row, ran] of [
+			[{ specHash: "of-the-old-planner" }, ["changes", "stamp"]],
+			[{ attempt: 2 }, ["changes", "stamp", "unit-0", "unit-1"]],
+		] as const) {
+			const { id } = await start(h);
+			Object.assign(h.jobs.get(`${id}/unit`)!, row);
+			expect(await runToEnd(h, id, outputs)).toEqual(ran);
+			expect(h.jobs.has(`${id}/unit`)).toBe(false);
+		}
+	});
 
-		// Cosmetic rename & added matrix leg 'c' must NOT invalidate lint, build, or test(a)/test(b).
-		expect(hCosmetic.get(emptyKey("lint"))).toBe(hBase.get(emptyKey("lint")));
-		expect(hCosmetic.get(emptyKey("build"))).toBe(hBase.get(emptyKey("build")));
-		expect(hCosmetic.get(matKey("test", "a"))).toBe(hBase.get(matKey("test", "a")));
-		expect(hCosmetic.get(matKey("test", "b"))).toBe(hBase.get(matKey("test", "b")));
-		expect(hCosmetic.get(matKey("test", "c"))).toBeTruthy();
-		expect(hCosmetic.get(matKey("test", "c"))).not.toBe(hCosmetic.get(matKey("test", "a")));
+	it("keeps fresh, scheduled and rerun jobs running", async () => {
+		const h = makeInMemoryCIHarness();
+		const outputs = plan(["//a"]);
+		const all = ["changes", "lint", "report", "stamp", "unit-0"];
+		await run(h, outputs);
+		expect((await run(h, outputs, yaml, { fresh: true })).ran).toEqual(all);
+		expect((await run(h, outputs, yaml, { event: "schedule" })).ran).toEqual(all);
+		const reused = await run(h, outputs);
+		expect(reused.reused).toContain("lint");
+		await h.impl.rerunCINodes(
+			create(RerunCINodesRequestSchema, {
+				runId: reused.id,
+				jobId: `${reused.id}/lint`,
+				mode: CIRerunMode.CI_RERUN_MODE_SINGLE,
+			}),
+			ctx,
+		);
+		expect(await runToEnd(h, reused.id)).toEqual(["lint"]);
+		expect(h.jobs.get(`${reused.id}/lint`)).toMatchObject({ attempt: 2, reusedFromJobId: "" });
+	});
 
-		// Editing `build` invalidates `build` and downstream `test`, but leaves independent `lint` untouched.
-		expect(hUpstream.get(emptyKey("lint"))).toBe(hBase.get(emptyKey("lint")));
-		expect(hUpstream.get(emptyKey("build"))).not.toBe(hBase.get(emptyKey("build")));
-		expect(hUpstream.get(matKey("test", "a"))).not.toBe(hBase.get(matKey("test", "a")));
+	it("does not report a pass for a job whose condition is false in this run", async () => {
+		const h = makeInMemoryCIHarness();
+		const text = `
+name: CI
+on: [push, pull_request]
+jobs:
+  publish:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: make publish
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: make test
+`;
+		await run(h, {}, text);
+		const pr = await run(h, {}, text, { event: "pull_request" });
+		expect(pr.ran).toEqual([]);
+		expect(pr.reused).toEqual(["test"]);
+		expect(pr.jobs.find((j) => j.jobKey === "publish")?.conclusion).toBe("skipped");
+	});
+
+	/** A GitHub repo with one CI job of one step, and a pull request on it. */
+	async function onGitHub(
+		step: string,
+		test: (repo: {
+			h: ReturnType<typeof makeInMemoryCIHarness>;
+			commits: { base: string; moved: string; head: string; squash: string };
+			/** Each delivers the event and names the run it got. */
+			pullRequest: (baseSha: string) => Promise<string>;
+			push: (sha: string) => Promise<string>;
+		}) => Promise<void>,
+	) {
+		const [base, moved, head, squash] = ["d", "e", "a", "b"].map((c) => c.repeat(40)) as [
+			string,
+			string,
+			string,
+			string,
+		];
+		const h = makeInMemoryCIHarness();
+		const hook = statusWebhook();
+		h.webhooks.set(hook.id, hook);
+		const workflowYaml = `name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - ${step}\n`;
+		h.workflows.set("wf", {
+			id: "wf",
+			project: "demo",
+			name: "ci",
+			repo: "demo",
+			workflowName: "CI",
+			workflowFile: "",
+			workflowYaml,
+			defaultRef: "refs/heads/main",
+			pushBranchesJson: '["**"]',
+			pushTagsJson: "[]",
+			pullRequest: 1,
+			cronsJson: "[]",
+			workflowDispatch: 0,
+			paused: 0,
+			keepOnFail: 1,
+			jobCount: 1,
+			matrixJobCount: 1,
+			jobKeysJson: '["test"]',
+			excludeJobsJson: "[]",
+			nextAt: 0,
+			lastRunId: "",
+			lastRunAt: 0,
+			createdAt: 1,
+			updatedAt: 1,
+		});
+		const original = globalThis.fetch;
+		globalThis.fetch = (async (input: unknown) => {
+			const url = String(input instanceof Request ? input.url : input);
+			if (url.includes(`/git/commits/${head}`))
+				return Response.json({ sha: head, tree: { sha: treeSha } });
+			if (url.includes(`/compare/${base}...${head}`)) return Response.json({ behind_by: 0 });
+			if (url.includes(`/compare/${moved}...${head}`)) return Response.json({ behind_by: 3 });
+			if (url.includes("/statuses/")) return Response.json({ id: 1 }, { status: 201 });
+			return Response.json({}, { status: 404 });
+		}) as typeof fetch;
+		let delivery = 0;
+		const deliver = async (event: string, payload: object) => {
+			const body = JSON.stringify({ repository: { full_name: "acme/demo" }, ...payload });
+			const res = await h.runner.handleGitHubWebhook(hook.id, {
+				event,
+				deliveryId: `d${++delivery}`,
+				signature256: await signGitHubWebhookBody(hook.secret, body),
+				body,
+			});
+			const { triggeredRuns } = JSON.parse(res.bodyJson) as { triggeredRuns: string[] };
+			expect(triggeredRuns).toHaveLength(1);
+			return triggeredRuns[0]!;
+		};
+		const pullRequest = (baseSha: string) =>
+			deliver("pull_request", {
+				action: "opened",
+				number: 5,
+				pull_request: {
+					number: 5,
+					head: { sha: head, ref: "feat", repo: { full_name: "acme/demo" } },
+					base: { sha: baseSha, ref: "main", repo: { full_name: "acme/demo" } },
+				},
+			});
+		const push = (sha: string) =>
+			deliver("push", {
+				ref: "refs/heads/main",
+				after: sha,
+				head_commit: { id: sha, tree_id: treeSha },
+			});
+		try {
+			await test({ h, commits: { base, moved, head, squash }, pullRequest, push });
+		} finally {
+			globalThis.fetch = original;
+		}
+	}
+
+	it("tells a pull request merged into a newer base from its head's own tree", () =>
+		onGitHub("run: make test", async ({ h, commits, pullRequest, push }) => {
+			const { base, moved, head, squash } = commits;
+			// Behind its base: what it tests is in no commit, and the head's tree is untested.
+			const behind = await pullRequest(moved);
+			expect(h.runs.get(behind)?.source).toBe(`${head}+${moved}`);
+			// Nor is the run under way the one of the head merged into another base.
+			const current = await pullRequest(base);
+			expect(current).not.toBe(behind);
+			expect(h.runs.get(current)?.source).toBe(treeSha);
+			expect(await runToEnd(h, behind)).toEqual(["test"]);
+			expect(await runToEnd(h, current)).toEqual(["test"]);
+			expect(await runToEnd(h, await pullRequest(moved))).toEqual([]);
+			// Up to date with its base, it tested the very tree its squash pushes.
+			const pushed = await push(squash);
+			expect(await runToEnd(h, pushed)).toEqual([]);
+			expect(h.jobs.get(`${pushed}/test`)?.reusedFromRunId).toBe(current);
+		}));
+
+	it("shares a run under way only if no unread action may tell two events apart", async () => {
+		for (const [step, shared] of [
+			["run: make test", true],
+			["uses: ./.github/actions/test", false],
+		] as const)
+			await onGitHub(step, async ({ commits, pullRequest }) => {
+				const first = await pullRequest(commits.base);
+				expect((await pullRequest(commits.base)) === first, step).toBe(shared);
+			});
 	});
 });
 
@@ -1401,7 +2020,7 @@ jobs:
       - run: echo deploy
 `;
 
-	it("reuses clean passing jobs across runs for the same SHA, copies R2 artifacts, and respects --fresh/dirty/env/schedule", async () => {
+	it("reuses clean passing jobs across runs for the same SHA and respects --fresh/dirty/env/schedule", async () => {
 		const h = makeInMemoryCIHarness();
 
 		// 1. Clean pre-PR run on shaA with a local git bundle.
@@ -1423,23 +2042,8 @@ jobs:
 		expect(run1.jobsReused).toBe(0);
 		expect(h.runs.get(run1Id)?.bundleObjectKey).toContain("__git_bundle__.tar");
 
-		// Simulate build + test-0..2 + deploy all completing successfully with outputs and an R2 artifact.
-		for (const j of h.jobs.values()) {
-			if (j.runId !== run1Id) continue;
-			j.status = "completed";
-			j.conclusion = "success";
-			j.durationMs = 1500;
-			j.endedAt = 20_000;
-			if (j.jobKey === "build") {
-				j.outputsJson = JSON.stringify({ binary_sha: "deadbeef" });
-			}
-		}
-		h.runs.get(run1Id)!.status = "completed";
-		h.runs.get(run1Id)!.conclusion = "success";
-		await h.r2.bucket.put(
-			`_ci/cluster-test/artifacts/${run1Id}/dist.tar`,
-			new Uint8Array([9, 8, 7]),
-		);
+		// build + test-0..2 + deploy all pass, with outputs.
+		await runToEnd(h, run1Id, { build: { binary_sha: "deadbeef" } });
 
 		// 2. Full reuse: a PR run for the same SHA & identical YAML completes immediately with 100% reuse.
 		const run2 = await h.impl.startCIRun(
@@ -1462,7 +2066,7 @@ jobs:
 		expect(run2Jobs.every((j) => j.reusedFromRunId === run1.id)).toBe(true);
 		expect(run2Jobs.find((j) => j.jobKey === "build")?.outputsJson).toContain("deadbeef");
 
-		// 3. Partial reuse: edit `deploy` step -> build + test(a,b,c) are reused, deploy runs, R2 artifact copied (not __git_bundle__).
+		// 3. Partial reuse: edit `deploy` step -> build + test(a,b,c) are reused, deploy runs.
 		const editedYaml = wfYaml.replace("echo deploy", "echo deploy-v2");
 		const run3 = await h.impl.startCIRun(
 			create(StartCIRunRequestSchema, {
@@ -1484,10 +2088,6 @@ jobs:
 		);
 		expect(run3Deploy?.status).toBe("queued");
 		expect(run3Deploy?.reusedFromRunId).toBe("");
-		expect(h.r2.objects.has(`_ci/cluster-test/artifacts/${run3.id}/dist.tar`)).toBe(true);
-		expect(h.r2.objects.has(`_ci/cluster-test/artifacts/${run3.id}/__git_bundle__.tar`)).toBe(
-			false,
-		);
 
 		// 4. --fresh bypasses reuse completely.
 		const runFresh = await h.impl.startCIRun(
@@ -2146,6 +2746,7 @@ jobs:
 					keepOnFail: 0,
 					extraEnvJson: "{}",
 					bundleObjectKey: "",
+					source: "",
 					fresh: 0,
 					webhookId: "",
 					githubRepo: "acme/demo",
@@ -2236,6 +2837,7 @@ jobs:
 				githubDeliveryId: "",
 				webhookId: "",
 				bundleObjectKey: "",
+				source: "",
 				createdAt,
 				startedAt: createdAt,
 				endedAt: status === "completed" ? createdAt + 1000 : 0,

@@ -48364,7 +48364,8 @@ type CIRun struct {
 	GithubPrNumber int32 `protobuf:"varint,25,opt,name=github_pr_number,json=githubPrNumber,proto3" json:"github_pr_number,omitempty"`
 	// True when this run tested a clean committed SHA with no custom env/overrides (eligible for SHA reuse).
 	Clean bool `protobuf:"varint,26,opt,name=clean,proto3" json:"clean,omitempty"`
-	// Number of jobs in this run satisfied by reusing prior passing results for the same SHA + spec hash.
+	// Number of jobs in this run satisfied by a pass of an earlier run: the same source
+	// tree, the same work, and the same values consumed from the jobs they need.
 	JobsReused int32 `protobuf:"varint,27,opt,name=jobs_reused,json=jobsReused,proto3" json:"jobs_reused,omitempty"`
 	// Root Git tree for the pinned commit, independent of its parents and metadata.
 	TreeSha string `protobuf:"bytes,28,opt,name=tree_sha,json=treeSha,proto3" json:"tree_sha,omitempty"`
@@ -48846,7 +48847,10 @@ type CIJob struct {
 	EstimatedDurationMs int64 `protobuf:"varint,26,opt,name=estimated_duration_ms,json=estimatedDurationMs,proto3" json:"estimated_duration_ms,omitempty"`
 	// GitHub Check Run ID when reported via the Checks API (empty otherwise).
 	GithubCheckRunId string `protobuf:"bytes,27,opt,name=github_check_run_id,json=githubCheckRunId,proto3" json:"github_check_run_id,omitempty"`
-	// Merkle-DAG SHA-256 fingerprint of the job's YAML spec, matrix cell, and upstream needs specs.
+	// SHA-256 fingerprint of what the job executes and consumes: its YAML, matrix cell, runner,
+	// and the results and outputs it takes from the jobs it needs. A job that reads its run's
+	// context (github.sha and the like) or exchanges artifacts has one of its run's own. Empty
+	// until every job it needs has completed.
 	SpecHash string `protobuf:"bytes,28,opt,name=spec_hash,json=specHash,proto3" json:"spec_hash,omitempty"`
 	// True when this job's passing result is eligible for source-based reuse by future runs.
 	Reusable bool `protobuf:"varint,29,opt,name=reusable,proto3" json:"reusable,omitempty"`
@@ -53647,9 +53651,9 @@ type CoveringCIJob struct {
 	// any branch), push (to any branch).
 	Events []string `protobuf:"bytes,7,rep,name=events,proto3" json:"events,omitempty"`
 	// A pass of hotbed ci trigger WORKFLOW --job JOB_KEY from a clean commit is
-	// reused by the run CI starts for the same Git tree: neither the job nor
-	// what it needs reads run context (github.sha and the like), which ties a
-	// pass to its own run.
+	// reused by the run CI starts for the same Git tree: the job neither reads
+	// run context (github.sha and the like) nor exchanges artifacts, which ties a
+	// pass to its own run, nor takes an output from a job that does.
 	Reusable bool `protobuf:"varint,8,opt,name=reusable,proto3" json:"reusable,omitempty"`
 	// The checkout changes this workflow from its registered copy: CI runs the
 	// changed one on the change, but hotbed ci trigger of a commit not yet

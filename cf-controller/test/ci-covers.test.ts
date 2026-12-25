@@ -397,7 +397,7 @@ jobs:
 		expect(covers(BUILD_YML, ["go", "vet", "./..."], PUSH, ["test-linux"])).toEqual([]);
 	});
 
-	it("says a pass is reusable only when neither the job nor what it needs reads run context", () => {
+	it("says a pass is reusable unless the job reads run context or takes something from a job that does", () => {
 		const yaml = (env: string) => `
 on: pull_request
 ${env}
@@ -420,7 +420,21 @@ jobs:
 			"      - run: make build",
 			"      - run: make build STAMP=${{ github.sha }}",
 		);
-		expect(covers(upstreamReads, ["make", "test"])[0]?.reusable).toBe(false);
+		expect(covers(upstreamReads, ["make", "test"])[0]?.reusable).toBe(true);
+		for (const taken of [
+			"env:\n      BUILT: ${{ needs.build.outputs.path }}",
+			"env:\n      BUILT: ${{ toJSON(needs) }}",
+		]) {
+			const consumes = upstreamReads.replace("needs: [build]", `needs: [build]\n    ${taken}`);
+			expect(covers(consumes, ["make", "test"])[0]?.reusable, taken).toBe(false);
+		}
+		const artifact = upstreamReads
+			.replace("  test:", "      - uses: actions/upload-artifact@v4\n  test:")
+			.replace(
+				"      - run: make test",
+				"      - uses: actions/download-artifact@v4\n      - run: make test",
+			);
+		expect(covers(artifact, ["make", "test"])[0]?.reusable).toBe(false);
 	});
 });
 
