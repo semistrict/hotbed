@@ -1,5 +1,7 @@
 // Random IDs and names, and content hashes.
 
+import { ErrorCode, hotbedError } from "./errors.ts";
+
 export function bytesToHex(bytes: Uint8Array): string {
 	let out = "";
 	for (let i = 0; i < bytes.length; i++) {
@@ -39,7 +41,7 @@ function randomBase32(chars: number): string {
 	return out;
 }
 
-export const MAX_COMMAND_DESCRIPTION_LEN = 120;
+const MAX_COMMAND_DESCRIPTION_LEN = 120;
 const MAX_COMMAND_SLUG_LEN = 16;
 const COMMAND_SLUG_MIN_WORD_CUT = 8;
 const COMMAND_SLUG_SUFFIX_LEN = 4;
@@ -74,6 +76,32 @@ export function commandSlug(desc: string): string {
 		slug = cut.replace(/-+$/g, "");
 	}
 	return slug;
+}
+
+/**
+ * A command's description as it is kept, "" for none, or why it is refused
+ * (matching Go's worker.ValidateDescription).
+ */
+export function checkCommandDescription(raw: string): string {
+	const desc = raw.trim();
+	if (!desc) return "";
+	if (desc.includes("\n") || desc.includes("\r")) {
+		throw hotbedError(ErrorCode.InvalidArgs, "--description must be a single line");
+	}
+	const runes = Array.from(desc).length;
+	if (runes > MAX_COMMAND_DESCRIPTION_LEN) {
+		throw hotbedError(
+			ErrorCode.InvalidArgs,
+			`--description is ${runes} characters (max ${MAX_COMMAND_DESCRIPTION_LEN}): keep it short`,
+		);
+	}
+	if (!commandSlug(desc)) {
+		throw hotbedError(
+			ErrorCode.InvalidArgs,
+			`--description ${JSON.stringify(desc)} has no letters or digits to build a command ID slug from`,
+		);
+	}
+	return desc;
 }
 
 /**

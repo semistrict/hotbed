@@ -285,6 +285,35 @@ func TestScheduledRunThatCannotStart(t *testing.T) {
 	}
 }
 
+// A command every run would refuse is refused when it is scheduled, and
+// leaves no schedule, nor changes the one it would have replaced.
+func TestScheduleRefusesWhatItsRunsWould(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	add := func(name, description string) []string {
+		return []string{"schedule", "add", name, "-r", "app", "--cron", nightly, "-d", description, "--", "true"}
+	}
+	c.ok(nil, add("kept", strings.Repeat("x", 120))...)
+	for _, tt := range []struct{ description, want string }{
+		{strings.Repeat("x", 121), "--description is 121 characters (max 120): keep it short"},
+		{"two\nlines", "--description must be a single line"},
+		{"!!!", "has no letters or digits"},
+	} {
+		for _, name := range []string{"new", "kept"} {
+			if _, e := c.fails(add(name, tt.description)...); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, tt.want) {
+				t.Errorf("schedule add %s -d %q = %+v, want %q", name, tt.description, e, tt.want)
+			}
+		}
+	}
+	if _, e := c.fails("schedule", "show", "new"); e.Code != api.CodeNotFound {
+		t.Errorf("show of the refused schedule: %+v", e)
+	}
+	if got := c.schedule("kept").Command.Description; got != strings.Repeat("x", 120) {
+		t.Errorf("the schedule a refused add would have replaced now has description %q", got)
+	}
+}
+
 // A schedule may explicitly pin --node (though discouraged): PutSchedule
 // returns a discouragement reminder, runs go to the pinned node despite load,
 // and an unknown node fails with NOT_STARTED.

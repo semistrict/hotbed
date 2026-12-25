@@ -22,6 +22,8 @@ hotbed schedule run nightly                 # a run now; prints its session, for
   fail over when that host is offline or busy; prefer `--arch` and resource requirements unless the
   schedule specifically needs one host). Nothing persists between runs except what the command
   keeps outside the workspace (such as what it pushes to git).
+- **Waiting for room.** A run that no node has room for waits 15 minutes, then ends as not started;
+  give one that needs a busy node longer with `--queue-limit 6h`.
 - **Its session's end.** A run is never abandoned while its command runs. One that succeeds ends
   its session. One that fails keeps it for the idle hour, so you can `hotbed run -s SESSION -r REPO --
   ...` in its workspace to look; its log stays (`hotbed logs COMMAND`).

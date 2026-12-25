@@ -2186,16 +2186,18 @@ export function createCIService(
 						memoryEstimateBytes: memEst.memoryBytes,
 					}),
 				}),
-				launchAc.signal,
 				{
-					queue: memoryQueue,
-					jobId: job.id,
-					now: ctrl.now(),
-					scheduled: run.event === "schedule",
-				},
-				{
-					project: run.project,
-					ensure: ensureJobSession,
+					signal: launchAc.signal,
+					ciWait: {
+						queue: memoryQueue,
+						jobId: job.id,
+						now: ctrl.now(),
+						scheduled: run.event === "schedule",
+					},
+					lazySession: {
+						project: run.project,
+						ensure: ensureJobSession,
+					},
 				},
 			);
 			// Unit tests that stub ws.createWhenFree do not invoke lazySession.ensure;
