@@ -169,6 +169,13 @@ func (r *testRun) bash(t *testing.T, script string) (stdout, stderr string, exit
 	return wrote[0], wrote[1], cmd.ProcessState.ExitCode()
 }
 
+// count is how many commands were kept.
+func (r *testRun) count() int32 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return int32(len(r.ended))
+}
+
 // kept is what command n wrote, as it was kept.
 func (r *testRun) kept(t *testing.T, n int32) string {
 	t.Helper()
@@ -427,12 +434,57 @@ func TestEndedByItsFilterIsNoFailure(t *testing.T) {
 hotbed-keep seq 1000000 | head -1; echo ${PIPESTATUS[0]}
 hotbed-keep sh -c 'seq 1000000; exit $?' | head -1; echo ${PIPESTATUS[0]}
 hotbed-keep sh -c 'echo 1; sleep 0.3; exit 3' | head -1; echo ${PIPESTATUS[0]}
-hotbed-keep sh -c 'echo 1; kill -PIPE $$' | cat; echo ${PIPESTATUS[0]}`)
-	if want := "1\n141\n1\n141\n1\n3\n1\n141\n"; out != want {
+hotbed-keep sh -c 'echo 1; kill -PIPE $$' | cat; echo ${PIPESTATUS[0]}
+# Its filter leaves only once it is gone, and what it left running is not.
+hotbed-keep sh -c 'while [ ! -e done ]; do sleep 0.05; done & echo $$ >pid; kill -PIPE $$' |
+  (until [ -s pid ]; do sleep 0.05; done; while kill -0 $(cat pid) 2>/dev/null; do sleep 0.05; done)
+echo ${PIPESTATUS[0]}; touch done`)
+	if want := "1\n141\n1\n141\n1\n3\n1\n141\n141\n"; out != want {
 		t.Errorf("the script shows %q (%q), want %q", out, errs, want)
 	}
-	if !slices.Equal(r.failed, []int32{3, 4}) {
-		t.Errorf("%v failed, want 3, on its own, and 4, whose filter was still there", r.failed)
+	if !slices.Equal(r.failed, []int32{3, 4, 5}) {
+		t.Errorf("%v failed, want 3, on its own, and 4 and 5, whose filters were still there", r.failed)
+	}
+}
+
+// What LossyPipes says to run instead shows what the script did, and keeps
+// what its filters drop.
+func TestKeepingWorks(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ script, lost string }{
+		"a heredoc":            {"cd /\ncat 2>&1 <<'X' | tail -1\nwhy\nlast\nX\necho $PWD", "why"},
+		"dropped twice":        {"sh -c 'echo why; echo FAIL' 2>&1 | grep FAIL | sh -c 'cat; echo end' 2>&1 | tail -1", "why"},
+		"a filter's own":       {"sh -c 'echo why; echo FAIL' 2>&1 | grep FAIL |& tail", "why"},
+		"a pipe in a pipe":     {"(sh -c 'echo why; echo FAIL' 2>&1 | grep FAIL; echo end) 2>&1 | tail -1", "why"},
+		"a builtin":            {"shopt 2>&1 | grep extglob", "nullglob"},
+		"a function":           {"f() { echo why; ls /none; echo FAIL; }; f 2>&1 | grep FAIL", "/none"},
+		"a quoted name":        {`"sh" -c 'echo why; echo FAIL' 2>&1 | "grep" "FAIL"`, "why"},
+		"a filter run by env":  {"sh -c 'echo why; echo FAIL' 2>&1 | env LC_ALL=C grep FAIL", "why"},
+		"errors alone":         {"sh -c 'echo out; echo why >&2; echo FAIL >&2' 2>&1 >/dev/null | grep FAIL", "why"},
+		"errors past its keep": {"hotbed-keep sh -c 'echo out; echo why >&2; echo FAIL >&2' 2>&1 >/dev/null | grep FAIL", "why"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newTestRun(t)
+			want, _, wantExit := r.bash(t, tc.script)
+			if strings.Contains(want, tc.lost) {
+				t.Fatalf("%q loses nothing: it shows %q", tc.script, want)
+			}
+			before := r.count()
+			args := []string{"bash", "-c", tc.script}
+			_, keeping := LossyPipes(args)
+			script := changed(args, keeping)
+			if out, errs, exit := r.bash(t, script); out != want || exit != wantExit {
+				t.Errorf("%q shows %q (%q), exit %d, want %q, exit %d", script, out, errs, exit, want, wantExit)
+			}
+			var kept string
+			for n := before + 1; n <= r.count(); n++ {
+				kept += r.kept(t, n)
+			}
+			if !strings.Contains(kept, tc.lost) {
+				t.Errorf("%q keeps %q, without %q", script, kept, tc.lost)
+			}
+		})
 	}
 }
 
@@ -508,8 +560,8 @@ func TestRecordedBeforeItIsAnswered(t *testing.T) {
 	}
 	_, _ = rec.Write([]byte("out\n"))
 	r.failing.Store(2)
-	exit := 3
-	must(t, rec.finish(&exit))
+	exit := int32(3)
+	must(t, rec.finish(End{Code: &exit}))
 	if c := r.ended[1]; c.GetExitCode() != 3 || !c.Ended {
 		t.Errorf("hotbed-keep ended with the record saying %v of its command", c)
 	}
@@ -569,8 +621,8 @@ func TestWorkerThatTakesNothingIsGivenUp(t *testing.T) {
 				_, _ = rec.Write([]byte(strings.Repeat("x", 999) + "\n"))
 			}
 			_, _ = rec.Write([]byte("the end\n"))
-			exit := 1
-			if err := rec.finish(&exit); err == nil || !strings.Contains(err.Error(), "no space left on device") {
+			exit := int32(1)
+			if err := rec.finish(End{Code: &exit}); err == nil || !strings.Contains(err.Error(), "no space left on device") {
 				t.Errorf("finish = %v, want why the output was not kept", err)
 			}
 			if c := r.ended[1]; c.GetExitCode() != 1 || !strings.Contains(c.GetLost(), "did not take it for 200ms") {

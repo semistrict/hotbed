@@ -43,7 +43,7 @@ func pass(from *os.File, rec *recorder, errs bool) {
 			return
 		}
 	}
-	rec.left = true
+	rec.left.Store(true)
 	rest, whole := cutOff(from)
 	if len(rest) > 0 {
 		_, _ = rec.Write(rest)

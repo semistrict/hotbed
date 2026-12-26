@@ -118,35 +118,37 @@ func run(args []string) int {
 		// of the command it is for.
 		leaveGroup()
 		pass(os.Stdin, rec, sameFile(os.Stdout, os.Stderr))
-		finish(rec, nil)
+		finish(rec, End{})
 		return 0
 	}
-	code := runKept(args, rec)
-	finish(rec, &code)
+	code, cutOff := runKept(args, rec)
+	c := int32(code)
+	finish(rec, End{Code: &c, CutOff: cutOff})
 	return code
 }
 
-func finish(rec *recorder, code *int) {
-	if err := rec.finish(code); err != nil {
+func finish(rec *recorder, end End) {
+	if err := rec.finish(end); err != nil {
 		say("some of the output was not kept: %v", err)
 	}
 }
 
 // runKept runs args, its output passed on and kept, and returns its exit
-// status as a shell has it. Like who reads the pipe it stands in, it waits
-// until nothing holds the output any more; not, though, once they left.
-func runKept(args []string, rec *recorder) int {
+// status as a shell has it, and whether it ended of its reader having left.
+// Like who reads the pipe it stands in, it waits until nothing holds the
+// output any more; not, though, once they left.
+func runKept(args []string, rec *recorder) (code int, cutOff bool) {
 	path, code, err := look(args[0])
 	if err != nil {
 		// Kept as well: its stderr may be going into a filter.
 		fmt.Fprintf(rec, "%s: %v\n", Name, err)
 		say("%v", err)
-		return code
+		return code, false
 	}
 	out, w, err := os.Pipe()
 	if err != nil {
 		say("%v", err)
-		return exitCannot
+		return exitCannot, false
 	}
 	cmd := &exec.Cmd{Path: path, Args: args, Stdin: os.Stdin, Stdout: w, Stderr: os.Stderr}
 	errs := sameFile(os.Stdout, os.Stderr)
@@ -166,7 +168,7 @@ func runKept(args []string, rec *recorder) int {
 		err = fmt.Errorf("%s: %w", args[0], errors.Unwrap(err))
 		fmt.Fprintf(rec, "%s: %v\n", Name, err)
 		say("%v", err)
-		return exitCannotExec
+		return exitCannotExec, false
 	}
 	if len(ignored) > 0 {
 		// Only now: the command is to start ignoring them too, as its script
@@ -186,12 +188,16 @@ func runKept(args []string, rec *recorder) int {
 		pass(out, rec, errs)
 	}()
 	_ = cmd.Wait()
+	// One left by now, that is: what the command left behind may well outlive
+	// its reader, and it did not end of that.
+	code = exitCode(cmd.ProcessState)
+	cutOff = rec.left.Load() && code == exitSignal+int(syscall.SIGPIPE)
 	// One that comes from here on ends hotbed-keep, waiting for what the
 	// command left behind.
 	signal.Stop(signals)
 	close(signals)
 	<-passed
-	return exitCode(cmd.ProcessState)
+	return code, cutOff
 }
 
 func exitCode(st *os.ProcessState) int {

@@ -154,9 +154,12 @@ func TestLossyPipeIsRefused(t *testing.T) {
 		code, e := c.fails(append(args, "--", "sh", "-c", "cd app; "+lossy+"; make 2>&1 | tail -3")...)
 		if code != exitError || e.Code != api.CodePipeDropsOutput || e.Retryable ||
 			!strings.Contains(e.Message, "\n    grep drops the rest of: "+lossy+"\n    tail drops the rest of: make 2>&1 | tail -3") ||
-			!strings.Contains(e.Suggestion, "\n    "+fixed+"\n    hotbed-keep make 2>&1 | tail -3\n") || !strings.Contains(e.Suggestion, "--allow-lossy-pipe") {
+			!strings.Contains(e.Suggestion, "\n    cd app; "+fixed+"; hotbed-keep make 2>&1 | tail -3\n") || !strings.Contains(e.Suggestion, "--allow-lossy-pipe") {
 			t.Errorf("%s of a lossy pipe: exit %d, %+v; want it refused, naming both pipes and what keeps their output", what, code, e)
 		}
+	}
+	if _, e := c.fails(append(run(), "--", "sh", "-c", "cd app\n"+lossy+"\necho done")...); !strings.Contains(e.Suggestion, ":\n    line 2: "+fixed+"\n") {
+		t.Errorf("a script of three lines gets %+v, want only the one to change", e)
 	}
 	var ps pb.ListCommandsResponse
 	if c.ok(&ps, "ps", "-s", "pipe-owl"); len(ps.Commands) != 0 {

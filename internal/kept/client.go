@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 )
 
@@ -48,9 +48,10 @@ type recorder struct {
 	say    func(format string, args ...any)
 	giveUp time.Duration
 	n      int32
-	// left says that what read the output left before its end, and cut, when
-	// not empty, why some of it may be missing then, though all of buf is sent.
-	left bool
+	// left says that what read the output left before its end: set before the
+	// command can learn of it. cut is why some of the output may be missing
+	// then, though all of buf is sent, or empty.
+	left atomic.Bool
 	cut  string
 
 	wake chan struct{} // signalled as more is written
@@ -115,17 +116,17 @@ func (r *recorder) Write(p []byte) (int, error) {
 }
 
 // finish waits until the worker has all of the output, or will not have it,
-// then tells it how the command ended (code nil for a pipe), and why the rest
-// of the output is missing if it is. It returns why some of this was not kept.
-func (r *recorder) finish(code *int) error {
+// then tells it how the command ended, and why the rest of the output is
+// missing if it is. It returns why some of this was not kept.
+func (r *recorder) finish(end End) error {
 	close(r.done)
 	<-r.idle
 	how, patience := url.Values{}, r.giveUp
-	if code != nil {
-		how.Set("exit", strconv.Itoa(*code))
-		if r.left && *code == exitSignal+int(syscall.SIGPIPE) {
-			how.Set("cutoff", "1")
-		}
+	if end.Code != nil {
+		how.Set("exit", strconv.Itoa(int(*end.Code)))
+	}
+	if end.CutOff {
+		how.Set("cutoff", "1")
 	}
 	if r.failed != nil {
 		how.Set("lost", r.failed.Error())

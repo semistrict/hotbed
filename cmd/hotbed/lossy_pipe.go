@@ -16,17 +16,23 @@ import (
 // why a rare failure failed is then nowhere (board 20007). It says what to run
 // instead, which keeps all of it and changes nothing else.
 func refuseLossyPipes(args []string) error {
-	lossy := kept.LossyPipes(args)
+	lossy, keeping := kept.LossyPipes(args)
 	if len(lossy) == 0 {
 		return nil
 	}
 	var drops, keeps strings.Builder
 	for _, l := range lossy {
 		fmt.Fprintf(&drops, "\n    %s drops the rest of: %s", l.Filter, l.Pipe)
-		fmt.Fprintf(&keeps, "\n    %s", l.Kept)
+	}
+	for _, l := range keeping {
+		keeps.WriteString("\n    ")
+		if l.Number > 0 {
+			fmt.Fprintf(&keeps, "line %d: ", l.Number)
+		}
+		keeps.WriteString(l.Text)
 	}
 	return api.Errorf(api.CodePipeDropsOutput, "its script drops output for good, errors too:%s", drops.String()).
-		WithSuggestion(fmt.Sprintf("keep all of it, to read with hotbed output ID --kept N, whatever the filter shows:%s\n"+
+		WithSuggestion(fmt.Sprintf("keep all of it, to read with hotbed output ID --kept N, whatever the filter shows, with this in the script instead:%s\n"+
 			"  or pass --allow-lossy-pipe if no one will want the rest", keeps.String()))
 }
 

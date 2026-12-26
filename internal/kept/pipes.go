@@ -18,33 +18,74 @@ type LossyPipe struct {
 	// Filter is the program that drops output: grep, rg, head, tail and the
 	// like.
 	Filter string
-	// Kept is the pipe with hotbed-keep where it keeps all of the output.
-	Kept string
 }
 
-// filterTools are the programs that let only some of their input by.
-var filterTools = map[string]bool{
-	"grep": true, "egrep": true, "fgrep": true, "rg": true, "ag": true, "ack": true,
-	"head": true, "tail": true,
+// Line is a line of a script.
+type Line struct {
+	Number int // from 1; 0 for the only one
+	Text   string
 }
 
 // LossyPipes finds the lossy pipes of the shell script that the command args
-// runs (sh -c 'make 2>&1 | grep FAIL'), in order: nil for none, for a command
-// that is no such script, or for a script that does not parse.
+// runs (sh -c 'make 2>&1 | grep FAIL'): none for a command that is no such
+// script, or for a script that does not parse. keeping are the lines that,
+// in place of the script's own, have hotbed-keep keep all of it.
 //
 // A pipe of a command's output alone is not one, as its errors still show;
 // nor is one inside what the script does for itself (a $(…), a <(…), an if's
 // condition, a quiet grep, a filter whose output goes to a file) (#17034).
-func LossyPipes(args []string) []LossyPipe {
-	script, ok := shellScript(args)
+func LossyPipes(args []string) (lossy []LossyPipe, keeping []Line) {
+	shell, script, ok := shellScript(args)
 	if !ok {
-		return nil
+		return nil, nil
 	}
+	for _, l := range findLossy(shell, script) {
+		lossy = append(lossy, l.LossyPipe)
+	}
+	if lossy == nil {
+		return nil, nil
+	}
+	was, now := strings.Split(script, "\n"), strings.Split(keepAll(shell, script), "\n")
+	for i := range now {
+		switch {
+		case len(now) == 1:
+			keeping = append(keeping, Line{Text: now[i]})
+		case now[i] != was[i]:
+			keeping = append(keeping, Line{Number: i + 1, Text: now[i]})
+		}
+	}
+	return lossy, keeping
+}
+
+// keepAll is script with hotbed-keep wherever it drops output. One pipe is
+// mended at a time, and what comes of it looked at anew: that may be all
+// another one needed, or not yet all that this one does.
+func keepAll(shell, script string) string {
+	for {
+		lossy := findLossy(shell, script)
+		if len(lossy) == 0 {
+			return script
+		}
+		fix := lossy[0]
+		script = script[:fix.at] + fix.put + script[fix.at:]
+	}
+}
+
+// lossyPipe is one found, and what to put where in its script to keep what its
+// Filter drops. Putting it there adds no line.
+type lossyPipe struct {
+	LossyPipe
+	put string
+	at  uint
+}
+
+// findLossy finds the lossy pipes of script, those inside others first.
+func findLossy(shell, script string) []lossyPipe {
 	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(script), "")
 	if err != nil {
 		return nil
 	}
-	p := pipeFinder{script: script, funcs: map[string]*syntax.Stmt{}, calling: map[string]bool{}}
+	p := pipeFinder{shell: shell, script: script, funcs: map[string]*syntax.Stmt{}, calling: map[string]bool{}}
 	syntax.Walk(f, func(n syntax.Node) bool {
 		if d, ok := n.(*syntax.FuncDecl); ok && d.Name != nil {
 			p.funcs[d.Name.Value] = d.Body
@@ -56,11 +97,11 @@ func LossyPipes(args []string) []LossyPipe {
 }
 
 type pipeFinder struct {
-	script string
-	funcs  map[string]*syntax.Stmt // the functions the script defines
+	shell, script string
+	funcs         map[string]*syntax.Stmt // the functions the script defines
 	// calling are those whose bodies are being looked into.
 	calling map[string]bool
-	found   []LossyPipe
+	found   []lossyPipe
 }
 
 func (p *pipeFinder) walk(n syntax.Node) {
@@ -86,10 +127,10 @@ func (p *pipeFinder) walk(n syntax.Node) {
 				return true
 			}
 			stages := pipeStages(n)
-			p.check(stages)
 			for _, s := range stages {
 				p.walk(s.stmt)
 			}
+			p.check(stages)
 			return false
 		}
 		return true
@@ -147,7 +188,8 @@ func (p *pipeFinder) check(stages []pipeStage) {
 		}
 		if keepsInput(s.stmt) {
 			loose = nil
-		} else if down := after(stages, i, elsewhere); down != elsewhere && p.errorsOf(s, down, elsewhere)[down] {
+		}
+		if down := after(stages, i, elsewhere); down != elsewhere && p.errorsOf(s, down, elsewhere)[down] {
 			loose = append(loose, i)
 		}
 	}
@@ -224,10 +266,7 @@ func (p *pipeFinder) errorsOfPipe(stages []pipeStage, out, errs place) places {
 		loose := from != elsewhere && ps[from]
 		delete(ps, from)
 		from = after(stages, i, out)
-		if keepsInput(s.stmt) {
-			continue
-		}
-		if loose {
+		if loose && !keepsInput(s.stmt) {
 			to, _ := redirected(s.stmt.Redirs, from, errs)
 			ps[to] = true
 		}
@@ -240,7 +279,7 @@ func (p *pipeFinder) errorsOfCall(call *syntax.CallExpr, out, errs place) places
 	if len(call.Args) == 0 || errs == elsewhere && out == elsewhere {
 		return nil
 	}
-	name := call.Args[0].Lit()
+	name := literal(call.Args[0])
 	if body := p.funcs[name]; body != nil {
 		if p.calling[name] {
 			return nil // what it does is being looked into already
@@ -249,48 +288,44 @@ func (p *pipeFinder) errorsOfCall(call *syntax.CallExpr, out, errs place) places
 		defer delete(p.calling, name)
 		return p.errorsOfAll([]*syntax.Stmt{body}, out, errs)
 	}
-	if errs == elsewhere || saysNothing[name] || namesKeep(call) {
+	if errs == elsewhere || namesKeep(call.Args) && errs == out {
+		return nil // hotbed-keep has the errors that go where the output does
+	}
+	tool := program(inner(call.Args)[0])
+	if _, filter := filters[tool]; filter || quiet[tool] {
 		return nil
 	}
 	return places{errs: true}
-}
-
-// saysNothing are the shell's own commands that a script is held together by,
-// with nothing to say that it does not know: no one looks for their errors.
-var saysNothing = map[string]bool{
-	":": true, "true": true, "false": true, "[": true, "test": true, "echo": true, "printf": true, "sleep": true,
-	"cd": true, "pushd": true, "popd": true, "set": true, "shift": true, "unset": true, "export": true, "trap": true,
-	"wait": true, "exit": true, "return": true, "break": true, "continue": true, "read": true, "umask": true, "ulimit": true,
 }
 
 // add adds the pipe of stages, whose filter is tool: loose are the stages
 // before it whose errors reach it, at at, unkept.
 func (p *pipeFinder) add(stages []pipeStage, loose []int, at int, tool string) {
 	start, end := stages[0].stmt.Pos().Offset(), stages[len(stages)-1].stmt.End().Offset()
-	pipe := p.script[start:end]
-	// Before the one program all of it is from, hotbed-keep has its name and
-	// how it ended too; else it keeps what reaches the filter.
-	put, where := Name+" | ", stages[at].stmt.Pos().Offset()
-	if len(loose) == 1 && p.canPrefix(stages[loose[0]]) {
-		put, where = Name+" ", callOf(stages[loose[0]].stmt).Args[0].Pos().Offset()
+	l := lossyPipe{
+		LossyPipe: LossyPipe{Pipe: strings.TrimSpace(strings.TrimSuffix(p.script[start:end], ";")), Filter: tool},
+		// Before the one program all of it is from, hotbed-keep has its name
+		// and how it ended too; else it keeps what reaches the filter.
+		put: Name + " | ", at: stages[at].stmt.Pos().Offset(),
 	}
-	trim := func(s string) string { return strings.TrimSpace(strings.TrimSuffix(s, ";")) }
-	p.found = append(p.found, LossyPipe{
-		Pipe: trim(pipe), Filter: tool, Kept: trim(pipe[:where-start] + put + pipe[where-start:]),
-	})
+	if len(loose) == 1 && p.canPrefix(stages[loose[0]]) {
+		l.put, l.at = Name+" ", callOf(stages[loose[0]].stmt).Args[0].Pos().Offset()
+	}
+	p.found = append(p.found, l)
 }
 
 // canPrefix says whether hotbed-keep before the command of stage s keeps all
-// that it sends down the pipe: a program's, whose output goes there too.
+// that it sends down the pipe: a program's, whose output goes there too, and
+// that is known not to be the shell's own.
 func (p *pipeFinder) canPrefix(s pipeStage) bool {
 	call := callOf(s.stmt)
-	if call == nil {
+	if call == nil || p.shell != "sh" && p.shell != "bash" && p.shell != "dash" {
 		return false
 	}
-	name := call.Args[0].Lit()
+	name := literal(call.Args[0])
 	const down place = 1
 	out, _ := redirected(s.stmt.Redirs, down, elsewhere)
-	return out == down && name != "" && p.funcs[name] == nil && !shellOnly[name]
+	return out == down && name != "" && p.funcs[name] == nil && !builtins[name]
 }
 
 // callOf is the simple command that s is, nil for any other.
@@ -299,14 +334,6 @@ func callOf(s *syntax.Stmt) *syntax.CallExpr {
 		return call
 	}
 	return nil
-}
-
-// shellOnly are the shell's own commands that produce output and have no
-// program of their name, or one that does not do the same.
-var shellOnly = map[string]bool{
-	".": true, "source": true, "eval": true, "exec": true, "command": true, "builtin": true, "type": true,
-	"set": true, "trap": true, "wait": true, "jobs": true, "fg": true, "bg": true, "cd": true, "pushd": true,
-	"popd": true, "ulimit": true, "umask": true, "alias": true, "hash": true, "read": true,
 }
 
 // redirected is where a command's output and errors go, redirected by
@@ -324,7 +351,7 @@ func redirected(redirs []*syntax.Redirect, out, errs place) (place, place) {
 		case syntax.RdrAll, syntax.AppAll:
 			fds["1"], fds["2"] = elsewhere, elsewhere
 		case syntax.DplOut:
-			to := r.Word.Lit()
+			to := literal(r.Word)
 			if _, isFD := fds[to]; !isFD && r.N == nil {
 				fds["1"], fds["2"] = elsewhere, elsewhere // >&file
 			} else {
@@ -335,21 +362,6 @@ func redirected(redirs []*syntax.Redirect, out, errs place) (place, place) {
 	return fds["1"], fds["2"]
 }
 
-// namesKeep says whether call runs its command with hotbed-keep: before it,
-// or after a program that runs it in turn (timeout 60 hotbed-keep make). To
-// any other, hotbed-keep is but a word (make hotbed-keep).
-func namesKeep(call *syntax.CallExpr) bool {
-	isKeep := func(w *syntax.Word) bool { return path.Base(w.Lit()) == Name }
-	return isKeep(call.Args[0]) || runners[path.Base(call.Args[0].Lit())] && slices.ContainsFunc(call.Args, isKeep)
-}
-
-// runners are the programs whose arguments are, or end in, a command to run.
-var runners = map[string]bool{
-	"timeout": true, "env": true, "nice": true, "ionice": true, "nohup": true, "setsid": true, "stdbuf": true, "unbuffer": true,
-	"time": true, "command": true, "exec": true, "xargs": true, "sudo": true, "doas": true, "taskset": true, "numactl": true,
-	"chrt": true, "flock": true, "prlimit": true, "strace": true, "ltrace": true, "perf": true, "unshare": true, "nsenter": true,
-}
-
 // keepsInput says whether s, a command of a pipe, keeps all that comes down
 // it: hotbed-keep, or a tee into a file. One hotbed-keep runs that is no
 // filter counts too: what it makes of its input is kept.
@@ -358,10 +370,10 @@ func keepsInput(s *syntax.Stmt) bool {
 	if call == nil {
 		return false
 	}
-	if path.Base(call.Args[0].Lit()) == "tee" {
+	if program(call.Args[0]) == "tee" {
 		return slices.ContainsFunc(call.Args[1:], isFile)
 	}
-	return namesKeep(call) && filterOf(s) == ""
+	return namesKeep(call.Args) && filterOf(s) == ""
 }
 
 // isFile says whether w, an argument of tee, names a file that lasts.
@@ -371,7 +383,8 @@ func isFile(w *syntax.Word) bool {
 			return false
 		}
 	}
-	return !strings.HasPrefix(w.Lit(), "-") && !strings.HasPrefix(w.Lit(), "/dev/")
+	name := literal(w)
+	return !strings.HasPrefix(name, "-") && !strings.HasPrefix(name, "/dev/")
 }
 
 // filterOf is the filter that s is, when what it lets by goes on, down the
@@ -381,12 +394,9 @@ func filterOf(s *syntax.Stmt) string {
 	if call == nil || hasStdoutRedirect(s.Redirs) {
 		return ""
 	}
-	args := call.Args
-	if path.Base(args[0].Lit()) == Name && len(args) > 1 {
-		args = args[1:] // it keeps what the filter lets by
-	}
-	tool := path.Base(args[0].Lit())
-	if !filterTools[tool] || isQuietFilterCall(tool, args[1:]) {
+	args := inner(call.Args) // hotbed-keep grep keeps only what grep lets by
+	tool := program(args[0])
+	if _, ok := filters[tool]; !ok || !drops(tool, args[1:]) {
 		return ""
 	}
 	return tool
@@ -404,37 +414,17 @@ func hasStdoutRedirect(redirs []*syntax.Redirect) bool {
 	return false
 }
 
-func isQuietFilterCall(tool string, args []*syntax.Word) bool {
-	switch tool {
-	case "grep", "egrep", "fgrep", "rg":
-	default:
-		return false
-	}
-	for _, w := range args {
-		lit := w.Lit()
-		if lit == "--" {
-			return false
-		}
-		if lit == "--quiet" || lit == "--silent" {
-			return true
-		}
-		if strings.HasPrefix(lit, "-") && !strings.HasPrefix(lit, "--") && strings.Contains(lit[1:], "q") {
-			return true
-		}
-	}
-	return false
-}
-
-// shellScript is the script of a command that runs one in a shell:
+// shellScript is the shell and the script of a command that runs one:
 // sh -c SCRIPT, bash -lc SCRIPT, bash -o pipefail -c SCRIPT and the like.
-func shellScript(args []string) (string, bool) {
+func shellScript(args []string) (shell, script string, ok bool) {
 	if len(args) < 3 {
-		return "", false
+		return "", "", false
 	}
-	switch path.Base(args[0]) {
+	shell = path.Base(args[0])
+	switch shell {
 	case "sh", "bash", "zsh", "dash", "ksh":
 	default:
-		return "", false
+		return "", "", false
 	}
 	for i := 1; i < len(args)-1; i++ {
 		a := args[i]
@@ -443,11 +433,11 @@ func shellScript(args []string) (string, bool) {
 			continue
 		}
 		if !strings.HasPrefix(a, "-") || strings.HasPrefix(a, "--") {
-			return "", false // the script is a file, not -c
+			return "", "", false // the script is a file, not -c
 		}
 		if strings.Contains(a, "c") {
-			return args[i+1], true
+			return shell, args[i+1], true
 		}
 	}
-	return "", false
+	return "", "", false
 }
