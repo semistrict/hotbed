@@ -55,9 +55,11 @@ type ServerConfig struct {
 	Logger    *slog.Logger
 	Inspector inspect.Inspector // defaults to inspect.Linux{}
 	Profiler  profiler.Profiler // optional always-on in-guest eBPF continuous profiler
-	// AllowPowerOff permits Shutdown(PowerOff=true) to reboot/power off the VM.
+	// AllowPowerOff permits host-affecting kernel syscalls (Shutdown power-off,
+	// syscall.Sync, /proc/sys/vm/drop_caches, /proc/sys/vm/compact_memory).
 	// Must only be enabled by the in-VM hotbed-guestd daemon (never in-process
-	// host tests running as root, which would otherwise reboot the host).
+	// host tests, which would otherwise reboot the host, drop host page caches,
+	// or stall parallel tests with global syscall.Sync storms).
 	AllowPowerOff  bool
 	PowerOff       func() error                                          // optional override for powerOffGuest (tests)
 	QuiesceFS      func() func()                                         // optional override for quiesceRootFS (tests)
@@ -837,17 +839,25 @@ func (s *Server) hasRunningCommand() bool {
 	return false
 }
 
+var syncFilesystemsFn = syncFilesystems
+
 func (s *Server) doSyncFS() {
 	if s.syncFS != nil {
 		s.syncFS()
 		return
 	}
-	syncFilesystems()
+	if !s.allowPowerOff {
+		return
+	}
+	syncFilesystemsFn()
 }
 
 func (s *Server) doDropCaches(includeSlab bool) error {
 	if s.dropCaches != nil {
 		return s.dropCaches(includeSlab)
+	}
+	if !s.allowPowerOff {
+		return nil
 	}
 	return dropPageCaches(includeSlab)
 }
@@ -855,6 +865,9 @@ func (s *Server) doDropCaches(includeSlab bool) error {
 func (s *Server) doCompactMemory() error {
 	if s.compactMem != nil {
 		return s.compactMem()
+	}
+	if !s.allowPowerOff {
+		return nil
 	}
 	return compactMemory()
 }

@@ -220,6 +220,47 @@ func TestShutdownSyncPowerOffQuiescesBeforeReturning(t *testing.T) {
 	<-powerOffCh
 }
 
+// Regression test for #20213: host/in-process test servers (AllowPowerOff=false)
+// must never invoke the global syscall.Sync() (syncFilesystemsFn), which flushes
+// all dirty pages across the test VM kernel and stalls parallel -race tests.
+func TestShutdownSyncFSRequiresAllowPowerOff(t *testing.T) {
+	orig := syncFilesystemsFn
+	t.Cleanup(func() { syncFilesystemsFn = orig })
+	var calls int
+	syncFilesystemsFn = func() { calls++ }
+
+	srvDenied, err := NewServer(ServerConfig{
+		WorkDir:  t.TempDir(),
+		StateDir: t.TempDir(),
+		RunDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srvDenied.Shutdown(t.Context(), &guestdv1.ShutdownRequest{SyncFs: true}); err != nil {
+		t.Fatalf("Shutdown (denied): %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("syncFilesystemsFn called %d times with AllowPowerOff=false, want 0", calls)
+	}
+
+	srvAllowed, err := NewServer(ServerConfig{
+		WorkDir:       t.TempDir(),
+		StateDir:      t.TempDir(),
+		RunDir:        t.TempDir(),
+		AllowPowerOff: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srvAllowed.Shutdown(t.Context(), &guestdv1.ShutdownRequest{SyncFs: true}); err != nil {
+		t.Fatalf("Shutdown (allowed): %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("syncFilesystemsFn called %d times with AllowPowerOff=true, want 1", calls)
+	}
+}
+
 // Regression test: Shutdown(NormalizeWorkOwner=true) must compact multi-pack
 // git repos under /work/<repo> BEFORE normalizing ownership and syncing so
 // captured warm bases never inherit near-threshold pack counts and newly

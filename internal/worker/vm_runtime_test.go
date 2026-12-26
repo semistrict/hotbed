@@ -372,7 +372,7 @@ func TestEngineWithGuestRuntimeEndToEnd(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}()
-	ready, err := eng.QueryOutput(ctx, &pb.QueryOutputRequest{Id: ttyCmd.Id, Until: "^100%$", TimeoutSeconds: 10})
+	ready, err := eng.QueryOutput(ctx, &pb.QueryOutputRequest{Id: ttyCmd.Id, Until: "^100%$", TimeoutSeconds: 30})
 	if err != nil {
 		t.Fatalf("QueryOutput --until: %v", err)
 	}
@@ -382,7 +382,7 @@ func TestEngineWithGuestRuntimeEndToEnd(t *testing.T) {
 	if err := eng.SendInput(ctx, ttyCmd.Id, []byte("yes\n")); err != nil {
 		t.Fatalf("SendInput: %v", err)
 	}
-	ended, err := eng.QueryOutput(ctx, &pb.QueryOutputRequest{Id: ttyCmd.Id, Wait: true, TimeoutSeconds: 10})
+	ended, err := eng.QueryOutput(ctx, &pb.QueryOutputRequest{Id: ttyCmd.Id, Wait: true, TimeoutSeconds: 30})
 	if err != nil {
 		t.Fatalf("QueryOutput --wait: %v", err)
 	}
@@ -405,7 +405,7 @@ func TestEngineWithGuestRuntimeEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Engine.Exec(output-only tty): %v", err)
 	}
-	done, err := eng.QueryOutput(ctx, &pb.QueryOutputRequest{Id: outOnly.Id, Wait: true, TimeoutSeconds: 10})
+	done, err := eng.QueryOutput(ctx, &pb.QueryOutputRequest{Id: outOnly.Id, Wait: true, TimeoutSeconds: 30})
 	if err != nil {
 		t.Fatalf("QueryOutput --wait: %v", err)
 	}

@@ -395,7 +395,7 @@ func newTestVMBackendAt(t *testing.T, api *strictVMCladefsClient, fl vm.VMM, wor
 	mgr, err := vm.NewManager(vm.Config{
 		RunDir:          runDir,
 		DisableNetwork:  true,
-		BootTimeout:     5 * time.Second,
+		BootTimeout:     15 * time.Second,
 		ShutdownTimeout: 200 * time.Millisecond,
 	}, vm.WithVMM(fl), vm.WithDialerFactory(dialer))
 	if err != nil {
