@@ -2,14 +2,18 @@ package api_test
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -43,28 +47,53 @@ func (f *flaky) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write(b)
 }
 
-// serve serves h at addr, until the test ends.
-func serve(t *testing.T, addr string, h http.Handler) {
+// port is a loopback address of a test's own. Calls to it are refused until
+// the test serves it, and no other test's server can get it meanwhile, as it
+// could one that was only free a moment ago.
+type port struct {
+	addr string
+	sock *os.File
+}
+
+func newPort(t *testing.T) *port {
 	t.Helper()
-	l, err := net.Listen("tcp", addr)
+	syscall.ForkLock.RLock()
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+	if err == nil {
+		unix.CloseOnExec(fd)
+	}
+	syscall.ForkLock.RUnlock()
 	if err != nil {
 		t.Fatal(err)
+	}
+	p := &port{sock: os.NewFile(uintptr(fd), "port")}
+	t.Cleanup(func() { p.sock.Close() })
+	if err := unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	at, err := unix.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.addr = fmt.Sprintf("127.0.0.1:%d", at.(*unix.SockaddrInet4).Port)
+	return p
+}
+
+// serve serves h at p, until the test ends.
+func (p *port) serve(t *testing.T, h http.Handler) {
+	t.Helper()
+	if err := unix.Listen(int(p.sock.Fd()), 16); err != nil {
+		t.Error(err)
+		return
+	}
+	l, err := net.FileListener(p.sock)
+	if err != nil {
+		t.Error(err)
+		return
 	}
 	srv := &http.Server{Handler: h}
 	go srv.Serve(l)
 	t.Cleanup(func() { srv.Close() })
-}
-
-// freeAddr is a loopback address nothing listens on.
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	l.Close()
-	return addr
 }
 
 // cluster is a ClusterService client of addr that rides out restarts for
@@ -82,10 +111,10 @@ func cluster(t *testing.T, addr string, window time.Duration) (hotbedv1connect.C
 // An idempotent call that broke under the caller is made again until it
 // is answered.
 func TestRideOutRepeatsAnIdempotentCallThatBroke(t *testing.T) {
-	addr := freeAddr(t)
+	at := newPort(t)
 	peer := &flaky{broken: 2, answer: &pb.Build{Number: 31}}
-	serve(t, addr, peer)
-	cl, waits := cluster(t, addr, time.Minute)
+	at.serve(t, peer)
+	cl, waits := cluster(t, at.addr, time.Minute)
 	b, err := cl.GetBuild(t.Context(), &pb.GetBuildRequest{})
 	if err != nil {
 		t.Fatal(err)
@@ -98,10 +127,10 @@ func TestRideOutRepeatsAnIdempotentCallThatBroke(t *testing.T) {
 // One that is not idempotent and broke may have landed: it is not made
 // again.
 func TestRideOutDoesNotRepeatACallThatMayHaveLanded(t *testing.T) {
-	addr := freeAddr(t)
+	at := newPort(t)
 	peer := &flaky{broken: 1, answer: &pb.JoinResponse{}}
-	serve(t, addr, peer)
-	cl, waits := cluster(t, addr, time.Minute)
+	at.serve(t, peer)
+	cl, waits := cluster(t, at.addr, time.Minute)
 	_, err := cl.Join(t.Context(), &pb.JoinRequest{})
 	if e := api.FromConnect(err); e == nil || e.Code != api.CodeControllerUnreachable {
 		t.Fatalf("Join that broke: %v, want CONTROLLER_UNREACHABLE", err)
@@ -114,13 +143,13 @@ func TestRideOutDoesNotRepeatACallThatMayHaveLanded(t *testing.T) {
 // Any call whose connection was refused never reached the peer: it is
 // made again once the peer is back, idempotent or not.
 func TestRideOutRepeatsAnyCallThatNeverReachedThePeer(t *testing.T) {
-	addr := freeAddr(t)
+	at := newPort(t)
 	peer := &flaky{answer: &pb.JoinResponse{ClusterId: "c-1"}}
 	go func() {
 		time.Sleep(1500 * time.Millisecond)
-		serve(t, addr, peer)
+		at.serve(t, peer)
 	}()
-	cl, waits := cluster(t, addr, time.Minute)
+	cl, waits := cluster(t, at.addr, time.Minute)
 	start := time.Now()
 	res, err := cl.Join(t.Context(), &pb.JoinRequest{})
 	if err != nil {
@@ -134,7 +163,7 @@ func TestRideOutRepeatsAnyCallThatNeverReachedThePeer(t *testing.T) {
 
 // A peer that stays away fails the call once the window has passed.
 func TestRideOutGivesUpAfterItsWindow(t *testing.T) {
-	cl, waits := cluster(t, freeAddr(t), 1500*time.Millisecond)
+	cl, waits := cluster(t, newPort(t).addr, 1500*time.Millisecond)
 	start := time.Now()
 	_, err := cl.ListNodes(t.Context(), &pb.ListNodesRequest{})
 	if e := api.FromConnect(err); e == nil || e.Code != api.CodeControllerUnreachable {
@@ -148,7 +177,7 @@ func TestRideOutGivesUpAfterItsWindow(t *testing.T) {
 // A call made with WithoutRideOut fails at once, for a caller that has
 // somewhere else to go.
 func TestWithoutRideOutFailsAtOnce(t *testing.T) {
-	cl, waits := cluster(t, freeAddr(t), time.Minute)
+	cl, waits := cluster(t, newPort(t).addr, time.Minute)
 	start := time.Now()
 	_, err := cl.ListNodes(api.WithoutRideOut(t.Context()), &pb.ListNodesRequest{})
 	if e := api.FromConnect(err); e == nil || e.Code != api.CodeControllerUnreachable {
@@ -214,11 +243,11 @@ func (d *deadlineContext) Err() error {
 // An idempotent call that timed out is not made again: the peer answered
 // too slowly, and would again.
 func TestRideOutDoesNotRepeatACallThatTimedOut(t *testing.T) {
-	addr := freeAddr(t)
+	at := newPort(t)
 	reached := make(chan struct{})
 	var reachedOnce sync.Once
 	var calls atomic.Int64
-	serve(t, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	at.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		reachedOnce.Do(func() { close(reached) })
 		<-r.Context().Done()
@@ -231,7 +260,7 @@ func TestRideOutDoesNotRepeatACallThatTimedOut(t *testing.T) {
 		defer cancel()
 		return base.RoundTrip(req.WithContext(ctx))
 	})}
-	conn, err := api.Dial(addr, api.DefaultPort, hc, api.RideOut(time.Minute, func(error) { waits.Add(1) }))
+	conn, err := api.Dial(at.addr, api.DefaultPort, hc, api.RideOut(time.Minute, func(error) { waits.Add(1) }))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,9 +277,9 @@ func TestRideOutDoesNotRepeatACallThatTimedOut(t *testing.T) {
 }
 
 func TestRideOutWithResetCallsOnRetryBeforeReopening(t *testing.T) {
-	addr := freeAddr(t)
+	at := newPort(t)
 	var calls, resets atomic.Int64
-	serve(t, addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	at.serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
 			// Drop the first connection mid-request (simulating a wedged/broken HTTP/2 peer).
 			conn, _, err := w.(http.Hijacker).Hijack()
@@ -264,7 +293,7 @@ func TestRideOutWithResetCallsOnRetryBeforeReopening(t *testing.T) {
 		w.Header().Set("Content-Type", "application/proto")
 		_, _ = w.Write(nil)
 	}))
-	conn, err := api.Dial(addr, api.DefaultPort, &http.Client{},
+	conn, err := api.Dial(at.addr, api.DefaultPort, &http.Client{},
 		api.RideOutWithReset(15*time.Second, func(error) {}, func() { resets.Add(1) }))
 	if err != nil {
 		t.Fatal(err)
