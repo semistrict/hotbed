@@ -200,6 +200,18 @@ func (g Git) command(ctx context.Context, args ...string) (*exec.Cmd, *cappedBuf
 	return cmd, stderr, nil
 }
 
+type gitRunError struct {
+	args   []string
+	err    error
+	stderr string
+}
+
+func (e *gitRunError) Error() string {
+	return fmt.Sprintf("git %s: %v: %s", strings.Join(e.args, " "), e.err, e.stderr)
+}
+
+func (e *gitRunError) Unwrap() error { return e.err }
+
 func (g Git) run(ctx context.Context, stdin io.Reader, stdout io.Writer, args ...string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -213,7 +225,7 @@ func (g Git) run(ctx context.Context, stdin io.Reader, stdout io.Writer, args ..
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return &gitRunError{args: args, err: err, stderr: strings.TrimSpace(stderr.String())}
 	}
 	return nil
 }
@@ -688,7 +700,11 @@ func submoduleNames(ctx context.Context, g Git, rev string) (map[string]string, 
 		if err := ValidateSHA(rev); err != nil {
 			return nil, fmt.Errorf("invalid revision: %w", err)
 		}
-		if _, err := g.Run(ctx, "cat-file", "-e", rev+":.gitmodules"); err != nil {
+		ok, err := hasObject(ctx, g, rev+":.gitmodules", "blob", false)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
 			return map[string]string{}, nil
 		}
 		src = []string{"--blob", rev + ":.gitmodules"}
@@ -884,28 +900,46 @@ func BundleForSyncWithExtraObjects(ctx context.Context, snap Snap, base, have st
 	baseMatchesSnap := baseValid && ((snap.Head != "" && strings.EqualFold(base, snap.Head)) || strings.EqualFold(base, snap.Commit))
 	haveMatchesSnap := haveValid && ((snap.Head != "" && strings.EqualFold(have, snap.Head)) || strings.EqualFold(have, snap.Commit))
 	var basePresent, havePresent bool
+	var err error
 	switch {
 	case baseMatchesSnap && haveMatchesSnap:
 		basePresent, havePresent = true, true
 	case baseMatchesSnap && haveValid:
 		basePresent = true
-		havePresent = hasCommit(ctx, g, have)
+		havePresent, err = hasCommit(ctx, g, have)
 	case baseMatchesSnap:
 		basePresent = true
 	case baseValid && haveMatchesSnap:
-		basePresent = hasCommit(ctx, g, base)
+		basePresent, err = hasCommit(ctx, g, base)
 		havePresent = true
 	case baseValid && haveValid:
-		present := hasCommits(ctx, g, base, have)
-		basePresent, havePresent = present[0], present[1]
+		var present []bool
+		present, err = hasCommits(ctx, g, base, have)
+		if err == nil {
+			basePresent, havePresent = present[0], present[1]
+		}
 	case baseValid:
-		basePresent = hasCommit(ctx, g, base)
+		basePresent, err = hasCommit(ctx, g, base)
 	case haveMatchesSnap:
 		havePresent = true
 	case haveValid:
-		havePresent = hasCommit(ctx, g, have)
+		havePresent, err = hasCommit(ctx, g, have)
 	}
-	if basePresent && (baseMatchesSnap || hasCommonAncestor(ctx, g, snap.Commit, base)) {
+	if err != nil {
+		return BundleResult{}, err
+	}
+	commonAnchor := false
+	if basePresent {
+		if baseMatchesSnap {
+			commonAnchor = true
+		} else {
+			commonAnchor, err = hasCommonAncestor(ctx, g, snap.Commit, base)
+			if err != nil {
+				return BundleResult{}, err
+			}
+		}
+	}
+	if commonAnchor {
 		haveCommit := ""
 		subBase := base
 		if havePresent {
@@ -966,7 +1000,11 @@ func Bundle(ctx context.Context, snap Snap, base string, w io.Writer) ([]SubBund
 		return nil, fmt.Errorf("invalid base commit: %w", err)
 	}
 	g := Git{Dir: snap.Root}
-	if !hasCommit(ctx, g, base) {
+	ok, err := hasCommit(ctx, g, base)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		return nil, refused("this checkout does not have the workspace's base commit %s", base).
 			WithSuggestion("git fetch the branch the base follows, then sync again")
 	}
@@ -1012,8 +1050,14 @@ func bundleSubs(ctx context.Context, snap Snap, base, prefix string, out *[]SubB
 				return err
 			}
 		}
-		if had != "" && !hasCommit(ctx, sg, had) {
-			had = ""
+		if had != "" {
+			ok, err := hasCommit(ctx, sg, had)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				had = ""
+			}
 		}
 		if had != "" {
 			if s.Commit == had {
@@ -1542,47 +1586,119 @@ func borrowObjects(ctx context.Context, g Git, sha256 bool) (scratch Git, retErr
 	return Git{Dir: dir, Env: g.Env, Cred: g.Cred}, nil
 }
 
-func hasCommits(ctx context.Context, g Git, commits ...string) []bool {
-	out := make([]bool, len(commits))
-	if len(commits) == 0 {
-		return out
+// hasObjects checks whether each git object revspec (e.g. "<sha>^{commit}" or
+// "<rev>:.gitmodules") exists with object type wantType. Only an explicit
+// "missing" or non-matching git object type from a clean `cat-file --batch-check`
+// yields false; any git start failure, signal kill, context cancellation, or
+// protocol error is returned so callers never confuse a broken git invocation
+// with a missing object (#20048).
+func hasObjects(ctx context.Context, g Git, specs []string, wantType string, noLazyFetch bool) ([]bool, error) {
+	out := make([]bool, len(specs))
+	if len(specs) == 0 {
+		return out, nil
 	}
 	var in strings.Builder
-	for _, c := range commits {
-		in.WriteString(c)
-		in.WriteString("^{commit}\n")
+	for _, s := range specs {
+		in.WriteString(s)
+		in.WriteByte('\n')
 	}
+	args := make([]string, 0, 3)
+	if noLazyFetch {
+		args = append(args, "--no-lazy-fetch")
+	}
+	args = append(args, "cat-file", "--batch-check=%(objecttype)")
 	var buf bytes.Buffer
-	if err := g.run(ctx, strings.NewReader(in.String()), &buf, "--no-lazy-fetch", "cat-file", "--batch-check=%(objecttype)"); err != nil {
-		return out
+	if err := g.run(ctx, strings.NewReader(in.String()), &buf, args...); err != nil {
+		return nil, err
 	}
-	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
-	for i := 0; i < len(commits) && i < len(lines); i++ {
-		out[i] = strings.TrimSpace(lines[i]) == "commit"
+	raw := strings.TrimSuffix(buf.String(), "\n")
+	if raw == "" {
+		return nil, fmt.Errorf("git cat-file --batch-check: got 0 lines for %d specs", len(specs))
 	}
-	return out
+	lines := strings.Split(raw, "\n")
+	if len(lines) != len(specs) {
+		return nil, fmt.Errorf("git cat-file --batch-check: got %d lines for %d specs", len(lines), len(specs))
+	}
+	for i, line := range lines {
+		got := strings.TrimSpace(line)
+		switch {
+		case got == wantType:
+			out[i] = true
+		case strings.HasSuffix(got, " missing"),
+			got == "commit", got == "tree", got == "blob", got == "tag",
+			strings.HasSuffix(got, " ambiguous"):
+			out[i] = false
+		default:
+			return nil, fmt.Errorf("git cat-file --batch-check: unexpected response %q for %s", got, specs[i])
+		}
+	}
+	return out, nil
 }
 
-func hasCommit(ctx context.Context, g Git, commit string) bool {
-	if ValidateSHA(commit) != nil {
-		return false
+func hasObject(ctx context.Context, g Git, spec, wantType string, noLazyFetch bool) (bool, error) {
+	res, err := hasObjects(ctx, g, []string{spec}, wantType, noLazyFetch)
+	if err != nil {
+		return false, err
+	}
+	return res[0], nil
+}
+
+func hasCommits(ctx context.Context, g Git, commits ...string) ([]bool, error) {
+	out := make([]bool, len(commits))
+	if len(commits) == 0 {
+		return out, nil
+	}
+	specs := make([]string, 0, len(commits))
+	idx := make([]int, 0, len(commits))
+	for i, c := range commits {
+		if ValidateSHA(c) != nil {
+			continue
+		}
+		specs = append(specs, c+"^{commit}")
+		idx = append(idx, i)
+	}
+	if len(specs) == 0 {
+		return out, nil
 	}
 	// --no-lazy-fetch ensures existence checks in partial (--filter=blob:none)
 	// clones stay strictly local instead of triggering a promisor fetch from
 	// origin during workspace sync or compaction.
-	_, err := g.Run(ctx, "--no-lazy-fetch", "cat-file", "-e", commit+"^{commit}")
-	return err == nil
+	found, err := hasObjects(ctx, g, specs, "commit", true)
+	if err != nil {
+		return nil, err
+	}
+	for j, ok := range found {
+		out[idx[j]] = ok
+	}
+	return out, nil
+}
+
+func hasCommit(ctx context.Context, g Git, commit string) (bool, error) {
+	found, err := hasCommits(ctx, g, commit)
+	if err != nil {
+		return false, err
+	}
+	return found[0], nil
 }
 
 // hasCommonAncestor reports whether a and b share at least one commit in their
 // history (false for disjoint/orphan commits such as tree-only "hotbed sync"
-// commits).
-func hasCommonAncestor(ctx context.Context, g Git, a, b string) bool {
+// commits). Any git failure other than a clean exit 1 (no merge base) is
+// returned as an error.
+func hasCommonAncestor(ctx context.Context, g Git, a, b string) (bool, error) {
 	if ValidateSHA(a) != nil || ValidateSHA(b) != nil {
-		return false
+		return false, nil
 	}
 	mb, err := g.Run(ctx, "--no-lazy-fetch", "merge-base", a, b)
-	return err == nil && ValidateSHA(mb) == nil
+	if err == nil {
+		return ValidateSHA(mb) == nil, nil
+	}
+	var exit *exec.ExitError
+	var ge *gitRunError
+	if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 1 && (!errors.As(err, &ge) || ge.stderr == "") {
+		return false, nil
+	}
+	return false, err
 }
 
 // gitlink is the commit that commit records for the submodule at path, or
@@ -2240,7 +2356,11 @@ func updateInitializedSubmodule(ctx context.Context, parent Git, subDir, rel, oi
 	}
 	sg := parent
 	sg.Dir = subDir
-	if !hasCommit(ctx, sg, oid) {
+	haveOID, err := hasCommit(ctx, sg, oid)
+	if err != nil {
+		return err
+	}
+	if !haveOID {
 		promisor := isPromisorOriginFromGitDir(ctx, sg, resolveGitDir(sg.Dir))
 		fetchArgs := func(extra ...string) []string {
 			args := []string{
@@ -2257,13 +2377,24 @@ func updateInitializedSubmodule(ctx context.Context, parent Git, subDir, rel, oi
 		}
 		// 1. Try single-commit fetch (supported by GitHub and modern servers;
 		//    avoids pulling unrelated branches and thousands of tags).
-		if _, err := sg.Run(ctx, fetchArgs(oid)...); err != nil || !hasCommit(ctx, sg, oid) {
+		_, fetchErr := sg.Run(ctx, fetchArgs(oid)...)
+		if fetchErr == nil {
+			haveOID, err = hasCommit(ctx, sg, oid)
+			if err != nil {
+				return err
+			}
+		}
+		if fetchErr != nil || !haveOID {
 			// 2. Sync .gitmodules URL in case it moved, then fetch default refspecs
 			//    still with --no-tags and --filter=blob:none when promisor.
 			_, _ = parent.Run(ctx, "--literal-pathspecs", "submodule", "sync", "--quiet", "--", rel)
 			_, _ = sg.Run(ctx, fetchArgs()...)
+			haveOID, err = hasCommit(ctx, sg, oid)
+			if err != nil {
+				return err
+			}
 		}
-		if !hasCommit(ctx, sg, oid) {
+		if !haveOID {
 			// 3. Final fallback to non-recursive git submodule update for exotic
 			//    remote/submodule layouts.
 			return runSubmoduleUpdate(ctx, parent, []string{rel}, false)
@@ -2280,7 +2411,7 @@ func updateInitializedSubmodule(ctx context.Context, parent Git, subDir, rel, oi
 	}
 	// Omit --no-lazy-fetch here: unbundled partial-clone submodules may need
 	// to lazy-fetch blobs for files that changed between HEAD and oid.
-	_, err := sg.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "-c", "checkout.workers=0", "checkout", "--quiet", "--detach", "--force", oid, "--")
+	_, err = sg.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "-c", "checkout.workers=0", "checkout", "--quiet", "--detach", "--force", oid, "--")
 	return err
 }
 
@@ -3074,7 +3205,11 @@ func deinitDroppedInSubs(ctx context.Context, g Git, parentRev string) error {
 		}
 		sg := g
 		sg.Dir = filepath.Join(g.Dir, filepath.FromSlash(p))
-		if !hasCommit(ctx, sg, target) {
+		ok, err := hasCommit(ctx, sg, target)
+		if err != nil {
+			return err
+		}
+		if !ok {
 			continue
 		}
 		if err := deinitDroppedInSubs(ctx, sg, target); err != nil {
@@ -3316,7 +3451,10 @@ func fetchSubPrerequisites(ctx context.Context, g Git, bundle string) error {
 	if len(prereqs) == 0 {
 		return nil
 	}
-	present := hasCommits(ctx, g, prereqs...)
+	present, err := hasCommits(ctx, g, prereqs...)
+	if err != nil {
+		return err
+	}
 	var missing []string
 	for i, c := range prereqs {
 		if !present[i] {

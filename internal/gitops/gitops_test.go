@@ -1550,8 +1550,8 @@ func TestHasCommitDoesNotLazyFetchInPartialClone(t *testing.T) {
 	git(t, root, "clone", "--filter=blob:none", "--no-checkout", "file://"+origin, partial)
 	pg := Git{Dir: partial}
 
-	if !hasCommit(t.Context(), pg, c1) {
-		t.Fatalf("hasCommit(c1) = false, want true")
+	if ok, err := hasCommit(t.Context(), pg, c1); err != nil || !ok {
+		t.Fatalf("hasCommit(c1) = (%v, %v), want (true, nil)", ok, err)
 	}
 
 	// Push a second commit to origin after the partial clone was created.
@@ -1561,8 +1561,8 @@ func TestHasCommitDoesNotLazyFetchInPartialClone(t *testing.T) {
 	c2 := git(t, work, "rev-parse", "HEAD")
 	git(t, work, "push", "-q", "origin", "HEAD:refs/heads/main")
 
-	if hasCommit(t.Context(), pg, c2) {
-		t.Fatalf("hasCommit(c2) = true, want false (must not lazy-fetch missing commit from promisor remote)")
+	if ok, err := hasCommit(t.Context(), pg, c2); err != nil || ok {
+		t.Fatalf("hasCommit(c2) = (%v, %v), want (false, nil) (must not lazy-fetch missing commit from promisor remote)", ok, err)
 	}
 	// Confirm c2 was not secretly fetched into partial's object store either.
 	if _, err := pg.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", c2+"^{commit}"); err == nil {
@@ -1704,8 +1704,8 @@ func TestFetchSubPrerequisitesKeepsPartialCloneFiltered(t *testing.T) {
 	if err := fetchSubPrerequisites(t.Context(), wg, bundlePath); err != nil {
 		t.Fatalf("fetchSubPrerequisites: %v", err)
 	}
-	if !hasCommit(t.Context(), wg, c2) {
-		t.Fatalf("expected prerequisite commit %s to be fetched", c2)
+	if ok, err := hasCommit(t.Context(), wg, c2); err != nil || !ok {
+		t.Fatalf("expected prerequisite commit %s to be fetched: (%v, %v)", c2, ok, err)
 	}
 	if _, err := wg.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", bigBlob); err == nil {
 		t.Fatalf("fetchSubPrerequisites downloaded unfiltered blob %s into partial-clone submodule", bigBlob)
@@ -1718,9 +1718,9 @@ func TestReadBlobsBatchFramingAndErrors(t *testing.T) {
 	git(t, dir, "config", "user.name", "t")
 	git(t, dir, "config", "user.email", "t@t")
 	want := []string{
-		"",                      // empty blob
-		"no-trailing-newline",   // no LF
-		"line1\nline2\n",        // normal multi-line
+		"",                       // empty blob
+		"no-trailing-newline",    // no LF
+		"line1\nline2\n",         // normal multi-line
 		"bin\x00with\nnulls\xff", // binary + NUL + high bytes
 	}
 	names := []string{"empty", "nonl", "lines", "bin"}
@@ -2943,4 +2943,229 @@ func TestGitmodulesPathsParsingAndPopulatedSubmodulesFastPath(t *testing.T) {
 			t.Fatalf("populatedSubmodules git calls = %v, want 1 scoped ls-files call for vendor/sub", calls)
 		}
 	})
+}
+
+// hasCommit, hasCommits, hasCommonAncestor, and submoduleNames must only report
+// "missing / disjoint" when git itself cleanly says so — never when git fails
+// to start, is killed, is canceled, or writes unexpected output (board #20048).
+func TestHasCommitAndHelpersPropagateGitErrors(t *testing.T) {
+	t.Parallel()
+	dir, base := agentRepo(t)
+	treeOID := git(t, dir, "rev-parse", base+"^{tree}")
+	missingOID := strings.Repeat("a", 40)
+
+	// Make an orphan commit in the same object store to test disjoint histories.
+	orphan := git(t, dir, "commit-tree", treeOID, "-m", "orphan")
+
+	realGit := Git{Dir: dir}
+
+	t.Run("real git distinguishes present, missing, wrong type, and disjoint", func(t *testing.T) {
+		t.Parallel()
+		ok, err := hasCommit(t.Context(), realGit, base)
+		if err != nil || !ok {
+			t.Fatalf("hasCommit(base) = (%v, %v), want (true, nil)", ok, err)
+		}
+		ok, err = hasCommit(t.Context(), realGit, missingOID)
+		if err != nil || ok {
+			t.Fatalf("hasCommit(missing) = (%v, %v), want (false, nil)", ok, err)
+		}
+		ok, err = hasCommit(t.Context(), realGit, treeOID)
+		if err != nil || ok {
+			t.Fatalf("hasCommit(tree) = (%v, %v), want (false, nil)", ok, err)
+		}
+		ok, err = hasCommit(t.Context(), realGit, "not-a-sha")
+		if err != nil || ok {
+			t.Fatalf("hasCommit(invalid) = (%v, %v), want (false, nil)", ok, err)
+		}
+
+		got, err := hasCommits(t.Context(), realGit, base, missingOID, treeOID, "bad")
+		if err != nil || !slices.Equal(got, []bool{true, false, false, false}) {
+			t.Fatalf("hasCommits = (%v, %v), want ([true false false false], nil)", got, err)
+		}
+
+		anc, err := hasCommonAncestor(t.Context(), realGit, base, base)
+		if err != nil || !anc {
+			t.Fatalf("hasCommonAncestor(base, base) = (%v, %v), want (true, nil)", anc, err)
+		}
+		anc, err = hasCommonAncestor(t.Context(), realGit, base, orphan)
+		if err != nil || anc {
+			t.Fatalf("hasCommonAncestor(base, orphan) = (%v, %v), want (false, nil)", anc, err)
+		}
+		names, err := submoduleNames(t.Context(), realGit, base)
+		if err != nil || len(names) != 0 {
+			t.Fatalf("submoduleNames(no .gitmodules) = (%v, %v), want (empty, nil)", names, err)
+		}
+	})
+
+	failingCases := []struct {
+		name string
+		make func(t *testing.T) (context.Context, Git)
+	}{
+		{
+			name: "git fails to start (ENOENT)",
+			make: func(t *testing.T) (context.Context, Git) {
+				return t.Context(), Git{
+					Dir: dir,
+					Command: func(ctx context.Context, d string, _ []string) (*exec.Cmd, error) {
+						c := exec.CommandContext(ctx, filepath.Join(t.TempDir(), "no-such-git"))
+						c.Dir = d
+						return c, nil
+					},
+				}
+			},
+		},
+		{
+			name: "git command factory error",
+			make: func(t *testing.T) (context.Context, Git) {
+				return t.Context(), Git{
+					Dir: dir,
+					Command: func(context.Context, string, []string) (*exec.Cmd, error) {
+						return nil, errors.New("fork failed: resource temporarily unavailable")
+					},
+				}
+			},
+		},
+		{
+			name: "git exits 128",
+			make: func(t *testing.T) (context.Context, Git) {
+				return t.Context(), Git{
+					Dir: dir,
+					Command: func(ctx context.Context, d string, _ []string) (*exec.Cmd, error) {
+						c := exec.CommandContext(ctx, "sh", "-c", "echo 'fatal: out of memory' >&2; exit 128")
+						c.Dir = d
+						return c, nil
+					},
+				}
+			},
+		},
+		{
+			name: "git killed by signal",
+			make: func(t *testing.T) (context.Context, Git) {
+				return t.Context(), Git{
+					Dir: dir,
+					Command: func(ctx context.Context, d string, _ []string) (*exec.Cmd, error) {
+						c := exec.CommandContext(ctx, "sh", "-c", "kill -KILL $$")
+						c.Dir = d
+						return c, nil
+					},
+				}
+			},
+		},
+		{
+			name: "canceled context",
+			make: func(t *testing.T) (context.Context, Git) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx, realGit
+			},
+		},
+	}
+
+	for _, tc := range failingCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, g := tc.make(t)
+			if ok, err := hasCommit(ctx, g, base); err == nil || ok {
+				t.Errorf("hasCommit = (%v, %v), want (false, non-nil error)", ok, err)
+			}
+			if got, err := hasCommits(ctx, g, base, missingOID); err == nil || got != nil {
+				t.Errorf("hasCommits = (%v, %v), want (nil, non-nil error)", got, err)
+			}
+			if ok, err := hasCommonAncestor(ctx, g, base, orphan); err == nil || ok {
+				t.Errorf("hasCommonAncestor = (%v, %v), want (false, non-nil error)", ok, err)
+			}
+			if names, err := submoduleNames(ctx, g, base); err == nil || names != nil {
+				t.Errorf("submoduleNames = (%v, %v), want (nil, non-nil error)", names, err)
+			}
+		})
+	}
+
+	t.Run("cat-file truncated or unexpected stdout errors", func(t *testing.T) {
+		t.Parallel()
+		truncGit := Git{
+			Dir: dir,
+			Command: func(ctx context.Context, d string, _ []string) (*exec.Cmd, error) {
+				c := exec.CommandContext(ctx, "sh", "-c", "exit 0")
+				c.Dir = d
+				return c, nil
+			},
+		}
+		if ok, err := hasCommit(t.Context(), truncGit, base); err == nil || ok {
+			t.Errorf("truncated hasCommit = (%v, %v), want error", ok, err)
+		}
+		garbageGit := Git{
+			Dir: dir,
+			Command: func(ctx context.Context, d string, _ []string) (*exec.Cmd, error) {
+				c := exec.CommandContext(ctx, "sh", "-c", "echo bogus-output")
+				c.Dir = d
+				return c, nil
+			},
+		}
+		if ok, err := hasCommit(t.Context(), garbageGit, base); err == nil || ok {
+			t.Errorf("unexpected stdout hasCommit = (%v, %v), want error", ok, err)
+		}
+	})
+
+	t.Run("merge-base exit 1 with stderr errors instead of reporting disjoint", func(t *testing.T) {
+		t.Parallel()
+		errGit := Git{
+			Dir: dir,
+			Command: func(ctx context.Context, d string, _ []string) (*exec.Cmd, error) {
+				c := exec.CommandContext(ctx, "sh", "-c", "echo 'error: corrupt pack' >&2; exit 1")
+				c.Dir = d
+				return c, nil
+			},
+		}
+		if ok, err := hasCommonAncestor(t.Context(), errGit, base, orphan); err == nil || ok {
+			t.Errorf("hasCommonAncestor(exit 1 + stderr) = (%v, %v), want error", ok, err)
+		}
+	})
+}
+
+// End-to-end Bundle and BundleForWorkspace must propagate a git failure (such
+// as git unable to start or a canceled context) rather than turning it into
+// SYNC_REFUSED ("does not have the workspace's base commit") or silently
+// falling back to a tree-only commit (board #20048).
+func TestBundlePropagatesGitFailureInsteadOfSyncRefused(t *testing.T) {
+	dir, base := agentRepo(t)
+	write(t, filepath.Join(dir, "main.go"), "package main\n// changed\n")
+	snap, err := Snapshot(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Genuine missing base still produces SYNC_REFUSED.
+	var buf bytes.Buffer
+	_, err = Bundle(t.Context(), snap, strings.Repeat("b", 40), &buf)
+	var apiErr *api.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != api.CodeSyncRefused {
+		t.Fatalf("Bundle(missing base) err = %v, want SYNC_REFUSED", err)
+	}
+
+	// Canceled context must NOT produce SYNC_REFUSED.
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	buf.Reset()
+	_, err = Bundle(cctx, snap, base, &buf)
+	if err == nil {
+		t.Fatal("Bundle(canceled) succeeded, want error")
+	}
+	if errors.As(err, &apiErr) && apiErr.Code == api.CodeSyncRefused {
+		t.Fatalf("Bundle(canceled) returned SYNC_REFUSED (%v), want git/cancel error", err)
+	}
+
+	// Unstartable git (empty PATH) must NOT produce SYNC_REFUSED or a tree-only bundle.
+	t.Setenv("PATH", t.TempDir())
+	buf.Reset()
+	_, err = Bundle(t.Context(), snap, base, &buf)
+	if err == nil {
+		t.Fatal("Bundle(unstartable git) succeeded, want error")
+	}
+	if errors.As(err, &apiErr) && apiErr.Code == api.CodeSyncRefused {
+		t.Fatalf("Bundle(unstartable git) returned SYNC_REFUSED (%v), want exec error", err)
+	}
+	buf.Reset()
+	if _, err := BundleForSyncWithHave(t.Context(), snap, base, "", &buf); err == nil {
+		t.Fatal("BundleForSyncWithHave(unstartable git) succeeded, want error")
+	}
 }

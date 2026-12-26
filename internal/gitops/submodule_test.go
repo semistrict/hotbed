@@ -303,7 +303,9 @@ func TestApplyFetchesSubmoduleCommitsTheBaseRecordsButTheWorkspaceLacks(t *testi
 	subGit(t, ws, "fetch", "--quiet", "--no-recurse-submodules")
 	base := subGit(t, ws, "rev-parse", "origin/main")
 	libBase := subGit(t, p.app, "rev-parse", "HEAD:lib")
-	if hasCommit(t.Context(), Git{Dir: filepath.Join(ws, "lib")}, libBase) {
+	if ok, err := hasCommit(t.Context(), Git{Dir: filepath.Join(ws, "lib")}, libBase); err != nil {
+		t.Fatal(err)
+	} else if ok {
 		t.Fatalf("the workspace's lib has %s already; the test needs it missing", libBase)
 	}
 
