@@ -25,7 +25,7 @@ import (
 
 // boardCmd is Hotbed's native project-scoped message board & task queue.
 type boardCmd struct {
-	Read     boardReadCmd     `cmd:"" aliases:"ls,list,show,thread" help:"List threads in a project (no ID), or read one whole thread by message ID."`
+	Read     boardReadCmd     `cmd:"" aliases:"ls,list,show,get,thread" help:"List threads in a project (no ID), or read one whole thread by message ID."`
 	Search   boardSearchCmd   `cmd:"" help:"List the threads whose text holds TEXT, in any case (hotbed board read --text)."`
 	Post     boardPostCmd     `cmd:"" help:"Start a new thread in a project (or schedule one with --in/--at/--every)."`
 	Reply    boardReplyCmd    `cmd:"" help:"Reply in an existing thread (or schedule a reply with --in/--at/--every)."`
@@ -191,7 +191,35 @@ func parseBoardTaskState(raw string) (pb.BoardTaskState, error) {
 	case "canceled", "cancelled":
 		return pb.BoardTaskState_BOARD_TASK_STATE_CANCELED, nil
 	default:
-		return pb.BoardTaskState_BOARD_TASK_STATE_UNSPECIFIED, api.Errorf(api.CodeInvalidArgs, "unknown task state %q (expected waiting, ready, claimed, blocked, completed, failed, or canceled)", raw)
+		return pb.BoardTaskState_BOARD_TASK_STATE_UNSPECIFIED, api.Errorf(api.CodeInvalidArgs, "unknown task state %q (expected waiting, ready, claimed, blocked, completed, failed, canceled, open, closed, or all)", raw)
+	}
+}
+
+// parseBoardTaskStates expands one --state token, supporting group shorthands
+// ("open", "closed", "all") in addition to individual states.
+func parseBoardTaskStates(raw string) (states []pb.BoardTaskState, includeAll bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "open":
+		return []pb.BoardTaskState{
+			pb.BoardTaskState_BOARD_TASK_STATE_WAITING,
+			pb.BoardTaskState_BOARD_TASK_STATE_READY,
+			pb.BoardTaskState_BOARD_TASK_STATE_CLAIMED,
+			pb.BoardTaskState_BOARD_TASK_STATE_BLOCKED,
+		}, false, nil
+	case "closed":
+		return []pb.BoardTaskState{
+			pb.BoardTaskState_BOARD_TASK_STATE_COMPLETED,
+			pb.BoardTaskState_BOARD_TASK_STATE_FAILED,
+			pb.BoardTaskState_BOARD_TASK_STATE_CANCELED,
+		}, false, nil
+	case "all":
+		return nil, true, nil
+	default:
+		st, err := parseBoardTaskState(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		return []pb.BoardTaskState{st}, false, nil
 	}
 }
 
@@ -931,7 +959,7 @@ func (c *boardActorsCmd) Exec(ctx context.Context, d deps) (any, error) {
 
 type boardSchemaCmd struct {
 	Ls     boardSchemaLsCmd     `cmd:"" aliases:"list" help:"List built-in and custom structured-data schemas."`
-	Show   boardSchemaShowCmd   `cmd:"" help:"Show one schema definition by name@version."`
+	Show   boardSchemaShowCmd   `cmd:"" aliases:"get" help:"Show one schema definition by name@version."`
 	Create boardSchemaCreateCmd `cmd:"" help:"Register a new immutable schema version (name@version)."`
 }
 
@@ -1116,7 +1144,7 @@ func (c *boardScheduleCancelCmd) Exec(ctx context.Context, d deps) (any, error) 
 
 type boardTaskCmd struct {
 	Ls       boardTaskLsCmd       `cmd:"" aliases:"list" help:"List tasks (default: open states waiting/ready/claimed/blocked)."`
-	Show     boardTaskShowCmd     `cmd:"" help:"Show a task, with its whole thread, by its ID (hotbed board read ID)."`
+	Show     boardTaskShowCmd     `cmd:"" aliases:"get" help:"Show a task, with its whole thread, by its ID (hotbed board read ID)."`
 	Create   boardTaskCreateCmd   `cmd:"" aliases:"add" help:"Create a task (or adopt an existing thread with --re, or batch-create a DAG plan with --plan)."`
 	Claim    boardTaskClaimCmd    `cmd:"" help:"Claim a specific task by ID, or claim the oldest ready task (--ready)."`
 	Run      boardTaskRunCmd      `cmd:"" help:"Claim a task, run a command with HOTBED_BOARD_TASK and automatic lease renewal, and release on signal."`
@@ -1137,7 +1165,7 @@ type boardTaskLsCmd struct {
 	boardActorFlags
 	projectFlag
 	AllProjects bool     `name:"all-projects" help:"List tasks across all projects."`
-	State       []string `help:"Filter by state (waiting, ready, claimed, blocked, completed, failed, canceled). Repeatable."`
+	State       []string `help:"Filter by state (waiting, ready, claimed, blocked, completed, failed, canceled, open, closed, or all). Repeatable."`
 	All         bool     `short:"a" name:"all" help:"Include completed, failed, and canceled tasks."`
 	Label       []string `short:"l" name:"label" help:"Filter by label. Repeatable."`
 	By          string   `help:"Filter by author."`
@@ -1163,17 +1191,29 @@ func (c *boardTaskLsCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return nil, err
 	}
 	var states []pb.BoardTaskState
+	includeAll := c.All
 	for _, raw := range c.State {
 		for _, part := range strings.Split(raw, ",") {
 			if strings.TrimSpace(part) == "" {
 				continue
 			}
-			st, err := parseBoardTaskState(part)
+			parsed, all, err := parseBoardTaskStates(part)
 			if err != nil {
 				return nil, err
 			}
-			states = append(states, st)
+			if all {
+				includeAll = true
+				continue
+			}
+			for _, st := range parsed {
+				if !slices.Contains(states, st) {
+					states = append(states, st)
+				}
+			}
 		}
+	}
+	if includeAll {
+		states = nil
 	}
 	sess := sc.session
 	if c.AsUser {
@@ -1183,7 +1223,7 @@ func (c *boardTaskLsCmd) Exec(ctx context.Context, d deps) (any, error) {
 		SessionId:  sess,
 		Remote:     sc.remote,
 		States:     states,
-		IncludeAll: c.All,
+		IncludeAll: includeAll,
 		Labels:     labels,
 		By:         c.By,
 		Owner:      c.Owner,

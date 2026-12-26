@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/alecthomas/kong"
+
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
 func TestTopLevelHelpIsCompactGroupedAndHidesPlumbing(t *testing.T) {
@@ -280,5 +282,111 @@ func TestEveryLsSubcommandAcceptsListAlias(t *testing.T) {
 		if inv.name != tc.want {
 			t.Errorf("parse %v resolved to %q, want %q", tc.args, inv.name, tc.want)
 		}
+	}
+}
+
+// Every `show` subcommand in the CLI whose group has no distinct `get` sibling
+// must accept `get` as an alias, while groups that have both (`memory`, `skills`)
+// must keep their distinct `get` subcommand intact.
+func TestEveryShowSubcommandAcceptsGetAlias(t *testing.T) {
+	t.Parallel()
+	p, err := acquireCLIParser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseCLIParser(p)
+	var checked []string
+	for _, leaf := range p.parser.Model.Leaves(false) {
+		if leaf.Name != "show" {
+			continue
+		}
+		hasSiblingGet := false
+		if leaf.Parent != nil {
+			for _, sib := range leaf.Parent.Children {
+				if sib != leaf && (sib.Name == "get" || slices.Contains(sib.Aliases, "get")) {
+					hasSiblingGet = true
+					break
+				}
+			}
+		}
+		name := commandName(leaf)
+		if hasSiblingGet {
+			if slices.Contains(leaf.Aliases, "get") {
+				t.Errorf("hotbed %s should not take alias `get` when a sibling already owns it", name)
+			}
+			continue
+		}
+		checked = append(checked, name)
+		if !slices.Contains(leaf.Aliases, "get") {
+			t.Errorf("hotbed %s does not accept `get` as an alias (aliases=%v)", name, leaf.Aliases)
+		}
+	}
+	for _, want := range []string{"question show", "review show", "schedule show", "freshen show", "project show", "node show", "workspace show", "board task show", "step show"} {
+		if !slices.Contains(checked, want) {
+			t.Errorf("expected %q among checked show commands, got %v", want, checked)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"question", "get", "1"}, "question show"},
+		{[]string{"review", "get", "1"}, "review show"},
+		{[]string{"schedule", "get", "nightly"}, "schedule show"},
+		{[]string{"freshen", "get", "f-1"}, "freshen show"},
+		{[]string{"project", "get", "hotbed"}, "project show"},
+		{[]string{"node", "get", "ubu1"}, "node show"},
+		{[]string{"session", "get"}, "session status"},
+		{[]string{"workspace", "get"}, "workspace show"},
+		{[]string{"workspace", "snapshot-get", "snap-1"}, "workspace snapshot-show"},
+		{[]string{"board", "get", "1"}, "board read"},
+		{[]string{"board", "task", "get", "1"}, "board task show"},
+		{[]string{"memory", "get", "1"}, "memory get"},
+		{[]string{"skills", "get", "hotbed"}, "skills get"},
+	} {
+		inv, err := parse(tc.args, &bytes.Buffer{}, noEnv)
+		if err != nil {
+			t.Errorf("parse %v failed: %v", tc.args, err)
+			continue
+		}
+		if inv.name != tc.want {
+			t.Errorf("parse %v resolved to %q, want %q", tc.args, inv.name, tc.want)
+		}
+	}
+}
+
+func TestParseBoardTaskStates(t *testing.T) {
+	t.Parallel()
+	open, all, err := parseBoardTaskStates("open")
+	if err != nil || all {
+		t.Fatalf("parseBoardTaskStates(open) = (%v, %v, %v)", open, all, err)
+	}
+	wantOpen := []pb.BoardTaskState{
+		pb.BoardTaskState_BOARD_TASK_STATE_WAITING,
+		pb.BoardTaskState_BOARD_TASK_STATE_READY,
+		pb.BoardTaskState_BOARD_TASK_STATE_CLAIMED,
+		pb.BoardTaskState_BOARD_TASK_STATE_BLOCKED,
+	}
+	if !slices.Equal(open, wantOpen) {
+		t.Fatalf("open = %v, want %v", open, wantOpen)
+	}
+	closed, all, err := parseBoardTaskStates("closed")
+	if err != nil || all {
+		t.Fatalf("parseBoardTaskStates(closed) = (%v, %v, %v)", closed, all, err)
+	}
+	wantClosed := []pb.BoardTaskState{
+		pb.BoardTaskState_BOARD_TASK_STATE_COMPLETED,
+		pb.BoardTaskState_BOARD_TASK_STATE_FAILED,
+		pb.BoardTaskState_BOARD_TASK_STATE_CANCELED,
+	}
+	if !slices.Equal(closed, wantClosed) {
+		t.Fatalf("closed = %v, want %v", closed, wantClosed)
+	}
+	states, all, err := parseBoardTaskStates("ALL")
+	if err != nil || !all || len(states) != 0 {
+		t.Fatalf("parseBoardTaskStates(ALL) = (%v, %v, %v), want (nil, true, nil)", states, all, err)
+	}
+	if _, _, err := parseBoardTaskStates("bogus"); err == nil {
+		t.Fatal("expected error for bogus state")
 	}
 }

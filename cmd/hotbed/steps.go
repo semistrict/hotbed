@@ -21,7 +21,7 @@ type stepCmd struct {
 	Add  stepAddCmd  `cmd:"" help:"Write a step to .hotbed/steps of this checkout and try it in the session's workspace, by syncing the checkout, then again to check it is idempotent; one that fails is taken out again. Commit it, and bases run it."`
 	Set  stepSetCmd  `cmd:"" help:"Save a step on the project itself, in no repo, without trying it. Prefer a step file in a repo (hotbed step add)."`
 	Ls   stepLsCmd   `cmd:"" aliases:"list" help:"A project's steps (its own, config repo, and repos' .hotbed/steps — using this checkout's when inside one), and whether each node's newest base has run them."`
-	Show stepShowCmd `cmd:"" help:"Print a step's script."`
+	Show stepShowCmd `cmd:"" aliases:"get" help:"Print a step's script."`
 	Rm   stepRmCmd   `cmd:"" help:"Remove one of the project's own steps; bases keep what it did. A repo's step goes when its file does."`
 }
 

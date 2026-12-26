@@ -148,7 +148,7 @@ func (s *Schema) Kong() (*Kong, error) {
 		}
 		k.leaves[n.typ] = leaf
 	}
-	addDefaultLsListAliases(root)
+	addDefaultCommandAliases(root)
 	for _, n := range root.children {
 		groupType(n)
 	}
@@ -156,22 +156,35 @@ func (s *Schema) Kong() (*Kong, error) {
 	return k, nil
 }
 
-// addDefaultLsListAliases gives every `ls` leaf command the CLI alias `list`
-// when no sibling already uses `list`, so agents typing `cloud list`,
-// `memory list`, `ci list`, etc. succeed without a round-trip parse error.
-func addDefaultLsListAliases(parent *kongNode) {
-	hasList := false
-	for _, ch := range parent.children {
-		if ch.name == "list" || slices.Contains(ch.aliases, "list") {
-			hasList = true
-			break
+// addDefaultCommandAliases gives every `ls` leaf command the CLI alias `list`
+// and every `show` leaf command the CLI alias `get` when no sibling already
+// uses that alias (preserving groups like `memory` that have distinct `get`
+// and `show` subcommands).
+func addDefaultCommandAliases(parent *kongNode) {
+	defaults := [][2]string{
+		{"ls", "list"},
+		{"show", "get"},
+	}
+	for _, pair := range defaults {
+		name, alias := pair[0], pair[1]
+		taken := false
+		for _, ch := range parent.children {
+			if ch.name == alias || slices.Contains(ch.aliases, alias) {
+				taken = true
+				break
+			}
+		}
+		if taken {
+			continue
+		}
+		for _, ch := range parent.children {
+			if ch.leaf != nil && ch.name == name {
+				ch.aliases = append(ch.aliases, alias)
+			}
 		}
 	}
 	for _, ch := range parent.children {
-		if ch.leaf != nil && ch.name == "ls" && !hasList {
-			ch.aliases = append(ch.aliases, "list")
-		}
-		addDefaultLsListAliases(ch)
+		addDefaultCommandAliases(ch)
 	}
 }
 

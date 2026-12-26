@@ -39,7 +39,7 @@ func (f workspaceOfSession) longControllerClient(ctx context.Context, d deps, ti
 
 type workspaceCmd struct {
 	Ls              workspaceLsCmd              `cmd:"" aliases:"list" help:"List a session's workspaces, or every session's."`
-	Show            workspaceShowCmd            `cmd:"" help:"Show a session's workspace, as its worker has it now."`
+	Show            workspaceShowCmd            `cmd:"" aliases:"get" help:"Show a session's workspace, as its worker has it now."`
 	Files           workspaceFilesCmd           `cmd:"" help:"List the files of every repo in a session's workspace (each path starts with its repo), and how each differs from its base."`
 	File            workspaceFileCmd            `cmd:"" help:"Print a file in a session's workspace, by its path below /work (hotbed/go.mod), with the lines it changed against its base."`
 	Put             workspacePutCmd             `cmd:"" aliases:"upload" help:"Write a file or upload a local file or directory into a live workspace, by its path below /work or absolute."`
@@ -48,7 +48,7 @@ type workspaceCmd struct {
 	PrepareSnapshot workspacePrepareSnapshotCmd `cmd:"" name:"prepare-snapshot" help:"Pre-copy sealed extents of a live workspace's ephemeral cell to object storage ahead of a snapshot."`
 	Snapshot        workspaceSnapshotCmd        `cmd:"" help:"Create a durable CladeFS snapshot of a workspace that survives workspace release and session end."`
 	Snapshots       workspaceSnapshotsCmd       `cmd:"" aliases:"snapshot-ls" help:"List durable workspace snapshots."`
-	SnapshotShow    workspaceSnapshotShowCmd    `cmd:"" name:"snapshot-show" help:"Show one durable workspace snapshot."`
+	SnapshotShow    workspaceSnapshotShowCmd    `cmd:"" name:"snapshot-show" aliases:"snapshot-get" help:"Show one durable workspace snapshot."`
 	SnapshotRm      workspaceSnapshotRmCmd      `cmd:"" name:"snapshot-rm" help:"Delete a durable workspace snapshot and its backing CladeFS cell."`
 	Capture         workspaceCaptureCmd         `cmd:"" help:"Promote and capture a workspace's CladeFS disk (including /work/.hotbed compiler caches and build outputs) as the project's new shared warm base."`
 	Captures        workspaceCapturesCmd        `cmd:"" help:"List in-progress or interrupted resumable workspace captures (--capture-base)."`
