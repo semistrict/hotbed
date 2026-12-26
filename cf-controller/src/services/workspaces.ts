@@ -117,6 +117,7 @@ import {
 	buildPlacementDecision,
 	chooseCandidate,
 	isWorkspaceSyncingCheckout,
+	nodeFitsOnline,
 	supportsGuestKvm,
 	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
 	MIGRATION_COOLDOWN_MS,
@@ -1677,6 +1678,15 @@ export function createWorkspaceService(
 							continue;
 						}
 					}
+					// If the target node rejected the migration due to lack of room
+					// (NodesBusy), pass over that target and wait for capacity instead
+					// of marking the workspace unmovable (#20288).
+					if (errCode === ErrorCode.NodesBusy) {
+						skip.add(node.view.node.id);
+						roomless.set(node.view.node.id, node.host);
+						lastErr = err;
+						continue;
+					}
 					ctrl.store.daemonLogs?.log(
 						DaemonLogLevel.WARN,
 						"automatic workspace migration skipped; keeping workspace on source",
@@ -1697,19 +1707,14 @@ export function createWorkspaceService(
 					}
 					// For explicit -w: if the source node itself fits the request without
 					// moving, re-enter claim() to reuse the workspace in place; if the
-					// caller required a move (e.g. --node target or --vm-cpus too large
-					// for source), fail with the migration error directly.
+					// caller required a move (e.g. --node target, --mem, or --vm-cpus too
+					// large for source), fail with the migration error directly (#20288).
 					const sourceView = ctrl.readonlyViews().find((nv) => nv.node.id === mig.sourceNodeId);
+					const projectHosts = ctrl.store.projects.get?.(project)?.hosts ?? [];
 					const effSourceOk =
 						Boolean(sourceView) &&
 						(!req.placement?.node || req.placement.node === mig.sourceHost) &&
-						(req.placement?.vmCpus === undefined ||
-							req.placement.vmCpus === 0 ||
-							(sourceView?.hb?.resources?.cpus ?? 0) >= req.placement.vmCpus) &&
-						(req.placement?.vmMemoryBytes === undefined ||
-							req.placement.vmMemoryBytes === 0n ||
-							(sourceView?.hb?.resources?.memoryBytes ?? 0n) >= req.placement.vmMemoryBytes) &&
-						(!req.placement?.kvm || supportsGuestKvm(sourceView));
+						nodeFitsOnline(sourceView!, req.placement, projectHosts);
 					if (effSourceOk) {
 						continue;
 					}
@@ -1819,15 +1824,67 @@ export function createWorkspaceService(
 		);
 	}
 
+	// Structural check only: keep momentarily offline or tunnel-disconnected
+	// target nodes in scope so placement waits/retries transiently instead of
+	// dropping them and permanently refusing against a too-small source (#20288).
 	function canNodeReceiveMove(nv: ReadonlyNodeView, m: MovableWorkspace): boolean {
 		if (nv.node.id === m.sourceNodeId) return false;
-		if (!nv.online || nv.tunnelConnected === false || !nv.hb) return false;
-		if (nv.hb.cladefsStore?.mismatch) return false;
-		const res = nv.hb.resources;
+		if (nv.hb?.cladefsStore?.mismatch) return false;
+		const res = nv.hb?.resources ?? nv.node.resources;
 		if (!res || res.arch !== m.arch) return false;
 		if (m.os && res.os && res.os !== m.os) return false;
 		if (!res.runtimes.includes(m.runtime)) return false;
 		return res.capabilities.includes("cold-migrate") || res.capabilities.includes("live-migrate");
+	}
+
+	type MoveAssessment =
+		| { kind: "movable"; target: MovableWorkspace }
+		| {
+				kind: "transient";
+				target: MovableWorkspace;
+				reason: "source-offline" | "source-tunnel-disconnected" | "workspace-busy";
+		  }
+		| { kind: "unmovable" };
+
+	function assessMovableWorkspace(
+		w: WorkspaceRow,
+		found: Workspace | undefined,
+		sourceView: ReadonlyNodeView | undefined,
+		unmovableWs?: ReadonlySet<string>,
+	): MoveAssessment {
+		if (w.throwaway || !sourceView) return { kind: "unmovable" };
+		if (unmovableWs?.has(w.id)) return { kind: "unmovable" };
+		const wsRuntime = found?.runtime || ctrl.creatingWS.get(w.id)?.runtime || "";
+		if (wsRuntime && wsRuntime !== "vm") return { kind: "unmovable" };
+		if (!found && !ctrl.creatingWS.has(w.id)) return { kind: "unmovable" };
+		if (found?.captureBase) return { kind: "unmovable" };
+		if (sourceView.hb?.cladefsStore?.mismatch) return { kind: "unmovable" };
+		const res = sourceView.hb?.resources ?? sourceView.node.resources;
+		const caps = res?.capabilities ?? [];
+		if (!caps.includes("cold-migrate")) return { kind: "unmovable" };
+		const arch = found?.cladefsCell?.arch || res?.arch || "";
+		if (!arch) return { kind: "unmovable" };
+		const target: MovableWorkspace = {
+			wsId: w.id,
+			sourceNodeId: sourceView.node.id,
+			sourceHost: sourceView.node.hostname || sourceView.node.id,
+			arch,
+			os: res?.os ?? "",
+			runtime: "vm",
+			sourceSite: sourceView.hb?.cladefsPeerSite?.trim() || undefined,
+			recentlyMoved:
+				ctrl.wasWorkspaceMigratedRecently?.(w.id, ctrl.now(), MIGRATION_COOLDOWN_MS) ?? false,
+		};
+		if (!sourceView.online || !sourceView.hb) {
+			return { kind: "transient", target, reason: "source-offline" };
+		}
+		if (sourceView.tunnelConnected === false) {
+			return { kind: "transient", target, reason: "source-tunnel-disconnected" };
+		}
+		if (found?.state !== WorkspaceState.IDLE || isWorkspaceBusy(w.id, found, sourceView)) {
+			return { kind: "transient", target, reason: "workspace-busy" };
+		}
+		return { kind: "movable", target };
 	}
 
 	function movableWorkspaceOf(
@@ -1836,31 +1893,8 @@ export function createWorkspaceService(
 		sourceView: ReadonlyNodeView | undefined,
 		unmovableWs?: ReadonlySet<string>,
 	): MovableWorkspace | null {
-		if (w.throwaway || !found || !sourceView) return null;
-		if (unmovableWs?.has(w.id)) return null;
-		if (found.state !== WorkspaceState.IDLE) return null;
-		if (found.runtime !== "vm") return null;
-		if (found.captureBase) return null;
-		if (isWorkspaceBusy(w.id, found, sourceView)) {
-			return null;
-		}
-		if (!sourceView.online || sourceView.tunnelConnected === false || !sourceView.hb) return null;
-		if (sourceView.hb.cladefsStore?.mismatch) return null;
-		const caps = sourceView.hb.resources?.capabilities ?? [];
-		if (!caps.includes("cold-migrate")) return null;
-		const arch = found.cladefsCell?.arch || sourceView.hb.resources?.arch || "";
-		if (!arch) return null;
-		return {
-			wsId: w.id,
-			sourceNodeId: sourceView.node.id,
-			sourceHost: sourceView.node.hostname || sourceView.node.id,
-			arch,
-			os: sourceView.hb.resources?.os ?? "",
-			runtime: "vm",
-			sourceSite: sourceView.hb.cladefsPeerSite?.trim() || undefined,
-			recentlyMoved:
-				ctrl.wasWorkspaceMigratedRecently?.(w.id, ctrl.now(), MIGRATION_COOLDOWN_MS) ?? false,
-		};
+		const a = assessMovableWorkspace(w, found, sourceView, unmovableWs);
+		return a.kind === "movable" ? a.target : null;
 	}
 
 	async function claim(
@@ -1985,7 +2019,8 @@ export function createWorkspaceService(
 							`workspace ${explicitWsId} is ${wsArch}, not --arch ${req.placement.arch}`,
 						).withSuggestion("drop --arch: -w selects the workspace");
 					}
-					const movableTarget = movableWorkspaceOf(targetRow, found, sourceView, unmovableWs);
+					const moveAssess = assessMovableWorkspace(targetRow, found, sourceView, unmovableWs);
+					const structuralTarget = moveAssess.kind !== "unmovable" ? moveAssess.target : null;
 					const eff = req.placement
 						? clone(PlacementSchema, req.placement)
 						: create(PlacementSchema);
@@ -2001,18 +2036,18 @@ export function createWorkspaceService(
 								"hotbed nodes lists the nodes; prefer leaving --node unset so the controller picks",
 							);
 						}
-						if (!movableTarget) {
+						if (!structuralTarget) {
 							throw hotbedError(
 								ErrorCode.InvalidArgs,
 								`workspace ${explicitWsId} is on ${sourceHost}, not --node ${eff.node}`,
 							).withSuggestion("drop --node: -w says where it runs");
 						}
-						if (!canNodeReceiveMove(namedView, movableTarget)) {
+						if (!canNodeReceiveMove(namedView, structuralTarget)) {
 							const namedArch = namedView.hb?.resources?.arch ?? "";
-							if (namedArch && namedArch !== movableTarget.arch) {
+							if (namedArch && namedArch !== structuralTarget.arch) {
 								throw hotbedError(
 									ErrorCode.InvalidArgs,
-									`workspace ${explicitWsId} is ${movableTarget.arch} on ${sourceHost}, not ${namedArch} on --node ${eff.node}`,
+									`workspace ${explicitWsId} is ${structuralTarget.arch} on ${sourceHost}, not ${namedArch} on --node ${eff.node}`,
 								).withSuggestion("drop --node: -w selects the workspace");
 							}
 							throw hotbedError(
@@ -2029,11 +2064,86 @@ export function createWorkspaceService(
 								? WorkspaceState.PREPARING
 								: WorkspaceState.UNSPECIFIED),
 					});
-					if (movableTarget) {
-						movableWithAge.push({ m: movableTarget, lastActiveAt: found?.lastActiveAt ?? 0n });
+					if (moveAssess.kind === "movable") {
+						movableWithAge.push({ m: moveAssess.target, lastActiveAt: found?.lastActiveAt ?? 0n });
 						eligibleNvs = eligibleNvs.filter(
-							(nv) => nv.node.id === targetRow.node || canNodeReceiveMove(nv, movableTarget),
+							(nv) => nv.node.id === targetRow.node || canNodeReceiveMove(nv, moveAssess.target),
 						);
+					} else if (moveAssess.kind === "transient") {
+						// Structurally movable workspace whose source is momentarily
+						// unreachable (e.g. tunnel reconnecting after a controller deploy)
+						// or busy: do not pin to sourceHost and permanently reject against
+						// a too-small source when a valid target exists (#20288).
+						const moveEligibleNvs = eligibleNvs.filter(
+							(nv) => nv.node.id === targetRow.node || canNodeReceiveMove(nv, moveAssess.target),
+						);
+						const scopedMoveNvs = eff.node
+							? moveEligibleNvs.filter((nv) => nv.node.hostname === eff.node)
+							: moveEligibleNvs;
+						const anyFits = scopedMoveNvs.some((nv) =>
+							nodeFitsOnline(nv, eff, p.hosts, requiredCapability),
+						);
+						if (moveAssess.reason === "source-tunnel-disconnected") {
+							if (anyFits) {
+								return {
+									kind: "done" as const,
+									allBusy: true,
+									busyHosts: [sourceHost],
+									busyReasons: [`${sourceHost}: tunnel disconnected`],
+									fullHosts: [],
+								};
+							}
+							eligibleNvs = moveEligibleNvs;
+						} else if (moveAssess.reason === "source-offline") {
+							if (anyFits) {
+								const offlineErr = hotbedError(
+									ErrorCode.WorkerUnreachable,
+									`workspace ${explicitWsId} is on ${sourceHost}, which is offline`,
+									{
+										retryable: true,
+										suggestion:
+											"wait for the node to reconnect, or drop -w to place on another node",
+									},
+								);
+								if (waitStartMs > 0) {
+									return {
+										kind: "done" as const,
+										allBusy: true,
+										busyHosts: [sourceHost],
+										busyReasons: [offlineErr.message],
+										transientOfflineErr: offlineErr,
+									};
+								}
+								return { kind: "done" as const, err: offlineErr };
+							}
+							eligibleNvs = moveEligibleNvs;
+						} else {
+							// workspace-busy: reuse in place on source when source fits; if
+							// source does not fit (e.g. --mem exceeds source RAM) and another
+							// move target does, wait for the workspace to become idle to move.
+							const sourceFits =
+								Boolean(sourceView) &&
+								(!eff.node || eff.node === sourceHost) &&
+								nodeFitsOnline(sourceView!, eff, p.hosts, requiredCapability);
+							if (sourceFits) {
+								if (!eff.node && !ctrl.store.cloud.isReserved(targetRow.node)) {
+									eff.node = sourceHost;
+								}
+								eligibleNvs = eligibleNvs.filter((nv) => nv.node.id === targetRow.node);
+							} else if (anyFits) {
+								return {
+									kind: "done" as const,
+									allBusy: true,
+									busyHosts: [sourceHost],
+									busyReasons: [
+										`${sourceHost}: workspace ${explicitWsId} is busy; waiting for it to become idle to move`,
+									],
+									fullHosts: [],
+								};
+							} else {
+								eligibleNvs = moveEligibleNvs;
+							}
+						}
 					} else {
 						// Not a reserved node: the run has to name that one itself.
 						if (!eff.node && !ctrl.store.cloud.isReserved(targetRow.node)) eff.node = sourceHost;

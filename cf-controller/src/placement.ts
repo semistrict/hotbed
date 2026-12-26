@@ -627,18 +627,57 @@ export function cpuCount(list: string): number {
 	return n;
 }
 
+/**
+ * Whether nv satisfies placement requirements p once online (ignores current
+ * online/tunnel/free-RAM state, checking static node capabilities, arch/os,
+ * runtime, RAM/CPU ceilings, project hosts, reserved, and draining).
+ */
+export function nodeFitsOnline(
+	nv: ReadonlyNodeView,
+	p: Placement | undefined,
+	hosts: string[],
+	requiredCapability?: string,
+): boolean {
+	const res = nv.hb?.resources ?? nv.node.resources;
+	const synth: Candidate = {
+		view: {
+			...nv,
+			online: true,
+			hb: nv.hb ?? create(HeartbeatRequestSchema, { resources: res }),
+		},
+		host: nv.node.hostname,
+		mine: "",
+		mineBusy: false,
+		warm: false,
+		coldBuilding: false,
+		broken: false,
+		tunnelConnected: true,
+		cpus: res?.cpus ?? 0,
+		cpuBusy: 0,
+		queued: 0,
+		parked: 0,
+		ram: res?.memoryBytes ?? 0n,
+		free: res?.memoryBytes ?? 0n,
+		pressure: 0,
+	};
+	return candidateUnfit(synth, p, hosts, requiredCapability) === "";
+}
+
 function fitsOnline(
 	c: Candidate,
 	p: Placement | undefined,
 	hosts: string[],
 	requiredCapability?: string,
 ): boolean {
+	const res = c.view.hb?.resources ?? c.view.node.resources;
 	const synth: Candidate = {
 		...c,
+		cpus: c.cpus || (res?.cpus ?? 0),
+		ram: c.ram || (res?.memoryBytes ?? 0n),
 		view: {
 			...c.view,
 			online: true,
-			hb: c.view.hb ?? create(HeartbeatRequestSchema, { resources: c.view.node.resources }),
+			hb: c.view.hb ?? create(HeartbeatRequestSchema, { resources: res }),
 		},
 	};
 	return candidateUnfit(synth, p, hosts, requiredCapability) === "";
@@ -957,25 +996,26 @@ export function buildCandidates(
 		}
 
 		let moveFrom: MovableWorkspace | undefined;
-		if (
-			!mineId &&
-			movable &&
-			movable.length > 0 &&
-			nv.online &&
-			nv.tunnelConnected !== false &&
-			nv.hb
-		) {
-			const mismatch = nv.hb.cladefsStore?.mismatch ?? "";
-			const caps = res?.capabilities ?? [];
+		if (!mineId && movable && movable.length > 0) {
+			// Populate moveFrom based on structural compatibility even when a target
+			// node is momentarily offline or reconnecting its tunnel so placement
+			// waits/retries transiently instead of permanently refusing against a
+			// too-small source node (#20288). candidateUnfit and pickFromFit still
+			// prevent picking offline or tunnel-disconnected targets.
+			const mismatch = nv.hb?.cladefsStore?.mismatch ?? "";
+			const moveRes = res ?? nv.node.resources;
+			const moveRuntimes = moveRes?.runtimes ?? [];
+			const moveArch = moveRes?.arch ?? "";
+			const caps = moveRes?.capabilities ?? [];
 			const canImport = caps.includes("cold-migrate") || caps.includes("live-migrate");
-			const nodeOS = res?.os ?? "";
-			if (!mismatch && canImport && arch) {
+			const nodeOS = moveRes?.os ?? "";
+			if (!mismatch && canImport && moveArch) {
 				moveFrom = movable.find(
 					(m) =>
 						m.sourceNodeId !== nv.node.id &&
-						m.arch === arch &&
+						m.arch === moveArch &&
 						(!m.os || !nodeOS || m.os === nodeOS) &&
-						nodeRuntimes.includes(m.runtime),
+						moveRuntimes.includes(m.runtime),
 				);
 			}
 		}
@@ -1247,7 +1287,10 @@ function pickFromFit(
 	// the controller until any frees up. Nor does it go to a node whose next
 	// room is kept for another run: that node's own queue knows nothing of runs
 	// waiting at the controller, and would give it the room.
-	const forkable = ranked.filter((c) => !c.keptFor && !candidateLacksRoomToFork(c, p, fit));
+	const forkable = ranked.filter(
+		(c) =>
+			(!waitForCapacity || c.tunnelConnected) && !c.keptFor && !candidateLacksRoomToFork(c, p, fit),
+	);
 	if (forkable.length === 0) return everyNodeBusy(ranked, p, fit);
 	return { chosen: forkable[0], why };
 }
@@ -1422,7 +1465,6 @@ export function chooseCandidate(
 	const allFit = scope.filter(fits);
 	const archPref = preferredArchFor(allFit, p);
 	const maxCpus = maxFitCpus(allFit);
-	const held = scope.filter((c) => c.mine !== "");
 	const heldOrMovable = scope.filter((c) => c.mine !== "" || Boolean(c.moveFrom));
 	if (!syncs && heldOrMovable.length > 0) {
 		const fit = heldOrMovable.filter(fits);
@@ -1437,7 +1479,7 @@ export function chooseCandidate(
 				maxCpus,
 			);
 		}
-		const away = held.filter((c) => !c.view.online && fitsOnline(c, p, hosts, reqCap));
+		const away = heldOrMovable.filter((c) => !c.view.online && fitsOnline(c, p, hosts, reqCap));
 		if (away.length > 0) {
 			return { why: "", err: refusal(away, p, hosts, true, reqCap) };
 		}

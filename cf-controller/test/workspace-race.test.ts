@@ -2574,4 +2574,292 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		expect(rpcLog.some((r) => r.proc.endsWith("/AbortWorkspaceMigration"))).toBe(true);
 		expect(rpcLog.some((r) => r.proc.endsWith("/ImportWorkspaceMigration"))).toBe(false);
 	});
+
+	it("explicit -w with --mem larger than source waits through transient tunnel disconnects, offline targets, and busy source (#20288)", async () => {
+		const GiB = 1024n * 1024n * 1024n;
+		const nowMs = 1_700_000_000_000;
+		const wsRow = {
+			id: "ws-small",
+			session: "sess-1",
+			node: "n-ubu2",
+			createdAt: nowMs - 60_000,
+			released: false,
+			releasedReason: "",
+			throwaway: false,
+		};
+		const wsProto = create(WorkspaceSchema, {
+			id: "ws-small",
+			sessionId: "sess-1",
+			project: "browsish",
+			runtime: "vm",
+			state: WorkspaceState.IDLE,
+			nodeId: "n-ubu2",
+			setupRevision: 0n,
+			cladefsCell: create(CladefsCellSchema, { tenant: 1n, cell: 77n, arch: "amd64" }),
+		});
+
+		let ubu2Online = true;
+		let ubu2Tunnel = true;
+		let vultrOnline = true;
+		let vultrTunnel = true;
+		let importErr: unknown = null;
+
+		const makeView = (
+			id: string,
+			hostname: string,
+			cpus: number,
+			ramGiB: bigint,
+			online: boolean,
+			tunnelConnected: boolean,
+		) => ({
+			node: create(NodeSchema, {
+				id,
+				hostname,
+				online,
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					os: "linux",
+					cpus,
+					memoryBytes: ramGiB * GiB,
+					runtimes: ["vm"],
+					capabilities: ["cold-migrate", "live-migrate"],
+				}),
+			}),
+			online,
+			tunnelConnected,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					os: "linux",
+					cpus,
+					memoryBytes: ramGiB * GiB,
+					runtimes: ["vm"],
+					capabilities: ["cold-migrate", "live-migrate"],
+				}),
+				usage: create(NodeUsageSchema, { cpuBusy: 0.05, memoryUsedBytes: 1n * GiB }),
+			}),
+			bases: [],
+			workspaces: wsRow.node === id ? [wsProto] : [],
+			commands: [],
+		});
+
+		const capChanges = new Wakeups();
+		const nodeChanges = new Wakeups();
+		const ctrl = {
+			now: () => nowMs,
+			placementWaitCapMs: 500,
+			maxQueueWaitMs: 60_000,
+			cladefsTenantId: 1n,
+			capacityChanges: capChanges,
+			nodeChanges,
+			capacityWaiters: newWaiters(),
+			sessionRaces: new Map(),
+			creatingWS: new Map(),
+			activeMigrations: new Set<string>(),
+			activeMigrationPromises: new Map<string, Promise<void>>(),
+			beginMigrationCutover: () => () => {},
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			reserveNodeClaim: () => {},
+			releaseNodeClaim: () => {},
+			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({
+				...n,
+				online: n.id === "n-vultr" ? vultrOnline : ubu2Online,
+			}),
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			workers: {
+				appendEvents: async () => {},
+			},
+			readonlyViews: () => [
+				makeView("n-ubu2", "ubu2", 8, 8n, ubu2Online, ubu2Tunnel),
+				makeView("n-vultr", "vultr", 48, 168n, vultrOnline, vultrTunnel),
+			],
+			isWorkspaceBusyInController: () => false,
+			wasWorkspaceMigratedRecently: () => false,
+			recordWorkspaceMigrated: () => {},
+			tunnel: {
+				isConnected: (id: string) => (id === "n-vultr" ? vultrTunnel : ubu2Tunnel),
+				callUnary: async (node: string, _host: string, proc: string) => {
+					if (proc.endsWith("/PrepareWorkspaceMigration")) {
+						return create(PrepareWorkspaceMigrationResponseSchema, {
+							workspaceId: "ws-small",
+							hasLiveVm: false,
+						});
+					}
+					if (proc.endsWith("/FreezeWorkspaceMigration")) {
+						return create(FreezeWorkspaceMigrationResponseSchema, {
+							payload: create(MigrationPayloadSchema, {
+								workspace: wsProto,
+								diskCell: create(CladefsCellSchema, { tenant: 1n, cell: 77n, arch: "amd64" }),
+							}),
+						});
+					}
+					if (proc.endsWith("/ImportWorkspaceMigration")) {
+						if (importErr) throw importErr;
+						return create(ImportWorkspaceMigrationResponseSchema, {
+							workspace: create(WorkspaceSchema, {
+								...wsProto,
+								nodeId: node,
+							}),
+							commands: [],
+						});
+					}
+					if (proc.endsWith("/FinalizeWorkspaceMigration")) {
+						return create(FinalizeWorkspaceMigrationResponseSchema, {});
+					}
+					if (proc.endsWith("/AbortWorkspaceMigration")) {
+						return create(AbortWorkspaceMigrationResponseSchema, {});
+					}
+					if (proc.endsWith("/GetWorkspace")) {
+						return create(WorkspaceSchema, {
+							...wsProto,
+							nodeId: wsRow.node,
+							node: wsRow.node === "n-vultr" ? "vultr" : "ubu2",
+						});
+					}
+					throw new Error(`unexpected RPC ${proc}`);
+				},
+			},
+			store: {
+				meta: emptyMeta,
+				cloud: { ...noReservedNode },
+				fleet: {
+					addPlacement: () => {},
+					get: (id: string) => ({
+						node: create(NodeSchema, {
+							id,
+							hostname: id === "n-vultr" ? "vultr" : "ubu2",
+							online: id === "n-vultr" ? vultrOnline : ubu2Online,
+						}),
+					}),
+					tryGetActive: (id: string) => ({
+						node: create(NodeSchema, {
+							id,
+							hostname: id === "n-vultr" ? "vultr" : "ubu2",
+							online: id === "n-vultr" ? vultrOnline : ubu2Online,
+						}),
+						hb: create(HeartbeatRequestSchema, {
+							resources: create(ResourcesSchema, {
+								capabilities: ["cold-migrate", "live-migrate"],
+							}),
+						}),
+					}),
+				},
+				sessions: {
+					live: (id: string) => create(SessionSchema, { id, project: "browsish", agent: "agent" }),
+					touch: () => {},
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/browsish"] }),
+					listRepos: () => [
+						create(RepoSchema, {
+							id: "browsish",
+							url: "https://github.com/semistrict/browsish.git",
+						}),
+					],
+				},
+				workspaces: {
+					get: (id: string) => {
+						if (id !== wsRow.id) throw hotbedError(ErrorCode.NotFound, `no workspace ${id}`);
+						return { ...wsRow };
+					},
+					ofSession: () => [{ ...wsRow }],
+					diskEstimate: () => 0n,
+				},
+				nodeState: {
+					migrateWorkspaceState: (_wsId: string, _from: string, to: string) => {
+						wsRow.node = to;
+						wsProto.nodeId = to;
+					},
+				},
+				cladefs: {
+					hasSharedBase: () => false,
+					latestSharedBaseWithMeta: () => undefined,
+					nextFencingToken: () => 200n,
+				},
+				workerConfigs: { get: () => null },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const { helpers } = createWorkspaceService(ctrl);
+		const run10G = (waitForCapacity: boolean, memGiB = 10n) =>
+			helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					id: "ws-small",
+					sessionId: "sess-1",
+					repo: "browsish",
+					syncDir: "/repo",
+					placement: create(PlacementSchema, { memoryEstimateBytes: memGiB * GiB }),
+					waitForCapacity,
+				}),
+			);
+
+		// 1. Source tunnel disconnected (e.g. right after controller deploy): must return
+		//    retryable NodesBusy ("ubu2: tunnel disconnected"), never "ubu2 has 8.0 GiB".
+		ubu2Tunnel = false;
+		await expect(run10G(false)).rejects.toMatchObject({
+			code: ErrorCode.NodesBusy,
+			retryable: true,
+		});
+
+		// 2. With waitForCapacity=true, waits for ubu2 tunnel reconnect then migrates to vultr.
+		const waitingForSource = run10G(true);
+		await new Promise((r) => setTimeout(r, 10));
+		ubu2Tunnel = true;
+		nodeChanges.wake("ubu2");
+		const moved = await waitingForSource;
+		expect(moved.nodeId).toBe("n-vultr");
+
+		// Reset workspace back to ubu2.
+		wsRow.node = "n-ubu2";
+		wsProto.nodeId = "n-ubu2";
+
+		// 3. Target (vultr) tunnel disconnected while source (ubu2) is connected:
+		//    with waitForCapacity=true, vultr stays in scope and waits for reconnect
+		//    instead of failing on ubu2's 8 GiB.
+		vultrTunnel = false;
+		const waitingForTarget = run10G(true);
+		await new Promise((r) => setTimeout(r, 10));
+		vultrTunnel = true;
+		nodeChanges.wake("vultr");
+		const movedAfterTargetReconn = await waitingForTarget;
+		expect(movedAfterTargetReconn.nodeId).toBe("n-vultr");
+
+		// Reset workspace back to ubu2.
+		wsRow.node = "n-ubu2";
+		wsProto.nodeId = "n-ubu2";
+
+		// 4. Target (vultr) momentarily offline: returns retryable WorkerUnreachable,
+		//    never non-retryable InvalidArgs blaming ubu2's 8 GiB.
+		vultrOnline = false;
+		await expect(run10G(false)).rejects.toMatchObject({
+			code: ErrorCode.WorkerUnreachable,
+			retryable: true,
+		});
+		vultrOnline = true;
+
+		// 5. Source workspace momentarily busy on ubu2 while --mem 10G needs vultr:
+		//    waits for workspace to become idle instead of failing against ubu2's 8 GiB.
+		wsProto.state = WorkspaceState.ACTIVE;
+		await expect(run10G(false)).rejects.toMatchObject({
+			code: ErrorCode.NodesBusy,
+			retryable: true,
+		});
+
+		// 6. Impossible request (--mem 500G exceeds both ubu2 and vultr) still fails
+		//    fast with InvalidArgs even while source is busy or tunnel-disconnected.
+		await expect(run10G(false, 500n)).rejects.toMatchObject({
+			code: ErrorCode.InvalidArgs,
+		});
+		wsProto.state = WorkspaceState.IDLE;
+
+		// 7. Non-capacity migration failure surfaces the migration error instead of
+		//    looping back to ubu2 and blaming ubu2's 8 GiB RAM.
+		importErr = hotbedError(ErrorCode.Internal, "simulated import fault");
+		await expect(run10G(false)).rejects.toThrow(/simulated import fault/);
+		importErr = null;
+	});
 });
