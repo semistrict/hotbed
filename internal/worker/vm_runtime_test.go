@@ -22,6 +22,7 @@ import (
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/fake"
+	"github.com/semistrict/hotbed/internal/flame"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/guestd"
@@ -1233,9 +1234,11 @@ func TestVMCommandInspectTraceSampleDiagnoseAndProfile(t *testing.T) {
 	}
 
 	// 4. CommandProfile queries the guest's always-on eBPF profiler live over vsock.
+	// The guest's only sample comes before all of the host's, in one bucket.
+	sampledAt := time.Now().Truncate(5 * time.Second)
 	guestProf.Store.Record(profiler.Sample{
 		CommandID: cmd.Id,
-		Timestamp: time.Now(),
+		Timestamp: sampledAt,
 		Comm:      "python3",
 		Frames: []profiler.ResolvedFrame{
 			{Name: "_PyEval_EvalFrameDefault", FrameType: "native"},
@@ -1252,33 +1255,63 @@ func TestVMCommandInspectTraceSampleDiagnoseAndProfile(t *testing.T) {
 		t.Fatalf("unexpected live VM CommandProfile: active=%v live=%v samples=%d note=%q", prof.Active, prof.Live, prof.TotalSamples, prof.StatusNote)
 	}
 
-	// 4b. NodeProfile merges host samples with live in-guest VM profiles.
+	// 4b. NodeProfile counts the VM's CPU time once, as the host measured it,
+	// and shows it as what ran inside.
+	for range 4 {
+		hostProf.Store.Record(profiler.Sample{
+			VM:        wsID,
+			Timestamp: sampledAt.Add(time.Second),
+			Comm:      "fc_vcpu 0",
+			Process:   "firecracker",
+			Frames:    []profiler.ResolvedFrame{{Name: "vcpu_run", FrameType: "native"}, {Name: "ioctl", FrameType: "native"}},
+		})
+	}
 	hostProf.Store.Record(profiler.Sample{
-		Timestamp: time.Now(),
-		Comm:      "firecracker",
-		Frames: []profiler.ResolvedFrame{
-			{Name: "vcpu_run", FrameType: "native"},
-		},
+		Timestamp: sampledAt.Add(time.Second),
+		Comm:      "tokio-rt-worker",
+		Process:   "machined",
+		Frames:    []profiler.ResolvedFrame{{Name: "serve_read", FrameType: "native"}},
 	})
-	nodeProf, err := eng.NodeProfile("worker1", &pb.GetProfileRequest{
-		Target: &pb.GetProfileRequest_Node{Node: "worker1"},
-	})
-	if err != nil {
-		t.Fatalf("Engine.NodeProfile: %v", err)
+	nodeProfile := func(req *pb.GetProfileRequest) (*pb.CommandProfile, []string) {
+		t.Helper()
+		req.Target = &pb.GetProfileRequest_Node{Node: "worker1"}
+		p, err := eng.NodeProfile(ctx, "worker1", req)
+		if err != nil {
+			t.Fatalf("Engine.NodeProfile: %v", err)
+		}
+		var stacks []string
+		for _, st := range p.Stacks {
+			stacks = append(stacks, fmt.Sprintf("%s %d", flame.Fold(p.Frames, st), st.Samples))
+		}
+		return p, stacks
 	}
-	if !nodeProf.Active || nodeProf.TotalSamples != 2 || nodeProf.MatchedSamples != 2 {
-		t.Fatalf("unexpected merged NodeProfile: active=%v total=%d matched=%d", nodeProf.Active, nodeProf.TotalSamples, nodeProf.MatchedSamples)
+	ranInVM := "python3;_PyEval_EvalFrameDefault;hot_loop 4"
+	p, stacks := nodeProfile(&pb.GetProfileRequest{})
+	if want := []string{ranInVM, "machined;serve_read 1"}; !p.Active || p.TotalSamples != 5 || p.MatchedSamples != 5 || !slices.Equal(stacks, want) {
+		t.Fatalf("NodeProfile: active=%v total=%d matched=%d stacks=%q, want 5 samples of %q", p.Active, p.TotalSamples, p.MatchedSamples, stacks, want)
 	}
-	vmFiltered, err := eng.NodeProfile("worker1", &pb.GetProfileRequest{
-		Target: &pb.GetProfileRequest_Node{Node: "worker1"},
-		Query:  "hot_loop",
-	})
-	if err != nil {
-		t.Fatalf("Engine.NodeProfile(query): %v", err)
+	if len(p.Vms) != 1 || p.Vms[0].Id != wsID || p.Vms[0].Samples != 4 || p.Vms[0].Note != "" {
+		t.Fatalf("NodeProfile's VMs = %v, want %s with 4 samples", p.Vms, wsID)
 	}
-	if vmFiltered.MatchedSamples != 1 {
-		t.Fatalf("NodeProfile(query=hot_loop) matched=%d, want 1", vmFiltered.MatchedSamples)
+	if _, stacks := nodeProfile(&pb.GetProfileRequest{Query: "hot_loop"}); !slices.Equal(stacks, []string{ranInVM}) {
+		t.Fatalf("NodeProfile(query=hot_loop) = %q, want %q", stacks, ranInVM)
 	}
+
+	// The VM's profile is inside it. Kept as the VM stops, it still says what
+	// ran once the VM cannot be asked, and is not counted twice meanwhile.
+	eng.keepVMProfile(ctx, wsID)
+	if _, stacks := nodeProfile(&pb.GetProfileRequest{Comm: "python3"}); !slices.Equal(stacks, []string{ranInVM}) {
+		t.Fatalf("NodeProfile with the VM's profile kept = %q, want %q", stacks, ranInVM)
+	}
+	resolver.mu.Lock()
+	delete(resolver.clients, wsID)
+	resolver.mu.Unlock()
+	if p, stacks := nodeProfile(&pb.GetProfileRequest{Comm: "python3"}); !slices.Equal(stacks, []string{ranInVM}) || p.Vms[0].Note != "" {
+		t.Fatalf("NodeProfile after the VM stopped = %q (VMs %v), want %q", stacks, p.Vms, ranInVM)
+	}
+	resolver.mu.Lock()
+	resolver.clients[wsID] = guestClient
+	resolver.mu.Unlock()
 
 	// 5. StopWith --diagnose collects guest sample + inspection before stopping,
 	//    and synchronously snapshots + persists the guest eBPF profile BEFORE

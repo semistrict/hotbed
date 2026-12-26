@@ -75,9 +75,8 @@ func (f *Functions) Add(ids []uint32, n int64) {
 	}
 }
 
-// Top is the functions counted, as shares of samples (none when it is 0),
-// most self samples first, then most total, then by name in frames (the
-// table the indexes name) and index.
+// Top is the functions counted, as shares of samples (none when it is 0), in
+// SortFunctions' order.
 func (f *Functions) Top(frames []*pb.ProfileFrame, samples int64) []*pb.ProfileFunction {
 	out := make([]*pb.ProfileFunction, 0, len(f.entries))
 	for _, e := range f.entries {
@@ -88,7 +87,14 @@ func (f *Functions) Top(frames []*pb.ProfileFrame, samples int64) []*pb.ProfileF
 		}
 		out = append(out, fn)
 	}
-	slices.SortFunc(out, func(a, b *pb.ProfileFunction) int {
+	SortFunctions(out, frames)
+	return out
+}
+
+// SortFunctions puts the functions with most self samples first, then those
+// with most in total, then by name in frames, which they index, and by index.
+func SortFunctions(fns []*pb.ProfileFunction, frames []*pb.ProfileFrame) {
+	slices.SortFunc(fns, func(a, b *pb.ProfileFunction) int {
 		return cmp.Or(
 			cmp.Compare(b.SelfSamples, a.SelfSamples),
 			cmp.Compare(b.TotalSamples, a.TotalSamples),
@@ -96,5 +102,4 @@ func (f *Functions) Top(frames []*pb.ProfileFrame, samples int64) []*pb.ProfileF
 			cmp.Compare(a.Frame, b.Frame),
 		)
 	})
-	return out
 }

@@ -2248,3 +2248,11 @@ func (b *VMBackend) SetProgressHostSock(sock string) {
 		b.mgr.SetProgressHostSock(sock)
 	}
 }
+
+// SetBeforeVMStop has fn called with each VM about to stop, while its guest
+// still answers.
+func (b *VMBackend) SetBeforeVMStop(fn func(ctx context.Context, vmID string)) {
+	if b.mgr != nil {
+		b.mgr.SetBeforeStop(fn)
+	}
+}

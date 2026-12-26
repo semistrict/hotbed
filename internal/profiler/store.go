@@ -61,6 +61,7 @@ type Profiler interface {
 	Stop()
 	Status() *pb.ProfilerStatus
 	Query(cmdID string, req *pb.GetProfileRequest, live bool) *pb.CommandProfile
+	// QueryNode is what was sampled across the whole machine (Store.QueryNode).
 	QueryNode(node string, req *pb.GetProfileRequest) *pb.CommandProfile
 	Snapshot(cmdID string) *pb.CommandProfile
 	Forget(cmdID string)
@@ -78,8 +79,13 @@ type ResolvedFrame struct {
 // Sample is a single stack trace sample attributed to a hotbed command.
 type Sample struct {
 	CommandID string
+	// VM is the ID of the VM whose process this is, if it is one's.
+	VM        string
 	Timestamp time.Time
-	Comm      string
+	// Comm is the thread's name, and Process that of the program it runs,
+	// empty for a kernel thread or where it is not known.
+	Comm    string
+	Process string
 	// Frames ordered root -> leaf (outermost caller first, innermost leaf last).
 	Frames []ResolvedFrame
 }
@@ -171,21 +177,6 @@ func frameID(t *flame.Table, fr ResolvedFrame) uint32 {
 	})
 }
 
-type nodeBucket struct {
-	t          int64
-	startedAt  int64
-	updatedAt  int64
-	samples    int64
-	kernel     int64
-	user       int64
-	stacks     flame.Stacks // naming frames in Store.nodeFrames
-	leafCounts map[uint32]int64
-	comms      map[string]bool
-	types      map[string]bool
-}
-
-func (b *nodeBucket) top() uint32 { return topFrame(b.leafCounts) }
-
 // Store accumulates continuous profile samples per command and in a bounded
 // host-wide ring buffer of 5-second buckets for the node.
 type Store struct {
@@ -242,7 +233,7 @@ func (s *Store) Record(sample Sample) {
 		leafType = "native"
 	}
 	isKernel := leafType == "kernel"
-	bt := (tsMs / bucketDurationMs) * bucketDurationMs
+	bt := bucketOf(tsMs)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -415,113 +406,6 @@ func (a *cmdAcc) coarsen() {
 	a.buckets = merged
 }
 
-func (s *Store) recordNodeLocked(tsMs, bt int64, sample Sample, leafType string, isKernel bool) {
-	b := s.nodeBuckets[bt]
-	if b == nil {
-		if len(s.nodeBuckets) >= s.maxNodeBuckets {
-			var oldest int64
-			first := true
-			for k := range s.nodeBuckets {
-				if first || k < oldest {
-					oldest = k
-					first = false
-				}
-			}
-			if !first {
-				if bt < oldest {
-					return
-				}
-				delete(s.nodeBuckets, oldest)
-			}
-		}
-		b = &nodeBucket{
-			t:          bt,
-			startedAt:  tsMs,
-			updatedAt:  tsMs,
-			stacks:     flame.Stacks{},
-			leafCounts: map[uint32]int64{},
-			comms:      map[string]bool{},
-			types:      map[string]bool{},
-		}
-		s.nodeBuckets[bt] = b
-	}
-	if tsMs < b.startedAt {
-		b.startedAt = tsMs
-	}
-	if tsMs > b.updatedAt {
-		b.updatedAt = tsMs
-	}
-	b.samples++
-	if isKernel {
-		b.kernel++
-	} else {
-		b.user++
-	}
-	if sample.Comm != "" {
-		b.comms[sample.Comm] = true
-	}
-	// Host-wide, a stack is rooted at its process.
-	var keyScratch [256]byte
-	key := keyScratch[:0]
-	if need := 4 * (len(sample.Frames) + 1); need > len(keyScratch) {
-		key = make([]byte, 0, need)
-	}
-	if comm := strings.TrimSpace(sample.Comm); comm != "" && sample.Frames[0].Name != comm {
-		key = flame.AppendID(key, frameID(&s.nodeFrames, ResolvedFrame{Name: comm, FrameType: "process"}))
-	}
-	var leaf uint32
-	for _, fr := range sample.Frames {
-		if fr.FrameType != "" {
-			b.types[fr.FrameType] = true
-		}
-		leaf = frameID(&s.nodeFrames, fr)
-		key = flame.AppendID(key, leaf)
-	}
-	nsk := flame.StackKey{Frames: string(key), LeafType: leafType, Comm: sample.Comm}
-	if _, exists := b.stacks[nsk]; exists || len(b.stacks) < maxStacksPerBucket {
-		b.stacks[nsk]++
-	}
-	b.leafCounts[leaf]++
-	if n := len(s.nodeFrames.Frames()); n > s.maxNodeFrames && n > 2*s.nodeKept {
-		s.compactNodeFramesLocked()
-	}
-}
-
-// compactNodeFramesLocked rebuilds the node's frames table from the frames
-// its buckets still name, dropping those of buckets the ring has let go.
-func (s *Store) compactNodeFramesLocked() {
-	old := s.nodeFrames.Frames()
-	var t flame.Table
-	remap := make([]uint32, len(old))
-	resolve := func(id uint32) uint32 {
-		if mapped := remap[id]; mapped != 0 {
-			return mapped - 1
-		}
-		newID := t.ID(old[id])
-		remap[id] = newID + 1
-		return newID
-	}
-	var key []byte
-	for _, b := range s.nodeBuckets {
-		stacks := make(flame.Stacks, len(b.stacks))
-		for k, cnt := range b.stacks {
-			key = key[:0]
-			flame.ForEachID(k.Frames, func(id uint32) {
-				key = flame.AppendID(key, resolve(id))
-			})
-			k.Frames = string(key)
-			stacks[k] += cnt
-		}
-		b.stacks = stacks
-		leaves := make(map[uint32]int64, len(b.leafCounts))
-		for id, cnt := range b.leafCounts {
-			leaves[resolve(id)] += cnt
-		}
-		b.leafCounts = leaves
-	}
-	s.nodeFrames, s.nodeKept = t, len(t.Frames())
-}
-
 // Snapshot returns a compact, self-contained CommandProfile suitable for
 // persisting to disk or sending to the controller when a command finishes.
 func (s *Store) Snapshot(cmdID string, status *pb.ProfilerStatus) *pb.CommandProfile {
@@ -541,9 +425,6 @@ func (s *Store) Forget(cmdID string) {
 // Query builds a filtered CommandProfile view from live in-memory samples.
 // Time-range filtering (from_ms / to_ms) filters buckets, stacks, and top functions.
 func (s *Store) Query(cmdID string, req *pb.GetProfileRequest, live bool, status *pb.ProfilerStatus) *pb.CommandProfile {
-	fromMs := req.GetFromMs()
-	toMs := req.GetToMs()
-
 	s.mu.RLock()
 	acc := s.cmds[cmdID]
 	if acc == nil {
@@ -576,10 +457,7 @@ func (s *Store) Query(cmdID string, req *pb.GetProfileRequest, live bool, status
 	stackTotals := map[uint32]int64{}
 	bucketSnaps := make([]bucketSnap, 0, len(acc.buckets))
 	for _, b := range acc.buckets {
-		if fromMs > 0 && b.t+acc.bucketMs <= fromMs {
-			continue
-		}
-		if toMs > 0 && b.t > toMs {
+		if !inWindow(req, b.t, acc.bucketMs) {
 			continue
 		}
 		raw.KernelSamples += b.kernel
@@ -643,70 +521,6 @@ func (s *Store) Query(cmdID string, req *pb.GetProfileRequest, live bool, status
 	return summarize(raw, req)
 }
 
-// QueryNode builds a filtered host-wide profile from the node's ring buffer.
-// Time-range filtering (from_ms / to_ms) filters both buckets and stacks.
-func (s *Store) QueryNode(node string, req *pb.GetProfileRequest, status *pb.ProfilerStatus) *pb.CommandProfile {
-	fromMs := req.GetFromMs()
-	toMs := req.GetToMs()
-
-	s.mu.RLock()
-	raw := &pb.CommandProfile{
-		Node:       node,
-		Profiler:   EngineName,
-		Live:       true,
-		Active:     status.GetActive(),
-		StatusNote: status.GetError(),
-		SampleHz:   s.sampleHz,
-	}
-	stacks := flame.Stacks{}
-	comms := map[string]bool{}
-	types := map[string]bool{}
-	for _, b := range s.nodeBuckets {
-		if fromMs > 0 && b.t+bucketDurationMs <= fromMs {
-			continue
-		}
-		if toMs > 0 && b.t > toMs {
-			continue
-		}
-		if raw.StartedAt == 0 || b.startedAt < raw.StartedAt {
-			raw.StartedAt = b.startedAt
-		}
-		raw.UpdatedAt = max(raw.UpdatedAt, b.updatedAt)
-		raw.TotalSamples += b.samples
-		raw.KernelSamples += b.kernel
-		raw.UserSamples += b.user
-		for sk, cnt := range b.stacks {
-			stacks[sk] += cnt
-		}
-		for c := range b.comms {
-			comms[c] = true
-		}
-		for ft := range b.types {
-			types[ft] = true
-		}
-		raw.Buckets = append(raw.Buckets, &pb.ProfileBucket{
-			T:             b.t,
-			Samples:       b.samples,
-			KernelSamples: b.kernel,
-			UserSamples:   b.user,
-			TopFrame:      b.top(),
-			DurationMs:    bucketDurationMs,
-		})
-	}
-	if len(raw.Buckets) == 0 {
-		s.mu.RUnlock()
-		return raw
-	}
-	// Frames are never changed once recorded, so the copy shares them.
-	raw.Frames = slices.Clone(s.nodeFrames.Frames())
-	s.mu.RUnlock()
-
-	sort.Slice(raw.Buckets, func(i, j int) bool { return raw.Buckets[i].T < raw.Buckets[j].T })
-	raw.Comms, raw.FrameTypes = sortedKeys(comms), sortedKeys(types)
-	raw.Stacks = stacks.Folded()
-	return summarize(raw, req)
-}
-
 // QueryProfile applies GetProfileRequest filters to an already-persisted
 // CommandProfile (e.g. loaded from controller SQLite for a finished command).
 func QueryProfile(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandProfile {
@@ -716,156 +530,66 @@ func QueryProfile(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.Command
 	return summarize(raw, req)
 }
 
-// MergeProfiles combines a host node profile with zero or more active guest VM
-// profiles (each tagged by its Node label, e.g. "vm:<wsID>") into a single
-// node-wide profile, then applies req's filters and ranking. Each guest stack
-// is rooted under a synthetic process frame carrying the guest's Node label so
-// flamegraphs and top-function views distinguish guest work from host processes.
-func MergeProfiles(node string, host *pb.CommandProfile, guests []*pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandProfile {
-	if len(guests) == 0 {
-		if host == nil {
-			return &pb.CommandProfile{Node: node, Profiler: EngineName, Live: true}
-		}
-		return summarize(host, req)
+// bucketOf is when the 5-second bucket that holds tsMs starts.
+func bucketOf(tsMs int64) int64 { return tsMs / bucketDurationMs * bucketDurationMs }
+
+// inWindow reports whether a bucket is in the time req asks for.
+func inWindow(req *pb.GetProfileRequest, t, durationMs int64) bool {
+	from, to := req.GetFromMs(), req.GetToMs()
+	return (from <= 0 || t+durationMs > from) && (to <= 0 || t <= to)
+}
+
+func requestLimit(req *pb.GetProfileRequest) int {
+	if limit := int(req.GetLimit()); limit > 0 {
+		return limit
 	}
+	return 200
+}
 
-	var frames flame.Table
-	merged := &pb.CommandProfile{
-		Node:     node,
-		Profiler: EngineName,
-		Live:     true,
+// stackFilter is which stacks a request asks for.
+type stackFilter struct {
+	query, frameType, comm string
+	// queried and typed say which frames the query and the type filter take,
+	// decided once a frame.
+	queried, typed []bool
+}
+
+// newStackFilter is req's, for stacks that name frames in frames.
+func newStackFilter(frames []*pb.ProfileFrame, req *pb.GetProfileRequest) *stackFilter {
+	f := &stackFilter{
+		query:     strings.ToLower(strings.TrimSpace(req.GetQuery())),
+		frameType: strings.ToLower(strings.TrimSpace(req.GetFrameType())),
+		comm:      strings.TrimSpace(req.GetComm()),
 	}
-	if host != nil {
-		merged.Active = host.Active
-		merged.StatusNote = host.StatusNote
-		merged.SampleHz = host.SampleHz
-	}
-
-	type mergedBucket struct {
-		t, durationMs int64
-		samples       int64
-		kernel        int64
-		user          int64
-		topFrame      uint32
-		topSamples    int64
-	}
-	buckets := map[int64]*mergedBucket{}
-	stacks := flame.Stacks{}
-	comms := map[string]bool{}
-	types := map[string]bool{}
-
-	absorb := func(src *pb.CommandProfile, vmRootLabel string) {
-		if src == nil {
-			return
-		}
-		if src.Active {
-			merged.Active = true
-			if merged.StatusNote != "" && host != nil && !host.Active {
-				merged.StatusNote = ""
-			}
-		}
-		if merged.SampleHz == 0 && src.SampleHz > 0 {
-			merged.SampleHz = src.SampleHz
-		}
-		if src.StartedAt > 0 && (merged.StartedAt == 0 || src.StartedAt < merged.StartedAt) {
-			merged.StartedAt = src.StartedAt
-		}
-		merged.UpdatedAt = max(merged.UpdatedAt, src.UpdatedAt)
-		merged.TotalSamples += src.TotalSamples
-		merged.KernelSamples += src.KernelSamples
-		merged.UserSamples += src.UserSamples
-		for _, c := range src.Comms {
-			if c != "" {
-				comms[c] = true
-			}
-		}
-		for _, ft := range src.FrameTypes {
-			if ft != "" {
-				types[ft] = true
-			}
-		}
-
-		// Remap src's frame indices into the unified table.
-		remap := make([]uint32, len(src.Frames))
-		for i, f := range src.Frames {
-			remap[i] = frames.ID(f)
-		}
-		var rootID uint32
-		hasRoot := vmRootLabel != ""
-		if hasRoot {
-			rootID = frames.ID(&pb.ProfileFrame{Name: vmRootLabel, FrameType: "process"})
-			types["process"] = true
-		}
-
-		for _, st := range src.Stacks {
-			if st.Samples <= 0 || len(st.Frames) == 0 {
-				continue
-			}
-			ids := make([]byte, 0, 4*(len(st.Frames)+1))
-			if hasRoot {
-				ids = flame.AppendID(ids, rootID)
-			}
-			for _, oldID := range st.Frames {
-				if int(oldID) < len(remap) {
-					ids = flame.AppendID(ids, remap[oldID])
-				}
-			}
-			if len(ids) == 0 {
-				continue
-			}
-			sk := flame.StackKey{Frames: string(ids), LeafType: st.LeafType, Comm: st.Comm}
-			stacks[sk] += st.Samples
-		}
-
-		for _, b := range src.Buckets {
-			mb := buckets[b.T]
-			if mb == nil {
-				dur := b.DurationMs
-				if dur <= 0 {
-					dur = bucketDurationMs
-				}
-				mb = &mergedBucket{t: b.T, durationMs: dur, topFrame: noTopFrame}
-				buckets[b.T] = mb
-			}
-			mb.samples += b.Samples
-			mb.kernel += b.KernelSamples
-			mb.user += b.UserSamples
-			if b.TopFrame != noTopFrame && int(b.TopFrame) < len(remap) && b.Samples > mb.topSamples {
-				mb.topFrame = remap[b.TopFrame]
-				mb.topSamples = b.Samples
-			}
+	if f.query != "" {
+		f.queried = make([]bool, len(frames))
+		for i, fr := range frames {
+			f.queried[i] = strings.Contains(strings.ToLower(flame.Label(fr)), f.query) || strings.Contains(strings.ToLower(fr.Module), f.query)
 		}
 	}
-
-	absorb(host, "")
-	for _, gp := range guests {
-		if gp == nil || gp.TotalSamples == 0 {
-			continue
+	if f.frameType != "" {
+		f.typed = make([]bool, len(frames))
+		for i, fr := range frames {
+			f.typed[i] = strings.ToLower(fr.FrameType) == f.frameType
 		}
-		label := gp.Node
-		if label == "" {
-			label = "vm"
-		}
-		absorb(gp, label)
 	}
+	return f
+}
 
-	merged.Frames = frames.Frames()
-	merged.Comms = sortedKeys(comms)
-	merged.FrameTypes = sortedKeys(types)
-	merged.Stacks = stacks.Folded()
-	merged.Buckets = make([]*pb.ProfileBucket, 0, len(buckets))
-	for _, mb := range buckets {
-		merged.Buckets = append(merged.Buckets, &pb.ProfileBucket{
-			T:             mb.t,
-			Samples:       mb.samples,
-			KernelSamples: mb.kernel,
-			UserSamples:   mb.user,
-			TopFrame:      mb.topFrame,
-			DurationMs:    mb.durationMs,
-		})
+// all reports whether the filter takes every stack.
+func (f *stackFilter) all() bool { return f.query == "" && f.frameType == "" && f.comm == "" }
+
+func (f *stackFilter) takes(st *pb.FoldedStack) bool {
+	anyFrame := func(take []bool) bool {
+		return slices.ContainsFunc(st.Frames, func(id uint32) bool { return int(id) < len(take) && take[id] })
 	}
-	sort.Slice(merged.Buckets, func(i, j int) bool { return merged.Buckets[i].T < merged.Buckets[j].T })
-	return summarize(merged, req)
+	if f.comm != "" && st.Comm != f.comm {
+		return false
+	}
+	if f.frameType != "" && strings.ToLower(st.LeafType) != f.frameType && !anyFrame(f.typed) {
+		return false
+	}
+	return f.query == "" || anyFrame(f.queried) || strings.Contains(strings.ToLower(st.Comm), f.query)
 }
 
 // summarize filters raw's stacks and buckets as req asks, ranks the stacks
@@ -874,15 +598,10 @@ func MergeProfiles(node string, host *pb.CommandProfile, guests []*pb.CommandPro
 // sampled first, until it fits MaxProfileBytes; the timeline is bounded
 // where it is recorded (maxCmdBuckets, maxNodeBuckets).
 func summarize(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandProfile {
-	q := strings.ToLower(strings.TrimSpace(req.GetQuery()))
-	ftFilter := strings.ToLower(strings.TrimSpace(req.GetFrameType()))
-	commFilter := strings.TrimSpace(req.GetComm())
+	filter := newStackFilter(raw.Frames, req)
 	fromMs := req.GetFromMs()
 	toMs := req.GetToMs()
-	limit := int(req.GetLimit())
-	if limit <= 0 {
-		limit = 200
-	}
+	limit := requestLimit(req)
 
 	// Filter timeline buckets by optional time window.
 	var buckets []*pb.ProfileBucket
@@ -892,10 +611,7 @@ func summarize(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandPro
 		if len(b.StackIndexes) > 0 && len(b.StackSamples) > 0 {
 			hasBucketStacks = true
 		}
-		if fromMs > 0 && b.T+b.DurationMs <= fromMs {
-			continue
-		}
-		if toMs > 0 && b.T > toMs {
+		if !inWindow(req, b.T, b.DurationMs) {
 			continue
 		}
 		buckets = append(buckets, b)
@@ -944,36 +660,12 @@ func summarize(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandPro
 		}
 	}
 
-	// Which frames the query and the type filter take, decided once a frame.
-	var queried, typed []bool
-	if q != "" {
-		queried = make([]bool, len(raw.Frames))
-		for i, f := range raw.Frames {
-			queried[i] = strings.Contains(strings.ToLower(flame.Label(f)), q) || strings.Contains(strings.ToLower(f.Module), q)
-		}
-	}
-	if ftFilter != "" {
-		typed = make([]bool, len(raw.Frames))
-		for i, f := range raw.Frames {
-			typed[i] = strings.ToLower(f.FrameType) == ftFilter
-		}
-	}
-	anyFrame := func(st *pb.FoldedStack, take []bool) bool {
-		return slices.ContainsFunc(st.Frames, func(id uint32) bool { return int(id) < len(take) && take[id] })
-	}
-
 	var matchedStacks []indexedStack
 	var matchedSamples, matchedKernel, matchedUser int64
 	var fns flame.Functions
 	for _, cand := range candidates {
 		st := cand.stack
-		if commFilter != "" && st.Comm != commFilter {
-			continue
-		}
-		if ftFilter != "" && strings.ToLower(st.LeafType) != ftFilter && !anyFrame(st, typed) {
-			continue
-		}
-		if q != "" && !anyFrame(st, queried) && !strings.Contains(strings.ToLower(st.Comm), q) {
+		if !filter.takes(st) {
 			continue
 		}
 		matchedStacks = append(matchedStacks, cand)
@@ -1018,7 +710,7 @@ func summarize(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandPro
 		FrameTypes:     slices.Clone(raw.FrameTypes),
 	}
 	// If only a time-window filter was applied without stack filters, reflect bucket totals.
-	if (fromMs > 0 || toMs > 0) && q == "" && ftFilter == "" && commFilter == "" && bucketSamples > 0 {
+	if (fromMs > 0 || toMs > 0) && filter.all() && bucketSamples > 0 {
 		out.MatchedSamples = bucketSamples
 		out.KernelSamples = bucketKernel
 		out.UserSamples = bucketUser

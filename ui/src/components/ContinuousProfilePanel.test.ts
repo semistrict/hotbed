@@ -1,9 +1,12 @@
 import { create } from "@bufbuild/protobuf";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
-import { ProfileBucketSchema, ProfileFrameSchema } from "../api";
-import { aggregateTimelineBuckets, resolveBucketTopFrame, selectDisplayTimeline, TimelineBuckets } from "./ContinuousProfilePanel";
+import { describe, expect, it, vi } from "vitest";
+import { ProfileBucketSchema, ProfileFrameSchema, ProfileVMSchema } from "../api";
+
+vi.mock("@tanstack/react-router", () => ({ Link: ({ children }: { children?: unknown }) => children }));
+
+import { aggregateTimelineBuckets, ProfileVMs, resolveBucketTopFrame, selectDisplayTimeline, TimelineBuckets } from "./ContinuousProfilePanel";
 
 describe("ContinuousProfilePanel timeline frame resolution", () => {
   it("resolves retained bucket topFrame IDs against the unfiltered frame table after zooming into a bucket", () => {
@@ -75,5 +78,26 @@ describe("ContinuousProfilePanel timeline frame resolution", () => {
       createElement(TimelineBuckets, { buckets: merged, frames, selected: null, onSelect: () => {} }),
     );
     expect(html).toContain("bg-muted-foreground/25");
+  });
+});
+
+describe("ProfileVMs", () => {
+  const vm = (id: string, samples: bigint, note = "") => create(ProfileVMSchema, { id, samples, note });
+  const text = (vms: ReturnType<typeof vm>[]) =>
+    renderToStaticMarkup(createElement(ProfileVMs, { profile: { vms, totalSamples: 200n } }))
+      .replace(/<[^>]*>/g, "")
+      .replace(/\s+/g, " ");
+
+  it("says how much of the node's time each VM used", () => {
+    const got = text([vm("aaa", 100n), vm("bbb", 50n)]);
+    expect(got).toContain("2 VMs used 75.0% of this time:");
+    expect(got).toContain("aaa 50.0%");
+    expect(got).toContain("bbb 25.0%");
+    expect(got).not.toContain("without a profile");
+  });
+
+  it("names the VMs whose time it cannot break down, and why", () => {
+    const got = text([vm("aaa", 100n), vm("bbb", 10n, "not running"), vm("ccc", 4n, "no answer")]);
+    expect(got).toContain("7.0% is of 2 without a profile to say what ran: bbb, not running (+1 more)");
   });
 });

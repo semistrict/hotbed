@@ -1,11 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { clients, type ProfileBucket, type ProfileFrame } from "../api";
+import { clients, type CommandProfile, type ProfileBucket, type ProfileFrame } from "../api";
 import { foldStack } from "../api/folded";
 import { duration, hhmmss } from "../lib/format";
 import { CopyButton } from "./CopyButton";
@@ -98,6 +99,9 @@ export function aggregateTimelineBuckets(
   return out;
 }
 
+/** Enough stacks that a busy node's rare ones fold together only where they are too thin to draw. */
+const NODE_STACKS = 1000;
+
 type ContinuousProfileProps =
   | { id: string; node?: undefined; live: boolean }
   | { node: string; id?: undefined; live: boolean };
@@ -141,10 +145,11 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
         comm,
         fromMs,
         toMs,
-        limit: 200,
+        limit: isNode ? NODE_STACKS : 200,
       });
     },
-    refetchInterval: live ? 5000 : false,
+    // A node's asks the profiler in each of its VMs.
+    refetchInterval: live ? (isNode ? 15_000 : 5000) : false,
     placeholderData: (prev, prevQuery) => keepPreviousForSameProfileTarget(prev, prevQuery, profileKind, targetKey),
   });
 
@@ -219,7 +224,7 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
       title="Continuous Profile"
       sub={
         isNode
-          ? "OpenTelemetry eBPF profiler · host-wide · rolling 30m ring buffer across all processes"
+          ? "OpenTelemetry eBPF profiler · rolling 30m · every program on the host and inside its VMs"
           : "OpenTelemetry eBPF profiler · always on · queryable live and after exit"
       }
       right={statusBadge}
@@ -323,6 +328,8 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
               )}
             </div>
           )}
+
+          {p && p.vms.length > 0 && <ProfileVMs profile={p} />}
 
           {/* Timeline buckets: 5 s, longer for a long command */}
           {displayBuckets.length > 1 && (
@@ -428,6 +435,37 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
         </div>
       )}
     </Card>
+  );
+}
+
+const SHOWN_VMS = 6;
+
+/** Whose time a node's profile breaks down: its VMs by CPU used, and those that could not say on what. */
+export function ProfileVMs({ profile }: { profile: Pick<CommandProfile, "vms" | "totalSamples"> }) {
+  const { vms, totalSamples } = profile;
+  const pct = (samples: bigint) => (totalSamples > 0n ? `${((100 * Number(samples)) / Number(totalSamples)).toFixed(1)}%` : "0%");
+  const used = vms.reduce((sum, vm) => sum + vm.samples, 0n);
+  const unknown = vms.filter((vm) => vm.note !== "");
+  return (
+    <div className="space-y-1 font-mono text-[10.5px] text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span>
+          {vms.length} {vms.length === 1 ? "VM" : "VMs"} used {pct(used)} of this time:
+        </span>
+        {vms.slice(0, SHOWN_VMS).map((vm) => (
+          <Link key={vm.id} to="/workspaces/$id" params={{ id: vm.id }} className="hover:text-primary">
+            {vm.id} <span className="text-faint">{pct(vm.samples)}</span>
+          </Link>
+        ))}
+        {vms.length > SHOWN_VMS && <span className="text-faint">+{vms.length - SHOWN_VMS} more</span>}
+      </div>
+      {unknown.length > 0 && (
+        <div className="text-warning-ink" title={unknown.map((vm) => `${vm.id} ${pct(vm.samples)}: ${vm.note}`).join("\n")}>
+          {pct(unknown.reduce((sum, vm) => sum + vm.samples, 0n))} is of {unknown.length} without a profile to say what ran: {unknown[0]!.id}, {unknown[0]!.note}
+          {unknown.length > 1 && ` (+${unknown.length - 1} more)`}
+        </div>
+      )}
+    </div>
   );
 }
 

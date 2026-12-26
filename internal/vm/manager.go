@@ -162,6 +162,7 @@ type Manager struct {
 	stopping        map[string]*stopOp
 	usedCIDs        map[uint32]string
 	nextCID         uint32
+	beforeStop      func(ctx context.Context, id string)
 
 	listUnitsWarn daemonlog.RepeatLimiter
 }
@@ -960,6 +961,18 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 	return err
 }
 
+// beforeStopTimeout bounds what SetBeforeStop's function may take of a stop.
+const beforeStopTimeout = time.Second
+
+// SetBeforeStop has fn called with each VM about to stop, while its guest
+// still answers, to read what is lost with it. A VM stopped because its guest
+// is wedged is not waited for.
+func (m *Manager) SetBeforeStop(fn func(ctx context.Context, id string)) {
+	m.mu.Lock()
+	m.beforeStop = fn
+	m.mu.Unlock()
+}
+
 func (m *Manager) stopWithOptions(ctx context.Context, id string, opts StopOptions) (repoHeads []*guestdv1.RepoHead, retErr error) {
 	syncFS := opts.SyncFS
 	discard := opts.Discard && !syncFS
@@ -989,6 +1002,7 @@ func (m *Manager) stopWithOptions(ctx context.Context, id string, opts StopOptio
 	}
 	op := &stopOp{done: make(chan struct{}), syncFS: syncFS, normalizeWorkOwner: opts.NormalizeWorkOwner}
 	m.stopping[id] = op
+	beforeStop := m.beforeStop
 	m.mu.Unlock()
 	defer func() {
 		op.repoHeads = repoHeads
@@ -1000,6 +1014,12 @@ func (m *Manager) stopWithOptions(ctx context.Context, id string, opts StopOptio
 		m.mu.Unlock()
 		close(op.done)
 	}()
+
+	if beforeStop != nil && (syncFS || discard) && inst.Client != nil && ctx.Err() == nil {
+		bctx, cancel := context.WithTimeout(ctx, beforeStopTimeout)
+		beforeStop(bctx, id)
+		cancel()
+	}
 
 	var syncErr error
 	if syncFS {

@@ -34,7 +34,20 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
-var hotbedCmdMetaKey = libpf.Intern("hotbed.command")
+var (
+	hotbedCmdMetaKey = libpf.Intern("hotbed.command")
+	hotbedVMMetaKey  = libpf.Intern("hotbed.vm")
+)
+
+// processOwner is what a process runs for: a command, or as a VM.
+type processOwner struct{ cmdID, vmID string }
+
+func ownerFromCgroup(cgroupContent string) processOwner {
+	if vmID := ExtractVMFromCgroup(cgroupContent); vmID != "" {
+		return processOwner{vmID: vmID}
+	}
+	return processOwner{cmdID: ExtractCommandIDFromCgroup(cgroupContent)}
+}
 
 // OTelProfiler embeds the official OpenTelemetry eBPF Profiler directly inside
 // a hotbed Linux worker, always on at 20 Hz with <1% CPU overhead.
@@ -54,7 +67,8 @@ type OTelProfiler struct {
 	active   bool
 	startErr string
 
-	// Bounded cache for fallback PID -> commandID lookup when a process predated enrichment.
+	// Bounded cache for the fallback PID -> owner lookup, for a process that
+	// was in no cgroup of ours yet when it was enriched.
 	pidMu    sync.RWMutex
 	pidCache map[libpf.PID]pidCacheEntry
 
@@ -80,7 +94,7 @@ func isTransientOTelStartErr(err error) bool {
 }
 
 type pidCacheEntry struct {
-	cmdID string
+	owner processOwner
 	at    time.Time
 }
 
@@ -171,20 +185,23 @@ func (p *OTelProfiler) startOTelReceiver(ctx context.Context) (xreceiver.Profile
 	}
 
 	enricher := process.MetaEnricherFunc(func(procBase string, meta *process.Meta) {
-		cmdID := ""
+		var owner processOwner
 		if b, err := os.ReadFile(procBase + "cgroup"); err == nil {
-			cmdID = ExtractCommandIDFromCgroup(string(b))
+			owner = ownerFromCgroup(string(b))
 		}
-		if cmdID == "" {
+		if owner == (processOwner{}) {
 			if b, err := os.ReadFile(procBase + "environ"); err == nil {
-				cmdID = ExtractCommandIDFromEnviron(b)
+				owner.cmdID = ExtractCommandIDFromEnviron(b)
 			}
 		}
-		if cmdID != "" {
+		for key, id := range map[libpf.String]string{hotbedCmdMetaKey: owner.cmdID, hotbedVMMetaKey: owner.vmID} {
+			if id == "" {
+				continue
+			}
 			if meta.ExtraMeta == nil {
 				meta.ExtraMeta = map[libpf.String]string{}
 			}
-			meta.ExtraMeta[hotbedCmdMetaKey] = cmdID
+			meta.ExtraMeta[key] = id
 		}
 	})
 
@@ -276,25 +293,33 @@ func (p *OTelProfiler) Forget(cmdID string) {
 	p.store.Forget(cmdID)
 }
 
-func (p *OTelProfiler) lookupPIDCommand(pid libpf.PID) string {
+func (p *OTelProfiler) lookupPIDOwner(pid libpf.PID) processOwner {
 	now := time.Now()
 	p.pidMu.RLock()
 	ent, ok := p.pidCache[pid]
 	p.pidMu.RUnlock()
 	if ok && now.Sub(ent.at) < 10*time.Second {
-		return ent.cmdID
+		return ent.owner
 	}
-	cmdID := ""
+	var owner processOwner
 	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid)); err == nil {
-		cmdID = ExtractCommandIDFromCgroup(string(b))
+		owner = ownerFromCgroup(string(b))
 	}
 	p.pidMu.Lock()
 	if len(p.pidCache) > 8192 {
 		clear(p.pidCache)
 	}
-	p.pidCache[pid] = pidCacheEntry{cmdID: cmdID, at: now}
+	p.pidCache[pid] = pidCacheEntry{owner: owner, at: now}
 	p.pidMu.Unlock()
-	return cmdID
+	return owner
+}
+
+// programName is the name of the program at exe, a process's /proc/<pid>/exe.
+func programName(exe string) string {
+	if exe == "" {
+		return ""
+	}
+	return strings.TrimSuffix(filepath.Base(exe), " (deleted)")
 }
 
 // hotbedReporter receives every trace event directly from ebpf-profiler.
@@ -309,12 +334,9 @@ func (r *hotbedReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.Trac
 	if trace == nil || meta == nil || len(trace.Frames) == 0 {
 		return nil
 	}
-	cmdID := ""
-	if meta.ExtraMeta != nil {
-		cmdID = meta.ExtraMeta[hotbedCmdMetaKey]
-	}
-	if cmdID == "" {
-		cmdID = r.owner.lookupPIDCommand(meta.PID)
+	owner := processOwner{cmdID: meta.ExtraMeta[hotbedCmdMetaKey], vmID: meta.ExtraMeta[hotbedVMMetaKey]}
+	if owner == (processOwner{}) {
+		owner = r.owner.lookupPIDOwner(meta.PID)
 	}
 
 	// ebpf-profiler emits frames leaf-first (kernel leaf -> user leaf -> root).
@@ -337,9 +359,11 @@ func (r *hotbedReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.Trac
 		ts = time.Now()
 	}
 	r.owner.store.Record(Sample{
-		CommandID: cmdID,
+		CommandID: owner.cmdID,
+		VM:        owner.vmID,
 		Timestamp: ts,
 		Comm:      meta.Comm.String(),
+		Process:   programName(meta.ExecutablePath.String()),
 		Frames:    frames,
 	})
 	return nil

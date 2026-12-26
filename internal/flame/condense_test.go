@@ -1,0 +1,121 @@
+package flame
+
+import (
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"google.golang.org/protobuf/testing/protocmp"
+)
+
+const rareID = 99
+
+func weigh(comm string, samples float64, ids ...uint32) Weighted {
+	return Weighted{StackKey{Frames: key(ids...), LeafType: "native", Comm: comm}, samples}
+}
+
+// Within its limit every stack stays as it was; over it, the rare ones are
+// cut where they leave the common ones, and callers keep their samples.
+func TestCondenseCutsRareStacks(t *testing.T) {
+	stacks := func() []Weighted {
+		return []Weighted{
+			weigh("rustc", 40, 1, 10, 20),
+			weigh("rustc", 2, 1, 10, 21, 30),
+			weigh("rustc", 1, 1, 10, 21, 31),
+			weigh("rustc", 2, 1, 10, 22),
+			weigh("ld", 30, 2, 10),
+			weigh("sh", 1, 3, 11),
+		}
+	}
+	want := []*pb.FoldedStack{
+		{Frames: []uint32{1, 10, 20}, Samples: 40, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{2, 10}, Samples: 30, LeafType: "native", Comm: "ld"},
+		{Frames: []uint32{1, 10, 21, 30}, Samples: 2, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{1, 10, 22}, Samples: 2, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{1, 10, 21, 31}, Samples: 1, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{3, 11}, Samples: 1, LeafType: "native", Comm: "sh"},
+	}
+	if diff := cmp.Diff(want, Round(Condense(stacks(), 6, rareID)), protocmp.Transform()); diff != "" {
+		t.Errorf("within the limit (-want +got):\n%s", diff)
+	}
+	want = []*pb.FoldedStack{
+		{Frames: []uint32{1, 10, 20}, Samples: 40, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{2, 10}, Samples: 30, LeafType: "native", Comm: "ld"},
+		{Frames: []uint32{1, 10, rareID}, Samples: 5, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{rareID}, Samples: 1, LeafType: "native"},
+	}
+	if diff := cmp.Diff(want, Round(Condense(stacks(), 4, rareID)), protocmp.Transform()); diff != "" {
+		t.Errorf("over the limit (-want +got):\n%s", diff)
+	}
+}
+
+// Stacks that are the same, among them those a VM's own profiler had cut, are
+// one, and don't use up the limit.
+func TestCondenseAddsUpTheSame(t *testing.T) {
+	var stacks []Weighted
+	for range 100 {
+		stacks = append(stacks,
+			weigh("rustc", 1, 1, 10),
+			weigh("rustc", 1, 1, rareID),
+			weigh("rustc", 0.001, 1, 11))
+	}
+	got := Condense(stacks, 2, rareID)
+	if len(got) != 2 {
+		t.Fatalf("%d stacks, want 2: %v", len(got), got)
+	}
+	want := []*pb.FoldedStack{
+		{Frames: []uint32{1, 10}, Samples: 100, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{1, rareID}, Samples: 100, LeafType: "native", Comm: "rustc"},
+	}
+	if diff := cmp.Diff(want, Round(got), protocmp.Transform()); diff != "" {
+		t.Errorf("(-want +got):\n%s", diff)
+	}
+}
+
+// However many stacks there are, how small a part of a sample each stands for
+// and how low the limit, no sample is lost and each process keeps its share.
+func TestCondenseLosesNoSamples(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for _, limit := range []int{0, 1, 7, 100, 2000} {
+		var stacks []Weighted
+		total := 0.0
+		byProcess := map[string]float64{}
+		for range 20_000 {
+			proc := uint32(rnd.IntN(3))
+			ids := []uint32{proc}
+			for range rnd.IntN(12) {
+				ids = append(ids, 10+uint32(rnd.IntN(30)))
+			}
+			st := weigh([]string{"a", "b", "c"}[proc], 0.3, ids...)
+			stacks = append(stacks, st)
+			total += st.Samples
+			byProcess[st.Comm] += st.Samples
+		}
+		got := Round(Condense(stacks, limit, rareID))
+		if len(got) > max(limit, 1) {
+			t.Errorf("limit %d: %d stacks", limit, len(got))
+		}
+		sum := int64(0)
+		processes := map[string]int64{}
+		for _, st := range got {
+			sum += st.Samples
+			processes[st.Comm] += st.Samples
+			if i := slices.Index(st.Frames, rareID); i >= 0 && i != len(st.Frames)-1 {
+				t.Fatalf("limit %d: stack %v goes on after it was cut", limit, st.Frames)
+			}
+		}
+		if diff := float64(sum) - total; diff < -1 || diff > 1 {
+			t.Errorf("limit %d: %d samples, want %.1f", limit, sum, total)
+		}
+		if limit < 7 {
+			continue // too few stacks for each process to have one
+		}
+		for proc, want := range byProcess {
+			if diff := float64(processes[proc]) - want; diff < -1 || diff > 1 {
+				t.Errorf("limit %d: %d samples of process %s, want %.1f", limit, processes[proc], proc, want)
+			}
+		}
+	}
+}

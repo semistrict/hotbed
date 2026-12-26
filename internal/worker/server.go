@@ -718,7 +718,7 @@ func (s *Service) SampleCommand(ctx context.Context, req *pb.SampleCommandReques
 	})
 }
 
-func (s *Service) GetProfile(_ context.Context, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
+func (s *Service) GetProfile(ctx context.Context, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
 	switch t := req.GetTarget().(type) {
 	case *pb.GetProfileRequest_CommandId:
 		if err := validateID(t.CommandId); err != nil {
@@ -731,7 +731,7 @@ func (s *Service) GetProfile(_ context.Context, req *pb.GetProfileRequest) (*pb.
 			return nil, api.Errorf(api.CodeInvalidArgs, "node hostname or ID is required").
 				WithSuggestion("pass a node name from `hotbed nodes`")
 		}
-		return s.E.NodeProfile(t.Node, req)
+		return s.E.NodeProfile(ctx, t.Node, req)
 	default:
 		return nil, api.Errorf(api.CodeInvalidArgs, "profile target (command_id or node) is required").
 			WithSuggestion("pass a command ID (`hotbed profile CMD`) or a node (`hotbed profile --node HOST`)")

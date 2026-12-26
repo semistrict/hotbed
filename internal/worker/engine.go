@@ -272,6 +272,7 @@ type Engine struct {
 	cfAuth         *cfauth.Server
 	progress       *cmdprogress.Server
 	ciCache        *cicache.Store
+	stoppedVMs     profiler.StoppedVMs
 	transfers      int // requests commands make of the worker (CI cache, kept output) under way, under mu
 	containersConf string
 	// repoSteps is the steps each repo carries, by commit, and what this
@@ -979,6 +980,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	if e.cfg.VM != nil {
 		e.cfg.VM.SetProgressHostSock(ps.SockPath())
+		e.cfg.VM.SetBeforeVMStop(e.keepVMProfile)
 	}
 	e.sweepOrphans(ctx)
 	e.startResumedBaseBuilds()

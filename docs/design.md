@@ -399,6 +399,13 @@ while `host`-runtime workspaces run directly on macOS.
   `/sys/fs/cgroup/hotbed/<id>` (with `kernel.perf_event_paranoid=-1` and `kptr_restrict=0`),
   streams live diagnostics and profile queries back over vsock, and persists a snapshot to worker
   disk and `CommandDO` when each command exits.
+- **A node's profile shows what its VMs run.** To its node, a VM is a vCPU thread in an `ioctl`.
+  The worker's own samples say how much CPU each VM used, and the profiler inside each says on what;
+  `profiler.MergeNode` scales the second to the first and adds up by program across all VMs, so
+  every sample counts once. A guest's own counts can't be added as they are: its clock runs on
+  while its vCPUs wait for a CPU. A VM stops as its command ends, so the worker reads its profile
+  just before (`vm.Manager.SetBeforeStop`) and keeps it as long as the node's 30-minute ring has
+  its time.
 
 ## Getting code in
 

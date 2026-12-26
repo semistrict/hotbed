@@ -798,11 +798,11 @@ type profileCmd struct {
 	controllerClient
 	sessionFlag
 	Command   string        `arg:"" optional:"" help:"The command's ID (live or finished). Mutually exclusive with --node."`
-	Node      string        `help:"Query a node's host-wide continuous profile (hostname or ID) instead of one command."`
+	Node      string        `help:"Query the continuous profile of all that runs on a node, inside its VMs too, by program (hostname or ID), instead of one command."`
 	Last      time.Duration `help:"Only include samples from the last duration (e.g. 5m, 15m) when --from is not set."`
 	Query     string        `short:"q" help:"Filter stacks/functions containing this substring (case-insensitive)."`
 	FrameType string        `name:"type" help:"Filter by runtime/frame type (kernel, native, go, python, v8, ruby, hotspot, ...)."`
-	Comm      string        `help:"Filter by process name (comm)."`
+	Comm      string        `help:"Filter by process name: a command's threads (comm), a node's programs."`
 	FromMs    int64         `name:"from" help:"Start of time window (unix ms)."`
 	ToMs      int64         `name:"to" help:"End of time window (unix ms)."`
 	Limit     int32         `short:"n" default:"200" help:"Maximum stacks / top functions to return."`
@@ -864,6 +864,7 @@ func (c *profileCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		if prof.StatusNote != "" {
 			fmt.Fprintf(d.stdout, "Note: %s\n", prof.StatusNote)
 		}
+		writeProfileVMs(d.stdout, prof)
 		if len(prof.TopFunctions) == 0 {
 			fmt.Fprintln(d.stdout, "(no matching samples)")
 			return exitOK, true, nil
@@ -896,6 +897,25 @@ func (c *profileCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			return 0, false, err
 		}
 		return exitOK, true, nil
+	}
+}
+
+// writeProfileVMs says how much of a node's CPU time its VMs used, and which of
+// them have no profile to say on what.
+func writeProfileVMs(w io.Writer, prof *pb.CommandProfile) {
+	if len(prof.Vms) == 0 || prof.TotalSamples == 0 {
+		return
+	}
+	pct := func(samples int64) float64 { return 100 * float64(samples) / float64(prof.TotalSamples) }
+	var used int64
+	for _, vm := range prof.Vms {
+		used += vm.Samples
+	}
+	fmt.Fprintf(w, "VMs: %d used %.1f%% of the samples, shown below as what ran inside them\n", len(prof.Vms), pct(used))
+	for _, vm := range prof.Vms {
+		if vm.Note != "" {
+			fmt.Fprintf(w, "  except %s's %.1f%%: %s\n", vm.Id, pct(vm.Samples), vm.Note)
+		}
 	}
 }
 

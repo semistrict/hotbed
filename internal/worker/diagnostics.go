@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -399,82 +401,107 @@ func (e *Engine) snapshotVMProfile(c *command) {
 	fcancel()
 }
 
-// NodeProfile queries the always-on OpenTelemetry eBPF continuous profile ring
-// buffer collected across all processes on this worker node, merging in live
-// in-guest eBPF profiles from any active Firecracker VM workspaces.
-func (e *Engine) NodeProfile(node string, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
-	host := e.cfg.Host
-	if host == "" {
-		host = node
+// NodeProfile is what ran on this node, its own processes and those inside its
+// VMs alike, as its always-on profiler and theirs sampled it.
+func (e *Engine) NodeProfile(ctx context.Context, node string, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
+	host := cmp.Or(e.cfg.Host, node)
+	hostProf := &pb.CommandProfile{
+		Node:       host,
+		Profiler:   profiler.EngineName,
+		Live:       true,
+		StatusNote: "continuous profiler not configured on this worker",
 	}
-
-	// Collect active VM workspaces so their in-guest OTel eBPF profiles can be
-	// merged alongside host processes (firecracker, cladefsd, etc.).
-	var vmWorkspaces []string
-	if e.cfg.Runtime != nil {
-		e.mu.Lock()
-		for wsID, w := range e.workspaces {
-			st := w.ws().State
-			if st == released || st == failedWS || st == preparing {
-				continue
-			}
-			if e.usesRuntime(wsID) {
-				vmWorkspaces = append(vmWorkspaces, wsID)
-			}
-		}
-		e.mu.Unlock()
+	if e.cfg.Profiler != nil {
+		hostProf = e.cfg.Profiler.QueryNode(host, req)
 	}
-
-	var hostProf *pb.CommandProfile
-	if e.cfg.Profiler == nil {
-		hostProf = &pb.CommandProfile{
-			Node:       host,
-			Profiler:   profiler.EngineName,
-			Live:       true,
-			Active:     false,
-			StatusNote: "continuous profiler not configured on this worker",
+	// A VM that used no CPU here has nothing to add. Where the host itself is
+	// not sampled (a Mac), every VM may have.
+	var ids []string
+	if hostProf.Active {
+		for _, vm := range hostProf.Vms {
+			ids = append(ids, vm.Id)
 		}
-	} else if len(vmWorkspaces) == 0 {
-		return e.cfg.Profiler.QueryNode(host, req), nil
 	} else {
-		// Query unfiltered stacks for the requested time window so MergeProfiles
-		// applies query/comm/frame-type/limit filters uniformly across host + VMs.
-		hostProf = e.cfg.Profiler.QueryNode(host, &pb.GetProfileRequest{
-			Target: &pb.GetProfileRequest_Node{Node: host},
-			FromMs: req.GetFromMs(),
-			ToMs:   req.GetToMs(),
-			Limit:  500,
-		})
+		ids = e.vmWorkspaceIDs()
 	}
-
-	if len(vmWorkspaces) == 0 {
-		return hostProf, nil
-	}
-
-	guestProfs := make([]*pb.CommandProfile, len(vmWorkspaces))
+	vmReq := proto.CloneOf(req)
+	vmReq.Limit = profiler.VMStacks
+	// A worker that just started has sampled its node for less time than its
+	// VMs have themselves.
+	vmReq.FromMs = max(req.GetFromMs(), hostProf.StartedAt)
+	vms := make([]profiler.VMProfile, len(ids))
 	var wg sync.WaitGroup
-	for i, wsID := range vmWorkspaces {
-		wg.Go(func() {
-			pctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-			defer cancel()
-			gp, err := e.cfg.Runtime.CommandProfile(pctx, wsID, &pb.GetProfileRequest{
-				Target: &pb.GetProfileRequest_Node{Node: "vm:" + wsID},
-				FromMs: req.GetFromMs(),
-				ToMs:   req.GetToMs(),
-				Limit:  500,
-			})
-			if err == nil && gp != nil && gp.TotalSamples > 0 {
-				guestProfs[i] = gp
-			}
-		})
+	for i, id := range ids {
+		wg.Go(func() { vms[i] = e.vmProfile(ctx, id, vmReq) })
 	}
 	wg.Wait()
+	return profiler.MergeNode(hostProf, vms, req), nil
+}
 
-	var nonNil []*pb.CommandProfile
-	for _, gp := range guestProfs {
-		if gp != nil {
-			nonNil = append(nonNil, gp)
+// vmWorkspaceIDs lists the workspaces that may have a VM up.
+func (e *Engine) vmWorkspaceIDs() []string {
+	if e.cfg.Runtime == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var ids []string
+	for id, w := range e.workspaces {
+		if st := w.ws().State; st != released && st != failedWS && st != preparing && e.usesRuntime(id) {
+			ids = append(ids, id)
 		}
 	}
-	return profiler.MergeProfiles(host, hostProf, nonNil, req), nil
+	slices.Sort(ids)
+	return ids
+}
+
+// vmProfile is what VM id's own profiler saw of what req asks for: the VM that
+// is up now, and those it had before.
+func (e *Engine) vmProfile(ctx context.Context, id string, req *pb.GetProfileRequest) profiler.VMProfile {
+	out := profiler.VMProfile{ID: id}
+	kept, err := e.stoppedVMs.Profiles(id, req)
+	if err != nil {
+		slog.Error("read a stopped VM's profile", "vm", id, "err", err)
+	}
+	out.Profiles = kept
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	live, err := e.queryVMProfile(ctx, id, req)
+	if err != nil {
+		out.Note = err.Error()
+		return out
+	}
+	if out.Note = live.StatusNote; live.TotalSamples > 0 {
+		out.Profiles = append(out.Profiles, live)
+	}
+	return out
+}
+
+// queryVMProfile asks the profiler inside VM id, if that is up, what req asks
+// of all that runs there.
+func (e *Engine) queryVMProfile(ctx context.Context, id string, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
+	if e.cfg.Runtime == nil {
+		return nil, api.Errorf(api.CodeConflict, "this worker runs no VMs")
+	}
+	req = proto.CloneOf(req)
+	req.Target = &pb.GetProfileRequest_Node{Node: id}
+	p, err := e.cfg.Runtime.CommandProfile(ctx, id, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := profiler.AdmitVM(p); err != nil {
+		return nil, fmt.Errorf("VM %s's profile is not usable: %w", id, err)
+	}
+	return p, nil
+}
+
+// keepVMProfile keeps what ran in VM id, about to stop, for its node's profile.
+func (e *Engine) keepVMProfile(ctx context.Context, id string) {
+	p, err := e.queryVMProfile(ctx, id, &pb.GetProfileRequest{Limit: profiler.VMStacks})
+	if err == nil {
+		err = e.stoppedVMs.Keep(id, p, e.now())
+	}
+	if err != nil {
+		slog.Warn("a VM stops without its profile", "vm", id, "err", err)
+	}
 }

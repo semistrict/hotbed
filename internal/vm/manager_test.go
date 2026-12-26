@@ -1810,6 +1810,63 @@ func TestManagerFreeGetsFreshDeadlineAfterSlowStop(t *testing.T) {
 	})
 }
 
+// What a VM's stop takes with it is read before its guest shuts down, also when
+// the VM is only discarded; one whose guest is wedged is not waited for, and a
+// guest that does not answer holds up no stop for long.
+func TestManagerBeforeStop(t *testing.T) {
+	runDir := shortSockDir(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		var events []string
+		dialer, stopSrv := startPipeShutdownGuestd(func(context.Context) error {
+			events = append(events, "shutdown")
+			return nil
+		})
+		defer stopSrv()
+		mgr, err := NewManager(Config{
+			RunDir:              runDir,
+			DisableNetwork:      true,
+			BootTimeout:         5 * time.Second,
+			ShutdownTimeout:     50 * time.Millisecond,
+			SyncShutdownTimeout: 5 * time.Second,
+		}, WithVMM(newFakeVMM()), WithDialerFactory(dialer))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.SetBeforeStop(func(ctx context.Context, id string) {
+			if _, err := mgr.ClientFor(id); err != nil {
+				t.Errorf("before %s stops: %v", id, err)
+			}
+			events = append(events, "before "+id)
+			<-ctx.Done() // a guest that never answers
+		})
+		for _, tc := range []struct {
+			id   string
+			opts StopOptions
+			want []string
+		}{
+			{"ws-sync", StopOptions{SyncFS: true}, []string{"before ws-sync", "shutdown"}},
+			{"ws-discard", StopOptions{Discard: true}, []string{"before ws-discard"}},
+			{"ws-wedged", StopOptions{}, []string{"shutdown"}},
+		} {
+			if _, err := mgr.Start(ctx, LaunchSpec{ID: tc.id, CellHostPath: "0/41"}); err != nil {
+				t.Fatalf("Start %s: %v", tc.id, err)
+			}
+			events = nil
+			start := time.Now()
+			if err := mgr.StopWithOptions(ctx, tc.id, tc.opts); err != nil {
+				t.Fatalf("stop %s: %v", tc.id, err)
+			}
+			if !slices.Equal(events, tc.want) {
+				t.Errorf("stop %s: %q, want %q", tc.id, events, tc.want)
+			}
+			if took := time.Since(start); took > beforeStopTimeout+time.Second {
+				t.Errorf("stop %s took %v", tc.id, took)
+			}
+		}
+	})
+}
+
 func TestManagerStopForDiscardSkipsGuestShutdownAndWaitLoop(t *testing.T) {
 	runDir := shortSockDir(t)
 	synctest.Test(t, func(t *testing.T) {

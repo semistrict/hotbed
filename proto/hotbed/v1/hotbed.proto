@@ -5568,12 +5568,15 @@ message GetProfileRequest {
   string query = 3;
   // Filter by frame type (e.g. "kernel", "native", "go", "python", "v8").
   string frame_type = 4;
-  // Filter by process comm (e.g. "go", "rustc", "node", "hotbed").
+  // Filter by process name: of a command's profile, a thread's (its comm); of
+  // a node's, the program it runs (e.g. "rustc", "node").
   string comm = 5;
   // Optional time range filter (unix ms, inclusive).
   int64 from_ms = 6;
   int64 to_ms = 7;
-  // Maximum top functions / stacks to return (default 200).
+  // Maximum top functions / stacks to return (default 200). A command's
+  // rarer stacks are left out; a node's end in a "[rare stacks]" frame where
+  // they part from the common ones, so its stacks still add up.
   int32 limit = 8;
 }
 
@@ -5656,6 +5659,20 @@ message CommandProfile {
   string node = 18;
   // The frames stacks, top_functions and buckets name, by index.
   repeated ProfileFrame frames = 19;
+  // A node's VMs that used CPU, the one that used most first. Their time is
+  // counted once, as the node measured it, and broken down by program and
+  // function as their own profilers saw it.
+  repeated ProfileVM vms = 20;
+}
+
+// How much CPU one VM used in a node's profile.
+message ProfileVM {
+  // The workspace the VM runs, or the ID of one that builds a base.
+  string id = 1;
+  // The node's samples taken while the VM's own code ran.
+  int64 samples = 2;
+  // Why they could not be broken down, empty when they were.
+  string note = 3;
 }
 
 // ---- questions --------------------------------------------------------------

@@ -268,6 +268,15 @@ func TestInspectTraceAndContinuousProfileE2E(t *testing.T) {
 	if code != 0 || !strings.Contains(nodeFolded, "hotbed-worker;runtime.mcall;ep_poll_[k] 4") {
 		t.Fatalf("profile --node --format folded: code=%d out=%q", code, nodeFolded)
 	}
+	// A VM's time is counted and named, also when it cannot be broken down.
+	prof.Store.Record(profiler.Sample{
+		VM: "gonevm01", Timestamp: now.Add(12 * time.Second), Comm: "fc_vcpu 0", Process: "firecracker",
+		Frames: []profiler.ResolvedFrame{{Name: "ioctl", FrameType: "native"}},
+	})
+	code, vmTop, _ := c.hotbed("profile", "--node", hostName, "--format", "top")
+	if code != 0 || !strings.Contains(vmTop, "VMs: 1 used 6.7% of the samples") || !strings.Contains(vmTop, "except gonevm01's 6.7%: ") {
+		t.Fatalf("profile --node with a VM that is gone: code=%d out=%q", code, vmTop)
+	}
 	_, badProf := c.fails("profile")
 	if badProf.Code != api.CodeInvalidArgs {
 		t.Fatalf("expected INVALID_ARGS when neither command nor --node is passed, got %+v", badProf)

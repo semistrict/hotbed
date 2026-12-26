@@ -18,6 +18,7 @@ import (
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/guestd"
+	"github.com/semistrict/hotbed/internal/profiler"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
@@ -789,16 +790,26 @@ func TestSizedCommandWaitsForAShellsVM(t *testing.T) {
 }
 
 // A node profile reads the profiles of VMs that are up, and boots none: most
-// workspaces' VMs are down between commands.
+// workspaces' VMs are down between commands. It says whose time it then cannot
+// break down.
 func TestNodeProfileBootsNoVM(t *testing.T) {
 	t.Parallel()
-	eng, resolver, _, now := newLifecycleTestEngine(t)
+	prof := fake.NewProfiler()
+	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(cfg *EngineConfig) { cfg.Profiler = prof })
 	seedTestVMWorkspace(t, eng, resolver, "ws-down", *now)
 	if err := resolver.StopVM(t.Context(), "ws-down"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.NodeProfile("worker1", &pb.GetProfileRequest{}); err != nil {
+	prof.Store.Record(profiler.Sample{
+		VM: "ws-down", Timestamp: *now, Comm: "fc_vcpu 0",
+		Frames: []profiler.ResolvedFrame{{Name: "ioctl", FrameType: "native"}},
+	})
+	p, err := eng.NodeProfile(t.Context(), "worker1", &pb.GetProfileRequest{})
+	if err != nil {
 		t.Fatalf("NodeProfile: %v", err)
+	}
+	if len(p.Vms) != 1 || p.Vms[0].Id != "ws-down" || p.Vms[0].Note == "" || p.MatchedSamples != 1 {
+		t.Fatalf("NodeProfile = %d samples, VMs %v; want ws-down's, with a note why it has no profile", p.MatchedSamples, p.Vms)
 	}
 	resolver.mu.Lock()
 	_, asked := resolver.sizes["ws-down"]
