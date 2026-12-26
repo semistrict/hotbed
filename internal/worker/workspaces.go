@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect/v2"
+
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/filearchive"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -1206,6 +1208,12 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 			var applyErr *gitops.ApplyError
 			if errors.As(err, &applyErr) && applyErr.Mutated {
 				e.recordFailedSync(w, r.Repo, prevReason, applyErr)
+			} else if syncErrorMayHaveMutated(ctx, err) {
+				// The RPC was canceled or its transport dropped mid-apply, so we
+				// cannot prove disk stayed at prevTree; clear syncing reason so the
+				// retry can proceed, but keep cur.Tree cleared so an equal-tree
+				// sync is never falsely skipped.
+				e.restoreUnmutatedSync(w, r.Repo, "", prevReason, err)
 			} else {
 				e.restoreUnmutatedSync(w, r.Repo, prevTree, prevReason, err)
 			}
@@ -1261,6 +1269,20 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	res := &pb.SyncResponse{WorkspaceId: ws.Id, Head: commit, Tree: h.Tree, FilesChanged: int32(changed), BundleBytes: total}
 	res.SetupCommand, res.StepsWaiting = e.syncedStepsLocked(w, h)
 	return res, nil
+}
+
+// syncErrorMayHaveMutated reports whether a non-ApplyError failure from
+// apply/applyViaRuntime could have left the guest checkout mutated (e.g. the
+// RPC context was canceled or the vsock/HTTP transport dropped mid-apply).
+func syncErrorMayHaveMutated(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	switch connect.CodeOf(err) {
+	case connect.CodeCanceled, connect.CodeDeadlineExceeded, connect.CodeUnavailable:
+		return true
+	}
+	return false
 }
 
 // restoreUnmutatedSync clears the persisted sync-in-progress marker and

@@ -179,9 +179,20 @@ func (g Git) command(ctx context.Context, args ...string) (*exec.Cmd, *cappedBuf
 	} else {
 		cmd = exec.CommandContext(ctx, "git", fullArgs...)
 		cmd.Dir = g.Dir
-		if g.Cred != nil {
-			cmd.SysProcAttr = &syscall.SysProcAttr{Credential: g.Cred}
+		// Run git in its own process group so context cancellation kills child
+		// processes too (e.g. git submodule update / fetch-pack / index-pack),
+		// preventing orphaned children from racing with rollbackApply or a retry.
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: g.Cred,
+			Setpgid:    true,
 		}
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		cmd.WaitDelay = 5 * time.Second
 	}
 	cmd.Env = append(os.Environ(), g.Env...)
 	stderr := newCappedBuffer(maxStderr)
@@ -455,14 +466,34 @@ func (s Snap) PinSubs(ctx context.Context, prefix string) error {
 // (e.g. 80k-file kernel trees). Returns ok=false on missing/unreadable files,
 // config includes, line continuations, or escapes so callers fall back to an
 // unscoped index scan.
-func gitmodulesPaths(dir string) ([]string, bool) {
+type gitmoduleEntry struct {
+	name       string
+	path       string
+	updateNone bool
+}
+
+// gitmodulesEntries parses .gitmodules into submodule entries (name, path, and
+// whether update = none is set). Returns ok=false on missing/unreadable files,
+// config includes, line continuations, or escapes so callers fall back to git.
+func gitmodulesEntries(dir string) ([]gitmoduleEntry, bool) {
 	raw, err := os.ReadFile(filepath.Join(dir, ".gitmodules"))
 	if err != nil {
 		return nil, false
 	}
-	var paths []string
+	var entries []gitmoduleEntry
 	seen := map[string]bool{}
 	inSubmodule := false
+	var cur gitmoduleEntry
+	flush := func() {
+		if !inSubmodule || cur.path == "" {
+			return
+		}
+		if !seen[cur.path] {
+			seen[cur.path] = true
+			entries = append(entries, cur)
+		}
+		cur = gitmoduleEntry{}
+	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimRight(line, "\r")
 		trimmed := strings.TrimSpace(line)
@@ -473,6 +504,7 @@ func gitmodulesPaths(dir string) ([]string, bool) {
 			return nil, false
 		}
 		if trimmed[0] == '[' {
+			flush()
 			end := strings.IndexByte(trimmed, ']')
 			if end < 0 {
 				return nil, false
@@ -482,19 +514,35 @@ func gitmodulesPaths(dir string) ([]string, bool) {
 				return nil, false
 			}
 			header := strings.TrimSpace(trimmed[1:end])
-			lower := strings.ToLower(header)
-			if lower == "include" || strings.HasPrefix(lower, "include ") || strings.HasPrefix(lower, "include\t") ||
-				lower == "includeif" || strings.HasPrefix(lower, "includeif ") || strings.HasPrefix(lower, "includeif\t") {
+			sec, sub, ok := parseGitConfigSectionHeader(header)
+			if !ok {
 				return nil, false
 			}
-			inSubmodule = lower == "submodule" || strings.HasPrefix(lower, "submodule ") || strings.HasPrefix(lower, "submodule\t")
+			secLower := strings.ToLower(sec)
+			if secLower == "include" || secLower == "includeif" {
+				return nil, false
+			}
+			inSubmodule = secLower == "submodule"
+			cur = gitmoduleEntry{name: sub}
 			continue
 		}
 		if !inSubmodule {
 			continue
 		}
 		k, v, hasEq := strings.Cut(trimmed, "=")
-		if !hasEq || !strings.EqualFold(strings.TrimSpace(k), "path") {
+		if !hasEq {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		if strings.EqualFold(key, "update") {
+			val := stripGitConfigValueComment(v)
+			if strings.Contains(val, `\`) {
+				return nil, false
+			}
+			cur.updateNone = strings.EqualFold(val, "none")
+			continue
+		}
+		if !strings.EqualFold(key, "path") {
 			continue
 		}
 		v = strings.TrimSpace(v)
@@ -513,10 +561,20 @@ func gitmodulesPaths(dir string) ([]string, bool) {
 		if v == "" || strings.HasPrefix(v, "/") || strings.Contains(v, "..") {
 			return nil, false
 		}
-		if !seen[v] {
-			seen[v] = true
-			paths = append(paths, v)
-		}
+		cur.path = v
+	}
+	flush()
+	return entries, true
+}
+
+func gitmodulesPaths(dir string) ([]string, bool) {
+	entries, ok := gitmodulesEntries(dir)
+	if !ok {
+		return nil, false
+	}
+	paths := make([]string, len(entries))
+	for i, e := range entries {
+		paths[i] = e.path
 	}
 	return paths, true
 }
@@ -2271,13 +2329,22 @@ func runSubmoduleUpdate(ctx context.Context, g Git, paths []string, recursive bo
 // fall back to an unscoped `git submodule update`.
 func inspectSubmodules(ctx context.Context, g Git) (mismatched []submoduleGitlink, nestedDirs []string, ok bool) {
 	args := []string{"ls-files", "--stage", "-z"}
-	if declared, parsed := gitmodulesPaths(g.Dir); parsed {
-		if len(declared) == 0 {
+	var updateNoneByPath map[string]string
+	if entries, parsed := gitmodulesEntries(g.Dir); parsed {
+		if len(entries) == 0 {
 			return nil, nil, true
 		}
-		args = make([]string, 0, len(declared)+5)
+		args = make([]string, 0, len(entries)+5)
 		args = append(args, "--literal-pathspecs", "ls-files", "--stage", "-z", "--")
-		args = append(args, declared...)
+		for _, e := range entries {
+			args = append(args, e.path)
+			if e.updateNone {
+				if updateNoneByPath == nil {
+					updateNoneByPath = map[string]string{}
+				}
+				updateNoneByPath[e.path] = e.name
+			}
+		}
 	}
 	var links []submoduleGitlink
 	var parseFailed bool
@@ -2317,6 +2384,12 @@ func inspectSubmodules(ctx context.Context, g Git) (mismatched []submoduleGitlin
 	for _, gl := range links {
 		subDir := filepath.Join(g.Dir, filepath.FromSlash(gl.path))
 		if _, err := os.Lstat(filepath.Join(subDir, ".git")); err != nil {
+			if subName, hasNone := updateNoneByPath[gl.path]; hasNone && isSubmoduleConfigUpdateNone(ctx, g, subName, true) {
+				// Submodules with update = none are intentionally left
+				// uninitialized by git submodule update --init; skip them
+				// rather than spawning a no-op submodule update on every sync.
+				continue
+			}
 			gl.initialized = false
 			mismatched = append(mismatched, gl)
 			continue
@@ -2396,11 +2469,102 @@ func rollbackApply(ctx context.Context, g Git, prevHead string) error {
 		return fmt.Errorf("verify submodule status: %w", err)
 	}
 	for _, line := range status {
-		if !strings.HasPrefix(line, " ") {
-			return fmt.Errorf("submodule out of step after rollback: %q", line)
+		if strings.HasPrefix(line, " ") {
+			continue
 		}
+		// git submodule update --init intentionally skips submodules configured
+		// with update = none, leaving them uninitialized ("-<sha> <path>").
+		if strings.HasPrefix(line, "-") {
+			if _, subPath, ok := strings.Cut(line[1:], " "); ok && isSubmodulePathUpdateNone(rbCtx, g, subPath) {
+				continue
+			}
+		}
+		return fmt.Errorf("submodule out of step after rollback: %q", line)
 	}
 	return nil
+}
+
+// isSubmoduleConfigUpdateNone reports whether submodule name's effective update
+// mode in g is "none", combining local git config with gitmodulesNone (whether
+// .gitmodules sets update = none). Fast-paths reading .git/config directly when
+// the submodule name does not appear in local config and no includes/env
+// overrides are active.
+func isSubmoduleConfigUpdateNone(ctx context.Context, g Git, name string, gitmodulesNone bool) bool {
+	if name == "" {
+		return gitmodulesNone
+	}
+	if !envMayOverrideSubmoduleConfig(g.Env) && !strings.ContainsAny(name, "\"\\") {
+		if gitDir := resolveGitDir(g.Dir); gitDir != "" {
+			if _, err := os.Lstat(filepath.Join(gitDir, "config.worktree")); errors.Is(err, os.ErrNotExist) {
+				if raw, err := os.ReadFile(filepath.Join(gitCommonDir(gitDir), "config")); err == nil {
+					lower := bytes.ToLower(raw)
+					if !bytes.Contains(lower, []byte("include")) && !bytes.Contains(raw, []byte(name)) {
+						return gitmodulesNone
+					}
+				}
+			}
+		}
+	}
+	val, err := g.Run(ctx, "config", "--get", "submodule."+name+".update")
+	if err == nil {
+		return strings.EqualFold(strings.TrimSpace(val), "none")
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return gitmodulesNone
+	}
+	return false
+}
+
+func envMayOverrideSubmoduleConfig(env []string) bool {
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch {
+		case k == "GIT_CONFIG" || k == "GIT_CONFIG_PARAMETERS" || k == "GIT_CONFIG_GLOBAL" || k == "GIT_CONFIG_SYSTEM":
+			return true
+		case strings.HasPrefix(k, "GIT_CONFIG_KEY_"):
+			if strings.Contains(strings.ToLower(v), "submodule.") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isSubmodulePathUpdateNone reports whether the submodule at relPath (which may
+// be nested inside an initialized parent submodule) has effective update = none.
+func isSubmodulePathUpdateNone(ctx context.Context, g Git, relPath string) bool {
+	if relPath == "" {
+		return false
+	}
+	og := g
+	subRel := relPath
+	for i := len(relPath) - 1; i > 0; i-- {
+		if relPath[i] != '/' {
+			continue
+		}
+		parent := relPath[:i]
+		parentDir := filepath.Join(g.Dir, filepath.FromSlash(parent))
+		if _, err := os.Lstat(filepath.Join(parentDir, ".git")); err == nil {
+			og.Dir = parentDir
+			subRel = relPath[i+1:]
+			break
+		}
+	}
+	names, err := submoduleNames(ctx, og, "")
+	if err != nil {
+		return false
+	}
+	name, ok := names[subRel]
+	if !ok {
+		return false
+	}
+	gmVal, gmErr := og.Run(ctx, "config", "--file", filepath.Join(og.Dir, ".gitmodules"), "--get", "submodule."+name+".update")
+	gitmodulesNone := gmErr == nil && strings.EqualFold(strings.TrimSpace(gmVal), "none")
+	return isSubmoduleConfigUpdateNone(ctx, og, name, gitmodulesNone)
 }
 
 // staleGitLockNames are git lock files that a SIGKILLed Sync (checkout,

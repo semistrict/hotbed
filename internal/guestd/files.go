@@ -139,6 +139,16 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 		return nil, connect.NewError(connect.CodeInternal, fmt.Sprintf("write main bundle: %v", errors.Join(copyErr, closeErr)))
 	}
 
+	streamMs := time.Since(streamStart).Milliseconds()
+	releaseSync, err := s.acquireSync(ctx)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, connect.NewError(connect.CodeDeadlineExceeded, "wait for previous sync: "+err.Error())
+		}
+		return nil, connect.NewError(connect.CodeCanceled, "wait for previous sync: "+err.Error())
+	}
+	defer releaseSync()
+
 	repoDir := filepath.Join(s.workDir, meta.Repo)
 	// When a workspace forks a warm base built before a repo rename, move the
 	// pre-rename checkout (/work/<alias>) to /work/<repo> in place so git
@@ -156,7 +166,6 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 			}
 		}
 	}
-	streamMs := time.Since(streamStart).Milliseconds()
 	if mainBytes == 0 && len(subs) == 0 {
 		return &guestdv1.SyncResponse{StreamMs: streamMs}, nil
 	}
@@ -189,7 +198,15 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 					Uid: uint32(syncUID),
 					Gid: uint32(syncGID),
 				},
+				Setpgid: true,
 			}
+			c.Cancel = func() error {
+				if c.Process == nil {
+					return nil
+				}
+				return syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+			}
+			c.WaitDelay = 5 * time.Second
 			return c, nil
 		}
 	}

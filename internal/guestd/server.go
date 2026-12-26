@@ -108,6 +108,12 @@ type Server struct {
 	workDiskUsage       func(dir string) (total, avail uint64)
 
 	reclaimMu sync.Mutex
+	// syncSem serializes git sync operations in /work. Even though hotbed-worker
+	// holds a per-workspace sync mutex, a canceled Sync RPC returns to the worker
+	// immediately while guestd may still be finishing rollbackApply under
+	// context.WithoutCancel; acquiring syncSem ensures a retry waits for the prior
+	// apply/rollback to complete instead of racing on git lock files.
+	syncSem chan struct{}
 
 	mu   sync.Mutex
 	cmds map[string]*managedCmd
@@ -213,8 +219,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		fileCacheMinCooldown:   cfg.FileCacheMinCooldown,
 		fileCacheMaxCooldown:   cfg.FileCacheMaxCooldown,
 		fileCacheMinFreed:      cfg.FileCacheMinFreed,
+		syncSem:                make(chan struct{}, 1),
 		cmds:                   map[string]*managedCmd{},
 	}, nil
+}
+
+func (s *Server) acquireSync(ctx context.Context) (func(), error) {
+	if s.syncSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case s.syncSem <- struct{}{}:
+		return func() { <-s.syncSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // guestErrorInterceptor converts *api.Error values into Connect errors carrying

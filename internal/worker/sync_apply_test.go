@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,10 +11,13 @@ import (
 	"sync"
 	"testing"
 
+	"connectrpc.com/connect/v2"
+
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/unit"
 	"google.golang.org/protobuf/proto"
 )
@@ -721,5 +725,114 @@ func TestQueuedCommandOnFailedWorkspaceFailsOnRestartAndStepNeverStartsUnit(t *t
 	}
 	if st, err := units2.Status(t.Context(), "hotbed-q-step-released"); err != nil || st.Loaded {
 		t.Fatalf("hotbed-q-step-released unit = %+v (err=%v), want never started", st, err)
+	}
+}
+
+type syncErrRuntime struct {
+	identitySpyRuntime
+	mu    sync.Mutex
+	err   error
+	calls int
+}
+
+func (r *syncErrRuntime) EnsureReady(_ context.Context, _ string) error       { return nil }
+func (r *syncErrRuntime) ShutdownWorkspace(_ context.Context, _ string) error { return nil }
+func (r *syncErrRuntime) Close() error                                        { return nil }
+
+func (r *syncErrRuntime) ApplySync(_ context.Context, _ string, _ runtime.SyncSpec) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	return 1, r.err
+}
+
+// When ApplySync fails due to context cancellation or transport loss mid-apply,
+// the worker cannot know whether disk stayed at prevTree. It must clear
+// sync-in-progress so the workspace stays usable, while keeping cur.Tree empty
+// so a subsequent sync for prevTree is NOT skipped. By contrast, a non-mutated
+// application error restores prevTree so equal-tree syncs still skip.
+func TestSyncCanceledMidApplyInvalidatesCachedTree(t *testing.T) {
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	rt := &syncErrRuntime{}
+	eng := startTestEngine(t, EngineConfig{Dir: dir, Store: store, Runtime: rt})
+
+	appOrigin, _ := testOriginWithSubmodule(t)
+	project := &pb.HostedProject{
+		Name:  "app",
+		Repos: []*pb.Repo{{Id: "app", Url: appOrigin}},
+	}
+	if _, err := eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{
+		Id: "ws1", Repo: "app", SessionId: "s1", Agent: "a", Project: project,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eventuallyTrue(t, "ws1 ready", func() bool {
+		ws, err := eng.Workspace("ws1")
+		return err == nil && ws.State == idle
+	})
+
+	hdrA := &pb.SyncHeader{WorkspaceId: "ws1", Repo: "app", Commit: strings.Repeat("a", 40), Tree: strings.Repeat("1", 40)}
+	hdrB := &pb.SyncHeader{WorkspaceId: "ws1", Repo: "app", Commit: strings.Repeat("b", 40), Tree: strings.Repeat("2", 40)}
+
+	// 1. Seed ws1 at tree A.
+	if _, err := eng.Sync(t.Context(), hdrA, bytes.NewReader([]byte("bundle-a"))); err != nil {
+		t.Fatalf("sync A: %v", err)
+	}
+
+	// 2. Non-mutated error on sync B restores prevTree (tree A).
+	rt.mu.Lock()
+	rt.err = errors.New("invalid bundle")
+	rt.mu.Unlock()
+	if _, err := eng.Sync(t.Context(), hdrB, bytes.NewReader([]byte("bundle-b"))); api.CodeOf(err) != api.CodeSyncRefused {
+		t.Fatalf("sync B unmutated err = %v, want SYNC_REFUSED", err)
+	}
+	ws, err := eng.Workspace("ws1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := repoOf(ws, "app").Tree; got != hdrA.Tree {
+		t.Fatalf("tree after unmutated error = %q, want %q", got, hdrA.Tree)
+	}
+
+	// 3. Canceled mid-apply on sync B clears cur.Tree while keeping workspace idle.
+	rt.mu.Lock()
+	rt.err = connect.NewError(connect.CodeCanceled, "context canceled")
+	rt.calls = 0
+	rt.mu.Unlock()
+	if _, err := eng.Sync(t.Context(), hdrB, bytes.NewReader([]byte("bundle-b"))); api.CodeOf(err) != api.CodeSyncRefused {
+		t.Fatalf("sync B canceled err = %v, want SYNC_REFUSED", err)
+	}
+	ws, err = eng.Workspace("ws1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws.State != idle {
+		t.Fatalf("workspace state after canceled sync = %v, want IDLE", ws.State)
+	}
+	if strings.HasPrefix(ws.Reason, syncInProgressPrefix) {
+		t.Fatalf("workspace reason still syncing after canceled sync: %q", ws.Reason)
+	}
+	if got := repoOf(ws, "app").Tree; got != "" {
+		t.Fatalf("tree after canceled mid-apply = %q, want empty", got)
+	}
+
+	// 4. Subsequent sync for tree A must NOT be skipped; it must invoke ApplySync.
+	rt.mu.Lock()
+	rt.err = nil
+	rt.calls = 0
+	rt.mu.Unlock()
+	res, err := eng.Sync(t.Context(), hdrA, bytes.NewReader([]byte("bundle-a")))
+	if err != nil {
+		t.Fatalf("sync A retry after cancel: %v", err)
+	}
+	if res.Skipped {
+		t.Fatal("sync A retry was skipped after canceled mid-apply, want full apply")
+	}
+	rt.mu.Lock()
+	calls := rt.calls
+	rt.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("ApplySync calls = %d, want 1", calls)
 	}
 }

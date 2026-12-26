@@ -1050,3 +1050,134 @@ func TestCheckoutSubAvoidsRedundantPrereqCatFile(t *testing.T) {
 		t.Fatalf("ws/lib/a.txt = %q, want %q", got, "upstream v2 + local edit 2\n")
 	}
 }
+
+// A repo with an optional `update = none` submodule (such as cladefs's
+// vendor/workerd) must neither spawn `git submodule update` on every sync to
+// initialize it nor fail rollbackApply when `git submodule status` reports it
+// uninitialized ("-<sha> <path>").
+func TestApplyAndRollbackWithUpdateNoneSubmodule(t *testing.T) {
+	p := submoduleProject(t)
+
+	// Add an optional submodule configured with update = none in .gitmodules
+	// (both at the top level and nested under lib).
+	optOrigin := origin(t, map[string]string{"opt.txt": "opt\n"})
+	nestedOptOrigin := origin(t, map[string]string{"nopt.txt": "nested opt\n"})
+
+	subGit(t, p.lib, "submodule", "add", "--quiet", nestedOptOrigin, "opt-nested")
+	subGit(t, p.lib, "config", "-f", ".gitmodules", "submodule.opt-nested.update", "none")
+	subGit(t, p.lib, "add", ".gitmodules", "opt-nested")
+	subGit(t, p.lib, "commit", "--quiet", "-m", "add update=none nested submodule")
+
+	subGit(t, p.app, "submodule", "update", "--remote", "--quiet", "lib")
+	subGit(t, p.app, "submodule", "add", "--quiet", optOrigin, "vendor/opt")
+	subGit(t, p.app, "config", "-f", ".gitmodules", "submodule.vendor/opt.update", "none")
+	subGit(t, p.app, "add", ".gitmodules", "vendor/opt", "lib")
+	subGit(t, p.app, "commit", "--quiet", "-m", "add update=none top-level submodule")
+
+	// Fresh clone with --recurse-submodules leaves update=none submodules
+	// uninitialized, matching how base images clone cladefs.
+	agent := clone(t, p.app)
+	ws := clone(t, p.app)
+	base := subGit(t, agent, "rev-parse", "HEAD")
+
+	for _, uninit := range []string{"vendor/opt", "lib/opt-nested"} {
+		if _, err := os.Lstat(filepath.Join(ws, uninit, ".git")); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to start uninitialized in ws, stat err=%v", uninit, err)
+		}
+	}
+
+	// 1. Normal Apply: must NOT spawn `git submodule update` for update=none
+	// submodules, even with origins cut off, and must leave them uninitialized.
+	write(t, filepath.Join(agent, "main.txt"), "app A\n")
+	write(t, filepath.Join(agent, "lib", "a.txt"), "lib A\n")
+	snapA, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot A: %v", err)
+	}
+	var topA bytes.Buffer
+	subsA, err := Bundle(t.Context(), snapA, base, &topA)
+	if err != nil {
+		t.Fatalf("Bundle A: %v", err)
+	}
+	_, checkoutsA := fileBundles(t, subsA)
+
+	p.cutOff(t)
+	_ = os.RemoveAll(optOrigin)
+	_ = os.RemoveAll(nestedOptOrigin)
+
+	var submoduleUpdateCalls int
+	countingGit := Git{
+		Dir: ws,
+		Env: identity,
+		Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "submodule" && args[i+1] == "update" {
+					submoduleUpdateCalls++
+				}
+			}
+			cmd := exec.CommandContext(ctx, "git", args...)
+			cmd.Dir = dir
+			return cmd, nil
+		},
+	}
+	if _, err := Apply(t.Context(), countingGit, writeBundle(t, topA.Bytes()), snapA.Commit, base, checkoutsA); err != nil {
+		t.Fatalf("Apply A with update=none submodules failed: %v", err)
+	}
+	if submoduleUpdateCalls != 0 {
+		t.Fatalf("Apply spawned `git submodule update` %d times for update=none submodules, want 0", submoduleUpdateCalls)
+	}
+	for _, uninit := range []string{"vendor/opt", "lib/opt-nested"} {
+		if _, err := os.Lstat(filepath.Join(ws, uninit, ".git")); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to stay uninitialized after Apply, stat err=%v", uninit, err)
+		}
+	}
+
+	// 2. Failed Apply after top-level checkout (corrupt lib bundle): rollbackApply
+	// must succeed cleanly despite vendor/opt and lib/opt-nested reporting
+	// "-<sha> <path>" in `git submodule status --recursive`.
+	write(t, filepath.Join(agent, "main.txt"), "app B\n")
+	write(t, filepath.Join(agent, "lib", "a.txt"), "lib B\n")
+	snapB, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot B: %v", err)
+	}
+	var topB bytes.Buffer
+	subsB, err := Bundle(t.Context(), snapB, base, &topB)
+	if err != nil {
+		t.Fatalf("Bundle B: %v", err)
+	}
+	_, checkoutsB := fileBundles(t, subsB)
+	corrupted := false
+	for _, c := range checkoutsB {
+		if c.Path == "lib" {
+			if err := os.WriteFile(c.Bundle, []byte("corrupt lib bundle\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			corrupted = true
+		}
+	}
+	if !corrupted {
+		t.Fatalf("expected lib in checkoutsB: %+v", checkoutsB)
+	}
+
+	_, err = Apply(t.Context(), Git{Dir: ws, Env: identity}, writeBundle(t, topB.Bytes()), snapB.Commit, base, checkoutsB)
+	if err == nil {
+		t.Fatal("Apply B with corrupt lib bundle succeeded, want error")
+	}
+	var applyErr *ApplyError
+	if !errors.As(err, &applyErr) {
+		t.Fatalf("Apply B error type = %T (%v), want *ApplyError", err, err)
+	}
+	if !applyErr.Mutated || !applyErr.RolledBack || applyErr.Inconsistent() || applyErr.RollbackErr != nil {
+		t.Fatalf("ApplyError = %+v (RollbackErr=%v), want Mutated=true RolledBack=true Inconsistent=false", applyErr, applyErr.RollbackErr)
+	}
+	if got := subGit(t, ws, "rev-parse", "HEAD"); got != snapA.Commit {
+		t.Errorf("HEAD after rollback = %s, want %s", got, snapA.Commit)
+	}
+	if got := readFile(t, filepath.Join(ws, "main.txt")); got != "app A\n" {
+		t.Errorf("main.txt after rollback = %q, want %q", got, "app A\n")
+	}
+	if got := readFile(t, filepath.Join(ws, "lib", "a.txt")); got != "lib A\n" {
+		t.Errorf("lib/a.txt after rollback = %q, want %q", got, "lib A\n")
+	}
+}
