@@ -237,17 +237,17 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 				),
 				boardTasksCompletedAll: planOf(
 					`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
-					 FROM board_messages r
+					 FROM board_messages r INDEXED BY board_messages_tasks_activity
 					 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
-					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.task_state IN (?)
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.task_state = ?
 					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 400`,
 					"completed",
 				),
 				boardTasksCompletedProject: planOf(
 					`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
-					 FROM board_messages r
+					 FROM board_messages r INDEXED BY board_messages_project_tasks_activity
 					 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
-					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.project_id = ? AND r.task_state IN (?)
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.project_id = ? AND r.task_state = ?
 					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 400`,
 					1,
 					"completed",
@@ -276,6 +276,31 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					 ORDER BY r.id ASC LIMIT 50`,
 					1,
 					1000,
+				),
+				boardActorsByProject: planOf(
+					`SELECT a.doc FROM board_actors a
+					 WHERE EXISTS (
+					   SELECT 1 FROM board_messages m INDEXED BY board_messages_project_by_actor
+					   WHERE m.project_id = ? AND m.by_actor = a.id
+					 )
+					 ORDER BY a.handle_lower ASC`,
+					1,
+				),
+				boardTasksAllProjectId: planOf(
+					`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
+					 FROM board_messages r INDEXED BY board_messages_project_all_tasks_id
+					 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.project_id = ?
+					 ORDER BY r.id ASC LIMIT 50`,
+					1,
+				),
+				boardTasksAllProjectLatest: planOf(
+					`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
+					 FROM board_messages r INDEXED BY board_messages_project_all_tasks_activity
+					 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.project_id = ?
+					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 50`,
+					1,
 				),
 			};
 		});
@@ -333,6 +358,12 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.boardTasksReadyProject).toContain("board_messages_tasks");
 		expect(plans.boardTasksReadyProject).not.toContain("TEMP B-TREE");
 		expect(plans.boardTasksLapsedLease).toContain("board_messages_task_lease");
+		expect(plans.boardActorsByProject).toContain("COVERING INDEX board_messages_project_by_actor");
+		expect(plans.boardActorsByProject).not.toContain("TEMP B-TREE");
+		expect(plans.boardTasksAllProjectId).toContain("board_messages_project_all_tasks_id");
+		expect(plans.boardTasksAllProjectId).not.toContain("TEMP B-TREE");
+		expect(plans.boardTasksAllProjectLatest).toContain("board_messages_project_all_tasks_activity");
+		expect(plans.boardTasksAllProjectLatest).not.toContain("TEMP B-TREE");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {
@@ -3395,5 +3426,151 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.tooLongErr).toContain("30s–1h, got 7200s");
 		expect(res.tooLongSuggestion).toContain("--lease 1h");
 		expect(res.tooShortErr).toContain("30s–1h, got 10s");
+	});
+
+	it("BoardStore.listActors(projectId) and listTasks(projectId, includeAll) read bounded rows without heap scans or temp sorts", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName(
+			`board-idx-reads-${crypto.randomUUID().slice(0, 6)}`,
+		);
+		const res = await runInDurableObject(stub, (instance, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			const board = new BoardStore(state.storage, store.projects);
+			const now = 1_798_000_000_000;
+			const stamp = create(StampSchema, { at: BigInt(now), host: "test" });
+			store.projects.add("p-idx", [], stamp);
+			store.projects.add("p-other", [], stamp);
+			const pIdx = store.projects.idByName("p-idx");
+
+			const makeIdentity = (id: string, handle: string) => ({
+				isAdmin: false,
+				actor: create(BoardActorSchema, { id, handle, name: handle, kind: BoardActorKind.AGENT }),
+				author: create(BoardAuthorSchema, {
+					actor: id,
+					principal: id,
+					profile: handle,
+					sessionId: "",
+				}),
+				principalId: id,
+				sessionId: "",
+			});
+			const actorA = makeIdentity("a:alpha", "alpha");
+			const actorB = makeIdentity("a:beta", "beta");
+
+			// Seed 250 completed tasks + 250 non-task posts in p-idx and noise in p-other.
+			const taskIds: number[] = [];
+			for (let i = 0; i < 250; i++) {
+				const created = board.createTask({
+					project: "p-idx",
+					re: 0,
+					text: `task ${i}`,
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					needs: [],
+					forActor: "",
+					claim: false,
+					leaseSeconds: 600,
+					identity: actorA,
+					nowMs: now + i * 10,
+				});
+				taskIds.push(Number(created.task.id));
+				board.postMessage({
+					project: "p-idx",
+					re: 0,
+					text: `note ${i}`,
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					afterId: 0,
+					identity: actorA,
+					nowMs: now + i * 10 + 1,
+				});
+				board.postMessage({
+					project: "p-other",
+					re: 0,
+					text: `other ${i}`,
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					afterId: 0,
+					identity: actorB,
+					nowMs: now + i * 10 + 2,
+				});
+			}
+
+			const measureReads = <T>(fn: () => T): { rowsRead: number; out: T } => {
+				const sql = state.storage.sql;
+				const origExec = sql.exec.bind(sql);
+				const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+				sql.exec = ((query: string, ...bindings: unknown[]) => {
+					const c = origExec(query, ...bindings);
+					cursors.push(c);
+					return c;
+				}) as typeof sql.exec;
+				try {
+					const out = fn();
+					return { rowsRead: cursors.reduce((n, c) => n + c.rowsRead, 0), out };
+				} finally {
+					sql.exec = origExec;
+				}
+			};
+
+			const actorsMeasured = measureReads(() => board.listActors(pIdx, []));
+			const allByIdMeasured = measureReads(() =>
+				board.listTasks(
+					{
+						projectId: pIdx,
+						states: [],
+						includeAll: true,
+						labels: [],
+						by: "",
+						owner: "",
+						forActor: "",
+						needs: 0,
+						after: 0,
+						limit: 10,
+						latest: false,
+					},
+					now + 10_000,
+				),
+			);
+			const allLatestMeasured = measureReads(() =>
+				board.listTasks(
+					{
+						projectId: pIdx,
+						states: [],
+						includeAll: true,
+						labels: [],
+						by: "",
+						owner: "",
+						forActor: "",
+						needs: 0,
+						after: 0,
+						limit: 10,
+						latest: true,
+					},
+					now + 10_000,
+				),
+			);
+
+			return {
+				actorHandles: actorsMeasured.out.actors.map((a) => a.handle),
+				actorsRowsRead: actorsMeasured.rowsRead,
+				allByIdIds: allByIdMeasured.out.tasks.map((t) => Number(t.message!.id)),
+				allByIdRowsRead: allByIdMeasured.rowsRead,
+				allLatestIds: allLatestMeasured.out.tasks.map((t) => Number(t.message!.id)),
+				allLatestRowsRead: allLatestMeasured.rowsRead,
+				firstTenTaskIds: taskIds.slice(0, 10),
+				lastTenTaskIds: taskIds.slice(-10),
+			};
+		});
+
+		expect(res.actorHandles).toEqual(["alpha"]);
+		// 2 actors + 1 covering index probe each + cursor lookup << 750 messages.
+		expect(res.actorsRowsRead).toBeLessThan(20);
+		expect(res.allByIdIds).toEqual(res.firstTenTaskIds);
+		expect(res.allByIdRowsRead).toBeLessThan(35);
+		expect(res.allLatestIds).toEqual(res.lastTenTaskIds);
+		expect(res.allLatestRowsRead).toBeLessThan(35);
 	});
 });

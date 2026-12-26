@@ -616,7 +616,10 @@ export class BoardStore {
 		if (projectId !== null) {
 			for (const r of this.sql.exec(
 				`SELECT a.doc FROM board_actors a
-				 WHERE EXISTS (SELECT 1 FROM board_messages m WHERE m.project_id = ? AND m.by_actor = a.id)
+				 WHERE EXISTS (
+				   SELECT 1 FROM board_messages m INDEXED BY board_messages_project_by_actor
+				   WHERE m.project_id = ? AND m.by_actor = a.id
+				 )
 				 ORDER BY a.handle_lower ASC`,
 				projectId,
 			)) {
@@ -3208,9 +3211,15 @@ export class BoardStore {
 		};
 
 		if (branches === null || branches.length === 1) {
+			const allTasksIndexHint =
+				!hasNarrowFilter && opts.projectId !== null
+					? opts.latest
+						? " INDEXED BY board_messages_project_all_tasks_activity"
+						: " INDEXED BY board_messages_project_all_tasks_id"
+					: "";
 			const q =
 				branches === null
-					? { where: baseWhere, vals: baseVals, indexHint: "" }
+					? { where: baseWhere, vals: baseVals, indexHint: allTasksIndexHint }
 					: applyBranchFilter(branches[0]!);
 			for (const r of this.sql.exec(
 				`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc

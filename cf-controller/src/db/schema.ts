@@ -887,8 +887,20 @@ export const boardMessages = sqliteTable(
 			.where(sql`${t.re} IS NULL`),
 		index("board_messages_re").on(t.re, t.id),
 		index("board_messages_by_actor").on(t.byActor, t.id),
+		// BoardStore.listActors(projectId) probes per-project actor activity as a
+		// covering index without fetching board_messages heap rows.
+		index("board_messages_project_by_actor").on(t.projectId, t.byActor),
 		index("board_messages_by_principal").on(t.byPrincipal, t.id),
 		index("board_messages_tasks").on(t.projectId, t.hasTask, t.taskState, t.id),
+		// BoardStore.listTasks(projectId, includeAll=true) walks a project's tasks
+		// in id or last_activity_at order without scanning non-tasks or building a
+		// temp B-tree sort over completed history.
+		index("board_messages_project_all_tasks_id")
+			.on(t.projectId, t.id)
+			.where(sql`${t.re} IS NULL AND ${t.hasTask} = 1 AND ${t.deleted} = 0`),
+		index("board_messages_project_all_tasks_activity")
+			.on(t.projectId, t.lastActivityAt, t.id)
+			.where(sql`${t.re} IS NULL AND ${t.hasTask} = 1 AND ${t.deleted} = 0`),
 		// All-projects BoardStore.listTasks(latest=false) and claimNextReadyTask()
 		// seek directly by task_state without scanning completed/non-task rows.
 		index("board_messages_tasks_state_id")

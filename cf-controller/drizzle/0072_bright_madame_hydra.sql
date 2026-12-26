@@ -1,0 +1,3 @@
+CREATE INDEX `board_messages_project_by_actor` ON `board_messages` (`project_id`,`by_actor`);--> statement-breakpoint
+CREATE INDEX `board_messages_project_all_tasks_id` ON `board_messages` (`project_id`,`id`) WHERE "board_messages"."re" IS NULL AND "board_messages"."has_task" = 1 AND "board_messages"."deleted" = 0;--> statement-breakpoint
+CREATE INDEX `board_messages_project_all_tasks_activity` ON `board_messages` (`project_id`,`last_activity_at`,`id`) WHERE "board_messages"."re" IS NULL AND "board_messages"."has_task" = 1 AND "board_messages"."deleted" = 0;
