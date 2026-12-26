@@ -460,12 +460,25 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			return 0, false, err
 		}
 	}
-	var memEst int64
-	if c.Mem != "" {
-		if memEst, err = parseSize(c.Mem); err != nil {
-			return 0, false, err
+	req.Estimate, err = c.givenEstimate()
+	if err != nil {
+		return 0, false, err
+	}
+	// Resolve detached runs' history-inferred estimate BEFORE snapshotting git
+	// or creating a workspace: refusing a missing --mem avoids forking and
+	// discarding a throwaway workspace/VM, and feeding a historical peak into
+	// placement ensures the controller picks a node with enough RAM.
+	if c.Detach && req.Estimate == nil {
+		if cl, cerr := c.clients(d.http); cerr == nil {
+			if sres, serr := cl.sessions.GetSession(ctx, &pb.GetSessionRequest{Id: session}); serr == nil && sres.GetSession().GetProject() != "" {
+				startupPhase(d.stderr, "estimating resources for detached run in %s", sres.Session.Project)
+				if req.Estimate, err = c.estimate(ctx, d, sres.Session.Project, repo, req.Args); err != nil {
+					return 0, false, err
+				}
+			}
 		}
 	}
+	memEst := req.Estimate.GetMemoryBytes()
 	// Overlap independent pre-placement work: AnchorCommit (local git),
 	// prepareSync (local read-only snapshot + setup steps), and refuseCIStep
 	// (FindCoveringCIJobs RPC).
@@ -605,12 +618,14 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 				Throwaway: c.Fork,
 			}
 		}
-		startupPhase(d.stderr, "estimating resources for workspace %s on %s", ws.Id, ws.Node)
-		if req.Estimate, err = c.estimate(ctx, d, ws.Project, repo, req.Args); err != nil {
-			if ws.Throwaway {
-				c.discard(ctx, d, ws)
+		if req.Estimate == nil && c.Detach {
+			startupPhase(d.stderr, "estimating resources for workspace %s on %s", ws.Id, ws.Node)
+			if req.Estimate, err = c.estimate(ctx, d, ws.Project, repo, req.Args); err != nil {
+				if ws.Throwaway {
+					c.discard(ctx, d, ws)
+				}
+				return 0, false, err
 			}
-			return 0, false, err
 		}
 		cmd, ws, err = c.start(ctx, d, w, ws, req, repo, dir, waitPrepared)
 		if err == nil {

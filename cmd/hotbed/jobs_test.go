@@ -172,7 +172,52 @@ func TestDetachedRunsNeedAnEstimate(t *testing.T) {
 	if est := second.Estimate; est.GetMemoryBytes() != 3<<30 || est.GetSource() != "history" {
 		t.Fatalf("estimate from history = %v, want the earlier run's 3 GiB peak", est)
 	}
+	if got := second.GetPlacement().GetRequest().GetMemoryEstimateBytes(); got != 3<<30 {
+		t.Fatalf("placement memory estimate = %d, want history peak %d", got, 3<<30)
+	}
 	c.ok(nil, "stop", "-s", "wise-elk", second.Id)
+}
+
+// Refusing --detach without --mem (or invalid --expect) must happen BEFORE
+// creating a throwaway workspace so no workspace/VM is forked and discarded.
+func TestDetachedRunWithoutEstimateDoesNotCreateWorkspace(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "lean-elk")
+
+	code, e := c.fails("run", "-s", "lean-elk", "-r", "app", "--fork", "--detach", "-d", "no mem", "--", "sleep", "60")
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "a detached run needs --mem") {
+		t.Fatalf("detached --fork with no estimate: exit %d, %+v; want INVALID_ARGS asking for --mem", code, e)
+	}
+	// Refusing --detach without --mem (or invalid --expect) must happen BEFORE
+	// creating a throwaway workspace so no workspace/VM is forked and discarded.
+	var sessList pb.ListSessionsResponse
+	c.ok(&sessList, "session", "ls", "-p", "app")
+	var lean *pb.Session
+	for _, s := range sessList.Sessions {
+		if s.Id == "lean-elk" {
+			lean = s
+		}
+	}
+	if lean == nil {
+		t.Fatalf("session lean-elk not listed in %v", sessList.Sessions)
+	}
+	if len(lean.Workspaces) != 0 {
+		t.Fatalf("refused --detach --fork created %d workspaces (%v), want 0", len(lean.Workspaces), lean.Workspaces)
+	}
+
+	code, e = c.fails("run", "-s", "lean-elk", "-r", "app", "--fork", "--expect", "bogus", "--", "true")
+	if code != exitError || e.Code != api.CodeInvalidArgs {
+		t.Fatalf("invalid --expect: exit %d, %+v; want INVALID_ARGS", code, e)
+	}
+	sessList.Reset()
+	c.ok(&sessList, "session", "ls", "-p", "app")
+	for _, s := range sessList.Sessions {
+		if s.Id == "lean-elk" && len(s.Workspaces) != 0 {
+			t.Fatalf("invalid --expect created %d workspaces (%v), want 0", len(s.Workspaces), s.Workspaces)
+		}
+	}
 }
 
 // Detached (long-running) commands require a short text description (-d /

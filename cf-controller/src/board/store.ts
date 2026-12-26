@@ -505,6 +505,24 @@ export class BoardStore {
 		this.earliestScheduleNextAtMs = null;
 	}
 
+	private rows(query: string, ...bindings: unknown[]): Record<string, SqlStorageValue>[] {
+		const out: Record<string, SqlStorageValue>[] = [];
+		for (const row of this.sql.exec(query, ...bindings)) {
+			out.push(row);
+		}
+		return out;
+	}
+
+	private first(
+		query: string,
+		...bindings: unknown[]
+	): Record<string, SqlStorageValue> | undefined {
+		for (const row of this.sql.exec(query, ...bindings)) {
+			return row;
+		}
+		return undefined;
+	}
+
 	private getEarliestClaimLeaseMs(): number {
 		if (this.earliestClaimLeaseMs === null) {
 			const row = this.sql
@@ -1036,34 +1054,33 @@ export class BoardStore {
 	}
 
 	downloadAttachment(id: string): { attachment: BoardAttachment; data: Uint8Array } {
-		const metaRows = this.sql
-			.exec("SELECT id, name, content_type, size FROM board_attachments WHERE id = ?", id)
-			.toArray();
-		if (metaRows.length === 0) {
+		const meta = this.first(
+			"SELECT id, name, content_type, size FROM board_attachments WHERE id = ?",
+			id,
+		);
+		if (!meta) {
 			throw hotbedError(ErrorCode.NotFound, `attachment ${id} not found`);
 		}
-		const meta = metaRows[0];
 		const size = num(meta.size);
-		const chunks = this.sql
-			.exec(
+		const out = new Uint8Array(size);
+		if (size > 0) {
+			let off = 0;
+			for (const c of this.sql.exec(
 				"SELECT data FROM board_attachment_chunks WHERE attachment_id = ? ORDER BY chunk_index ASC",
 				id,
-			)
-			.toArray();
-		const out = new Uint8Array(size);
-		let off = 0;
-		for (const c of chunks) {
-			const raw = c.data;
-			const bytes =
-				raw instanceof Uint8Array
-					? raw
-					: raw instanceof ArrayBuffer
-						? new Uint8Array(raw)
-						: ArrayBuffer.isView(raw)
-							? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
-							: new Uint8Array(0);
-			out.set(bytes, off);
-			off += bytes.byteLength;
+			)) {
+				const raw = c.data;
+				const bytes =
+					raw instanceof Uint8Array
+						? raw
+						: raw instanceof ArrayBuffer
+							? new Uint8Array(raw)
+							: ArrayBuffer.isView(raw)
+								? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+								: new Uint8Array(0);
+				out.set(bytes, off);
+				off += bytes.byteLength;
+			}
 		}
 		return {
 			attachment: create(BoardAttachmentSchema, {
@@ -1084,26 +1101,38 @@ export class BoardStore {
 				`at most ${ATTACHMENTS_PER_MESSAGE_MAX} attachments per message`,
 			);
 		}
+		const unique: string[] = [];
 		const seen = new Set<string>();
-		const out: BoardAttachment[] = [];
 		for (const id of ids) {
 			if (seen.has(id)) continue;
 			seen.add(id);
-			const rows = this.sql
-				.exec("SELECT id, name, content_type, size FROM board_attachments WHERE id = ?", id)
-				.toArray();
-			if (rows.length === 0) {
+			unique.push(id);
+		}
+		const found = new Map<string, BoardAttachment>();
+		for (const c of idChunks(unique)) {
+			for (const r of this.sql.exec(
+				`SELECT id, name, content_type, size FROM board_attachments WHERE id IN (${c.ph})`,
+				...c.ids,
+			)) {
+				const attId = str(r.id);
+				found.set(
+					attId,
+					create(BoardAttachmentSchema, {
+						id: attId,
+						name: str(r.name),
+						contentType: str(r.content_type),
+						size: BigInt(num(r.size)),
+					}),
+				);
+			}
+		}
+		const out: BoardAttachment[] = [];
+		for (const id of unique) {
+			const att = found.get(id);
+			if (!att) {
 				throw hotbedError(ErrorCode.InvalidArgs, `unknown attachment ID ${id}`);
 			}
-			const r = rows[0];
-			out.push(
-				create(BoardAttachmentSchema, {
-					id: str(r.id),
-					name: str(r.name),
-					contentType: str(r.content_type),
-					size: BigInt(num(r.size)),
-				}),
-			);
+			out.push(att);
 		}
 		return out;
 	}
@@ -1905,17 +1934,15 @@ export class BoardStore {
 		const fetchLimit = forward ? limit : limit + 1;
 		vals.push(fetchLimit);
 
-		const rows = this.sql
-			.exec(
-				`SELECT r.id, r.doc, r.replies_count, r.last_activity_at, l.doc AS last_doc
-				 FROM board_messages r
-				 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
-				 WHERE ${where.join(" AND ")}
-				 ORDER BY r.last_activity_at ${order}, r.id ${order}
-				 LIMIT ?`,
-				...vals,
-			)
-			.toArray();
+		const rows = this.rows(
+			`SELECT r.id, r.doc, r.replies_count, r.last_activity_at, l.doc AS last_doc
+			 FROM board_messages r
+			 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+			 WHERE ${where.join(" AND ")}
+			 ORDER BY r.last_activity_at ${order}, r.id ${order}
+			 LIMIT ?`,
+			...vals,
+		);
 
 		const cursor = BigInt(this.latestEventCursor());
 		let older = "";
@@ -2091,27 +2118,22 @@ export class BoardStore {
 		if (opts.after > 0) {
 			where.push("seq > ?");
 			vals.push(opts.after);
-			rows = this.sql
-				.exec(
-					`SELECT seq, type, message_id, thread_id, before_doc, after_doc, doc FROM board_events
-					 ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
-					 ORDER BY seq ASC LIMIT ?`,
-					...vals,
-					Math.min(limit * 4, 1000),
-				)
-				.toArray();
+			rows = this.rows(
+				`SELECT seq, type, message_id, thread_id, before_doc, after_doc, doc FROM board_events
+				 ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
+				 ORDER BY seq ASC LIMIT ?`,
+				...vals,
+				Math.min(limit * 4, 1000),
+			);
 		} else if (opts.last > 0) {
 			const lastN = Math.min(opts.last, 100);
-			rows = this.sql
-				.exec(
-					`SELECT seq, type, message_id, thread_id, before_doc, after_doc, doc FROM board_events
-					 ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
-					 ORDER BY seq DESC LIMIT ?`,
-					...vals,
-					Math.min(lastN * 4, 1000),
-				)
-				.toArray()
-				.reverse();
+			rows = this.rows(
+				`SELECT seq, type, message_id, thread_id, before_doc, after_doc, doc FROM board_events
+				 ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
+				 ORDER BY seq DESC LIMIT ?`,
+				...vals,
+				Math.min(lastN * 4, 1000),
+			).reverse();
 		} else {
 			return { events: [], cursor: BigInt(this.latestEventCursor()) };
 		}
@@ -2134,10 +2156,10 @@ export class BoardStore {
 					for (const id of c.ids) {
 						rootCache.set(id, null);
 					}
-					const found = this.sql
-						.exec(`SELECT id, doc FROM board_messages WHERE id IN (${c.ph})`, ...c.ids)
-						.toArray();
-					for (const fr of found) {
+					for (const fr of this.sql.exec(
+						`SELECT id, doc FROM board_messages WHERE id IN (${c.ph})`,
+						...c.ids,
+					)) {
 						rootCache.set(num(fr.id), this.unmarshalMsg(str(fr.doc)));
 					}
 				}
@@ -2145,10 +2167,8 @@ export class BoardStore {
 		}
 		const getRoot = (threadId: number): BoardMessage | null => {
 			if (rootCache.has(threadId)) return rootCache.get(threadId) ?? null;
-			const found = this.sql
-				.exec("SELECT doc FROM board_messages WHERE id = ?", threadId)
-				.toArray();
-			const m = found.length > 0 ? this.unmarshalMsg(str(found[0].doc)) : null;
+			const found = this.first("SELECT doc FROM board_messages WHERE id = ?", threadId);
+			const m = found ? this.unmarshalMsg(str(found.doc)) : null;
 			rootCache.set(threadId, m);
 			return m;
 		};
@@ -2986,22 +3006,18 @@ export class BoardStore {
 			: opts.projectId === null
 				? " INDEXED BY board_messages_tasks_state_id"
 				: " INDEXED BY board_messages_tasks";
-		const rows = this.sql
-			.exec(
-				`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
-				 FROM board_messages r${indexHint}
-				 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
-				 WHERE ${where.join(" AND ")}
-				 ${orderSql}
-				 LIMIT ?`,
-				...vals,
-				Math.min(limit * 4, 2000),
-			)
-			.toArray();
-
 		const kept: BoardThreadSummary[] = [];
 		let lastId = 0;
-		for (const r of rows) {
+		for (const r of this.sql.exec(
+			`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
+			 FROM board_messages r${indexHint}
+			 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+			 WHERE ${where.join(" AND ")}
+			 ${orderSql}
+			 LIMIT ?`,
+			...vals,
+			Math.min(limit * 4, 2000),
+		)) {
 			const msg = this.unmarshalMsg(str(r.doc));
 			if (!msg.task) continue;
 			const eff = effectiveState(msg.task, nowMs);
@@ -3128,19 +3144,15 @@ export class BoardStore {
 					: opts.projectId === null
 						? " INDEXED BY board_messages_tasks_state_id"
 						: " INDEXED BY board_messages_tasks";
-			const rows = this.sql
-				.exec(
-					`SELECT r.id, r.project_id, r.doc FROM board_messages r${indexHint}
-					 WHERE ${where.join(" AND ")}
-					 ORDER BY r.id ASC
-					 LIMIT 500`,
-					...vals,
-				)
-				.toArray();
-
 			let mine: { id: number; projectId: number; msg: BoardMessage } | null = null;
 			let pool: { id: number; projectId: number; msg: BoardMessage } | null = null;
-			for (const r of rows) {
+			for (const r of this.sql.exec(
+				`SELECT r.id, r.project_id, r.doc FROM board_messages r${indexHint}
+				 WHERE ${where.join(" AND ")}
+				 ORDER BY r.id ASC
+				 LIMIT 500`,
+				...vals,
+			)) {
 				const msg = this.unmarshalMsg(str(r.doc));
 				if (!msg.task) continue;
 				if (effectiveState(msg.task, opts.nowMs) !== BoardTaskState.READY) continue;
@@ -3615,16 +3627,11 @@ export class BoardStore {
 		const includeDue = Boolean(opts?.includeDue);
 		const horizonMs = nowMs + Math.floor((LEASE_CAP_S * 1000) / 2);
 		if (this.getEarliestClaimLeaseMs() > horizonMs) return 0;
-		const candidates = this.sql
-			.exec(
-				"SELECT id, project_id, doc FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
-				horizonMs,
-			)
-			.toArray();
-		if (candidates.length === 0) return 0;
-
 		const dueIds: number[] = [];
-		for (const r of candidates) {
+		for (const r of this.sql.exec(
+			"SELECT id, project_id, doc FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
+			horizonMs,
+		)) {
 			const msg = this.unmarshalMsg(str(r.doc));
 			const task = msg.task;
 			const claim = task?.claim;
@@ -3664,7 +3671,7 @@ export class BoardStore {
 					sessionId: held.sessionId,
 				});
 				const actorRow = held.actor
-					? this.sql.exec("SELECT doc FROM board_actors WHERE id = ?", held.actor).toArray()[0]
+					? this.first("SELECT doc FROM board_actors WHERE id = ?", held.actor)
 					: undefined;
 				const actor = actorRow ? unmarshalActor(str(actorRow.doc)) : undefined;
 				const seq = this.appendEvent({
@@ -3694,17 +3701,17 @@ export class BoardStore {
 
 	expireDueLeases(nowMs: number): string[] {
 		if (this.getEarliestClaimLeaseMs() > nowMs) return [];
-		const expiredRows = this.sql
-			.exec(
-				"SELECT id, project_id, doc FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
-				nowMs,
-			)
-			.toArray();
-		if (expiredRows.length === 0) return [];
+		const expiredIds: number[] = [];
+		for (const r of this.sql.exec(
+			"SELECT id FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
+			nowMs,
+		)) {
+			expiredIds.push(num(r.id));
+		}
+		if (expiredIds.length === 0) return [];
 		const woken: string[] = [];
 		this.tx(() => {
-			for (const r of expiredRows) {
-				const id = num(r.id);
+			for (const id of expiredIds) {
 				const fresh = this.getMessageRow(id);
 				const msg = fresh.msg;
 				if (!msg.task || !isLapsed(msg.task, nowMs)) continue;
@@ -3868,15 +3875,16 @@ export class BoardStore {
 			where.push(`by_actor IN (${by.actors.map(() => "?").join(",")})`);
 			vals.push(...by.actors);
 		}
-		const rows = this.sql
-			.exec(
-				`SELECT doc FROM board_schedules
-				 ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
-				 ORDER BY COALESCE(next_at, 0) ASC, id ASC`,
-				...vals,
-			)
-			.toArray();
-		return rows.map((r) => unmarshalSchedule(str(r.doc)));
+		const schedules: BoardSchedule[] = [];
+		for (const r of this.sql.exec(
+			`SELECT doc FROM board_schedules
+			 ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
+			 ORDER BY COALESCE(next_at, 0) ASC, id ASC`,
+			...vals,
+		)) {
+			schedules.push(unmarshalSchedule(str(r.doc)));
+		}
+		return schedules;
 	}
 
 	cancelSchedule(
@@ -3885,11 +3893,11 @@ export class BoardStore {
 		reason = "canceled",
 	): { schedule: BoardSchedule; canceled: boolean } {
 		return this.tx(() => {
-			const rows = this.sql.exec("SELECT doc FROM board_schedules WHERE id = ?", id).toArray();
-			if (rows.length === 0) {
+			const row = this.first("SELECT doc FROM board_schedules WHERE id = ?", id);
+			if (!row) {
 				throw hotbedError(ErrorCode.NotFound, `board schedule #${id} not found`);
 			}
-			const sched = unmarshalSchedule(str(rows[0].doc));
+			const sched = unmarshalSchedule(str(row.doc));
 			if (
 				!identity.isAdmin &&
 				sched.by?.actor !== identity.author.actor &&
@@ -3915,12 +3923,10 @@ export class BoardStore {
 
 	tickDueSchedules(nowMs: number): string[] {
 		if (this.getEarliestScheduleNextAtMs() > nowMs) return [];
-		const dueRows = this.sql
-			.exec(
-				"SELECT id, doc FROM board_schedules INDEXED BY board_schedules_due WHERE state = 'pending' AND next_at IS NOT NULL AND next_at <= ? ORDER BY next_at ASC, id ASC",
-				nowMs,
-			)
-			.toArray();
+		const dueRows = this.rows(
+			"SELECT id, doc FROM board_schedules INDEXED BY board_schedules_due WHERE state = 'pending' AND next_at IS NOT NULL AND next_at <= ? ORDER BY next_at ASC, id ASC",
+			nowMs,
+		);
 		if (dueRows.length === 0) return [];
 		this.invalidateScheduleCache();
 		const woken: string[] = [];
@@ -3930,10 +3936,8 @@ export class BoardStore {
 			if (sched.state !== BoardScheduleState.PENDING) continue;
 			const re = Number(sched.re);
 			if (re > 0) {
-				const rootRows = this.sql
-					.exec("SELECT deleted FROM board_messages WHERE id = ?", re)
-					.toArray();
-				if (rootRows.length === 0 || num(rootRows[0].deleted) === 1) {
+				const rootRow = this.first("SELECT deleted FROM board_messages WHERE id = ?", re);
+				if (!rootRow || num(rootRow.deleted) === 1) {
 					sched.state = BoardScheduleState.CANCELED;
 					sched.nextAt = 0n;
 					sched.cancelReason = "thread_deleted";

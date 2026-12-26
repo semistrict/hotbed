@@ -80,12 +80,8 @@ func (c *runCmd) ttyMode() pb.TtyMode {
 	return pb.TtyMode_TTY_MODE_DEFAULT
 }
 
-// estimate is what the run is expected to need: as --mem and --expect
-// give it, or, for a detached run that gives neither, what the newest
-// earlier run of the same command line in the project held at its peak and
-// took. A detached run with neither is refused: a long job says what it
-// needs, so the node reserves it.
-func (c *runCmd) estimate(ctx context.Context, d deps, project, repo string, args []string) (*pb.CommandEstimate, error) {
+// givenEstimate parses --mem and --expect without contacting the controller.
+func (c *runCmd) givenEstimate() (*pb.CommandEstimate, error) {
 	var est pb.CommandEstimate
 	if c.Mem != "" {
 		mem, err := parseSize(c.Mem)
@@ -104,6 +100,18 @@ func (c *runCmd) estimate(ctx context.Context, d deps, project, repo string, arg
 	if est.MemoryBytes > 0 || est.Seconds > 0 {
 		est.Source = "given"
 		return &est, nil
+	}
+	return nil, nil
+}
+
+// estimate is what the run is expected to need: as --mem and --expect
+// give it, or, for a detached run that gives neither, what the newest
+// earlier run of the same command line in the project held at its peak and
+// took. A detached run with neither is refused: a long job says what it
+// needs, so the node reserves it.
+func (c *runCmd) estimate(ctx context.Context, d deps, project, repo string, args []string) (*pb.CommandEstimate, error) {
+	if est, err := c.givenEstimate(); err != nil || est != nil {
+		return est, err
 	}
 	if !c.Detach {
 		return nil, nil
