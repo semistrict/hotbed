@@ -191,7 +191,7 @@ func (c *tokenCmd) Exec(ctx context.Context, d deps) (any, error) {
 }
 
 type orgCmd struct {
-	Ls        orgLsCmd        `cmd:"" help:"List organizations you belong to."`
+	Ls        orgLsCmd        `cmd:"" aliases:"list" help:"List organizations you belong to."`
 	Switch    orgSwitchCmd    `cmd:"" help:"Switch your active organization (each organization has its own isolated Controller DO)."`
 	Create    orgCreateCmd    `cmd:"" help:"Create a new organization and switch into it."`
 	Members   orgMembersCmd   `cmd:"" help:"List members and pending invitations in the active organization."`
@@ -349,7 +349,7 @@ func (c *orgInviteCmd) Exec(ctx context.Context, d deps) (any, error) {
 
 type orgJoinTokenCmd struct {
 	Create orgJoinTokenCreateCmd `cmd:"" help:"Mint a new org-scoped worker join token (hbj_...)."`
-	Ls     orgJoinTokenLsCmd     `cmd:"" help:"List worker join tokens for the active organization."`
+	Ls     orgJoinTokenLsCmd     `cmd:"" aliases:"list" help:"List worker join tokens for the active organization."`
 	Rm     orgJoinTokenRmCmd     `cmd:"" help:"Revoke a worker join token by ID."`
 }
 
@@ -398,7 +398,7 @@ func (c *orgJoinTokenRmCmd) Exec(ctx context.Context, d deps) (any, error) {
 
 type orgAPITokenCmd struct {
 	Create orgAPITokenCreateCmd `cmd:"" help:"Create an org-scoped personal API token (hbu_...) for CI or headless scripts."`
-	Ls     orgAPITokenLsCmd     `cmd:"" help:"List personal API tokens."`
+	Ls     orgAPITokenLsCmd     `cmd:"" aliases:"list" help:"List personal API tokens."`
 	Rm     orgAPITokenRmCmd     `cmd:"" help:"Revoke a personal API token by ID."`
 }
 

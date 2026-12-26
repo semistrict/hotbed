@@ -3,6 +3,7 @@ package apicmd
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -136,7 +137,7 @@ func (s *Schema) Kong() (*Kong, error) {
 			}
 			n = next
 		}
-		n.aliases = c.Aliases
+		n.aliases = slices.Clone(c.Aliases)
 		leaf, err := leafType(c)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", c.Name(), err)
@@ -147,11 +148,31 @@ func (s *Schema) Kong() (*Kong, error) {
 		}
 		k.leaves[n.typ] = leaf
 	}
+	addDefaultLsListAliases(root)
 	for _, n := range root.children {
 		groupType(n)
 	}
 	k.roots = root.children
 	return k, nil
+}
+
+// addDefaultLsListAliases gives every `ls` leaf command the CLI alias `list`
+// when no sibling already uses `list`, so agents typing `cloud list`,
+// `memory list`, `ci list`, etc. succeed without a round-trip parse error.
+func addDefaultLsListAliases(parent *kongNode) {
+	hasList := false
+	for _, ch := range parent.children {
+		if ch.name == "list" || slices.Contains(ch.aliases, "list") {
+			hasList = true
+			break
+		}
+	}
+	for _, ch := range parent.children {
+		if ch.leaf != nil && ch.name == "ls" && !hasList {
+			ch.aliases = append(ch.aliases, "list")
+		}
+		addDefaultLsListAliases(ch)
+	}
 }
 
 // Names is the top-level words of the schema's commands.

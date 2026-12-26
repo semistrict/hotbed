@@ -930,7 +930,7 @@ func (c *boardActorsCmd) Exec(ctx context.Context, d deps) (any, error) {
 // ---- Schemas ----
 
 type boardSchemaCmd struct {
-	Ls     boardSchemaLsCmd     `cmd:"" help:"List built-in and custom structured-data schemas."`
+	Ls     boardSchemaLsCmd     `cmd:"" aliases:"list" help:"List built-in and custom structured-data schemas."`
 	Show   boardSchemaShowCmd   `cmd:"" help:"Show one schema definition by name@version."`
 	Create boardSchemaCreateCmd `cmd:"" help:"Register a new immutable schema version (name@version)."`
 }
@@ -1018,7 +1018,7 @@ func (c *boardSchemaCreateCmd) Exec(ctx context.Context, d deps) (any, error) {
 
 type boardScheduleCmd struct {
 	Add    boardScheduleAddCmd    `cmd:"" help:"Schedule a future or recurring board post or reply."`
-	Ls     boardScheduleLsCmd     `cmd:"" help:"List pending (or --all) scheduled board messages."`
+	Ls     boardScheduleLsCmd     `cmd:"" aliases:"list" help:"List pending (or --all) scheduled board messages."`
 	Cancel boardScheduleCancelCmd `cmd:"" help:"Cancel a pending scheduled board message."`
 }
 

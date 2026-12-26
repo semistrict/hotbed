@@ -233,3 +233,52 @@ func TestLimitFlagShortAliasConsistent(t *testing.T) {
 		}
 	}
 }
+
+// Every `ls` subcommand in the CLI (both proto-generated and hand-written) must
+// accept `list` as an alias, and natural aliases like `session show` and
+// `workspace snapshot-ls` must resolve to their canonical subcommands.
+func TestEveryLsSubcommandAcceptsListAlias(t *testing.T) {
+	t.Parallel()
+	p, err := acquireCLIParser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseCLIParser(p)
+	var checked []string
+	for _, leaf := range p.parser.Model.Leaves(false) {
+		if leaf.Name != "ls" {
+			continue
+		}
+		name := commandName(leaf)
+		checked = append(checked, name)
+		if !slices.Contains(leaf.Aliases, "list") {
+			t.Errorf("hotbed %s does not accept `list` as an alias (aliases=%v)", name, leaf.Aliases)
+		}
+	}
+	for _, want := range []string{"cloud ls", "session ls", "memory ls", "workspace ls", "ci ls", "review ls", "question ls", "board task ls", "step ls"} {
+		if !slices.Contains(checked, want) {
+			t.Errorf("expected %q among checked ls commands, got %v", want, checked)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"cloud", "list"}, "cloud ls"},
+		{[]string{"session", "list"}, "session ls"},
+		{[]string{"session", "show"}, "session status"},
+		{[]string{"memory", "list"}, "memory ls"},
+		{[]string{"workspace", "list"}, "workspace ls"},
+		{[]string{"workspace", "snapshot-ls"}, "workspace snapshots"},
+		{[]string{"ci", "list"}, "ci ls"},
+	} {
+		inv, err := parse(tc.args, &bytes.Buffer{}, noEnv)
+		if err != nil {
+			t.Errorf("parse %v failed: %v", tc.args, err)
+			continue
+		}
+		if inv.name != tc.want {
+			t.Errorf("parse %v resolved to %q, want %q", tc.args, inv.name, tc.want)
+		}
+	}
+}

@@ -38,7 +38,7 @@ func (f workspaceOfSession) longControllerClient(ctx context.Context, d deps, ti
 }
 
 type workspaceCmd struct {
-	Ls              workspaceLsCmd              `cmd:"" help:"List a session's workspaces, or every session's."`
+	Ls              workspaceLsCmd              `cmd:"" aliases:"list" help:"List a session's workspaces, or every session's."`
 	Show            workspaceShowCmd            `cmd:"" help:"Show a session's workspace, as its worker has it now."`
 	Files           workspaceFilesCmd           `cmd:"" help:"List the files of every repo in a session's workspace (each path starts with its repo), and how each differs from its base."`
 	File            workspaceFileCmd            `cmd:"" help:"Print a file in a session's workspace, by its path below /work (hotbed/go.mod), with the lines it changed against its base."`
@@ -47,7 +47,7 @@ type workspaceCmd struct {
 	Download        workspaceDownloadCmd        `cmd:"" help:"Copy files and directories out of a session's workspace into a local directory, any size, byte for byte, with their modes and symlinks."`
 	PrepareSnapshot workspacePrepareSnapshotCmd `cmd:"" name:"prepare-snapshot" help:"Pre-copy sealed extents of a live workspace's ephemeral cell to object storage ahead of a snapshot."`
 	Snapshot        workspaceSnapshotCmd        `cmd:"" help:"Create a durable CladeFS snapshot of a workspace that survives workspace release and session end."`
-	Snapshots       workspaceSnapshotsCmd       `cmd:"" help:"List durable workspace snapshots."`
+	Snapshots       workspaceSnapshotsCmd       `cmd:"" aliases:"snapshot-ls" help:"List durable workspace snapshots."`
 	SnapshotShow    workspaceSnapshotShowCmd    `cmd:"" name:"snapshot-show" help:"Show one durable workspace snapshot."`
 	SnapshotRm      workspaceSnapshotRmCmd      `cmd:"" name:"snapshot-rm" help:"Delete a durable workspace snapshot and its backing CladeFS cell."`
 	Capture         workspaceCaptureCmd         `cmd:"" help:"Promote and capture a workspace's CladeFS disk (including /work/.hotbed compiler caches and build outputs) as the project's new shared warm base."`

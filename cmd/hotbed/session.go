@@ -15,9 +15,9 @@ import (
 
 type sessionCmd struct {
 	Start   sessionStartCmd   `cmd:"" help:"Start a session in a project (-p, or the one holding this checkout's repo), associate it with T3CODE_THREAD_ID when set, and bind it to this T3 thread or git worktree in ~/.hotbed/sessions.json. It is abandoned after an hour in which no call names it and no attached run or logs -f streams from it."`
-	Status  sessionStatusCmd  `cmd:"" help:"Show the active session's state, idle time, workspaces, and commands (or look up by --t3code-thread-id)."`
+	Status  sessionStatusCmd  `cmd:"" aliases:"show" help:"Show the active session's state, idle time, workspaces, and commands (or look up by --t3code-thread-id)."`
 	Current sessionCurrentCmd `cmd:"" help:"Print the active session resolved from -s, HOTBED_SESSION, T3CODE_THREAD_ID, or the current git worktree."`
-	Ls      sessionLsCmd      `cmd:"" help:"A project's live sessions (default: this session's project, or the one holding this checkout's repo), the most recently active first."`
+	Ls      sessionLsCmd      `cmd:"" aliases:"list" help:"A project's live sessions (default: this session's project, or the one holding this checkout's repo), the most recently active first."`
 	Search  sessionSearchCmd  `cmd:"" help:"Search sessions by T3 Code thread ID across every project, live and ended (including sessions that ended more than a day ago), live ones first then most recently active."`
 	End     sessionEndCmd     `cmd:"" help:"End a session: stop its commands, release its workspaces, and clear its local mapping."`
 }
