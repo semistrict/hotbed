@@ -1,0 +1,207 @@
+{
+  "description": "Golden cases for applying a run's own OutputFilter to a QueryOutputRequest, shared by internal/worker (Go: appliedFilter + Engine.QueryOutput + apicmd.OutputFilterNote) and cf-controller/src/output-query.ts (TS: appliedFilter + queryStoredOutput/queryStoredOutputPages + outputFilterNote): stored output on the controller must read identically to the worker's live/local log, including the filter note naming whose filter applied, while exempt queries (such as --kept) ignore the run's filter.",
+  "log": "ok a\nFAIL x\nfail low\nok b\nFAIL y\n",
+  "cases": [
+    {
+      "name": "default applies the run's filter",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": {},
+      "wantFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantRunFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantLines": [":FAIL y"],
+      "wantNote": "filter: --grep 'FAIL' --tail 1 (the run's; --unfiltered for all)"
+    },
+    {
+      "name": "unfiltered drops the run's filter and keeps run_filter for the note",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": { "unfiltered": true },
+      "wantFilter": null,
+      "wantRunFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantLines": [" ok a", " FAIL x", " fail low", " ok b", " FAIL y"],
+      "wantNote": "unfiltered (the run's filter: --grep 'FAIL' --tail 1)"
+    },
+    {
+      "name": "raw drops the run's filter and keeps run_filter for the note",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": { "raw": true },
+      "wantFilter": null,
+      "wantRunFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantLines": [" ok a", " FAIL x", " fail low", " ok b", " FAIL y"],
+      "wantNote": "unfiltered (the run's filter: --grep 'FAIL' --tail 1)"
+    },
+    {
+      "name": "unfiltered with ignore_case alone still drops the run's filter",
+      "run": { "grep": ["FAIL"] },
+      "request": { "unfiltered": true, "ignoreCase": true },
+      "wantFilter": null,
+      "wantRunFilter": { "grep": ["FAIL"] },
+      "wantLines": [" ok a", " FAIL x", " fail low", " ok b", " FAIL y"],
+      "wantNote": "unfiltered (the run's filter: --grep 'FAIL')"
+    },
+    {
+      "name": "raw with ignore_case alone still drops the run's filter",
+      "run": { "grep": ["FAIL"] },
+      "request": { "raw": true, "ignoreCase": true },
+      "wantFilter": null,
+      "wantRunFilter": { "grep": ["FAIL"] },
+      "wantLines": [" ok a", " FAIL x", " fail low", " ok b", " FAIL y"],
+      "wantNote": "unfiltered (the run's filter: --grep 'FAIL')"
+    },
+    {
+      "name": "query's own grep replaces the run's filter",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": { "grep": ["ok"] },
+      "wantFilter": { "grep": ["ok"] },
+      "wantRunFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantLines": [":ok a", ":ok b"],
+      "wantNote": "filter: --grep 'ok' (the run's: --grep 'FAIL' --tail 1)"
+    },
+    {
+      "name": "query's own exclude replaces the run's filter",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": { "exclude": ["FAIL", "fail"] },
+      "wantFilter": { "exclude": ["FAIL", "fail"] },
+      "wantRunFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantLines": [" ok a", " ok b"],
+      "wantNote": "filter: --exclude 'FAIL' --exclude 'fail' (the run's: --grep 'FAIL' --tail 1)"
+    },
+    {
+      "name": "unfiltered with query's own head applies query's own filter",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": { "unfiltered": true, "head": 1 },
+      "wantFilter": { "head": 1 },
+      "wantRunFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantLines": [" ok a"],
+      "wantNote": "filter: --head 1 (the run's: --grep 'FAIL' --tail 1)"
+    },
+    {
+      "name": "raw with query's own grep applies query's own filter",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": { "raw": true, "grep": ["x$"] },
+      "wantFilter": { "grep": ["x$"] },
+      "wantRunFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantLines": [":FAIL x"],
+      "wantNote": "filter: --grep 'x$' (the run's: --grep 'FAIL' --tail 1)"
+    },
+    {
+      "name": "ignore_case widens the run's filter without mutating run_filter",
+      "run": { "grep": ["FAIL"], "head": 2 },
+      "request": { "ignoreCase": true },
+      "wantFilter": { "grep": ["FAIL"], "head": 2, "ignoreCase": true },
+      "wantRunFilter": { "grep": ["FAIL"], "head": 2 },
+      "wantLines": [":FAIL x", ":fail low"],
+      "wantNote": "filter: --grep 'FAIL' -i --head 2 (the run's: --grep 'FAIL' --head 2)"
+    },
+    {
+      "name": "run filter already ignore_case matches case-insensitively by default",
+      "run": { "grep": ["FAIL"], "ignoreCase": true },
+      "request": {},
+      "wantFilter": { "grep": ["FAIL"], "ignoreCase": true },
+      "wantRunFilter": { "grep": ["FAIL"], "ignoreCase": true },
+      "wantLines": [":FAIL x", ":fail low", ":FAIL y"],
+      "wantNote": "filter: --grep 'FAIL' -i (the run's; --unfiltered for all)"
+    },
+    {
+      "name": "line range narrows within the run's filter",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": { "to": 3 },
+      "wantFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantRunFilter": { "grep": ["FAIL"], "tail": 1 },
+      "wantLines": [":FAIL x"],
+      "wantNote": "filter: --grep 'FAIL' --tail 1 (the run's; --unfiltered for all)"
+    },
+    {
+      "name": "run filter with exclude and context applies both",
+      "run": { "grep": ["FAIL"], "exclude": ["y$"], "context": 1 },
+      "request": {},
+      "wantFilter": { "grep": ["FAIL"], "exclude": ["y$"], "context": 1 },
+      "wantRunFilter": { "grep": ["FAIL"], "exclude": ["y$"], "context": 1 },
+      "wantLines": [" ok a", ":FAIL x", " fail low"],
+      "wantNote": "filter: --grep 'FAIL' --exclude 'y$' --context 1 (the run's; --unfiltered for all)"
+    },
+    {
+      "name": "run filter that matches nothing reports omitted naming the filter",
+      "run": { "grep": ["NOMATCH"] },
+      "request": {},
+      "wantFilter": { "grep": ["NOMATCH"] },
+      "wantRunFilter": { "grep": ["NOMATCH"] },
+      "wantLines": [],
+      "wantNote": "filter: --grep 'NOMATCH' (the run's; --unfiltered for all)",
+      "wantOmittedPrefix": "the filter --grep 'NOMATCH' matched none of its 5 lines: --unfiltered reads them all"
+    },
+    {
+      "name": "no run filter and empty request returns all lines with no note",
+      "run": null,
+      "request": {},
+      "wantFilter": null,
+      "wantRunFilter": null,
+      "wantLines": [" ok a", " FAIL x", " fail low", " ok b", " FAIL y"],
+      "wantNote": ""
+    },
+    {
+      "name": "no run filter and ignore_case alone filters nothing",
+      "run": null,
+      "request": { "ignoreCase": true },
+      "wantFilter": null,
+      "wantRunFilter": null,
+      "wantLines": [" ok a", " FAIL x", " fail low", " ok b", " FAIL y"],
+      "wantNote": ""
+    },
+    {
+      "name": "empty run filter with ignore_case alone is treated as no filter",
+      "run": { "ignoreCase": true },
+      "request": {},
+      "wantFilter": null,
+      "wantRunFilter": null,
+      "wantLines": [" ok a", " FAIL x", " fail low", " ok b", " FAIL y"],
+      "wantNote": ""
+    },
+    {
+      "name": "no run filter with query's own grep and ignore_case",
+      "run": null,
+      "request": { "grep": ["fail"], "ignoreCase": true },
+      "wantFilter": { "grep": ["fail"], "ignoreCase": true },
+      "wantRunFilter": null,
+      "wantLines": [":FAIL x", ":fail low", ":FAIL y"],
+      "wantNote": "filter: --grep 'fail' -i"
+    },
+    {
+      "name": "run filter with head only trims plain output",
+      "run": { "head": 2 },
+      "request": {},
+      "wantFilter": { "head": 2 },
+      "wantRunFilter": { "head": 2 },
+      "wantLines": [" ok a", " FAIL x"],
+      "wantNote": "filter: --head 2 (the run's; --unfiltered for all)"
+    },
+    {
+      "name": "run filter with exclude only filters plain output",
+      "run": { "exclude": ["ok"] },
+      "request": {},
+      "wantFilter": { "exclude": ["ok"] },
+      "wantRunFilter": { "exclude": ["ok"] },
+      "wantLines": [" FAIL x", " fail low", " FAIL y"],
+      "wantNote": "filter: --exclude 'ok' (the run's; --unfiltered for all)"
+    },
+    {
+      "name": "exempt query (such as --kept) ignores the run's filter and omits run_filter",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": {},
+      "exempt": true,
+      "wantFilter": null,
+      "wantRunFilter": null,
+      "wantLines": [" ok a", " FAIL x", " fail low", " ok b", " FAIL y"],
+      "wantNote": ""
+    },
+    {
+      "name": "exempt query (such as --kept) still applies its own filter without run_filter",
+      "run": { "grep": ["FAIL"], "tail": 1 },
+      "request": { "grep": ["ok"] },
+      "exempt": true,
+      "wantFilter": { "grep": ["ok"] },
+      "wantRunFilter": null,
+      "wantLines": [":ok a", ":ok b"],
+      "wantNote": "filter: --grep 'ok'"
+    }
+  ]
+}

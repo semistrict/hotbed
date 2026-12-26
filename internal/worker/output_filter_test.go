@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -8,9 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/apicmd"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -227,5 +230,105 @@ func TestWorkerAdvertisesOutputFilters(t *testing.T) {
 	e := jobEngine(t, "c-cap", "")
 	if !slices.Contains(e.resources.Capabilities, CapOutputFilter) {
 		t.Errorf("capabilities %q lack %q: the controller would refuse every filter", e.resources.Capabilities, CapOutputFilter)
+	}
+}
+
+// The golden cases of testdata/conformance/output_filter.json, which
+// cf-controller/test/output-filter.test.ts runs too: appliedFilter,
+// Engine.QueryOutput and apicmd.OutputFilterNote must agree with the
+// controller's stored-output rule case for case.
+func TestOutputFilterConformance(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("../../testdata/conformance/output_filter.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Log   string `json:"log"`
+		Cases []struct {
+			Name              string          `json:"name"`
+			Run               json.RawMessage `json:"run"`
+			Request           json.RawMessage `json:"request"`
+			Exempt            bool            `json:"exempt"`
+			WantFilter        json.RawMessage `json:"wantFilter"`
+			WantRunFilter     json.RawMessage `json:"wantRunFilter"`
+			WantLines         []string        `json:"wantLines"`
+			WantNote          string          `json:"wantNote"`
+			WantOmittedPrefix string          `json:"wantOmittedPrefix"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if len(fixture.Cases) == 0 {
+		t.Fatal("output_filter.json has no cases")
+	}
+	parseFilter := func(t *testing.T, raw json.RawMessage) *pb.OutputFilter {
+		t.Helper()
+		if len(raw) == 0 || string(raw) == "null" {
+			return nil
+		}
+		f := &pb.OutputFilter{}
+		if err := protojson.Unmarshal(raw, f); err != nil {
+			t.Fatalf("unmarshal OutputFilter %s: %v", raw, err)
+		}
+		return f
+	}
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			t.Parallel()
+			run := parseFilter(t, tc.Run)
+			wantFilter := parseFilter(t, tc.WantFilter)
+			wantRunFilter := parseFilter(t, tc.WantRunFilter)
+			req := &pb.QueryOutputRequest{}
+			if len(tc.Request) > 0 && string(tc.Request) != "null" {
+				if err := protojson.Unmarshal(tc.Request, req); err != nil {
+					t.Fatalf("unmarshal QueryOutputRequest %s: %v", tc.Request, err)
+				}
+			}
+
+			// 1. Direct appliedFilter rule (for exempt targets such as --kept, no run filter is passed).
+			effectiveRun := run
+			if tc.Exempt {
+				effectiveRun = nil
+			}
+			runBefore := clone(effectiveRun)
+			gotApplied := appliedFilter(req, effectiveRun)
+			if !proto.Equal(gotApplied, wantFilter) {
+				t.Errorf("appliedFilter = %v, want %v", gotApplied, wantFilter)
+			}
+			if !proto.Equal(effectiveRun, runBefore) {
+				t.Errorf("appliedFilter mutated run filter from %v to %v", runBefore, effectiveRun)
+			}
+			if gotNote := apicmd.OutputFilterNote(gotApplied, wantRunFilter); gotNote != tc.WantNote {
+				t.Errorf("OutputFilterNote = %q, want %q", gotNote, tc.WantNote)
+			}
+
+			// 2. Full Engine.QueryOutput execution (non-exempt queries read the command's log).
+			if tc.Exempt {
+				return
+			}
+			e := jobEngine(t, "c-conf", fixture.Log, withFilter(run))
+			req.Id = "c-conf"
+			q, err := e.QueryOutput(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotLines := texts(q); !slices.Equal(gotLines, tc.WantLines) {
+				t.Errorf("lines = %q, want %q", gotLines, tc.WantLines)
+			}
+			if !proto.Equal(q.Filter, wantFilter) {
+				t.Errorf("query filter = %v, want %v", q.Filter, wantFilter)
+			}
+			if !proto.Equal(q.RunFilter, wantRunFilter) {
+				t.Errorf("query runFilter = %v, want %v", q.RunFilter, wantRunFilter)
+			}
+			if gotNote := apicmd.OutputFilterNote(q.Filter, q.RunFilter); gotNote != tc.WantNote {
+				t.Errorf("query OutputFilterNote = %q, want %q", gotNote, tc.WantNote)
+			}
+			if tc.WantOmittedPrefix != "" && !strings.HasPrefix(q.Omitted, tc.WantOmittedPrefix) {
+				t.Errorf("omitted = %q, want prefix %q", q.Omitted, tc.WantOmittedPrefix)
+			}
+		})
 	}
 }

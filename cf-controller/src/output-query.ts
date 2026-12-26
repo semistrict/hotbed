@@ -44,6 +44,14 @@ function compilePatterns(
 	flag: string,
 ): RegExp | null {
 	if (patterns.length === 0) return null;
+	for (const p of patterns) {
+		if (p === "") {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				`--${flag} is empty: an empty pattern matches every line`,
+			).withSuggestion("it takes RE2 syntax (https://github.com/google/re2/wiki/Syntax)");
+		}
+	}
 	const combined = patterns.length === 1 ? patterns[0] : patterns.map((p) => `(?:${p})`).join("|");
 	try {
 		return new RegExp(combined, ignoreCase ? "i" : "");
@@ -410,17 +418,24 @@ class TailGrepCollector {
 	}
 }
 
-function requestFilter(req: QueryOutputRequest): OutputFilter | undefined {
-	if (
-		req.grep.length === 0 &&
-		req.exclude.length === 0 &&
-		req.context === 0 &&
-		req.head === 0 &&
-		req.tail === 0
-	) {
-		return undefined;
-	}
-	return create(OutputFilterSchema, {
+/** Whether f filters nothing: undefined, or no pattern and no count (mirrors outq.FilterEmpty). */
+export function isFilterEmpty(f: OutputFilter | undefined): boolean {
+	return (
+		!f ||
+		(f.grep.length === 0 &&
+			f.exclude.length === 0 &&
+			f.context === 0 &&
+			f.head === 0 &&
+			f.tail === 0)
+	);
+}
+
+/**
+ * The filter req gives of its own: undefined when it gives none (ignore_case
+ * alone filters nothing: it widens what does). Mirrors internal/worker.requestFilter.
+ */
+export function requestFilter(req: QueryOutputRequest): OutputFilter | undefined {
+	const f = create(OutputFilterSchema, {
 		grep: [...req.grep],
 		exclude: [...req.exclude],
 		ignoreCase: req.ignoreCase,
@@ -428,21 +443,72 @@ function requestFilter(req: QueryOutputRequest): OutputFilter | undefined {
 		head: req.head,
 		tail: req.tail,
 	});
+	return isFilterEmpty(f) ? undefined : f;
 }
 
-function describeFilter(f: OutputFilter): string {
+/**
+ * The filter that answers req of a command whose run gave run (undefined for
+ * none or for queries exempt from the run's filter, such as --kept): req's own,
+ * else, unless req is unfiltered or raw (its output as written, all of it),
+ * the run's with ignore_case widened by req's. Mirrors internal/worker.appliedFilter.
+ */
+export function appliedFilter(
+	req: QueryOutputRequest,
+	run?: OutputFilter,
+): OutputFilter | undefined {
+	const own = requestFilter(req);
+	if (own) return own;
+	if (req.unfiltered || req.raw || isFilterEmpty(run)) {
+		return undefined;
+	}
+	const f = clone(OutputFilterSchema, run!);
+	f.ignoreCase = f.ignoreCase || req.ignoreCase;
+	return f;
+}
+
+function shellQuote(s: string): string {
+	return `'${s.replaceAll("'", "'\\''")}'`;
+}
+
+/** f as the flags that give it (mirrors internal/outq.DescribeFilter); empty for an empty f. */
+export function describeFilter(f: OutputFilter | undefined): string {
+	if (isFilterEmpty(f)) return "";
 	const parts: string[] = [];
-	for (const g of f.grep) parts.push(`--grep ${JSON.stringify(g)}`);
-	for (const x of f.exclude) parts.push(`--exclude ${JSON.stringify(x)}`);
-	if (f.ignoreCase) parts.push("-i");
-	if (f.context > 0) parts.push(`-C ${f.context}`);
-	if (f.head > 0) parts.push(`--head ${f.head}`);
-	if (f.tail > 0) parts.push(`--tail ${f.tail}`);
+	for (const g of f!.grep) parts.push(`--grep ${shellQuote(g)}`);
+	for (const x of f!.exclude) parts.push(`--exclude ${shellQuote(x)}`);
+	if (f!.ignoreCase) parts.push("-i");
+	if (f!.context !== 0) parts.push(`--context ${f!.context}`);
+	if (f!.head !== 0) parts.push(`--head ${f!.head}`);
+	if (f!.tail !== 0) parts.push(`--tail ${f!.tail}`);
 	return parts.join(" ");
+}
+
+/**
+ * Note naming which filter an OutputQuery applied beside the run's own
+ * (mirrors internal/apicmd.OutputFilterNote); empty when neither has one.
+ */
+export function outputFilterNote(applied?: OutputFilter, run?: OutputFilter): string {
+	const a = describeFilter(applied);
+	const r = describeFilter(run);
+	if (a && !r) return `filter: ${a}`;
+	if (a && a === r) return `filter: ${a} (the run's; --unfiltered for all)`;
+	if (a) return `filter: ${a} (the run's: ${r})`;
+	if (r) return `unfiltered (the run's filter: ${r})`;
+	return "";
+}
+
+export interface StoredOutputOptions {
+	/**
+	 * Whether to apply `finished.filter` as the default run filter (and report
+	 * it in `OutputQuery.runFilter`). Pass `false` for queries whose target is
+	 * exempt from the run's filter (such as `--kept`). Defaults to `true`.
+	 */
+	applyRunFilter?: boolean;
 }
 
 class StoredOutputQueryState {
 	readonly filter: OutputFilter | undefined;
+	readonly runFilter: OutputFilter | undefined;
 	readonly grepRe: RegExp | null;
 	readonly excludeRe: RegExp | null;
 	readonly untilRe: RegExp | null;
@@ -458,7 +524,11 @@ class StoredOutputQueryState {
 	private chunkBytesSum = 0;
 	private lastNextOffset = 0;
 
-	constructor(private readonly req: QueryOutputRequest) {
+	constructor(
+		private readonly req: QueryOutputRequest,
+		finished?: FinishedCommand,
+		opts?: StoredOutputOptions,
+	) {
 		if (req.timestamps) {
 			throw hotbedError(ErrorCode.InvalidArgs, "timestamps is a client-only formatting option");
 		}
@@ -476,9 +546,20 @@ class StoredOutputQueryState {
 			throw hotbedError(ErrorCode.InvalidArgs, `--from ${req.from} is past --to ${req.to}`);
 		}
 
-		this.filter = requestFilter(req);
-		this.grepRe = compilePatterns(req.grep, req.ignoreCase, "grep");
-		this.excludeRe = compilePatterns(req.exclude, req.ignoreCase, "exclude");
+		this.runFilter =
+			opts?.applyRunFilter === false || isFilterEmpty(finished?.filter)
+				? undefined
+				: clone(OutputFilterSchema, finished!.filter!);
+		this.filter = appliedFilter(req, this.runFilter);
+		if (this.filter) {
+			checkFilterCounts(this.filter);
+		}
+		const filterIgnoreCase = this.filter?.ignoreCase ?? false;
+		const filterHead = this.filter?.head ?? 0;
+		const filterTail = this.filter?.tail ?? 0;
+		const filterContext = this.filter?.context ?? 0;
+		this.grepRe = compilePatterns(this.filter?.grep ?? [], filterIgnoreCase, "grep");
+		this.excludeRe = compilePatterns(this.filter?.exclude ?? [], filterIgnoreCase, "exclude");
 		this.untilRe = req.until ? compilePatterns([req.until], req.ignoreCase, "until") : null;
 
 		this.from = Number(req.from);
@@ -489,10 +570,10 @@ class StoredOutputQueryState {
 		// for small --head/--tail (which would clip --context lines around a match),
 		// and expand the budget for large --head/--tail * (1 + 2*context) up to MAX_MAX.
 		let filterMax = 0;
-		if (this.filter && (this.filter.head > 0 || this.filter.tail > 0)) {
-			let n = Math.max(this.filter.head, this.filter.tail);
+		if (this.filter && (filterHead > 0 || filterTail > 0)) {
+			let n = Math.max(filterHead, filterTail);
 			if (this.filter.grep.length > 0) {
-				n *= 1 + 2 * this.filter.context;
+				n *= 1 + 2 * filterContext;
 			}
 			filterMax = Math.min(Math.max(n, DEFAULT_MAX), MAX_MAX);
 		}
@@ -503,18 +584,18 @@ class StoredOutputQueryState {
 		this.plain = !this.grepRe
 			? new PlainCollector(
 					defaultMax,
-					req.head,
-					req.tail,
+					filterHead,
+					filterTail,
 					this.from > 0 || this.to > 0 || this.after > 0,
 				)
 			: null;
 		this.forwardGrep =
-			activeGrepRe && req.tail === 0
-				? new ForwardGrepCollector(activeGrepRe, defaultMax, req.context, req.head)
+			activeGrepRe && filterTail === 0
+				? new ForwardGrepCollector(activeGrepRe, defaultMax, filterContext, filterHead)
 				: null;
 		this.tailGrep =
-			activeGrepRe && req.tail > 0
-				? new TailGrepCollector(activeGrepRe, defaultMax, req.context, req.tail)
+			activeGrepRe && filterTail > 0
+				? new TailGrepCollector(activeGrepRe, defaultMax, filterContext, filterTail)
 				: null;
 	}
 
@@ -590,6 +671,7 @@ class StoredOutputQueryState {
 			waited,
 			progress: finished?.progress ? clone(CommandProgressSchema, finished.progress) : undefined,
 			filter: this.filter,
+			runFilter: this.runFilter,
 		});
 	}
 }
@@ -604,8 +686,9 @@ export function queryStoredOutput(
 	req: QueryOutputRequest,
 	chunks: TimedOutputChunk[],
 	finished?: FinishedCommand,
+	opts?: StoredOutputOptions,
 ): OutputQuery {
-	const state = new StoredOutputQueryState(req);
+	const state = new StoredOutputQueryState(req, finished, opts);
 	for (const c of chunks) state.noteChunk(c);
 	forEachChunkLine(chunks, req.raw, state.onLine);
 	return state.finish(finished);
@@ -620,8 +703,9 @@ export async function queryStoredOutputPages(
 	req: QueryOutputRequest,
 	pages: AsyncIterable<readonly TimedOutputChunk[]>,
 	finished?: FinishedCommand,
+	opts?: StoredOutputOptions,
 ): Promise<OutputQuery> {
-	const state = new StoredOutputQueryState(req);
+	const state = new StoredOutputQueryState(req, finished, opts);
 	const scanner = new ChunkLineScanner(req.raw, state.onLine);
 	for await (const page of pages) {
 		for (const c of page) {

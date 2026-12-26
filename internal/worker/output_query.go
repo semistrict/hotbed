@@ -81,7 +81,7 @@ func appliedFilter(req *pb.QueryOutputRequest, run *pb.OutputFilter) *pb.OutputF
 	if own := requestFilter(req); own != nil {
 		return own
 	}
-	if req.Unfiltered || req.Raw || run == nil {
+	if req.Unfiltered || req.Raw || outq.FilterEmpty(run) {
 		return nil
 	}
 	f := clone(run)
@@ -137,6 +137,9 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 	run, err := e.runFilter(req.Id, path)
 	if err != nil {
 		return nil, err
+	}
+	if outq.FilterEmpty(run) {
+		run = nil
 	}
 	filter := appliedFilter(req, run)
 	q, until, err := outputQuery(req, filter)

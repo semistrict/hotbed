@@ -123,7 +123,7 @@ import {
 	type ReadonlyNodeView,
 } from "../placement.ts";
 import { isCommandLive } from "../wakeups.ts";
-import { queryStoredOutputPages } from "../output-query.ts";
+import { appliedFilter, isFilterEmpty, queryStoredOutputPages } from "../output-query.ts";
 import { queryProfile } from "../profile-query.ts";
 import {
 	sessionEndedError,
@@ -317,10 +317,7 @@ const MAX_MOVE_SENDS = 4;
 
 /** Whether f filters anything (outq.FilterEmpty's opposite). */
 function hasOutputFilter(f: OutputFilter | undefined): boolean {
-	return (
-		f !== undefined &&
-		(f.grep.length > 0 || f.exclude.length > 0 || f.context !== 0 || f.head !== 0 || f.tail !== 0)
-	);
+	return !isFilterEmpty(f);
 }
 
 export interface LazyWorkspaceSession {
@@ -3694,6 +3691,9 @@ export function createWorkspaceService(
 				if (codeOf(err) !== ErrorCode.NotFound) return null;
 				const f = ctrl.store.commands.finished(req.id);
 				if (!f) return null;
+				const runFilter = isFilterEmpty(f.filter)
+					? undefined
+					: clone(OutputFilterSchema, f.filter!);
 				const note = f.ssh
 					? "its output is not kept: it ran in hotbed shell"
 					: f.reason
@@ -3709,6 +3709,8 @@ export function createWorkspaceService(
 					omitted: note,
 					waited: req.wait || req.until ? "ended" : "",
 					progress: f.progress ? clone(CommandProgressSchema, f.progress) : undefined,
+					filter: appliedFilter(req, runFilter),
+					runFilter,
 				});
 			};
 			// Serve finished commands from CommandDO when their worker is offline,

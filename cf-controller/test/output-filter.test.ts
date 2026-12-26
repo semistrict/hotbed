@@ -1,15 +1,28 @@
 import { SELF } from "cloudflare:test";
-import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
+import {
+	clone,
+	create,
+	equals,
+	fromBinary,
+	fromJson,
+	toBinary,
+	type JsonValue,
+} from "@bufbuild/protobuf";
 import { createClient, type Interceptor } from "@connectrpc/connect";
 import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it } from "vite-plus/test";
+import outputFilterFixture from "../../testdata/conformance/output_filter.json";
 import {
+	CheckpointSchema,
 	ClusterService,
+	CommandChangeSchema,
 	CommandSchema,
 	CommandState,
 	CreateWorkspaceRequestSchema,
+	FinishedCommandSchema,
 	HeartbeatRequestSchema,
+	OutputFilterSchema,
 	OutputQuerySchema,
 	QueryOutputRequestSchema,
 	ResourcesSchema,
@@ -18,9 +31,18 @@ import {
 	WorkspaceSchema,
 	WorkspaceService,
 	WorkspaceState,
+	type OutputFilter,
+	type OutputQuery,
 	type QueryOutputRequest,
 	type RunCommandRequest,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import {
+	appliedFilter,
+	outputFilterNote,
+	queryStoredOutput,
+	queryStoredOutputPages,
+} from "../src/output-query.ts";
+import type { TimedOutputChunk } from "../src/settle.ts";
 import type { TunnelDownMessage, TunnelUpMessage } from "../src/tunnel.ts";
 
 const OWNER_TOKEN = "test-owner-secret";
@@ -72,7 +94,11 @@ async function fakeWorker(hostname: string, project: string, capabilities: strin
 	const joined = await join.join({});
 	const cluster = createClient(ClusterService, makeTransport(joined.workerToken));
 	const worker = {
+		nodeId,
+		clusterId: joined.clusterId,
+		cluster,
 		capabilities,
+		forgetQueryOutput: false,
 		runs: [] as RunCommandRequest[],
 		queries: [] as QueryOutputRequest[],
 		heartbeat: () =>
@@ -143,6 +169,17 @@ async function fakeWorker(hostname: string, project: string, capabilities: strin
 			case "/hotbed.v1.WorkspaceService/QueryOutput": {
 				const req = fromBinary(QueryOutputRequestSchema, body);
 				worker.queries.push(req);
+				if (worker.forgetQueryOutput) {
+					ws.send(
+						JSON.stringify({
+							type: "rpc_err",
+							id: msg.id,
+							code: "NOT_FOUND",
+							message: "no log on worker",
+						} satisfies TunnelUpMessage),
+					);
+					return;
+				}
 				reply(
 					msg.id,
 					toBinary(OutputQuerySchema, create(OutputQuerySchema, { commandId: req.id })),
@@ -206,6 +243,202 @@ describe("output filters on a worker built before them", () => {
 			expect(worker.queries.at(-1)?.exclude).toEqual(["c"]);
 		} finally {
 			worker.ws?.close(1000, "test done");
+		}
+	});
+
+	it("applies the run's own filter when serving stored output after the worker prunes its log", async () => {
+		const owner = makeTransport(OWNER_TOKEN, { "X-Hotbed-Host": "macbook" });
+		const clusterClient = createClient(ClusterService, owner);
+		const sessions = createClient(SessionService, owner);
+		const workspaces = createClient(WorkspaceService, owner);
+		const project = `stored-filters-${Date.now()}`;
+		await clusterClient.addProject({ name: project, repos: [] });
+		const worker = await fakeWorker(`worker-stored-filter-${Date.now()}`, project, [
+			"http-proxy",
+			"output-filter",
+		]);
+		try {
+			const sess = await sessions.startSession({ project, agent: "sifter" });
+			const ws = await workspaces.createWorkspace({
+				sessionId: sess.id,
+				placement: { runtime: "vm", arch: "amd64" },
+			});
+			const runFilter = create(OutputFilterSchema, { grep: ["FAIL"], tail: 1 });
+			const cmd = await workspaces.runCommand({
+				workspaceId: ws.id,
+				args: ["sh", "-c", "test"],
+				filter: runFilter,
+			});
+
+			const finishedCmd = create(CommandSchema, {
+				id: cmd.id,
+				workspaceId: ws.id,
+				nodeId: worker.nodeId,
+				sessionId: sess.id,
+				args: ["sh", "-c", "test"],
+				state: CommandState.FAILED,
+				exitCode: 1,
+				filter: runFilter,
+			});
+			const finished = create(FinishedCommandSchema, {
+				id: cmd.id,
+				nodeId: worker.nodeId,
+				workspaceId: ws.id,
+				sessionId: sess.id,
+				state: CommandState.FAILED,
+				exitCode: 1,
+				endedAt: BigInt(Date.now()),
+				filter: runFilter,
+			});
+			await worker.cluster.pushEvents({
+				clusterId: worker.clusterId,
+				epoch: "epoch-stored-filter",
+				checkpoint: create(CheckpointSchema, { seq: 1n }),
+				events: [
+					{
+						seq: 2n,
+						at: BigInt(Date.now()),
+						change: {
+							case: "command",
+							value: create(CommandChangeSchema, { command: finishedCmd, finished }),
+						},
+					},
+				],
+			});
+
+			const logBytes = new TextEncoder().encode(outputFilterFixture.log);
+			await worker.cluster.pushCommandOutput({
+				commandId: cmd.id,
+				chunks: [
+					{
+						offset: 0n,
+						nextOffset: BigInt(logBytes.byteLength),
+						receivedAt: BigInt(Date.now()),
+						data: logBytes,
+					},
+				],
+				eof: true,
+			});
+
+			// Worker pruned its local log so QueryOutput falls back to CommandDO's stored copy.
+			worker.forgetQueryOutput = true;
+
+			const byRun = await workspaces.queryOutput({ id: cmd.id });
+			expect(byRun.lines.map((l) => `${l.match ? ":" : " "}${l.text}`)).toEqual([":FAIL y"]);
+			expect(byRun.filter).toBeDefined();
+			expect(equals(OutputFilterSchema, byRun.filter!, runFilter)).toBe(true);
+			expect(byRun.runFilter).toBeDefined();
+			expect(equals(OutputFilterSchema, byRun.runFilter!, runFilter)).toBe(true);
+			expect(outputFilterNote(byRun.filter, byRun.runFilter)).toBe(
+				"filter: --grep 'FAIL' --tail 1 (the run's; --unfiltered for all)",
+			);
+
+			const widened = await workspaces.queryOutput({ id: cmd.id, ignoreCase: true });
+			expect(widened.lines.map((l) => `${l.match ? ":" : " "}${l.text}`)).toEqual([":FAIL y"]);
+			expect(widened.filter?.ignoreCase).toBe(true);
+			expect(widened.runFilter?.ignoreCase).toBe(false);
+			expect(outputFilterNote(widened.filter, widened.runFilter)).toBe(
+				"filter: --grep 'FAIL' -i --tail 1 (the run's: --grep 'FAIL' --tail 1)",
+			);
+
+			const unfiltered = await workspaces.queryOutput({ id: cmd.id, unfiltered: true });
+			expect(unfiltered.lines).toHaveLength(5);
+			expect(unfiltered.filter).toBeUndefined();
+			expect(unfiltered.runFilter).toBeDefined();
+			expect(equals(OutputFilterSchema, unfiltered.runFilter!, runFilter)).toBe(true);
+			expect(outputFilterNote(unfiltered.filter, unfiltered.runFilter)).toBe(
+				"unfiltered (the run's filter: --grep 'FAIL' --tail 1)",
+			);
+
+			const own = await workspaces.queryOutput({ id: cmd.id, grep: ["ok"] });
+			expect(own.lines.map((l) => `${l.match ? ":" : " "}${l.text}`)).toEqual([":ok a", ":ok b"]);
+			expect(own.filter?.grep).toEqual(["ok"]);
+			expect(own.runFilter).toBeDefined();
+			expect(equals(OutputFilterSchema, own.runFilter!, runFilter)).toBe(true);
+			expect(outputFilterNote(own.filter, own.runFilter)).toBe(
+				"filter: --grep 'ok' (the run's: --grep 'FAIL' --tail 1)",
+			);
+		} finally {
+			worker.ws?.close(1000, "test done");
+		}
+	});
+});
+
+describe("output filter conformance, as internal/worker.appliedFilter", () => {
+	interface OutputFilterCase {
+		name: string;
+		run: JsonValue | null;
+		request: JsonValue;
+		exempt?: boolean;
+		wantFilter: JsonValue | null;
+		wantRunFilter: JsonValue | null;
+		wantLines: string[];
+		wantNote: string;
+		wantOmittedPrefix?: string;
+	}
+
+	const cases = outputFilterFixture.cases as OutputFilterCase[];
+	const logBytes = new TextEncoder().encode(outputFilterFixture.log);
+	const chunks: TimedOutputChunk[] = [
+		{ offset: 0, nextOffset: logBytes.byteLength, receivedAt: 1_700_000_000_000, data: logBytes },
+	];
+
+	const parseFilter = (raw: JsonValue | null): OutputFilter | undefined =>
+		raw === null ? undefined : fromJson(OutputFilterSchema, raw);
+
+	const expectFilterEq = (got: OutputFilter | undefined, want: OutputFilter | undefined) => {
+		if (want === undefined) {
+			expect(got).toBeUndefined();
+		} else {
+			expect(got).toBeDefined();
+			expect(equals(OutputFilterSchema, got!, want)).toBe(true);
+		}
+	};
+
+	const formatLines = (q: OutputQuery): string[] =>
+		q.lines.map((l) => `${l.match ? ":" : " "}${l.text}`);
+
+	it("has the cases", () => {
+		expect(cases.length).toBeGreaterThan(0);
+	});
+
+	it.each(cases)("$name", async (c) => {
+		const run = parseFilter(c.run);
+		const wantFilter = parseFilter(c.wantFilter);
+		const wantRunFilter = parseFilter(c.wantRunFilter);
+		const req = fromJson(QueryOutputRequestSchema, c.request ?? {});
+		req.id = "c-conf";
+
+		// 1. Direct appliedFilter rule (for exempt targets such as --kept, no run filter is passed).
+		const effectiveRun = c.exempt ? undefined : run;
+		const runBefore = effectiveRun ? clone(OutputFilterSchema, effectiveRun) : undefined;
+		const gotApplied = appliedFilter(req, effectiveRun);
+		expectFilterEq(gotApplied, wantFilter);
+		expectFilterEq(effectiveRun, runBefore);
+		expect(outputFilterNote(gotApplied, wantRunFilter)).toBe(c.wantNote);
+
+		// 2. Full stored-output query (sync + paginated streaming).
+		const finished = create(FinishedCommandSchema, {
+			id: "c-conf",
+			state: CommandState.SUCCEEDED,
+			exitCode: 0,
+			filter: run,
+		});
+		const opts = c.exempt ? { applyRunFilter: false } : undefined;
+		const syncRes = queryStoredOutput(req, chunks, finished, opts);
+		async function* onePage() {
+			yield chunks;
+		}
+		const pagedRes = await queryStoredOutputPages(req, onePage(), finished, opts);
+
+		for (const res of [syncRes, pagedRes]) {
+			expect(formatLines(res)).toEqual(c.wantLines);
+			expectFilterEq(res.filter, wantFilter);
+			expectFilterEq(res.runFilter, wantRunFilter);
+			expect(outputFilterNote(res.filter, res.runFilter)).toBe(c.wantNote);
+			if (c.wantOmittedPrefix) {
+				expect(res.omitted.startsWith(c.wantOmittedPrefix)).toBe(true);
+			}
 		}
 	});
 });
