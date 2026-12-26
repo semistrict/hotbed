@@ -17,7 +17,7 @@ import {
 	type DoSqlRpcResult,
 	type SqlParamValue,
 } from "./do-sql.ts";
-import { big, num, str } from "./sql-values.ts";
+import { big, firstRow, num, str } from "./sql-values.ts";
 import { KEEP_DAEMON_LOGS_MS } from "./store/daemon-logs.ts";
 import { KEEP_SAMPLES_MS, type SampleRow } from "./store/fleet.ts";
 import {
@@ -274,10 +274,13 @@ export class WorkerDO extends DurableObject<Env> {
 
 	private hasTable(name: string): boolean {
 		if (this.schemaReady || this.existingTables.has(name)) return true;
-		const rows = this.ctx.storage.sql
-			.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", name)
-			.toArray();
-		if (rows.length > 0) {
+		if (
+			firstRow(
+				this.ctx.storage.sql,
+				"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+				name,
+			) !== undefined
+		) {
 			this.existingTables.add(name);
 			return true;
 		}
@@ -288,11 +291,9 @@ export class WorkerDO extends DurableObject<Env> {
 		const seen = this.metaSeen.get(key);
 		if (seen !== undefined) return seen;
 		if (!this.hasTable("worker_meta")) return null;
-		const rows = this.ctx.storage.sql
-			.exec("SELECT value FROM worker_meta WHERE key = ?", key)
-			.toArray();
-		if (rows.length === 0) return null;
-		const value = str(rows[0].value);
+		const row = firstRow(this.ctx.storage.sql, "SELECT value FROM worker_meta WHERE key = ?", key);
+		if (!row) return null;
+		const value = str(row.value);
 		this.metaSeen.set(key, value);
 		return value;
 	}
@@ -437,20 +438,18 @@ export class WorkerDO extends DurableObject<Env> {
 					.one().n,
 			);
 		const newestAt = (level?: DaemonLogLevel) => {
-			const rows =
+			const row =
 				level === undefined
-					? sql
-							.exec(
-								"SELECT at FROM worker_logs INDEXED BY worker_logs_at ORDER BY at DESC, id DESC LIMIT 1",
-							)
-							.toArray()
-					: sql
-							.exec(
-								"SELECT at FROM worker_logs INDEXED BY worker_logs_level_at WHERE level = ? ORDER BY at DESC, id DESC LIMIT 1",
-								level,
-							)
-							.toArray();
-			return rows.length > 0 ? num(rows[0].at) : 0;
+					? firstRow(
+							sql,
+							"SELECT at FROM worker_logs INDEXED BY worker_logs_at ORDER BY at DESC, id DESC LIMIT 1",
+						)
+					: firstRow(
+							sql,
+							"SELECT at FROM worker_logs INDEXED BY worker_logs_level_at WHERE level = ? ORDER BY at DESC, id DESC LIMIT 1",
+							level,
+						);
+			return row ? num(row.at) : 0;
 		};
 		const lastWarnOrErr = Math.max(newestAt(DaemonLogLevel.WARN), newestAt(DaemonLogLevel.ERROR));
 		return {
@@ -514,15 +513,12 @@ export class WorkerDO extends DurableObject<Env> {
 					values.push(at, e.level, e.msg, e.attrsJson, e.sourceLoc, params.epoch, e.seq);
 					if (e.seq > ackedSeq) ackedSeq = e.seq;
 				}
-				const insertedRows = this.sql
-					.exec(
-						`INSERT OR IGNORE INTO worker_logs (at, level, msg, attrs_json, source_loc, epoch, seq)
-						 VALUES ${placeholders.join(", ")}
-						 RETURNING level, at`,
-						...values,
-					)
-					.toArray();
-				for (const row of insertedRows) {
+				for (const row of this.sql.exec(
+					`INSERT OR IGNORE INTO worker_logs (at, level, msg, attrs_json, source_loc, epoch, seq)
+					 VALUES ${placeholders.join(", ")}
+					 RETURNING level, at`,
+					...values,
+				)) {
 					if (num(row.level) === DaemonLogLevel.INFO) batchInfo++;
 					else batchOther++;
 					const at = num(row.at);
@@ -623,16 +619,18 @@ export class WorkerDO extends DurableObject<Env> {
 			const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 			const indexHint =
 				level !== undefined ? "INDEXED BY worker_logs_level_at" : "INDEXED BY worker_logs_at";
-			return this.ctx.storage.sql
-				.exec(
-					`SELECT id, at, level, msg, attrs_json, source_loc, seq
-					 FROM worker_logs ${indexHint} ${where}
-					 ORDER BY at DESC, id DESC
-					 LIMIT ?`,
-					...bind,
-					params.limit + 1,
-				)
-				.toArray();
+			const out: Array<Record<string, SqlStorageValue>> = [];
+			for (const r of this.ctx.storage.sql.exec(
+				`SELECT id, at, level, msg, attrs_json, source_loc, seq
+				 FROM worker_logs ${indexHint} ${where}
+				 ORDER BY at DESC, id DESC
+				 LIMIT ?`,
+				...bind,
+				params.limit + 1,
+			)) {
+				out.push(r);
+			}
+			return out;
 		};
 
 		let rows: Array<Record<string, SqlStorageValue>>;
@@ -832,34 +830,33 @@ export class WorkerDO extends DurableObject<Env> {
 			// never scans up to 5k unrelated events or builds a temp B-tree for IN.
 			const perKind: Array<Record<string, SqlStorageValue>> = [];
 			for (const kind of kinds) {
-				perKind.push(
-					...this.ctx.storage.sql
-						.exec(
-							`SELECT id, at, kind, text, ref_type, ref_id
-							 FROM worker_events INDEXED BY worker_events_kind_at
-							 WHERE kind = ?
-							 ORDER BY at DESC, id DESC
-							 LIMIT ?`,
-							kind,
-							limit,
-						)
-						.toArray(),
-				);
+				for (const r of this.ctx.storage.sql.exec(
+					`SELECT id, at, kind, text, ref_type, ref_id
+					 FROM worker_events INDEXED BY worker_events_kind_at
+					 WHERE kind = ?
+					 ORDER BY at DESC, id DESC
+					 LIMIT ?`,
+					kind,
+					limit,
+				)) {
+					perKind.push(r);
+				}
 			}
 			rows =
 				kinds.length === 1
 					? perKind
 					: perKind.sort((a, b) => num(b.at) - num(a.at) || num(b.id) - num(a.id)).slice(0, limit);
 		} else {
-			rows = this.ctx.storage.sql
-				.exec(
-					`SELECT id, at, kind, text, ref_type, ref_id
-					 FROM worker_events INDEXED BY worker_events_at
-					 ORDER BY at DESC, id DESC
-					 LIMIT ?`,
-					limit,
-				)
-				.toArray();
+			rows = [];
+			for (const r of this.ctx.storage.sql.exec(
+				`SELECT id, at, kind, text, ref_type, ref_id
+				 FROM worker_events INDEXED BY worker_events_at
+				 ORDER BY at DESC, id DESC
+				 LIMIT ?`,
+				limit,
+			)) {
+				rows.push(r);
+			}
 		}
 		return rows.map((r) => ({
 			id: num(r.id),
@@ -964,19 +961,18 @@ export class WorkerDO extends DurableObject<Env> {
 			this.setLogCountUpper(META_INFO_LOG_COUNT_UPPER, infoUpper);
 		}
 		if (infoUpper > infoCap) {
-			const cut = this.sql
-				.exec(
-					`SELECT at, id FROM worker_logs INDEXED BY worker_logs_level_at
-					 WHERE level = ?
-					 ORDER BY at DESC, id DESC
-					 LIMIT 1 OFFSET ?`,
-					DaemonLogLevel.INFO,
-					infoCap,
-				)
-				.toArray();
-			if (cut.length > 0) {
-				const cutAt = num(cut[0].at);
-				const cutId = num(cut[0].id);
+			const cut = firstRow(
+				this.sql,
+				`SELECT at, id FROM worker_logs INDEXED BY worker_logs_level_at
+				 WHERE level = ?
+				 ORDER BY at DESC, id DESC
+				 LIMIT 1 OFFSET ?`,
+				DaemonLogLevel.INFO,
+				infoCap,
+			);
+			if (cut) {
+				const cutAt = num(cut.at);
+				const cutId = num(cut.id);
 				// Leading `at <= ?` lets SQLite range-seek worker_logs_level_at(level, at DESC, id DESC)
 				// directly to rows at or before cutAt instead of scanning all kept INFO rows.
 				this.sql.exec(
@@ -1002,23 +998,22 @@ export class WorkerDO extends DurableObject<Env> {
 			this.setLogCountUpper(META_OTHER_LOG_COUNT_UPPER, otherUpper);
 		}
 		if (otherUpper > otherCap) {
-			const cut = this.sql
-				.exec(
-					`SELECT at, id FROM (
-					   SELECT at, id FROM worker_logs INDEXED BY worker_logs_level_at WHERE level < ?
-					   UNION ALL
-					   SELECT at, id FROM worker_logs INDEXED BY worker_logs_level_at WHERE level > ?
-					 )
-					 ORDER BY at DESC, id DESC
-					 LIMIT 1 OFFSET ?`,
-					DaemonLogLevel.INFO,
-					DaemonLogLevel.INFO,
-					otherCap,
-				)
-				.toArray();
-			if (cut.length > 0) {
-				const cutAt = num(cut[0].at);
-				const cutId = num(cut[0].id);
+			const cut = firstRow(
+				this.sql,
+				`SELECT at, id FROM (
+				   SELECT at, id FROM worker_logs INDEXED BY worker_logs_level_at WHERE level < ?
+				   UNION ALL
+				   SELECT at, id FROM worker_logs INDEXED BY worker_logs_level_at WHERE level > ?
+				 )
+				 ORDER BY at DESC, id DESC
+				 LIMIT 1 OFFSET ?`,
+				DaemonLogLevel.INFO,
+				DaemonLogLevel.INFO,
+				otherCap,
+			);
+			if (cut) {
+				const cutAt = num(cut.at);
+				const cutId = num(cut.id);
 				this.sql.exec(
 					`DELETE FROM worker_logs INDEXED BY worker_logs_level_at
 					 WHERE level IN (?, ?, ?)
@@ -1083,11 +1078,11 @@ export class WorkerDO extends DurableObject<Env> {
 		}
 		const hasAnyData =
 			(this.hasTable("worker_logs") &&
-				this.ctx.storage.sql.exec("SELECT 1 FROM worker_logs LIMIT 1").toArray().length > 0) ||
+				firstRow(this.ctx.storage.sql, "SELECT 1 FROM worker_logs LIMIT 1") !== undefined) ||
 			(this.hasTable("worker_samples") &&
-				this.ctx.storage.sql.exec("SELECT 1 FROM worker_samples LIMIT 1").toArray().length > 0) ||
+				firstRow(this.ctx.storage.sql, "SELECT 1 FROM worker_samples LIMIT 1") !== undefined) ||
 			(this.hasTable("worker_events") &&
-				this.ctx.storage.sql.exec("SELECT 1 FROM worker_events LIMIT 1").toArray().length > 0);
+				firstRow(this.ctx.storage.sql, "SELECT 1 FROM worker_events LIMIT 1") !== undefined);
 		if (hasAnyData || retiredAt > 0) {
 			const next = nowMs + MAINTENANCE_INTERVAL_MS;
 			await this.ctx.storage.setAlarm(next);

@@ -19,7 +19,7 @@ import {
 	type DoSqlRpcResult,
 	type SqlParamValue,
 } from "./do-sql.ts";
-import { num, str } from "./sql-values.ts";
+import { firstRow, num, str } from "./sql-values.ts";
 import { KEEP_HISTORY_MS } from "./store/index.ts";
 
 // Bounded per-CommandDO output storage: keep up to 32 MiB total (2 MiB head + 30 MiB tail)
@@ -173,10 +173,13 @@ export class CommandDO extends DurableObject<Env> {
 
 	private hasTable(name: string): boolean {
 		if (this.schemaReady || this.existingTables.has(name)) return true;
-		const rows = this.ctx.storage.sql
-			.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", name)
-			.toArray();
-		if (rows.length > 0) {
+		if (
+			firstRow(
+				this.ctx.storage.sql,
+				"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+				name,
+			) !== undefined
+		) {
 			this.existingTables.add(name);
 			return true;
 		}
@@ -216,10 +219,8 @@ export class CommandDO extends DurableObject<Env> {
 		const cached = this.metaCache.get(key);
 		if (cached !== undefined) return cached;
 		if (!this.hasTable("command_meta")) return null;
-		const rows = this.ctx.storage.sql
-			.exec("SELECT value FROM command_meta WHERE key = ?", key)
-			.toArray();
-		const value = rows.length > 0 ? str(rows[0].value) : null;
+		const row = firstRow(this.ctx.storage.sql, "SELECT value FROM command_meta WHERE key = ?", key);
+		const value = row ? str(row.value) : null;
 		this.metaCache.set(key, value);
 		return value;
 	}
@@ -285,11 +286,9 @@ export class CommandDO extends DurableObject<Env> {
 
 	getProfile(): Uint8Array | null {
 		if (!this.hasTable("command_profile")) return null;
-		const rows = this.ctx.storage.sql
-			.exec("SELECT doc FROM command_profile WHERE id = 1")
-			.toArray();
-		if (rows.length === 0) return null;
-		return toUint8Array(rows[0].doc);
+		const row = firstRow(this.ctx.storage.sql, "SELECT doc FROM command_profile WHERE id = 1");
+		if (!row) return null;
+		return toUint8Array(row.doc);
 	}
 
 	async saveDiagnostics(params: {
@@ -312,24 +311,30 @@ export class CommandDO extends DurableObject<Env> {
 
 	getDiagnostic(seq: number): string | null {
 		if (!this.hasTable("command_diagnostics")) return null;
-		const rows = this.ctx.storage.sql
-			.exec("SELECT doc FROM command_diagnostics WHERE seq = ?", seq)
-			.toArray();
-		return rows.length > 0 ? str(rows[0].doc) : null;
+		const row = firstRow(
+			this.ctx.storage.sql,
+			"SELECT doc FROM command_diagnostics WHERE seq = ?",
+			seq,
+		);
+		return row ? str(row.doc) : null;
 	}
 
 	listDiagnosticsAfter(afterSeq: number): string[] {
 		if (!this.hasTable("command_diagnostics")) return [];
-		return this.ctx.storage.sql
-			.exec("SELECT doc FROM command_diagnostics WHERE seq > ? ORDER BY seq", afterSeq)
-			.toArray()
-			.map((r) => str(r.doc));
+		const out: string[] = [];
+		for (const r of this.ctx.storage.sql.exec(
+			"SELECT doc FROM command_diagnostics WHERE seq > ? ORDER BY seq",
+			afterSeq,
+		)) {
+			out.push(str(r.doc));
+		}
+		return out;
 	}
 
 	hasDiagnostics(): boolean {
 		if (!this.hasTable("command_diagnostics")) return false;
 		return (
-			this.ctx.storage.sql.exec("SELECT 1 FROM command_diagnostics LIMIT 1").toArray().length > 0
+			firstRow(this.ctx.storage.sql, "SELECT 1 FROM command_diagnostics LIMIT 1") !== undefined
 		);
 	}
 
@@ -360,19 +365,22 @@ export class CommandDO extends DurableObject<Env> {
 
 	listSamples(): string[] {
 		if (!this.hasTable("command_samples")) return [];
-		return this.ctx.storage.sql
-			.exec("SELECT meta FROM command_samples ORDER BY seq")
-			.toArray()
-			.map((r) => str(r.meta));
+		const out: string[] = [];
+		for (const r of this.ctx.storage.sql.exec("SELECT meta FROM command_samples ORDER BY seq")) {
+			out.push(str(r.meta));
+		}
+		return out;
 	}
 
 	getSample(seq: number): Uint8Array | null {
 		if (!this.hasTable("command_samples")) return null;
-		const rows = this.ctx.storage.sql
-			.exec("SELECT doc FROM command_samples WHERE seq = ?", seq)
-			.toArray();
-		if (rows.length === 0) return null;
-		return toUint8Array(rows[0].doc);
+		const row = firstRow(
+			this.ctx.storage.sql,
+			"SELECT doc FROM command_samples WHERE seq = ?",
+			seq,
+		);
+		if (!row) return null;
+		return toUint8Array(row.doc);
 	}
 
 	async saveOutputLog(params: {
@@ -395,15 +403,16 @@ export class CommandDO extends DurableObject<Env> {
 
 	getOutputLog(): StoredOutputLog | null {
 		if (!this.hasTable("command_output")) return null;
-		const rows = this.ctx.storage.sql
-			.exec("SELECT tail, cut, doc FROM command_output WHERE id = 1")
-			.toArray();
-		if (rows.length === 0) return null;
-		const doc = toUint8Array(rows[0].doc);
+		const row = firstRow(
+			this.ctx.storage.sql,
+			"SELECT tail, cut, doc FROM command_output WHERE id = 1",
+		);
+		if (!row) return null;
+		const doc = toUint8Array(row.doc);
 		if (!doc) return null;
 		return {
-			tail: num(rows[0].tail),
-			cut: num(rows[0].cut) !== 0,
+			tail: num(row.tail),
+			cut: num(row.cut) !== 0,
 			doc,
 		};
 	}
@@ -589,14 +598,13 @@ export class CommandDO extends DurableObject<Env> {
 		const known = this.getMeta("output_contiguous");
 		if (known !== null) return known === "1";
 		const overlaps =
-			this.sql
-				.exec(
-					`SELECT 1 FROM (
-					   SELECT offset, LAG(next_offset) OVER (ORDER BY offset) AS prev_end
-					   FROM command_output_chunks
-					 ) WHERE offset < prev_end LIMIT 1`,
-				)
-				.toArray().length > 0;
+			firstRow(
+				this.sql,
+				`SELECT 1 FROM (
+				   SELECT offset, LAG(next_offset) OVER (ORDER BY offset) AS prev_end
+				   FROM command_output_chunks
+				 ) WHERE offset < prev_end LIMIT 1`,
+			) !== undefined;
 		this.setMeta("output_contiguous", overlaps ? "0" : "1");
 		return !overlaps;
 	}
@@ -605,7 +613,7 @@ export class CommandDO extends DurableObject<Env> {
 		if (this.hasOutputChunks !== null) return this.hasOutputChunks;
 		if (!this.hasTable("command_output_chunks")) return false;
 		const anyRow =
-			this.ctx.storage.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length > 0;
+			firstRow(this.ctx.storage.sql, "SELECT 1 FROM command_output_chunks LIMIT 1") !== undefined;
 		this.hasOutputChunks = anyRow;
 		return anyRow;
 	}
@@ -615,18 +623,17 @@ export class CommandDO extends DurableObject<Env> {
 		if (this.cachedEnd !== null) return this.cachedEnd;
 		if (!this.hasTable("command_output_chunks")) return 0;
 		const isContig = contiguous ?? this.contiguous();
-		const rows = isContig
-			? this.ctx.storage.sql
-					.exec("SELECT next_offset AS end FROM command_output_chunks ORDER BY offset DESC LIMIT 1")
-					.toArray()
-			: this.ctx.storage.sql
-					.exec("SELECT MAX(next_offset) AS end FROM command_output_chunks")
-					.toArray();
-		const end = rows.length > 0 ? num(rows[0].end) : 0;
+		const row = isContig
+			? firstRow(
+					this.ctx.storage.sql,
+					"SELECT next_offset AS end FROM command_output_chunks ORDER BY offset DESC LIMIT 1",
+				)
+			: firstRow(this.ctx.storage.sql, "SELECT MAX(next_offset) AS end FROM command_output_chunks");
+		const end = row ? num(row.end) : 0;
 		this.cachedEnd = end;
 		if (end > 0) {
 			this.hasOutputChunks = true;
-		} else if (isContig && rows.length === 0) {
+		} else if (isContig && !row) {
 			this.hasOutputChunks = false;
 		}
 		return end;

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { num, str } from "./sql-values.ts";
+import { firstRow, num, str } from "./sql-values.ts";
 
 export interface TenantAssignment {
 	orgKey: string;
@@ -43,19 +43,22 @@ export class TenantRegistryDO extends DurableObject<Env> {
 		}
 		const isDefault = Boolean(opts?.isDefault);
 		return this.ctx.storage.transactionSync(() => {
-			const existing = this.sql
-				.exec("SELECT tenant_id FROM org_tenants WHERE org_key = ?", orgKey)
-				.toArray();
-			if (existing.length > 0) {
-				return String(num(existing[0].tenant_id));
+			const existing = firstRow(
+				this.sql,
+				"SELECT tenant_id FROM org_tenants WHERE org_key = ?",
+				orgKey,
+			);
+			if (existing) {
+				return String(num(existing.tenant_id));
 			}
 
 			const nowMs = Date.now();
 			if (isDefault) {
-				const zeroHolder = this.sql
-					.exec("SELECT org_key FROM org_tenants WHERE tenant_id = 0")
-					.toArray();
-				if (zeroHolder.length === 0) {
+				const zeroHolder = firstRow(
+					this.sql,
+					"SELECT org_key FROM org_tenants WHERE tenant_id = 0",
+				);
+				if (!zeroHolder) {
 					this.sql.exec(
 						"INSERT INTO org_tenants (org_key, tenant_id, created_at) VALUES (?, 0, ?)",
 						orgKey,
@@ -63,7 +66,7 @@ export class TenantRegistryDO extends DurableObject<Env> {
 					);
 					return "0";
 				}
-				const holderKey = str(zeroHolder[0].org_key);
+				const holderKey = str(zeroHolder.org_key);
 				if (holderKey === "default" && orgKey !== "default") {
 					this.sql.exec(
 						"UPDATE org_tenants SET org_key = ? WHERE org_key = 'default' AND tenant_id = 0",
@@ -75,14 +78,16 @@ export class TenantRegistryDO extends DurableObject<Env> {
 				// through to allocate a unique positive tenant ID so orgs never collide.
 			}
 
-			const metaRows = this.sql
-				.exec("SELECT value FROM registry_meta WHERE key = 'next_tenant_id'")
-				.toArray();
-			const metaNext = metaRows.length > 0 ? num(metaRows[0].value) : 1;
-			const maxRows = this.sql
-				.exec("SELECT COALESCE(MAX(tenant_id), 0) AS max_id FROM org_tenants")
-				.toArray();
-			const maxId = maxRows.length > 0 ? num(maxRows[0].max_id) : 0;
+			const metaRow = firstRow(
+				this.sql,
+				"SELECT value FROM registry_meta WHERE key = 'next_tenant_id'",
+			);
+			const metaNext = metaRow ? num(metaRow.value) : 1;
+			const maxRow = firstRow(
+				this.sql,
+				"SELECT COALESCE(MAX(tenant_id), 0) AS max_id FROM org_tenants",
+			);
+			const maxId = maxRow ? num(maxRow.max_id) : 0;
 			const assigned = Math.max(1, Number.isFinite(metaNext) ? metaNext : 1, maxId + 1);
 
 			this.sql.exec(
@@ -103,21 +108,22 @@ export class TenantRegistryDO extends DurableObject<Env> {
 	getTenant(orgKeyRaw: string): string | null {
 		const orgKey = orgKeyRaw.trim();
 		if (!orgKey) return null;
-		const rows = this.sql
-			.exec("SELECT tenant_id FROM org_tenants WHERE org_key = ?", orgKey)
-			.toArray();
-		if (rows.length === 0) return null;
-		return String(num(rows[0].tenant_id));
+		const row = firstRow(this.sql, "SELECT tenant_id FROM org_tenants WHERE org_key = ?", orgKey);
+		if (!row) return null;
+		return String(num(row.tenant_id));
 	}
 
 	listTenants(): TenantAssignment[] {
-		return this.sql
-			.exec("SELECT org_key, tenant_id, created_at FROM org_tenants ORDER BY tenant_id ASC")
-			.toArray()
-			.map((r) => ({
+		const out: TenantAssignment[] = [];
+		for (const r of this.sql.exec(
+			"SELECT org_key, tenant_id, created_at FROM org_tenants ORDER BY tenant_id ASC",
+		)) {
+			out.push({
 				orgKey: str(r.org_key),
 				tenantId: String(num(r.tenant_id)),
 				createdAt: num(r.created_at),
-			}));
+			});
+		}
+		return out;
 	}
 }

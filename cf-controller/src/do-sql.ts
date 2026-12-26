@@ -469,19 +469,15 @@ export async function inspectDoSchema(
 ): Promise<DoSchemaInfo> {
 	const denied = opts?.deniedTables;
 	const alarmAtMs = await storage.getAlarm();
-	const masterRows = sql
-		.exec<{ type: string; name: string; tbl_name: string; sql: string | null }>(
-			`SELECT type, name, tbl_name, sql
-			 FROM sqlite_master
-			 WHERE type IN ('table', 'view', 'index')
-			 ORDER BY type ASC, name ASC`,
-		)
-		.toArray();
-
 	const tables: DoTableInfo[] = [];
 	const indexes: DoIndexInfo[] = [];
 
-	for (const row of masterRows) {
+	for (const row of sql.exec<{ type: string; name: string; tbl_name: string; sql: string | null }>(
+		`SELECT type, name, tbl_name, sql
+		 FROM sqlite_master
+		 WHERE type IN ('table', 'view', 'index')
+		 ORDER BY type ASC, name ASC`,
+	)) {
 		if (row.type === "index") {
 			if (row.sql && !(denied && denied.has(String(row.tbl_name).toLowerCase()))) {
 				indexes.push({
@@ -500,39 +496,40 @@ export async function inspectDoSchema(
 		const tableType = row.type === "view" ? "view" : "table";
 		const internal = name.startsWith("_cf_") || name.startsWith("sqlite_");
 
-		let columns: DoTableColumn[] = [];
+		const columns: DoTableColumn[] = [];
 		try {
-			const colRows = sql
-				.exec<{
-					cid: number;
-					name: string;
-					type: string;
-					notnull: number;
-					dflt_value: string | null;
-					pk: number;
-				}>(`PRAGMA table_info(${quoteIdent(name)})`)
-				.toArray();
-			columns = colRows.map((c) => ({
-				cid: Number(c.cid),
-				name: String(c.name),
-				type: String(c.type ?? ""),
-				notNull: Number(c.notnull) !== 0,
-				defaultValue:
-					c.dflt_value === null || c.dflt_value === undefined ? null : String(c.dflt_value),
-				primaryKey: Number(c.pk),
-			}));
+			for (const c of sql.exec<{
+				cid: number;
+				name: string;
+				type: string;
+				notnull: number;
+				dflt_value: string | null;
+				pk: number;
+			}>(`PRAGMA table_info(${quoteIdent(name)})`)) {
+				columns.push({
+					cid: Number(c.cid),
+					name: String(c.name),
+					type: String(c.type ?? ""),
+					notNull: Number(c.notnull) !== 0,
+					defaultValue:
+						c.dflt_value === null || c.dflt_value === undefined ? null : String(c.dflt_value),
+					primaryKey: Number(c.pk),
+				});
+			}
 		} catch {
-			columns = [];
+			columns.length = 0;
 		}
 
 		let rowCount: number | null = null;
 		// Skip COUNT(*) on internal tables and views (views may run arbitrary joins).
 		if (!internal && tableType === "table") {
 			try {
-				const countRows = sql
-					.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${quoteIdent(name)}`)
-					.toArray();
-				rowCount = countRows.length > 0 ? Number(countRows[0].n) : 0;
+				let count = 0;
+				for (const r of sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${quoteIdent(name)}`)) {
+					count = Number(r.n);
+					break;
+				}
+				rowCount = count;
 			} catch {
 				rowCount = null;
 			}

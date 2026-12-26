@@ -18,6 +18,7 @@ import {
 	ReviewStateSchema,
 	StampSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { firstRow } from "../src/sql-values.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import { bindValue, SqlKernel, type Row } from "../src/store/kernel.ts";
 
@@ -88,6 +89,15 @@ describe("SqlKernel bindings", () => {
 		yielded = 0;
 		expect(kernel.first("SELECT id FROM t")).toEqual({ id: 1 });
 		expect(yielded).toBe(1);
+
+		yielded = 0;
+		expect(firstRow(fakeStorage.sql, "SELECT id FROM t")).toEqual({ id: 1 });
+		expect(yielded).toBe(1);
+
+		const emptySql = {
+			exec: () => makeCursor([]),
+		} as unknown as SqlStorage;
+		expect(firstRow(emptySql, "SELECT id FROM t")).toBeUndefined();
 	});
 });
 

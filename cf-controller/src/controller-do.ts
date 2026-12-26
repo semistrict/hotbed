@@ -1112,9 +1112,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	} {
 		const sql = this.ctx.storage.sql;
 		const paused = this.isGcSweepPaused();
-		const sweepRow = sql
-			.exec(`SELECT value FROM kv_meta WHERE key = 'gc:last_sweep_started_ms'`)
-			.toArray()[0];
+		const sweepRow = this.store.kernel.first(
+			`SELECT value FROM kv_meta WHERE key = 'gc:last_sweep_started_ms'`,
+		);
 		const parsedSweep =
 			typeof sweepRow?.value === "string" && sweepRow.value.length > 0
 				? Number(sweepRow.value)
