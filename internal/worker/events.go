@@ -124,7 +124,11 @@ func (e *Engine) saveWorkspace(w *workspace, ch change) {
 func (e *Engine) saveCommand(c *command, ch change) {
 	ev := e.newEvent(ch)
 	ev.Change = &pb.Event_Command{Command: &pb.CommandChange{What: ch.what, Command: clone(c.cmd()), Detail: ch.detail, Finished: ch.finished, Profile: ch.profile}}
-	e.writeCommand(c.cmd().Id, c.rec, ch.out, ev)
+	if e.writeCommand(c.cmd().Id, c.rec, ch.out, ev) {
+		c.persistedPeakMemoryBytes = c.rec.PeakMemoryBytes
+		c.persistedPeakHeldBytes = c.rec.PeakHeldBytes
+		c.lastPeakSave = e.now()
+	}
 }
 
 // saveProjectSteps records the config-repo and repo steps this worker read for
@@ -207,13 +211,16 @@ func (e *Engine) deleteCommand(c *command) {
 // writeCommand commits a command record (nil deletes it) and what out
 // holds for the controller with its event in one transaction. Call with
 // e.mu held.
-func (e *Engine) writeCommand(id string, rec *pb.CommandRecord, out outbox, ev *pb.Event) {
+func (e *Engine) writeCommand(id string, rec *pb.CommandRecord, out outbox, ev *pb.Event) bool {
+	ok := true
 	if err := e.db.commitCommand(id, rec, out, ev); err != nil {
 		slog.Error("save command", "command", id, "err", err)
 		e.dirtyGen++
+		ok = false
 	}
 	e.notify()
 	e.changed()
+	return ok
 }
 
 // PendingDiagnostics returns captured intervention diagnostics persisted in

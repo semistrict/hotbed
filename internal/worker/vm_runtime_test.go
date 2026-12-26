@@ -29,6 +29,7 @@ import (
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
 	"github.com/semistrict/hotbed/internal/unit"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
@@ -1701,9 +1702,9 @@ func TestPeakMemoryBytesExcludesReclaimablePageCache(t *testing.T) {
 	e.mu.Unlock()
 
 	const (
-		guestAnon   = 500 << 20
-		vmHostAnon  = 11 << 30
-		guestPeak   = 16 << 30
+		guestAnon  = 500 << 20
+		vmHostAnon = 11 << 30
+		guestPeak  = 16 << 30
 	)
 	liveSt := guestState(
 		runtime.CommandStatus{
@@ -1763,6 +1764,161 @@ func TestPeakMemoryBytesExcludesReclaimablePageCache(t *testing.T) {
 	}, *now)
 	if hostCmd.rec.PeakMemoryBytes != hostAnon {
 		t.Fatalf("host cgroup PeakMemoryBytes = %d, want hostAnon %d (not MemoryCurrent)", hostCmd.rec.PeakMemoryBytes, int64(hostAnon))
+	}
+}
+
+// TestPeakMemoryBytesSurvivesWorkerRestart verifies that a running command's
+// PeakMemoryBytes and PeakHeldBytes are not lost when the worker restarts or
+// auto-upgrades mid-run, and that guestd's MemoryAnonPeak also bridges peaks
+// that occurred while the worker was down or between poll ticks (#20074).
+func TestPeakMemoryBytesSurvivesWorkerRestart(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	dir := t.TempDir()
+	store := &fake.Store{Root: t.TempDir()}
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+	nowVal := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	newEng := func() *Engine {
+		e, err := NewEngine(ctx, EngineConfig{
+			Dir:       dir,
+			NodeID:    "n1",
+			Host:      "worker1",
+			Store:     store,
+			BaseImage: fake.BaseImage(store),
+			Units:     units,
+			System:    fake.NewSystem(),
+			Now:       func() time.Time { return nowVal },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+
+	// 1. Ungraceful restart (no Close) after a large peak (12 GiB anon / 13 GiB held):
+	//    observe must already have persisted the high-water mark to worker.db.
+	// 2. Graceful restart (Close) after a small incremental growth (<32 MiB, <15s):
+	//    Close must flush the unpersisted peak before shutting down.
+	e1 := newEng()
+
+	bigCmd := e1.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{
+			Id:          "build-big-peak",
+			WorkspaceId: "ws1",
+			State:       running,
+			Kind:        "build",
+		},
+	})
+	smallCmd := e1.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{
+			Id:          "build-small-delta",
+			WorkspaceId: "ws1",
+			State:       running,
+			Kind:        "build",
+		},
+	})
+	e1.mu.Lock()
+	e1.commands[bigCmd.cmd().Id] = bigCmd
+	e1.saveCommand(bigCmd, change{what: "admitted"})
+	e1.commands[smallCmd.cmd().Id] = smallCmd
+	e1.saveCommand(smallCmd, change{what: "admitted"})
+	e1.mu.Unlock()
+
+	const (
+		bigPeakAnon = 12 << 30
+		bigPeakHeld = 13 << 30
+		lateAnon    = 3 << 30
+		smallBase   = 500 << 20
+		smallPeak   = 510 << 20 // +10 MiB (< 32 MiB threshold) within 2s (< 15s interval)
+	)
+	e1.observe(ctx, bigCmd, guestState(
+		runtime.CommandStatus{ID: "build-big-peak", Running: true, MemoryAnon: bigPeakAnon, MemoryPeak: 16 << 30},
+		unit.MemoryUse{Anon: bigPeakHeld},
+	), nowVal)
+
+	// Confirm bigPeakAnon was persisted to SQLite immediately (survives crash without Close).
+	var gotCrashRec *pb.CommandRecord
+	if err := e1.db.all("command", func() proto.Message { return &pb.CommandRecord{} }, func(m proto.Message) {
+		r := m.(*pb.CommandRecord)
+		if r.Command.Id == "build-big-peak" {
+			gotCrashRec = r
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotCrashRec == nil || gotCrashRec.PeakMemoryBytes != bigPeakAnon || gotCrashRec.PeakHeldBytes != bigPeakHeld {
+		t.Fatalf("persisted record before Close = %+v, want PeakMemoryBytes=%d PeakHeldBytes=%d", gotCrashRec, int64(bigPeakAnon), int64(bigPeakHeld))
+	}
+
+	// Small command: first sample persists 500 MiB, second sample (+10 MiB, +2s)
+	// stays in memory until graceful Close() flushes it.
+	e1.observe(ctx, smallCmd, guestState(
+		runtime.CommandStatus{ID: "build-small-delta", Running: true, MemoryAnon: smallBase},
+		unit.MemoryUse{Anon: smallBase},
+	), nowVal)
+	nowVal = nowVal.Add(2 * time.Second)
+	e1.observe(ctx, smallCmd, guestState(
+		runtime.CommandStatus{ID: "build-small-delta", Running: true, MemoryAnon: smallPeak},
+		unit.MemoryUse{Anon: smallPeak},
+	), nowVal)
+
+	if err := e1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen a fresh engine on the same worker.db (simulating worker restart / auto-upgrade).
+	e2 := newEng()
+	t.Cleanup(func() { _ = e2.Close() })
+
+	e2.mu.Lock()
+	reloadedBig := e2.commands["build-big-peak"]
+	reloadedSmall := e2.commands["build-small-delta"]
+	e2.mu.Unlock()
+	if reloadedBig == nil || reloadedSmall == nil {
+		t.Fatalf("reloaded commands missing: big=%v small=%v", reloadedBig, reloadedSmall)
+	}
+	if reloadedBig.rec.PeakMemoryBytes != bigPeakAnon || reloadedBig.rec.PeakHeldBytes != bigPeakHeld {
+		t.Fatalf("reloaded big peaks = (%d, %d), want (%d, %d)",
+			reloadedBig.rec.PeakMemoryBytes, reloadedBig.rec.PeakHeldBytes, int64(bigPeakAnon), int64(bigPeakHeld))
+	}
+	if reloadedSmall.rec.PeakMemoryBytes != smallPeak {
+		t.Fatalf("reloaded small PeakMemoryBytes = %d, want %d (flushed on Close)", reloadedSmall.rec.PeakMemoryBytes, int64(smallPeak))
+	}
+
+	// Late-run polls only see 3 GiB, then exit: ended MemoryBytes must still be 12 GiB.
+	nowVal = nowVal.Add(5 * time.Second)
+	e2.observe(ctx, reloadedBig, guestState(
+		runtime.CommandStatus{ID: "build-big-peak", Running: true, MemoryAnon: lateAnon, MemoryPeak: 16 << 30},
+		unit.MemoryUse{Anon: lateAnon},
+	), nowVal)
+	nowVal = nowVal.Add(5 * time.Second)
+	e2.observe(ctx, reloadedBig, guestState(
+		runtime.CommandStatus{ID: "build-big-peak", Exited: true, ExitCode: 0, Result: "success", MemoryAnon: 0, MemoryPeak: 16 << 30},
+		unit.MemoryUse{Anon: lateAnon},
+	), nowVal)
+	if reloadedBig.cmd().MemoryBytes != bigPeakAnon {
+		t.Fatalf("ended build-big-peak MemoryBytes = %d, want %d", reloadedBig.cmd().MemoryBytes, int64(bigPeakAnon))
+	}
+
+	// 3. Guestd MemoryAnonPeak bridges a spike that occurred while the worker was
+	//    down (or between polls), without letting reclaimable MemoryPeak poison it.
+	const guestSpikeAnon = 11 << 30
+	e2.observe(ctx, reloadedSmall, guestState(
+		runtime.CommandStatus{
+			ID:             "build-small-delta",
+			Exited:         true,
+			ExitCode:       0,
+			Result:         "success",
+			MemoryAnon:     lateAnon,
+			MemoryAnonPeak: guestSpikeAnon,
+			MemoryPeak:     20 << 30, // page cache — must NOT be used on normal exit
+		},
+		unit.MemoryUse{Anon: lateAnon},
+	), nowVal)
+	if reloadedSmall.cmd().MemoryBytes != guestSpikeAnon {
+		t.Fatalf("ended build-small-delta MemoryBytes = %d, want guestd MemoryAnonPeak %d", reloadedSmall.cmd().MemoryBytes, int64(guestSpikeAnon))
 	}
 }
 

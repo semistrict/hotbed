@@ -339,16 +339,20 @@ type State struct {
 	// VMExit, when set, is the end of the VM the command ran in, which took
 	// the command with it: ExitCode, Signal, Result and OOMKilled are then
 	// unknown, as the command never reported an end of its own.
-	VMExit     *VMExit
-	PID        int
-	Cgroup     string // path under /sys/fs/cgroup
-	CPUNanos   uint64
-	Memory     int64
+	VMExit   *VMExit
+	PID      int
+	Cgroup   string // path under /sys/fs/cgroup
+	CPUNanos uint64
+	Memory   int64
 	// MemoryAnon is the command's own anonymous working-set memory (cgroup
 	// memory.stat anon, excluding reclaimable file page cache) when reported
 	// directly by the executor (e.g. guestd inside a Firecracker VM).
 	MemoryAnon int64
-	MemoryPeak int64
+	// MemoryAnonPeak is the highest sampled anonymous working-set memory
+	// (anon + swap, excluding file page cache) observed by guestd over the
+	// command's lifetime, surviving worker restarts and sub-poll spikes.
+	MemoryAnonPeak int64
+	MemoryPeak     int64
 	// WorkDiskTotalBytes and WorkDiskAvailBytes, when non-zero, carry the guest
 	// /work filesystem capacity and free space sampled when the command exited.
 	WorkDiskTotalBytes uint64

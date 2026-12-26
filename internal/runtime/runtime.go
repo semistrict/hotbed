@@ -55,11 +55,12 @@ type CommandStatus struct {
 	OOMKilled bool
 	// VMExit, when set, is the end of the VM the command ran in: its guest
 	// could not be asked, so the command's own exit is unknown.
-	VMExit         *unit.VMExit
-	MainPID        int
-	Cgroup         string
-	MemoryAnon     int64
-	MemorySwap     int64
+	VMExit             *unit.VMExit
+	MainPID            int
+	Cgroup             string
+	MemoryAnon         int64
+	MemoryAnonPeak     int64
+	MemorySwap         int64
 	MemoryPeak         int64
 	MemorySwapPeak     int64
 	WorkDiskTotalBytes uint64

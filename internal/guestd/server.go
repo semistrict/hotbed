@@ -70,6 +70,10 @@ type ServerConfig struct {
 	FileCacheMinCooldown   time.Duration
 	FileCacheMaxCooldown   time.Duration
 	FileCacheMinFreed      int64
+
+	// MemorySampleInterval controls how often guestd samples each running
+	// command's cgroup memory.stat anon+swap to track MemoryAnonPeak (default 1s).
+	MemorySampleInterval time.Duration
 }
 
 // Server runs inside a workspace VM and handles requests from hotbed-worker.
@@ -93,14 +97,15 @@ type Server struct {
 	fileCacheMinCooldown   time.Duration
 	fileCacheMaxCooldown   time.Duration
 	fileCacheMinFreed      int64
+	memSampleInterval      time.Duration
 
 	// Optional test hooks overriding Linux /proc & syscall operations.
-	syncFS         func()
-	dropCaches     func(includeSlab bool) error
-	compactMem     func() error
-	cleanFileBytes func() int64
-	reconfigureNet func(ctx context.Context, cidr, gateway string) error
-	nowFn          func() time.Time
+	syncFS              func()
+	dropCaches          func(includeSlab bool) error
+	compactMem          func() error
+	cleanFileBytes      func() int64
+	reconfigureNet      func(ctx context.Context, cidr, gateway string) error
+	nowFn               func() time.Time
 	passwdPath          string
 	workDirOwner        func() (int, int, bool)
 	workOwnerNeedsChown func(path string, st *syscall.Stat_t) bool
@@ -120,27 +125,28 @@ type Server struct {
 }
 
 type managedCmd struct {
-	mu           sync.Mutex
-	id           string
-	group        *unit.ProcGroup // its process group, signalled only until reaped
-	cg           *cmdCgroup
-	logPath      string
-	logFile      *os.File
-	state        guestdv1.CommandState
-	exit         int
-	signal       int
-	oomKilled    bool
-	result       string
+	mu            sync.Mutex
+	id            string
+	group         *unit.ProcGroup // its process group, signalled only until reaped
+	cg            *cmdCgroup
+	logPath       string
+	logFile       *os.File
+	state         guestdv1.CommandState
+	exit          int
+	signal        int
+	oomKilled     bool
+	result        string
+	peakAnon      int64
 	peakMem       int64
 	peakSwap      int64
 	finalCPUUsec  int64
 	workDiskTotal uint64
 	workDiskAvail uint64
-	mainPID      int
-	started      int64
-	exited       int64
-	errMsg       string
-	done         chan struct{}
+	mainPID       int
+	started       int64
+	exited        int64
+	errMsg        string
+	done          chan struct{}
 	// master is its terminal, when it runs in one (tty); pumped is closed
 	// once all it wrote there is in its log. slave is guestd's own hold on
 	// the terminal's other end, kept until the command has exited
@@ -219,6 +225,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		fileCacheMinCooldown:   cfg.FileCacheMinCooldown,
 		fileCacheMaxCooldown:   cfg.FileCacheMaxCooldown,
 		fileCacheMinFreed:      cfg.FileCacheMinFreed,
+		memSampleInterval:      cfg.MemorySampleInterval,
 		syncSem:                make(chan struct{}, 1),
 		cmds:                   map[string]*managedCmd{},
 	}, nil
@@ -504,9 +511,42 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 	s.cmds[req.Id] = mc
 	s.mu.Unlock()
 
+	if mc.cg != nil {
+		go s.sampleCommandStats(mc)
+	}
 	go s.waitCommand(mc)
 
 	return mc.snapshot(), nil
+}
+
+func (mc *managedCmd) recordStatsLocked(st cmdCgroupStats) {
+	mc.peakAnon = max(mc.peakAnon, st.memAnon+st.memSwap)
+	mc.peakMem = max(mc.peakMem, st.memPeak, st.memAnon)
+	mc.peakSwap = max(mc.peakSwap, st.swapPeak, st.memSwap)
+	mc.finalCPUUsec = max(mc.finalCPUUsec, st.cpuUsec)
+}
+
+func (s *Server) sampleCommandStats(mc *managedCmd) {
+	interval := s.memSampleInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-mc.done:
+			return
+		case <-t.C:
+			mc.mu.Lock()
+			if mc.state == guestdv1.CommandState_COMMAND_STATE_EXITED || mc.cg == nil {
+				mc.mu.Unlock()
+				return
+			}
+			mc.recordStatsLocked(mc.cg.stats())
+			mc.mu.Unlock()
+		}
+	}
 }
 
 func (s *Server) waitCommand(mc *managedCmd) {
@@ -526,9 +566,7 @@ func (s *Server) waitCommand(mc *managedCmd) {
 	mc.signal = sig
 	mc.oomKilled = finalStats.oomKilled
 	mc.result = classifyExitResult(code, sig, finalStats.oomKilled)
-	mc.peakMem = max(mc.peakMem, finalStats.memPeak, finalStats.memAnon)
-	mc.peakSwap = max(mc.peakSwap, finalStats.swapPeak, finalStats.memSwap)
-	mc.finalCPUUsec = max(mc.finalCPUUsec, finalStats.cpuUsec)
+	mc.recordStatsLocked(finalStats)
 	if s.workDiskUsage != nil {
 		mc.workDiskTotal, mc.workDiskAvail = s.workDiskUsage(s.workDir)
 	} else {
@@ -614,42 +652,42 @@ func (mc *managedCmd) snapshot() *guestdv1.CommandStatus {
 		logBytes = st.Size()
 	}
 	var cgPath string
-	var memAnon, memSwap, memPeak, swapPeak, cpuUsec int64
+	var memAnon, memAnonPeak, memSwap, memPeak, swapPeak, cpuUsec int64
 	if mc.cg != nil {
 		cgPath = mc.cg.path
 		if mc.state != guestdv1.CommandState_COMMAND_STATE_EXITED {
 			st := mc.cg.stats()
 			memAnon, memSwap, cpuUsec = st.memAnon, st.memSwap, st.cpuUsec
-			mc.peakMem = max(mc.peakMem, st.memPeak, st.memAnon)
-			mc.peakSwap = max(mc.peakSwap, st.swapPeak, st.memSwap)
-			mc.finalCPUUsec = max(mc.finalCPUUsec, st.cpuUsec)
-			memPeak, swapPeak = mc.peakMem, mc.peakSwap
+			mc.recordStatsLocked(st)
+			memAnonPeak, memPeak, swapPeak = mc.peakAnon, mc.peakMem, mc.peakSwap
 		} else {
+			memAnonPeak = mc.peakAnon
 			memPeak = mc.peakMem
 			swapPeak = mc.peakSwap
 			cpuUsec = mc.finalCPUUsec
 		}
 	}
 	return &guestdv1.CommandStatus{
-		Id:             mc.id,
-		State:          mc.state,
-		ExitCode:       int32(mc.exit),
-		Signal:         int32(mc.signal),
-		OomKilled:      mc.oomKilled,
-		Result:         mc.result,
-		MainPid:        int32(mc.mainPID),
-		Cgroup:         cgPath,
-		MemoryAnon:     memAnon,
-		MemorySwap:     memSwap,
+		Id:                 mc.id,
+		State:              mc.state,
+		ExitCode:           int32(mc.exit),
+		Signal:             int32(mc.signal),
+		OomKilled:          mc.oomKilled,
+		Result:             mc.result,
+		MainPid:            int32(mc.mainPID),
+		Cgroup:             cgPath,
+		MemoryAnon:         memAnon,
+		MemoryAnonPeak:     memAnonPeak,
+		MemorySwap:         memSwap,
 		MemoryPeak:         memPeak,
 		MemorySwapPeak:     swapPeak,
 		WorkDiskTotalBytes: mc.workDiskTotal,
 		WorkDiskAvailBytes: mc.workDiskAvail,
 		CpuUsec:            cpuUsec,
-		LogBytes:       logBytes,
-		StartedMs:      mc.started,
-		ExitedMs:       mc.exited,
-		Error:          mc.errMsg,
+		LogBytes:           logBytes,
+		StartedMs:          mc.started,
+		ExitedMs:           mc.exited,
+		Error:              mc.errMsg,
 	}
 }
 

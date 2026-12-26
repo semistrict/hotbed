@@ -480,8 +480,13 @@ type CommandStatus struct {
 	// surface clearly even when the tool itself does not report ENOSPC.
 	WorkDiskTotalBytes uint64 `protobuf:"varint,18,opt,name=work_disk_total_bytes,json=workDiskTotalBytes,proto3" json:"work_disk_total_bytes,omitempty"`
 	WorkDiskAvailBytes uint64 `protobuf:"varint,19,opt,name=work_disk_avail_bytes,json=workDiskAvailBytes,proto3" json:"work_disk_avail_bytes,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Highest sampled anonymous working-set memory (cgroup memory.stat anon +
+	// memory.swap.current, excluding reclaimable file page cache) observed by
+	// guestd over the command's lifetime. Survives worker restarts and catches
+	// sub-poll spikes.
+	MemoryAnonPeak int64 `protobuf:"varint,20,opt,name=memory_anon_peak,json=memoryAnonPeak,proto3" json:"memory_anon_peak,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CommandStatus) Reset() {
@@ -643,6 +648,13 @@ func (x *CommandStatus) GetWorkDiskTotalBytes() uint64 {
 func (x *CommandStatus) GetWorkDiskAvailBytes() uint64 {
 	if x != nil {
 		return x.WorkDiskAvailBytes
+	}
+	return 0
+}
+
+func (x *CommandStatus) GetMemoryAnonPeak() int64 {
+	if x != nil {
+		return x.MemoryAnonPeak
 	}
 	return 0
 }
@@ -2387,7 +2399,7 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x10SendInputRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04data\x18\x02 \x01(\fR\x04data\"\x13\n" +
-	"\x11SendInputResponse\"\xea\x04\n" +
+	"\x11SendInputResponse\"\x94\x05\n" +
 	"\rCommandStatus\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12-\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x17.guestd.v1.CommandStateR\x05state\x12\x1b\n" +
@@ -2413,7 +2425,8 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"memoryPeak\x12(\n" +
 	"\x10memory_swap_peak\x18\x11 \x01(\x03R\x0ememorySwapPeak\x121\n" +
 	"\x15work_disk_total_bytes\x18\x12 \x01(\x04R\x12workDiskTotalBytes\x121\n" +
-	"\x15work_disk_avail_bytes\x18\x13 \x01(\x04R\x12workDiskAvailBytes\"!\n" +
+	"\x15work_disk_avail_bytes\x18\x13 \x01(\x04R\x12workDiskAvailBytes\x12(\n" +
+	"\x10memory_anon_peak\x18\x14 \x01(\x03R\x0ememoryAnonPeak\"!\n" +
 	"\rStatusRequest\x12\x10\n" +
 	"\x03ids\x18\x01 \x03(\tR\x03ids\"\xac\x01\n" +
 	"\x0eStatusResponse\x12C\n" +

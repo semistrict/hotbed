@@ -180,3 +180,78 @@ func TestWaitCommandCapturesSignalOOMAndPeakStatsBeforeCgroupRemoval(t *testing.
 	}
 	t.Fatal("timed out waiting for sigterm-test to exit")
 }
+
+func TestManagedCmdTracksMemoryAnonPeakAcrossSpikes(t *testing.T) {
+	srv, err := NewServer(ServerConfig{
+		WorkDir:              t.TempDir(),
+		StateDir:             t.TempDir(),
+		MemorySampleInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cgDir := t.TempDir()
+	writeStats := func(anon, swap, memPeak string) {
+		t.Helper()
+		for name, body := range map[string]string{
+			"memory.stat":         "anon " + anon + "\nfile 8589934592\n",
+			"memory.swap.current": swap + "\n",
+			"memory.peak":         memPeak + "\n",
+			"memory.swap.peak":    swap + "\n",
+			"cpu.stat":            "usage_usec 1000\n",
+		} {
+			if err := os.WriteFile(filepath.Join(cgDir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Spike: 10 GiB anon + 1 GiB swap = 11 GiB working set, 16 GiB page-cache memory.peak.
+	writeStats("10737418240", "1073741824", "17179869184")
+	mc := &managedCmd{
+		id:      "peak-anon-test",
+		cg:      &cmdCgroup{path: cgDir},
+		logPath: filepath.Join(srv.logDir, "peak-anon-test.log"),
+		state:   guestdv1.CommandState_COMMAND_STATE_RUNNING,
+		done:    make(chan struct{}),
+	}
+	go srv.sampleCommandStats(mc)
+
+	// Wait for the background sampler to observe the 11 GiB spike without any Status poll.
+	const wantPeak = int64(11 << 30)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mc.mu.Lock()
+		got := mc.peakAnon
+		mc.mu.Unlock()
+		if got == wantPeak {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Working set later drops to 2 GiB anon + 0 swap before any Status poll or exit.
+	writeStats("2147483648", "0", "17179869184")
+	st := mc.snapshot()
+	if st.MemoryAnon != 2<<30 {
+		t.Fatalf("live MemoryAnon = %d, want %d", st.MemoryAnon, int64(2<<30))
+	}
+	if st.MemoryAnonPeak != wantPeak {
+		t.Fatalf("live MemoryAnonPeak = %d, want %d", st.MemoryAnonPeak, wantPeak)
+	}
+
+	// Stop sampler and verify exited snapshot retains peakAnon (and not 16 GiB page cache).
+	mc.mu.Lock()
+	mc.state = guestdv1.CommandState_COMMAND_STATE_EXITED
+	close(mc.done)
+	mc.mu.Unlock()
+
+	exited := mc.snapshot()
+	if exited.MemoryAnonPeak != wantPeak {
+		t.Fatalf("exited MemoryAnonPeak = %d, want %d", exited.MemoryAnonPeak, wantPeak)
+	}
+	if exited.MemoryPeak != 16<<30 {
+		t.Fatalf("exited MemoryPeak = %d, want %d", exited.MemoryPeak, int64(16<<30))
+	}
+}

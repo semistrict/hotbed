@@ -650,11 +650,14 @@ type command struct {
 	// pendingThaw holds a thaw transition while Units.Thaw is in flight so
 	// "resumed"/"thawed" is published only after Units.Thaw succeeds (or if
 	// observe sees the unit exit immediately after thawing).
-	pendingThaw        *pendingThaw
-	lastProgressSave   time.Time
-	progressDirty      bool
-	progressFlushTimer *time.Timer
-	cacheSession       *cicache.Session
+	pendingThaw              *pendingThaw
+	lastProgressSave         time.Time
+	progressDirty            bool
+	progressFlushTimer       *time.Timer
+	persistedPeakMemoryBytes int64
+	persistedPeakHeldBytes   int64
+	lastPeakSave             time.Time
+	cacheSession             *cicache.Session
 	// kept takes what hotbed-keep keeps of the commands inside it, and
 	// keeping is how many of its requests are being handled (admitKept).
 	kept    *kept.Log
@@ -704,7 +707,12 @@ func (e *Engine) newCommand(rec *pb.CommandRecord) *command {
 	if err != nil {
 		slog.Error("invalid command ID for log path", "command", rec.Command.Id, "err", err)
 	}
-	return &command{rec: rec, out: newOutput(logPath)}
+	return &command{
+		rec:                      rec,
+		out:                      newOutput(logPath),
+		persistedPeakMemoryBytes: rec.PeakMemoryBytes,
+		persistedPeakHeldBytes:   rec.PeakHeldBytes,
+	}
 }
 
 func (c *command) cmd() *pb.Command { return c.rec.Command }
@@ -1118,9 +1126,14 @@ func (e *Engine) Close() error {
 		if c.out != nil {
 			outs = append(outs, c.out)
 		}
-		if c.noteKept() {
+		peakDirty := api.Live(c.cmd().State) &&
+			(c.rec.PeakMemoryBytes > c.persistedPeakMemoryBytes || c.rec.PeakHeldBytes > c.persistedPeakHeldBytes)
+		if c.noteKept() || peakDirty {
 			if err := e.db.keepCommand(c.cmd().Id, c.rec); err != nil {
-				slog.Error("save how a run's kept log stands", "command", c.cmd().Id, "err", err)
+				slog.Error("save command state on shutdown", "command", c.cmd().Id, "err", err)
+			} else {
+				c.persistedPeakMemoryBytes = c.rec.PeakMemoryBytes
+				c.persistedPeakHeldBytes = c.rec.PeakHeldBytes
 			}
 		}
 		if c.kept != nil {

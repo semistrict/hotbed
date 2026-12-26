@@ -184,6 +184,11 @@ message CommandStatus {
   // surface clearly even when the tool itself does not report ENOSPC.
   uint64 work_disk_total_bytes = 18;
   uint64 work_disk_avail_bytes = 19;
+  // Highest sampled anonymous working-set memory (cgroup memory.stat anon +
+  // memory.swap.current, excluding reclaimable file page cache) observed by
+  // guestd over the command's lifetime. Survives worker restarts and catches
+  // sub-poll spikes.
+  int64 memory_anon_peak = 20;
 }
 
 message StatusRequest {

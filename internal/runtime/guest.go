@@ -65,7 +65,9 @@ func (g *GuestRuntime) Teardown(ctx context.Context, wsID string) error {
 // syncing filesystems so base captures never publish root-owned files under
 // /work (board 16212).
 func (g *GuestRuntime) TeardownForCapture(ctx context.Context, wsID string) error {
-	if capStopper, ok := g.vms.(interface{ StopVMForCapture(context.Context, string) error }); ok {
+	if capStopper, ok := g.vms.(interface {
+		StopVMForCapture(context.Context, string) error
+	}); ok {
 		return capStopper.StopVMForCapture(ctx, wsID)
 	}
 	return g.vms.StopVM(ctx, wsID)
@@ -75,7 +77,9 @@ func (g *GuestRuntime) TeardownForCapture(ctx context.Context, wsID string) erro
 // deleted, skipping guest filesystem sync and graceful power-off when supported
 // by the resolver.
 func (g *GuestRuntime) TeardownForDiscard(ctx context.Context, wsID string) error {
-	if discardStopper, ok := g.vms.(interface{ StopVMForDiscard(context.Context, string) error }); ok {
+	if discardStopper, ok := g.vms.(interface {
+		StopVMForDiscard(context.Context, string) error
+	}); ok {
 		return discardStopper.StopVMForDiscard(ctx, wsID)
 	}
 	return g.vms.StopVM(ctx, wsID)
@@ -85,7 +89,9 @@ func (g *GuestRuntime) TeardownForDiscard(ctx context.Context, wsID string) erro
 // answering without waiting for guest SyncFS, while preserving the workspace's
 // backing cladefs disk cell so the next run can reboot cleanly onto it.
 func (g *GuestRuntime) TeardownWedged(ctx context.Context, wsID string) error {
-	if noSyncStopper, ok := g.vms.(interface{ StopVMNoSync(context.Context, string) error }); ok {
+	if noSyncStopper, ok := g.vms.(interface {
+		StopVMNoSync(context.Context, string) error
+	}); ok {
 		return noSyncStopper.StopVMNoSync(ctx, wsID)
 	}
 	return g.vms.StopVM(ctx, wsID)
@@ -165,18 +171,19 @@ func (g *GuestRuntime) StatusMany(ctx context.Context, wsID string, ids []string
 			out := make(map[string]CommandStatus, len(raw))
 			for id, st := range raw {
 				out[id] = CommandStatus{
-					ID:             st.Id,
-					Running:        st.State == guestdv1.CommandState_COMMAND_STATE_RUNNING,
-					Frozen:         st.State == guestdv1.CommandState_COMMAND_STATE_FROZEN,
-					Exited:         st.State == guestdv1.CommandState_COMMAND_STATE_EXITED,
-					ExitCode:       int(st.ExitCode),
-					Signal:         int(st.Signal),
-					Result:         st.Result,
-					OOMKilled:      st.OomKilled,
-					MainPID:        int(st.MainPid),
-					Cgroup:         st.Cgroup,
-					MemoryAnon:     st.MemoryAnon,
-					MemorySwap:     st.MemorySwap,
+					ID:                 st.Id,
+					Running:            st.State == guestdv1.CommandState_COMMAND_STATE_RUNNING,
+					Frozen:             st.State == guestdv1.CommandState_COMMAND_STATE_FROZEN,
+					Exited:             st.State == guestdv1.CommandState_COMMAND_STATE_EXITED,
+					ExitCode:           int(st.ExitCode),
+					Signal:             int(st.Signal),
+					Result:             st.Result,
+					OOMKilled:          st.OomKilled,
+					MainPID:            int(st.MainPid),
+					Cgroup:             st.Cgroup,
+					MemoryAnon:         st.MemoryAnon,
+					MemoryAnonPeak:     st.MemoryAnonPeak,
+					MemorySwap:         st.MemorySwap,
 					MemoryPeak:         st.MemoryPeak,
 					MemorySwapPeak:     st.MemorySwapPeak,
 					WorkDiskTotalBytes: st.WorkDiskTotalBytes,

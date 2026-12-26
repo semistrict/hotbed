@@ -1046,16 +1046,17 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 		slog.Warn("read a command's memory", "command", cmd.Id, "err", memErr)
 	}
 	// PeakMemoryBytes records the command's non-reclaimable working set
-	// (cgroup memory.stat anon) rather than reclaimable file page cache:
-	// otherwise a small job running on a large node fills 10+ GiB of guest or
-	// host page cache and poisons future CI memory estimates, locking it out
-	// of smaller nodes and blocking co-tenancy. Host admission and reclaim
-	// still use PeakHeldBytes (which includes VM host RSS). On an OOM kill the
-	// kernel has already reclaimed file cache, so st.MemoryPeak reflects
-	// genuine memory exhaustion and catches sub-poll OOM spikes.
+	// (cgroup memory.stat anon, plus guestd's sampled MemoryAnonPeak) rather
+	// than reclaimable file page cache: otherwise a small job running on a
+	// large node fills 10+ GiB of guest or host page cache and poisons future
+	// CI memory estimates, locking it out of smaller nodes and blocking
+	// co-tenancy. Host admission and reclaim still use PeakHeldBytes (which
+	// includes VM host RSS). On an OOM kill the kernel has already reclaimed
+	// file cache, so st.MemoryPeak reflects genuine memory exhaustion and
+	// catches sub-poll OOM spikes.
 	switch {
 	case st.MemoryUse != nil:
-		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, st.MemoryAnon)
+		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, st.MemoryAnon, st.MemoryAnonPeak)
 	case hasMem && mem.Anon > 0:
 		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, mem.Anon)
 	case st.Memory > 0:
@@ -1068,6 +1069,7 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 	e.checkIsolation(c, st.Exited)
 	c.deactivating = st.Loaded && !st.Exited && !st.Running
 	if !st.Exited {
+		e.maybePersistCommandPeaksLocked(c, sampledAt)
 		var held int64
 		if hasMem {
 			held = mem.Held()
@@ -1126,6 +1128,39 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 		reason = diskNote
 	}
 	e.end(c, state, &code, reason)
+}
+
+const (
+	peakPersistMinDeltaBytes = 32 << 20
+	peakPersistMinInterval   = 15 * time.Second
+)
+
+// maybePersistCommandPeaksLocked saves updated PeakMemoryBytes / PeakHeldBytes
+// to worker.db while a command is running so worker restarts, auto-upgrades,
+// and hard crashes never wipe earlier working-set peaks (#20074). Call with
+// e.mu held.
+func (e *Engine) maybePersistCommandPeaksLocked(c *command, sampledAt time.Time) {
+	if e.db == nil || c == nil {
+		return
+	}
+	memDelta := c.rec.PeakMemoryBytes - c.persistedPeakMemoryBytes
+	heldDelta := c.rec.PeakHeldBytes - c.persistedPeakHeldBytes
+	if memDelta <= 0 && heldDelta <= 0 {
+		return
+	}
+	firstPeak := c.persistedPeakMemoryBytes == 0 && c.persistedPeakHeldBytes == 0
+	significant := memDelta >= peakPersistMinDeltaBytes || heldDelta >= peakPersistMinDeltaBytes
+	due := c.lastPeakSave.IsZero() || sampledAt.Sub(c.lastPeakSave) >= peakPersistMinInterval
+	if !firstPeak && !significant && !due {
+		return
+	}
+	if err := e.db.keepCommand(c.cmd().Id, c.rec); err != nil {
+		slog.Warn("persist command peak memory", "command", c.cmd().Id, "err", err)
+		return
+	}
+	c.persistedPeakMemoryBytes = c.rec.PeakMemoryBytes
+	c.persistedPeakHeldBytes = c.rec.PeakHeldBytes
+	c.lastPeakSave = sampledAt
 }
 
 // invalidateWorkspaceSyncLocked clears the recorded synced tree/head on wsID's
