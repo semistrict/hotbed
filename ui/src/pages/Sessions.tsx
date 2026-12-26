@@ -13,6 +13,7 @@ import { useProject } from "../lib/project";
 import { idleLeftMs, SESSION_IDLE_MS, workspacesByNode, type SessionStatus } from "../lib/sessions";
 import { FacetSelect, FilterBar, FilterBarEnd, FilterSummary, SearchBox, ShowMore, usePaged } from "../components/ListControls";
 import { SessionStateLabel } from "../components/SessionLink";
+import { SessionPriorityTag } from "../components/SessionPriorityTag";
 import { PageTitle } from "../components/PageTitle";
 import { PersistentAgentAvatar } from "../components/PersistentAgentAvatar";
 import { T3ThreadTag } from "../components/T3ThreadTag";
@@ -224,9 +225,10 @@ export function SessionTable({ s, sessions, now, mode }: { s: Snapshot; sessions
 function SessionTags({ session: x, className }: { session: Session; className?: string }) {
   const agentsByThread = useActiveAgentsByThread();
   const ag = x.t3codeThreadId ? agentsByThread.get(x.t3codeThreadId) : undefined;
-  if (!ag && !x.schedule && !x.t3codeThreadId) return null;
+  if (!ag && !x.schedule && !x.t3codeThreadId && !x.priority) return null;
   return (
     <span className={`inline-flex flex-wrap items-center gap-2 ${className ?? ""}`}>
+      <SessionPriorityTag session={x} />
       {ag && (
         <Link
           to="/agents/$id"

@@ -96,6 +96,7 @@ import {
 	type Workspace,
 	type HostedProject,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
+import type { CapacityTurn, CapacityWait } from "../capacity-waiters.ts";
 import { keptLogId } from "../command-do.ts";
 import { getCaller } from "../connect-adapter.ts";
 import { canonicalizeSharedBase, hostedProject } from "../project-scope.ts";
@@ -1309,8 +1310,38 @@ export function createWorkspaceService(
 		getSession: () => Session | null,
 		ensureSession: () => Session,
 		project: string,
+		req: CreateWorkspaceRequest,
+		syncHost: string,
+		signal?: AbortSignal,
+		queueDeadline?: QueueDeadline,
+		ciWait?: CIPlacementWait,
+	): Promise<Workspace> {
+		// A CI job queues by itself (CIMemoryQueue).
+		const turn = ciWait ? undefined : ctrl.capacityWaiters.turn();
+		try {
+			return await placeWorkspace(
+				getSession,
+				ensureSession,
+				project,
+				req,
+				syncHost,
+				turn,
+				signal,
+				queueDeadline,
+				ciWait,
+			);
+		} finally {
+			turn?.end();
+		}
+	}
+
+	async function placeWorkspace(
+		getSession: () => Session | null,
+		ensureSession: () => Session,
+		project: string,
 		reqIn: CreateWorkspaceRequest,
 		syncHost: string,
+		turn: CapacityTurn | undefined,
 		signal?: AbortSignal,
 		queueDeadline?: QueueDeadline,
 		ciWait?: CIPlacementWait,
@@ -1527,6 +1558,7 @@ export function createWorkspaceService(
 			if (claimed.err && roomless.size > 0) {
 				claimed.allBusy = true;
 				claimed.busyHosts = [...roomless.values()];
+				claimed.fullHosts = [...roomless.values()];
 				claimed.busyReasons = [...roomless.values()].map(
 					(h) => `${h}: reported no room to admit workspace`,
 				);
@@ -1541,6 +1573,7 @@ export function createWorkspaceService(
 					(h) => !(claimed.busyHosts ?? []).includes(h),
 				);
 				claimed.busyHosts = [...(claimed.busyHosts ?? []), ...extraHosts];
+				claimed.fullHosts = [...(claimed.fullHosts ?? []), ...extraHosts];
 				claimed.busyReasons = [
 					...(claimed.busyReasons ?? []),
 					...extraHosts.map((h) => `${h}: reported no room to admit workspace`),
@@ -1552,19 +1585,16 @@ export function createWorkspaceService(
 			if (claimed.allBusy) {
 				const hosts = claimed.busyHosts ?? [];
 				const reasons = claimed.busyReasons ?? [];
+				const waitFor = (ms: number): CapacityWait => ({
+					session: getSession()?.id ?? "",
+					arch: req.placement?.arch ?? "",
+					hosts: claimed.fullHosts ?? [],
+					untilMs: ctrl.now() + ms,
+				});
 				if (!req.waitForCapacity) {
-					if (!ciWait) {
-						// Yield scheduled background CI briefly so a human/agent retrying
-						// `hotbed run --detach` can claim the next freed slot (#19101).
-						const waiterSess = getSession();
-						if (waiterSess) {
-							ctrl.markInteractiveCapacityWaiter?.(
-								waiterSess.id,
-								req.placement?.arch ?? "",
-								ctrl.now() + 15_000,
-							);
-						}
-					}
+					// Keep its place briefly so a human/agent retrying
+					// `hotbed run --detach` can claim the next freed slot (#19101).
+					turn?.retry(waitFor(15_000));
 					const notQueuedMsg =
 						reasons.length > 0
 							? `all eligible nodes are currently full (not queued):\n  ${reasons.join("\n  ")}`
@@ -1592,27 +1622,18 @@ export function createWorkspaceService(
 						effectiveQueueDeadline,
 					);
 				}
-				const waiterSess = getSession();
 				if (signal?.aborted) {
-					if (!ciWait && waiterSess) ctrl.clearInteractiveCapacityWaiter?.(waiterSess.id);
 					throw hotbedError(ErrorCode.Internal, "placement canceled");
 				}
 				if (nowMs >= effectiveQueueDeadline) {
-					if (!ciWait && waiterSess) ctrl.clearInteractiveCapacityWaiter?.(waiterSess.id);
 					if (claimed.transientOfflineErr) {
 						throw claimed.transientOfflineErr;
 					}
 					throw queueExpiredError(queueDeadline?.limitMs ?? DEFAULT_QUEUE_LIMIT_MS);
 				}
 				if (nowMs >= capacityDeadline) {
-					if (!ciWait && waiterSess) {
-						// Keep yielding scheduled CI across the brief CLI retry gap.
-						ctrl.markInteractiveCapacityWaiter?.(
-							waiterSess.id,
-							req.placement?.arch ?? "",
-							ctrl.now() + 10_000,
-						);
-					}
+					// Keep its place across the brief CLI retry gap.
+					turn?.retry(waitFor(10_000));
 					if (claimed.transientOfflineErr) {
 						throw claimed.transientOfflineErr;
 					}
@@ -1621,24 +1642,17 @@ export function createWorkspaceService(
 						suggestion: "hotbed run waits automatically until a node frees up",
 					});
 				}
-				if (!ciWait && waiterSess) {
-					ctrl.markInteractiveCapacityWaiter?.(
-						waiterSess.id,
-						req.placement?.arch ?? "",
-						ctrl.now() + Math.max(10_000, capacityDeadline - nowMs + 10_000),
-					);
-				}
+				turn?.wait(waitFor(Math.max(10_000, capacityDeadline - nowMs + 10_000)));
 				await waitCapacity(hosts, capacityDeadline, signal);
 				continue;
 			}
 			if (claimed.err) {
-				const errSess = getSession();
-				if (!ciWait && errSess) ctrl.clearInteractiveCapacityWaiter?.(errSess.id);
+				turn?.done(getSession()?.id ?? "");
 				if (lastErr) throw lastErr;
 				throw claimed.err;
 			}
 			const activeSess = ensureSession();
-			if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(activeSess.id);
+			turn?.done(activeSess.id);
 			const node = claimed.node!;
 			if (claimed.migrate) {
 				const mig = claimed.migrate;
@@ -1871,6 +1885,7 @@ export function createWorkspaceService(
 		allBusy?: boolean;
 		busyHosts?: string[];
 		busyReasons?: string[];
+		fullHosts?: string[];
 		transientOfflineErr?: unknown;
 		err?: unknown;
 	}> {
@@ -2094,6 +2109,9 @@ export function createWorkspaceService(
 				const movable = movableWithAge.map((x) => x.m);
 				const reqRuntimeForWarm = placementForChoice?.runtime ?? "";
 				const pendingByNode = ctrl.pendingNodeResources?.(eligibleNvs, ctrl.now());
+				// Its priority as it is now: it may have changed while the run waited.
+				const { capacityWaiters } = ctrl;
+				const priority = capacityWaiters.priorityOf(cur?.id ?? "");
 				const cs = buildCandidates(
 					eligibleNvs,
 					p.name,
@@ -2117,7 +2135,11 @@ export function createWorkspaceService(
 					p.scratchEpoch,
 					pendingByNode,
 					movable,
+					(cmd) => capacityWaiters.priorityOf(cmd.sessionId) < priority,
 				);
+				for (const c of cs) {
+					c.keptFor = capacityWaiters.keptFor(c.host, cur?.id ?? "");
+				}
 				const {
 					chosen,
 					runnerUp: rawRunnerUp,
@@ -2125,6 +2147,7 @@ export function createWorkspaceService(
 					allBusy,
 					busyHosts,
 					busyReasons,
+					fullHosts,
 					why,
 					err,
 				} = chooseCandidate(cs, placementForChoice, p.hosts, req.syncDir !== "", {
@@ -2136,7 +2159,7 @@ export function createWorkspaceService(
 				// single persistent bucket cell owns the capture lineage.
 				const runnerUp = req.captureBase || req.resumeCapture ? undefined : rawRunnerUp;
 				if (allBusy) {
-					return { kind: "done" as const, allBusy: true, busyHosts, busyReasons };
+					return { kind: "done" as const, allBusy: true, busyHosts, busyReasons, fullHosts };
 				}
 				// Already parked waiting for capacity when every eligible node blinked
 				// offline (retryable WorkerUnreachable: offline-but-registered nodes

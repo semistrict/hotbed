@@ -75,6 +75,7 @@ import m0072 from "./0072_bright_madame_hydra.sql";
 import m0073 from "./0073_fancy_tarot.sql";
 import m0074 from "./0074_cynical_charles_xavier.sql";
 import m0075 from "./0075_talented_madame_masque.sql";
+import m0076 from "./0076_flimsy_bromley.sql";
 
 export default {
 	journal,
@@ -155,5 +156,6 @@ export default {
 		m0073,
 		m0074,
 		m0075,
+		m0076,
 	},
 };

@@ -1,3 +1,4 @@
+import { CapacityWaiters } from "../src/capacity-waiters.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import { env, runInDurableObject, SELF } from "cloudflare:test";
@@ -227,26 +228,12 @@ function makeInMemoryCIHarness(
 	const trials: CIJobRow[] = [];
 	const results = new Map<string, { state: CommandState; text: string }>();
 
-	const interactiveWaiters = new Map<string, { arch: string; untilMs: number }>();
 	const ctrl = {
-		hasInteractiveCapacityWaiter: (arch: string, nowMs = clock) => {
-			const target = arch.trim().toLowerCase();
-			let matched = false;
-			for (const [sid, w] of interactiveWaiters) {
-				if (w.untilMs <= nowMs) {
-					interactiveWaiters.delete(sid);
-					continue;
-				}
-				if (!target || !w.arch || w.arch === target) matched = true;
-			}
-			return matched;
-		},
-		markInteractiveCapacityWaiter: (sid: string, arch: string, untilMs: number) => {
-			interactiveWaiters.set(sid, { arch: arch.trim().toLowerCase(), untilMs });
-		},
-		clearInteractiveCapacityWaiter: (sid: string) => {
-			interactiveWaiters.delete(sid);
-		},
+		capacityWaiters: new CapacityWaiters(
+			() => clock,
+			() => 0,
+			() => {},
+		),
 		commands: {
 			outputStatus: async () => ({ eof: true, hasOutput: true }),
 			readOutputChunks: async (id: string) => {
@@ -956,14 +943,20 @@ describe("PR priority over scheduled workflows", () => {
 		);
 		// Even past the 30-minute PR yield cap, a live waiting interactive session holds priority.
 		h.elapse(45 * 60_000);
-		h.ctrl.markInteractiveCapacityWaiter("interactive-1", "amd64", h.ctrl.now() + 25_000);
+		const turn = h.ctrl.capacityWaiters.turn();
+		turn.wait({
+			session: "interactive-1",
+			arch: "amd64",
+			hosts: [],
+			untilMs: h.ctrl.now() + 25_000,
+		});
 		await h.runner.tickCI();
 		await h.flush();
 		expect(nightly("check").status).toBe("queued");
 		expect(nightly("other").status).toBe("running");
 
 		// Once the interactive waiter gets placed and clears, scheduled CI resumes immediately.
-		h.ctrl.clearInteractiveCapacityWaiter("interactive-1");
+		turn.done("interactive-1");
 		await h.runner.tickCI();
 		await h.flush();
 		expect(nightly("check").status).toBe("running");

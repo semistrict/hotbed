@@ -386,8 +386,16 @@ type Engine struct {
 	// making progress on this node so admission drains its already-queued
 	// work in its warm workspace before switching.
 	lastFocusSession string
-	disk             *pb.DiskUsage
-	diskBytes        int64
+	// sessionPriorities is the priority of each session that has one other
+	// than 0, as the last heartbeat's reply said
+	// (HeartbeatResponse.session_priorities).
+	sessionPriorities map[string]int32
+	// keptRooms are the runs to keep room for that have no command here yet
+	// (HeartbeatResponse.kept_rooms), to go by until keptRoomsUntil.
+	keptRooms      []*pb.KeptRoom
+	keptRoomsUntil time.Time
+	disk           *pb.DiskUsage
+	diskBytes      int64
 	// governed is what cladefsd's disk governor allows the workspaces'
 	// cells, as last measured; nil where no cladefsd keeps them, or until
 	// measured.

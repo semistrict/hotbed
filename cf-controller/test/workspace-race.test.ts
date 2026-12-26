@@ -1,5 +1,6 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { CapacityWaiters } from "../src/capacity-waiters.ts";
 import { ControllerContext } from "../src/context.ts";
 import { ErrorCode, hotbedError, type HotbedError } from "../src/errors.ts";
 import { CIMemoryQueue } from "../src/placement.ts";
@@ -44,6 +45,14 @@ import { createSessionService } from "../src/services/sessions.ts";
 import { createWorkspaceService, discardRacedWorkspace } from "../src/services/workspaces.ts";
 import { Wakeups } from "../src/wakeups.ts";
 import { WorkerTunnelClient, type WorkerTunnelDO } from "../src/worker-tunnel-do.ts";
+
+/** Waiters whose sessions all have priority 0 unless told, where none waits yet. */
+function newWaiters(
+	priorityOf: (session: string) => number = () => 0,
+	onRoomFreed: () => void = () => {},
+): CapacityWaiters {
+	return new CapacityWaiters(() => 10_000, priorityOf, onRoomFreed);
+}
 
 /** The parts of ControllerContext that say no workspace is moving. */
 const noMoves = {
@@ -165,6 +174,7 @@ describe("createWhenFree max queue wait", () => {
 			maxQueueWaitMs: 60,
 			nodeChanges: new Wakeups(),
 			capacityChanges: new Wakeups(),
+			capacityWaiters: newWaiters(),
 			sessionRaces: new Map(),
 			creatingWS: new Map(),
 			cladefsTenantId: null,
@@ -237,9 +247,14 @@ describe("createWhenFree max queue wait", () => {
 			bases: [],
 			workspaces: [],
 		};
-		const markedWaiters: Array<{ sid: string; arch: string; untilMs: number }> = [];
+		let clock = 10_000;
+		const waiters = new CapacityWaiters(
+			() => clock,
+			() => 0,
+			() => {},
+		);
 		const ctrl = {
-			now: () => 10_000,
+			now: () => clock,
 			placementWaitCapMs: 15,
 			maxQueueWaitMs: 60_000,
 			nodeChanges: new Wakeups(),
@@ -250,9 +265,7 @@ describe("createWhenFree max queue wait", () => {
 			follows: () => 0,
 			noteSessionWork: () => {},
 			beginActiveSessionWork: () => () => {},
-			markInteractiveCapacityWaiter: (sid: string, arch: string, untilMs: number) => {
-				markedWaiters.push({ sid, arch, untilMs });
-			},
+			capacityWaiters: waiters,
 			readonlyViews: () => [fullNode],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			store: {
@@ -295,10 +308,12 @@ describe("createWhenFree max queue wait", () => {
 		expect(msg).not.toContain("queued at controller");
 		// Non-CI waitForCapacity:false (--detach) still registers a brief
 		// interactive waiter so scheduled background CI yields the next slot.
-		expect(markedWaiters).toEqual([{ sid: "detached-agent-sess", arch: "amd64", untilMs: 25_000 }]);
+		expect(waiters.waitingFor("amd64")).toBe(true);
+		expect(waiters.waitingFor("arm64")).toBe(false);
+		clock = 25_000;
+		expect(waiters.waitingFor("amd64")).toBe(false);
 
 		// CI calls (ciWait: true) must NOT mark an interactive waiter.
-		markedWaiters.length = 0;
 		await expect(
 			helpers.createWhenFree(
 				create(CreateWorkspaceRequestSchema, {
@@ -312,7 +327,133 @@ describe("createWhenFree max queue wait", () => {
 				},
 			),
 		).rejects.toThrow(/all eligible nodes are currently full \(not queued\)/);
-		expect(markedWaiters).toEqual([]);
+		expect(waiters.waitingFor("amd64")).toBe(false);
+	});
+
+	/** Two 18 GiB nodes, each with 6 GiB free: room for a small run, not for a big one. */
+	function twoNearlyFullNodes(priorities: Record<string, number>) {
+		const GiB = 1024n ** 3n;
+		const used = { n1: 12n * GiB, n2: 12n * GiB };
+		const node = (id: "n1" | "n2") => ({
+			node: create(NodeSchema, { id, hostname: id, online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 16,
+					memoryBytes: 18n * GiB,
+					runtimes: ["vm"],
+				}),
+				usage: create(NodeUsageSchema, { memoryUsedBytes: used[id] }),
+			}),
+			commands: [create(CommandSchema, { id: `c-${id}`, state: CommandState.RUNNING })],
+			bases: [],
+			workspaces: [],
+		});
+		const capacityChanges = new Wakeups();
+		const waiters = newWaiters(
+			(id) => priorities[id] ?? 0,
+			() => capacityChanges.wake("*"),
+		);
+		const waits = vi.spyOn(waiters, "set");
+		const placed: string[] = [];
+		const ctrl = {
+			now: () => 10_000,
+			placementWaitCapMs: 60_000,
+			maxQueueWaitMs: 60_000,
+			nodeChanges: new Wakeups(),
+			capacityChanges,
+			capacityWaiters: waiters,
+			sessionRaces: new Map(),
+			creatingWS: new Map(),
+			cladefsTenantId: null,
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			readonlyViews: () => [node("n1"), node("n2")],
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			store: {
+				meta: emptyMeta,
+				cloud: noReservedNode,
+				fleet: { addPlacement: (d: { sessionId: string }) => placed.push(d.sessionId) },
+				sessions: {
+					live: (id: string) =>
+						create(SessionSchema, { id, project: "cladefs", priority: priorities[id] ?? 0 }),
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/cladefs"] }),
+					listRepos: () => [
+						create(RepoSchema, { id: "cladefs", url: "https://github.com/semistrict/cladefs.git" }),
+					],
+				},
+				workspaces: { ofSession: () => [], diskEstimate: () => 0n },
+				cladefs: { hasSharedBase: () => false },
+				workerConfigs: { get: () => null },
+			},
+		} as unknown as ControllerContext;
+		const { helpers } = createWorkspaceService(ctrl);
+		const run = (session: string, gib: bigint, node = "", waitForCapacity = true) => {
+			const stop = new AbortController();
+			const ended = helpers
+				.createWhenFree(
+					create(CreateWorkspaceRequestSchema, {
+						sessionId: session,
+						waitForCapacity,
+						placement: create(PlacementSchema, { memoryEstimateBytes: gib * GiB, node }),
+					}),
+					{ signal: stop.signal },
+				)
+				.catch((err: unknown) => err);
+			return { ended, stop: () => stop.abort() };
+		};
+		/** Resolves once a run of session waits, however often it waited before. */
+		const waiting = async (session: string) => {
+			waits.mockClear();
+			await vi.waitFor(() => expect(waits.mock.calls.map(([, w]) => w.session)).toContain(session));
+		};
+		return { capacityChanges, placed, run, used, waiters, waiting };
+	}
+
+	it("keeps a node's room for a waiting run of a session with a higher priority", async () => {
+		const { placed, run, waiters, waiting } = twoNearlyFullNodes({ "raised-elk": 10 });
+		const raised = run("raised-elk", 14n);
+		await waiting("raised-elk");
+		expect(waiters.next("n1")).toEqual({ session: "raised-elk", priority: 10 });
+
+		// A detached run is told whose room it is, on every node.
+		const refused = (await run("plain-owl", 1n, "", false).ended) as Error;
+		expect(refused.message).toMatch(
+			/n1: its next room is for session raised-elk, which has a higher priority \(10\)[^]*n2: its next room/,
+		);
+		// An attached one waits until the raised one waits no more, which alone
+		// wakes it, then is placed.
+		const plain = run("plain-owl", 1n, "n1");
+		await waiting("plain-owl");
+		expect(placed).toEqual([]);
+		raised.stop();
+		await raised.ended;
+		await vi.waitFor(() => expect(placed).toEqual(["plain-owl"]));
+		plain.stop();
+		await plain.ended;
+	});
+
+	it("goes by the priority a session is given while its run waits", async () => {
+		const priorities: Record<string, number> = {};
+		const { capacityChanges, placed, run, used, waiters, waiting } = twoNearlyFullNodes(priorities);
+		const bumped = run("bumped-elk", 12n, "n1");
+		await waiting("bumped-elk");
+		priorities["bumped-elk"] = 10;
+		capacityChanges.wake("*");
+		await waiting("bumped-elk");
+		// It keeps the room from others, not from itself.
+		expect(waiters.keptFor("n1", "plain-owl")?.session).toBe("bumped-elk");
+		used.n1 = 0n;
+		capacityChanges.wake("*");
+		await vi.waitFor(() => expect(placed).toEqual(["bumped-elk"]));
+		bumped.stop();
+		await bumped.ended;
 	});
 
 	it("defers lazySession.ensure until placement picks a node (never on NodesBusy or mismatch)", async () => {
@@ -351,6 +492,7 @@ describe("createWhenFree max queue wait", () => {
 			maxQueueWaitMs: 60_000,
 			nodeChanges: new Wakeups(),
 			capacityChanges: new Wakeups(),
+			capacityWaiters: newWaiters(),
 			sessionRaces: new Map(),
 			creatingWS: new Map(),
 			cladefsTenantId: null,
@@ -531,6 +673,7 @@ describe("a --fresh placement and a workspace its session is still making", () =
 			maxQueueWaitMs: 60_000,
 			nodeChanges: new Wakeups(),
 			capacityChanges: new Wakeups(),
+			capacityWaiters: newWaiters(),
 			sessionRaces: new Map(),
 			creatingWS: new Map([[sibling.id, { runtime: "vm", sessionId: sibling.session }]]),
 			cladefsTenantId: null,
@@ -765,6 +908,7 @@ describe("ControllerDO cold-start online grace and transient all-offline capacit
 			maxQueueWaitMs: 5_000,
 			nodeChanges,
 			capacityChanges,
+			capacityWaiters: newWaiters(),
 			sessionRaces: new Map(),
 			creatingWS: new Map(),
 			cladefsTenantId: null,
@@ -1774,6 +1918,7 @@ describe("session and command listing skip tunnel polls for released workspaces 
 			maxQueueWaitMs: 60_000,
 			nodeChanges: new Wakeups(),
 			capacityChanges: new Wakeups(),
+			capacityWaiters: newWaiters(),
 			sessionRaces: new Map(),
 			creatingWS: new Map(),
 			activeMigrations: new Set<string>(),
@@ -2108,6 +2253,7 @@ describe("session and command listing skip tunnel polls for released workspaces 
 			clusterId: "test-cluster",
 			nodeChanges: new Wakeups(),
 			capacityChanges: new Wakeups(),
+			capacityWaiters: newWaiters(),
 			sessionRaces: new Map(),
 			creatingWS: new Map(),
 			syncingWS: new Map(),

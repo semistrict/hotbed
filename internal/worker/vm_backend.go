@@ -1951,7 +1951,7 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 		return nil, fmt.Errorf("vm %s: %w", wsID, errNoWorkspaceCell)
 	}
 	if noWait {
-		release, wait := b.mgr.TryReserveBoot(wsID, want.MemMiB)
+		release, wait, _ := b.mgr.TryReserveBoot(wsID, want.MemMiB)
 		if wait != "" {
 			return nil, fileBootBusy(wsID, wait)
 		}

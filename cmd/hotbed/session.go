@@ -14,12 +14,13 @@ import (
 )
 
 type sessionCmd struct {
-	Start   sessionStartCmd   `cmd:"" help:"Start a session in a project (-p, or the one holding this checkout's repo), associate it with T3CODE_THREAD_ID when set, and bind it to this T3 thread or git worktree in ~/.hotbed/sessions.json. It is abandoned after an hour in which no call names it and no attached run or logs -f streams from it."`
-	Status  sessionStatusCmd  `cmd:"" aliases:"show,get" help:"Show the active session's state, idle time, workspaces, and commands (or look up by --t3code-thread-id)."`
-	Current sessionCurrentCmd `cmd:"" help:"Print the active session resolved from -s, HOTBED_SESSION, T3CODE_THREAD_ID, or the current git worktree."`
-	Ls      sessionLsCmd      `cmd:"" aliases:"list" help:"A project's live sessions (default: this session's project, or the one holding this checkout's repo), the most recently active first."`
-	Search  sessionSearchCmd  `cmd:"" help:"Search sessions by T3 Code thread ID across every project, live and ended (including sessions that ended more than a day ago), live ones first then most recently active."`
-	End     sessionEndCmd     `cmd:"" help:"End a session: stop its commands, release its workspaces, and clear its local mapping."`
+	Start    sessionStartCmd    `cmd:"" help:"Start a session in a project (-p, or the one holding this checkout's repo), associate it with T3CODE_THREAD_ID when set, and bind it to this T3 thread or git worktree in ~/.hotbed/sessions.json. It is abandoned after an hour in which no call names it and no attached run or logs -f streams from it."`
+	Status   sessionStatusCmd   `cmd:"" aliases:"show,get" help:"Show the active session's state, idle time, workspaces, and commands (or look up by --t3code-thread-id)."`
+	Current  sessionCurrentCmd  `cmd:"" help:"Print the active session resolved from -s, HOTBED_SESSION, T3CODE_THREAD_ID, or the current git worktree."`
+	Ls       sessionLsCmd       `cmd:"" aliases:"list" help:"A project's live sessions (default: this session's project, or the one holding this checkout's repo), the most recently active first."`
+	Search   sessionSearchCmd   `cmd:"" help:"Search sessions by T3 Code thread ID across every project, live and ended (including sessions that ended more than a day ago), live ones first then most recently active."`
+	Priority sessionPriorityCmd `cmd:"" help:"Put the session's commands ahead of other sessions' while the nodes are full, those queued already too. Raising it takes the user's approval: ask them first, and wait for their yes."`
+	End      sessionEndCmd      `cmd:"" help:"End a session: stop its commands, release its workspaces, and clear its local mapping."`
 }
 
 type sessionStartCmd struct {
@@ -233,6 +234,8 @@ type sessionStatusResult struct {
 	IdleSeconds        *int64                   `json:"idleSeconds,omitempty"`
 	IdleTimeoutSeconds int64                    `json:"idleTimeoutSeconds,omitempty"`
 	ExpiresInSeconds   *int64                   `json:"expiresInSeconds,omitempty"`
+	Priority           int32                    `json:"priority,omitempty"`
+	PriorityApproval   string                   `json:"priorityApproval,omitempty"`
 	Schedule           string                   `json:"schedule,omitempty"`
 	ScheduleRunning    bool                     `json:"scheduleRunning,omitempty"`
 	CockpitURL         string                   `json:"cockpitUrl,omitempty"`
@@ -360,6 +363,8 @@ func (c *sessionStatusCmd) Exec(ctx context.Context, d deps) (any, error) {
 		EndedAt:            sess.EndedAt,
 		EndReason:          sess.EndReason,
 		IdleTimeoutSeconds: res.IdleTimeoutSeconds,
+		Priority:           sess.Priority,
+		PriorityApproval:   sess.PriorityApproval,
 		Schedule:           sess.Schedule,
 		ScheduleRunning:    sess.ScheduleRunning,
 		CockpitURL:         d.cockpit.session(sess.Id),
@@ -528,6 +533,29 @@ func (c *sessionSearchCmd) Exec(ctx context.Context, d deps) (any, error) {
 		LiveOnly:       c.Live,
 		Limit:          c.Limit,
 	})
+}
+
+type sessionPriorityCmd struct {
+	controllerClient
+	sessionFlag
+	Level    string `arg:"" help:"low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. A session's commands go ahead of those of every session with a lower one, whatever --priority those ran with; nothing running is preempted."`
+	Approved string `placeholder:"WORDS" help:"How the user approved raising it, in their words: required to raise it above normal and above what it is. Never pass it unless the user said yes to this session's priority."`
+}
+
+func (c *sessionPriorityCmd) Exec(ctx context.Context, d deps) (any, error) {
+	priority, err := parsePriority(c.Level)
+	if err != nil {
+		return nil, err
+	}
+	sessID, err := c.sessionFlag.resolve(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.sessions.SetSessionPriority(ctx, &pb.SetSessionPriorityRequest{Id: sessID, Priority: priority, Approval: c.Approved})
 }
 
 type sessionEndCmd struct {

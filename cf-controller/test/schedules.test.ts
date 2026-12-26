@@ -1,5 +1,6 @@
 import { create } from "@bufbuild/protobuf";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { CapacityWaiters } from "../src/capacity-waiters.ts";
 import type { ControllerContext } from "../src/context.ts";
 import {
 	AdmissionSchema,
@@ -66,6 +67,11 @@ function fullCluster(schedules: ScheduledCommand[], opts: { clockAheadMs?: numbe
 		startingRuns: new Map(),
 		nodeChanges: new Wakeups(),
 		capacityChanges: new Wakeups(),
+		capacityWaiters: new CapacityWaiters(
+			() => Date.now(),
+			() => 0,
+			() => {},
+		),
 		sessionRaces: new Map(),
 		creatingWS: new Map(),
 		cladefsTenantId: null,

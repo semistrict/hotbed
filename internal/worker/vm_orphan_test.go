@@ -813,7 +813,7 @@ func TestFileAccessDoesNotQueueForGuestMemory(t *testing.T) {
 	b, _ := newTestVMBackend(t, newStrictVMCladefsClient(), newFakeVMLauncher())
 	b.wsCells["idle"] = cladefs.CellRef{Tenant: 1, Cell: 999, HostPath: cladefs.FormatCellID(1, 999)}
 	b.mgr.SetMemoryBudget(65536)
-	release, wait := b.mgr.TryReserveBoot("busy", 65536)
+	release, wait, _ := b.mgr.TryReserveBoot("busy", 65536)
 	if release == nil {
 		t.Fatal(wait)
 	}

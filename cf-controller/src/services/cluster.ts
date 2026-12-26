@@ -778,6 +778,8 @@ export function createClusterService(
 				cladefsSecretsDigest: cluster?.secretsDigest ?? "",
 				cloudflareAuth,
 				adoptBases,
+				sessionPriorities: Object.fromEntries(ctrl.store.sessions.priorities()),
+				keptRooms: ctrl.keptRooms(caller.nodeId),
 			});
 		},
 

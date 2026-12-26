@@ -246,6 +246,56 @@ describe("late-binding capacity and 2-host racing", () => {
 		expect(single.chosen?.host).toBe("a");
 	});
 
+	it("gives no node's room to a run it is not kept for, a pinned or detached one either", () => {
+		const keptFor = { session: "raised-elk", priority: 10 };
+		const a = vmNode({ host: "a", keptFor });
+		const b = vmNode({ host: "b" });
+		for (const waitForCapacity of [true, false]) {
+			expect(chooseCandidate([a, b], undefined, [], true, { waitForCapacity }).chosen?.host).toBe(
+				"b",
+			);
+			const pinned = chooseCandidate([a, b], create(PlacementSchema, { node: "a" }), [], true, {
+				waitForCapacity,
+			});
+			expect(pinned.allBusy).toBe(true);
+			expect(pinned.busyReasons).toEqual([
+				"a: its next room is for session raised-elk, which has a higher priority (10)",
+			]);
+		}
+	});
+
+	it("tells full nodes from those whose session workspace is busy", () => {
+		const full = vmNode({ host: "full", admission: holding });
+		const mine = vmNode({ host: "mine", mine: "ws1", mineBusy: true });
+		const res = chooseCandidate([full, mine], undefined, [], true, { waitForCapacity: true });
+		expect(res.allBusy).toBe(true);
+		expect(res.fullHosts).toEqual(["full"]);
+	});
+
+	it("leaves out of the full nodes those that never have room for the run", () => {
+		const GiB = 1024n ** 3n;
+		// 16 GiB fit a 16 GiB node only past its ceiling, idle or not.
+		const small = vmNode({ host: "small", ram: 16n * GiB, free: 16n * GiB });
+		const busy = vmNode({ host: "busy", ram: 32n * GiB, free: 2n * GiB });
+		const p = create(PlacementSchema, { memoryEstimateBytes: 16n * GiB });
+		const res = chooseCandidate([small, busy], p, [], true, { waitForCapacity: true });
+		expect(res.busyHosts?.toSorted()).toEqual(["busy", "small"]);
+		expect(res.fullHosts).toEqual(["busy"]);
+		// Nor one that would take it only by itself, which a run that may wait
+		// for either of two nodes is never placed on.
+		const twin = vmNode({ host: "twin", ram: 16n * GiB, free: 16n * GiB });
+		const either = chooseCandidate([small, twin], p, [], true, { waitForCapacity: true });
+		expect(either.allBusy).toBe(true);
+		expect(either.fullHosts).toEqual([]);
+		// Work that ends gives a node no disk.
+		const noDisk = vmNode({ host: "no-disk", diskRoom: 1n, admission: holding });
+		const full = vmNode({ host: "full", admission: holding });
+		const forDisk = create(PlacementSchema, { diskEstimateBytes: 2n * GiB });
+		expect(
+			chooseCandidate([noDisk, full], forDisk, [], true, { waitForCapacity: true }).fullHosts,
+		).toEqual(["full"]);
+	});
+
 	it("prefers an eligible node with capacity over a holding/full warm node", () => {
 		const fullMine = vmNode({ host: "ubu1", mine: "ws1", admission: holding });
 		const freeCold = vmNode({ host: "asahimbp", warm: false, cpuBusy: 0.4 });
@@ -2235,6 +2285,80 @@ describe("syncing workspace placement reservations (#19275)", () => {
 		expect(directPending?.memoryBytes).toBe(DEFAULT_VM_MEMORY_ESTIMATE_BYTES);
 		endDirect(true);
 		expect(ctrl.pendingNodeResources([ubu1Finished], clock.ms).has("n-ubu1")).toBe(false);
+	});
+
+	it("leaves out the queued commands that the run goes before", () => {
+		const queuedCmd = (sessionId: string) =>
+			create(CommandSchema, {
+				id: `cmd-${sessionId}`,
+				workspaceId: `ws-${sessionId}`,
+				sessionId,
+				state: CommandState.QUEUED,
+				limits: { memoryLowBytes: 5n * GiB },
+			});
+		const view = mkVmView("n-ubu1", "ubu1", 16, 20n, {
+			commands: [queuedCmd("plain"), queuedCmd("raised")],
+		});
+		const candidate = (goesBefore?: (cmd: { sessionId: string }) => boolean) =>
+			buildCandidates(
+				[view],
+				"cladefs",
+				new Map(),
+				undefined,
+				0n,
+				undefined,
+				undefined,
+				goesBefore,
+			)[0];
+		expect(candidate()).toMatchObject({ free: 10n * GiB, queued: 2 });
+		expect(candidate((cmd) => cmd.sessionId === "plain")).toMatchObject({
+			free: 15n * GiB,
+			queued: 1,
+		});
+		// So a run too large to share the only node has it once nothing but
+		// commands it goes before are left there, which wait for it in turn.
+		const large = create(PlacementSchema, { memoryEstimateBytes: 19n * GiB + GiB / 2n });
+		const choose = (c: ReturnType<typeof candidate>) =>
+			chooseCandidate([c], large, [], true, { waitForCapacity: true });
+		expect(choose(candidate()).fullHosts).toEqual(["ubu1"]);
+		expect(choose(candidate(() => true)).chosen?.host).toBe("ubu1");
+	});
+
+	it("tells a node which runs to keep room for: who waits, and who is placed but not there yet", () => {
+		const clock = { ms: 3_000_000 };
+		const ctrl = mkCtrl(clock);
+		const priorities = new Map<string, number>();
+		const sessionOf: Record<string, string> = { "ws-raised": "raised", "ws-plain": "plain" };
+		Object.assign(ctrl.store, {
+			sessions: { priorities: () => priorities },
+			workspaces: {
+				isLive: (id: string) => id in sessionOf,
+				get: (id: string) => ({ session: sessionOf[id] }),
+			},
+		});
+		let commands: ReturnType<typeof create<typeof CommandSchema>>[] = [];
+		ctrl.readonlyViews = () => [
+			mkVmView("n-ubu1", "ubu1", 16, 20n, { commands }),
+			mkVmView("n-ubu2", "ubu2", 8, 8n, {}),
+		];
+		const kept = (node: string) =>
+			ctrl.keptRooms(node).map((r) => [r.sessionId, r.priority, r.memoryBytes]);
+
+		const turn = ctrl.capacityWaiters.turn();
+		turn.wait({ session: "raised", arch: "", hosts: ["ubu1"], untilMs: clock.ms + 60_000 });
+		expect(kept("n-ubu1")).toEqual([]); // every session is at 0
+		priorities.set("raised", 10);
+		expect(kept("n-ubu1")).toEqual([["raised", 10, 0n]]);
+		expect(kept("n-ubu2")).toEqual([]);
+
+		// Placed, its room is kept until its command is there.
+		ctrl.reserveNodeClaim("ws-raised", "n-ubu1", 8n * GiB, 0n, clock.ms);
+		turn.done("raised");
+		expect(kept("n-ubu1")).toEqual([["raised", 10, 8n * GiB]]);
+		commands = [
+			create(CommandSchema, { id: "c1", workspaceId: "ws-raised", state: CommandState.QUEUED }),
+		];
+		expect(kept("n-ubu1")).toEqual([]);
 	});
 
 	it("accounts for syncing workspaces from nv.workspaces without double-counting live commands or base R2 uploads", () => {

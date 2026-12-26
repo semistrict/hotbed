@@ -67,6 +67,8 @@ const DEFAULT_SESSION_SEARCH_LIMIT = 50;
 const DEFAULT_CALLS_LISTED = 50;
 const MAX_CALLS_LISTED = 1000;
 const DAY_MS = 24 * 3600_000;
+/** The range of a priority, a command's as a session's (the worker's minPriority and maxPriority). */
+const MAX_PRIORITY = 100;
 
 function pollMemoryReminder(events: SessionEvent[]): string | undefined {
 	let sawFailure = false;
@@ -524,6 +526,39 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				? persistentAgentSessionEndReminder(selfAgent.slug)
 				: MEMORY_SESSION_END_REMINDER;
 			return sess;
+		},
+
+		async setSessionPriority(req) {
+			if (Math.abs(req.priority) > MAX_PRIORITY) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`priority ${req.priority} out of range [-${MAX_PRIORITY}, ${MAX_PRIORITY}]`,
+				).withSuggestion(
+					"pass low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100",
+				);
+			}
+			return ctrl.withSessionLock(req.id, () => {
+				const sess = ctrl.store.sessions.live(req.id, ctrl.now());
+				const approval = req.approval.trim();
+				// Back up to 0 is no one's place but its own.
+				if (req.priority > Math.max(sess.priority, 0) && !approval) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`raising session ${sess.id}'s priority puts its work ahead of everyone else's, which takes the user's approval`,
+					).withSuggestion(
+						"ask the user and wait for their yes; then say how they approved it, in their words: hotbed session priority LEVEL --approved 'THEIR WORDS'",
+					);
+				}
+				ctrl.store.sessions.setPriority(
+					sess.id,
+					req.priority,
+					req.priority > 0 ? approval || sess.priorityApproval : "",
+				);
+				// Runs that wait at the controller go by it at once, workers from
+				// their next heartbeat.
+				ctrl.capacityChanges.wake("*");
+				return ctrl.store.sessions.get(sess.id);
+			});
 		},
 
 		async *watchSession(req, ctx) {

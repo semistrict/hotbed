@@ -26,7 +26,7 @@ import (
 // commandFlags are what a command is run with, by hotbed run and by a
 // scheduled command alike.
 type commandFlags struct {
-	Priority    string   `default:"normal" help:"Scheduling priority: low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. Higher priority is admitted first; nothing running is preempted for it."`
+	Priority    string   `default:"normal" help:"Scheduling priority: low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. Higher priority is admitted first, among sessions of the same priority (hotbed session priority); nothing running is preempted for it."`
 	Env         []string `help:"KEY=VALUE for the command. Repeatable."`
 	Kind        string   `enum:",build,test,check,server,shell" default:"" help:"What it is, for history and build metrics: build, test, check, server or shell (default: server when --port is set, otherwise shell; pass build, test, check or server explicitly when classifying runs)."`
 	Bench       bool     `help:"Run it as a measurement: alone among measurements on the node, once running work leaves it room, on the node's measurement CPUs, which no other command uses meanwhile, isolated for its whole run (cache, memory bandwidth, IRQs, others' clocks and disk IO where the node has them), never swapped or parked. It fails if the isolation was lost."`
@@ -256,7 +256,7 @@ func parsePriority(s string) (int32, error) {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil || n < -100 || n > 100 {
-		return 0, api.Errorf(api.CodeInvalidArgs, "invalid --priority %q", s).
+		return 0, api.Errorf(api.CodeInvalidArgs, "invalid priority %q", s).
 			WithSuggestion("pass low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100")
 	}
 	return int32(n), nil

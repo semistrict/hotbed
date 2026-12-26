@@ -1663,12 +1663,16 @@ func TestBootMemoryAcrossSyncAndAdmission(t *testing.T) {
 	m.starting["sync"] = 1024
 	m.instances["stopping"] = &Instance{ID: "stopping", MemMiB: 2048}
 	m.stopping["stopping"] = &stopOp{}
-	if release, wait := m.TryReserveBoot("cmd", 1025); release != nil || wait == "" {
+	if release, wait, full := m.TryReserveBoot("cmd", 1025); release != nil || wait == "" || !full {
 		t.Fatal("admitted beyond budget while a sync booted and another VM stopped")
 	}
-	release, wait := m.TryReserveBoot("cmd", 1024)
+	release, wait, _ := m.TryReserveBoot("cmd", 1024)
 	if wait != "" || release == nil {
 		t.Fatalf("exact fit refused: %s", wait)
+	}
+	// Room is not what a second boot of the same guest waits for.
+	if again, wait, full := m.TryReserveBoot("cmd", 1024); again != nil || wait == "" || full {
+		t.Fatalf("second boot of the guest: wait %q, full %v", wait, full)
 	}
 	m.mu.Lock()
 	if used := m.committedExceptLocked("cmd"); used != 3072 {

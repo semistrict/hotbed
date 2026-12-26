@@ -814,6 +814,95 @@ func (c *command) priority() int32 {
 	return c.cmd().GetLimits().GetPriority()
 }
 
+// sessionPriority is the priority of c's session, 0 for work of none. Call
+// with e.mu held.
+func (e *Engine) sessionPriority(c *command) int32 {
+	return e.sessionPriorities[c.cmd().SessionId]
+}
+
+// comparePriority orders a and b by priority, their sessions' first: the user
+// approves a session's, while any agent may give its own command one. Call
+// with e.mu held.
+func (e *Engine) comparePriority(a, b *command) int {
+	return cmp.Or(
+		cmp.Compare(e.sessionPriority(a), e.sessionPriority(b)),
+		cmp.Compare(a.priority(), b.priority()),
+	)
+}
+
+// setSessionPriorities takes the controller's word on which sessions have a
+// priority other than 0. The next admission goes by it, for commands queued
+// already too.
+func (e *Engine) setSessionPriorities(byID map[string]int32) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sessionPriorities = byID
+}
+
+// keptRoomsFor is how long the node goes by the last keptRooms it was told of:
+// a few heartbeats, as the runs may be gone if the controller does not answer.
+const keptRoomsFor = 30 * time.Second
+
+// setKeptRooms takes the controller's word on which runs to keep room for that
+// have no command here yet.
+func (e *Engine) setKeptRooms(rooms []*pb.KeptRoom) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.keptRooms, e.keptRoomsUntil = rooms, e.now().Add(keptRoomsFor)
+}
+
+// keptRoomFrom is the kept room that c, of a session with a lower priority,
+// would take some of by starting now, or nil. Call with e.mu held.
+func (e *Engine) keptRoomFrom(c *command) *pb.KeptRoom {
+	// A base build may be what the workspace of the run waits for.
+	if c.isFreshen() || !e.now().Before(e.keptRoomsUntil) {
+		return nil
+	}
+	// Where guests are held to a budget, each takes its whole size of it, which
+	// is not known of the run's before its command comes.
+	guest := e.cfg.VM != nil && e.cfg.VM.mgr != nil && e.cfg.VM.mgr.HasMemoryBudget() && e.runsInGuest(c)
+	// What is in use or reserved with c, then with each run ahead of it too.
+	taken := max(e.reservedWith(c), e.usage.GetMemoryUsedBytes()+e.reservation(c))
+	for _, r := range e.keptRooms {
+		if r.Priority <= e.sessionPriority(c) {
+			continue
+		}
+		taken += r.MemoryBytes
+		if r.MemoryBytes == 0 || guest || taken > e.admitLimit() {
+			return r
+		}
+	}
+	return nil
+}
+
+// line is who waits ahead as an admission goes down the queue.
+type line struct {
+	// ahead is the oldest measurement still waiting, which later ones wait
+	// for.
+	ahead *command
+	// holder is a measurement that waits for room, which later work waits
+	// behind.
+	holder *command
+	// first is the first command that waits for room, measurement or not: the
+	// work of sessions with a lower priority waits behind it, or small
+	// commands would keep taking the room it waits for.
+	first *command
+}
+
+// wait notes that c waits; holds says that it is for room later work would
+// take.
+func (l *line) wait(c *command, holds bool) {
+	if holds {
+		l.first = cmp.Or(l.first, c)
+	}
+	if c.cmd().Bench {
+		l.ahead = cmp.Or(l.ahead, c)
+		if holds {
+			l.holder = cmp.Or(l.holder, c)
+		}
+	}
+}
+
 // reserves says whether a command in state s holds its guaranteed memory
 // (memory.low) on the node: one running or held beside a measurement does, to
 // come back to; one paused does not, its memory gone to swap until an agent,
@@ -1334,12 +1423,12 @@ func oomReason(st unit.State, peakBytes int64) string {
 	return fmt.Sprintf("killed by the OOM killer (%s)", strings.Join(parts, "; "))
 }
 
-// admit starts queued commands, highest priority first, then base builds
-// (which workspaces wait on), then measurements (so waiting measurements
-// hold the line ahead of other work), then attached ones (quick runs a
-// client waits on, the fast lane), then the focus session's work, then
-// oldest queued first, while they fit. What it starts runs until it ends:
-// nothing is frozen to make room.
+// admit starts queued commands, highest priority first (their sessions', then
+// their own), then base builds (which workspaces wait on), then measurements
+// (so waiting measurements hold the line ahead of other work), then attached
+// ones (quick runs a client waits on, the fast lane), then the focus
+// session's work, then oldest queued first, while they fit. What it starts
+// runs until it ends: nothing is frozen to make room.
 func (e *Engine) admit(ctx context.Context) {
 	e.mu.Lock()
 	e.weighHold(e.now())
@@ -1352,7 +1441,7 @@ func (e *Engine) admit(ctx context.Context) {
 	}
 	slices.SortFunc(waiting, func(a, b *command) int {
 		return cmp.Or(
-			cmp.Compare(b.priority(), a.priority()),
+			e.comparePriority(b, a),
 			cmpBool(b.isFreshen(), a.isFreshen()),
 			cmpBool(b.cmd().Bench, a.cmd().Bench),
 			cmpBool(b.cmd().Attached, a.cmd().Attached),
@@ -1369,9 +1458,7 @@ func (e *Engine) admit(ctx context.Context) {
 			mem, hasMem = m, true
 		}
 	}
-	// ahead is the oldest measurement still waiting, which later ones wait
-	// for; holder is one that waits for room, which later work waits behind.
-	var ahead, holder *command
+	var before line
 	recordWaitLocked := func(c *command, kind, reason string, holds bool) {
 		// The numbers change every step and go in heartbeats; the kind of
 		// wait is an event.
@@ -1384,12 +1471,7 @@ func (e *Engine) admit(ctx context.Context) {
 			}
 			e.saveCommand(c, ch)
 		}
-		if c.cmd().Bench {
-			ahead = cmp.Or(ahead, c)
-			if holds {
-				holder = cmp.Or(holder, c)
-			}
-		}
+		before.wait(c, holds)
 	}
 	for _, c := range waiting {
 		e.mu.Lock()
@@ -1411,7 +1493,7 @@ func (e *Engine) admit(ctx context.Context) {
 			e.mu.Unlock()
 			continue
 		}
-		kind, reason, holds := e.admissionBlockerFor(c, ahead, holder, mem, hasMem)
+		kind, reason, holds := e.admissionBlocker(c, before, mem, hasMem)
 		e.noteUncountedWait(c, kind)
 		e.noteMeasurementWaitedOut(c, kind)
 		// A command sizing its VM may boot it again at its size: nothing else
@@ -1434,9 +1516,10 @@ func (e *Engine) admit(ctx context.Context) {
 		var releaseRAM func()
 		if b := e.cfg.VM; kind == "" && !joiningLiveServer && b != nil && b.mgr != nil && e.runsInGuest(c) {
 			var wait string
-			releaseRAM, wait = b.mgr.TryReserveBoot(c.runtimeTarget(), e.vmBoot(c).MemMiB)
+			var full bool
+			releaseRAM, wait, full = b.mgr.TryReserveBoot(c.runtimeTarget(), e.vmBoot(c).MemMiB)
 			if wait != "" {
-				kind, reason = "memory", wait
+				kind, reason, holds = "memory", wait, full
 			}
 		}
 		releaseVM := func() {
@@ -1829,27 +1912,25 @@ func isFocusCommand(c *command, focus string) bool {
 // Call with e.mu held.
 func (e *Engine) focusSessionLocked() string {
 	var bestRun, bestQueue *command
-	var maxPendingPrio int32
-	hasPending := false
 	for _, c := range e.commands {
 		if c.stopping || c.deactivating || !isFocusEligible(c) {
 			continue
 		}
 		switch c.cmd().State {
 		case running:
-			if bestRun == nil ||
-				c.priority() > bestRun.priority() ||
-				(c.priority() == bestRun.priority() && cmp.Or(cmp.Compare(c.cmd().GetStartedAt(), bestRun.cmd().GetStartedAt()), cmp.Compare(c.cmd().Id, bestRun.cmd().Id)) < 0) {
+			if bestRun == nil || cmp.Or(
+				e.comparePriority(bestRun, c),
+				cmp.Compare(c.cmd().GetStartedAt(), bestRun.cmd().GetStartedAt()),
+				cmp.Compare(c.cmd().Id, bestRun.cmd().Id),
+			) < 0 {
 				bestRun = c
 			}
 		case queued:
-			if !hasPending || c.priority() > maxPendingPrio {
-				maxPendingPrio = c.priority()
-				hasPending = true
-			}
-			if bestQueue == nil ||
-				c.priority() > bestQueue.priority() ||
-				(c.priority() == bestQueue.priority() && cmp.Or(cmp.Compare(c.cmd().QueuedAt, bestQueue.cmd().QueuedAt), cmp.Compare(c.cmd().Id, bestQueue.cmd().Id)) < 0) {
+			if bestQueue == nil || cmp.Or(
+				e.comparePriority(bestQueue, c),
+				cmp.Compare(c.cmd().QueuedAt, bestQueue.cmd().QueuedAt),
+				cmp.Compare(c.cmd().Id, bestQueue.cmd().Id),
+			) < 0 {
 				bestQueue = c
 			}
 		}
@@ -1857,33 +1938,27 @@ func (e *Engine) focusSessionLocked() string {
 	if bestRun != nil {
 		return bestRun.cmd().SessionId
 	}
-	if e.lastFocusSession != "" && hasPending {
-		for _, c := range e.commands {
-			if c.stopping || c.deactivating || !isFocusEligible(c) {
-				continue
-			}
-			if c.cmd().State == queued && c.cmd().SessionId == e.lastFocusSession && c.priority() == maxPendingPrio {
-				return e.lastFocusSession
-			}
+	if bestQueue == nil {
+		return ""
+	}
+	for _, c := range e.commands {
+		if c.stopping || c.deactivating || !isFocusEligible(c) {
+			continue
+		}
+		if c.cmd().State == queued && c.cmd().SessionId == e.lastFocusSession && e.comparePriority(c, bestQueue) == 0 {
+			return e.lastFocusSession
 		}
 	}
-	if bestQueue != nil {
-		return bestQueue.cmd().SessionId
-	}
-	return ""
+	return bestQueue.cmd().SessionId
 }
 
 // admissionBlocker says why c cannot start now, as a kind (preparing,
-// measurement, behind-measurement, quiet, cladefsd, cladefs-memory, disk, memory,
-// pressure, cpu) and a reason with the numbers as they are, or "" if it can;
-// and whether a measurement's reason holds up the work queued after it: it
-// waits for room that work would take. ahead is the oldest measurement still
-// waiting, holder one that holds up work. Call with e.mu held.
-func (e *Engine) admissionBlocker(c, ahead, holder *command) (kind, reason string, holds bool) {
-	return e.admissionBlockerFor(c, ahead, holder, sysinfo.Mem{}, false)
-}
-
-func (e *Engine) admissionBlockerFor(c, ahead, holder *command, mem sysinfo.Mem, hasMem bool) (kind, reason string, holds bool) {
+// measurement, behind-measurement, behind-priority, quiet, cladefsd,
+// cladefs-memory, disk, memory, pressure, cpu) and a reason with the numbers
+// as they are, or "" if it can; and whether it waits for room that the work
+// queued after it would take (line.wait). before is who waits ahead of it;
+// physical memory is measured by mem when hasMem. Call with e.mu held.
+func (e *Engine) admissionBlocker(c *command, before line, mem sysinfo.Mem, hasMem bool) (kind, reason string, holds bool) {
 	if e.now().Before(c.bootRetryAt) {
 		return "memory", bootMemoryWait, true
 	}
@@ -1924,13 +1999,19 @@ func (e *Engine) admissionBlockerFor(c, ahead, holder *command, mem sysinfo.Mem,
 	// Started by hand: past the node's holds, the room it has and work
 	// waiting ahead, not past a measurement's quiet volume.
 	byHand := api.StartedByHand(c.cmd())
+	if first := before.first; first != nil && !byHand && e.sessionPriority(c) < e.sessionPriority(first) {
+		return "behind-priority", fmt.Sprintf("waiting behind %s, which waits for room: its session %s has a higher priority", first.cmd().Id, first.cmd().SessionId), false
+	}
+	if r := e.keptRoomFrom(c); r != nil && !byHand {
+		return "behind-priority", fmt.Sprintf("waiting: the node's next room is for a run of session %s, which has a higher priority (%d)", r.SessionId, r.Priority), false
+	}
 	switch {
 	case c.cmd().Bench:
-		if k, r := e.benchBlocker(ahead); r != "" {
+		if k, r := e.benchBlocker(before.ahead); r != "" {
 			return k, r, false
 		}
-	case holder != nil && !byHand:
-		return "behind-measurement", fmt.Sprintf("waiting behind measurement %s, which waits for room", holder.cmd().Id), false
+	case before.holder != nil && !byHand:
+		return "behind-measurement", fmt.Sprintf("waiting behind measurement %s, which waits for room", before.holder.cmd().Id), false
 	default:
 		if r := e.quietBlocker(c); r != "" {
 			return waitQuiet, r, false

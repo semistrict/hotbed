@@ -58,26 +58,28 @@ func (m *Manager) committedExceptLocked(id string) int {
 
 // TryReserveBoot keeps the worker's admission loop nonblocking: that same
 // loop must be free to retire idle guests to make room. Hold through Start
-// so a concurrent sync cannot take the last slot in between.
-func (m *Manager) TryReserveBoot(id string, requested int) (release func(), wait string) {
+// so a concurrent sync cannot take the last slot in between. wait says why it
+// cannot boot now, and full whether that is for want of room, which a smaller
+// guest could take meanwhile.
+func (m *Manager) TryReserveBoot(id string, requested int) (release func(), wait string, full bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.budgetMiB <= 0 {
-		return nil, ""
+		return nil, "", false
 	}
 	_, want := m.cfg.size(LaunchSpec{MemMiB: requested})
 	if want > m.budgetMiB {
 		// Start reports an impossible request rather than queuing it forever.
-		return nil, ""
+		return nil, "", false
 	}
 	if used := m.committedExceptLocked(id); want > m.budgetMiB-used {
-		return nil, fmt.Sprintf("waiting for VM RAM: needs %d MiB, other guests committed %d of %d MiB", want, used, m.budgetMiB)
+		return nil, fmt.Sprintf("waiting for VM RAM: needs %d MiB, other guests committed %d of %d MiB", want, used, m.budgetMiB), true
 	}
 	if m.reservedMiB == nil {
 		m.reservedMiB = make(map[string]int)
 	}
 	if m.reservedMiB[id] != 0 {
-		return nil, "waiting for VM RAM: another command is starting in this guest"
+		return nil, "waiting for VM RAM: another command is starting in this guest", false
 	}
 	m.reservedMiB[id] = want
 	return func() {
@@ -85,7 +87,7 @@ func (m *Manager) TryReserveBoot(id string, requested int) (release func(), wait
 		defer m.mu.Unlock()
 		delete(m.reservedMiB, id)
 		m.memoryChangedLocked()
-	}, ""
+	}, "", false
 }
 
 // waitForMemoryLocked may drop and reacquire m.mu. Check the ID and reserve

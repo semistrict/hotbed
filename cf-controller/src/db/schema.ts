@@ -214,6 +214,10 @@ export const sessions = sqliteTable(
 		lastActiveAt: integer("last_active_at").notNull(),
 		endedAt: integer("ended_at"),
 		endReason: text("end_reason").notNull().default(""),
+		// Where its work stands while the nodes are full, and the user's words
+		// approving it (SetSessionPriority).
+		priority: integer("priority").notNull().default(0),
+		priorityApproval: text("priority_approval").notNull().default(""),
 	},
 	(t) => [
 		index("sessions_project").on(t.projectId, t.endedAt),

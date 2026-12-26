@@ -416,6 +416,14 @@ service SessionService {
   // A session nothing touches for an hour ends the same way; WatchSession
   // keeps it alive.
   rpc EndSession(EndSessionRequest) returns (Session);
+  // SetSessionPriority sets where a session's work stands while the nodes are
+  // full: every command it runs, those queued already too, goes ahead of the
+  // work of sessions with a lower one, whatever the commands' own priorities
+  // (CommandLimits.priority), which order work only between sessions of the
+  // same priority. Nothing running is preempted for it. Raising it puts the
+  // session ahead of everyone else's work, so it takes the user's approval;
+  // lowering it takes none.
+  rpc SetSessionPriority(SetSessionPriorityRequest) returns (Session);
   // WatchSession streams the session's events after a cursor: first how it
   // stands, then each new batch of events as it happens, and how it stands
   // again as a keepalive when it has sent nothing for 5s. It ends when the
@@ -2350,8 +2358,8 @@ message CommandLimits {
     parse: "Seconds"
   }];
   // Scheduling priority: low (-10), normal (0), high (10), urgent (20), or
-  // an integer from -100 to 100. Higher is admitted first; nothing running
-  // is preempted for it.
+  // an integer from -100 to 100. Higher is admitted first, among sessions of
+  // the same priority (Session.priority); nothing running is preempted for it.
   int32 priority = 6 [(param) = {parse: "Priority"}];
   // Keep it running while it holds over a quarter of the node's memory for
   // work and keeps under half a core busy, which otherwise stops it as idle
@@ -3191,6 +3199,22 @@ message Session {
   // session's own persistent identity if its T3 thread is one); only set by
   // StartSession unless omit_agents is true.
   AgentBriefing agents = 19;
+  // Where its work stands while the nodes are full (SetSessionPriority): 0
+  // unless set, back to 0 when an ended session is resumed.
+  int32 priority = 20;
+  // How the user approved the priority it has, in their words; empty for one
+  // that took no approval.
+  string priority_approval = 21;
+}
+
+message SetSessionPriorityRequest {
+  string id = 1;
+  // From -100 to 100, as CommandLimits.priority: low (-10), normal (0), high
+  // (10), urgent (20).
+  int32 priority = 2;
+  // How the user approved raising it, in their words. Raising a session's
+  // priority without it is refused.
+  string approval = 3;
 }
 
 message SessionWorkspace {
@@ -4252,6 +4276,26 @@ message HeartbeatResponse {
   // in-flight build (same recipe/base_id or a newer non-drifted base), the
   // worker adopts it and cancels its duplicate build.
   repeated SharedBase adopt_bases = 14;
+  // The live sessions whose priority is not 0 (Session.priority), by ID: the
+  // worker admits their commands by it. Every reply names them all, so a
+  // session left out is at 0.
+  map<string, int32> session_priorities = 15;
+  // The runs that this node's room is kept for though it has no command of
+  // theirs yet: queued commands of sessions with a lower priority wait. Like
+  // session_priorities, every reply names them all; empty while every session
+  // is at 0.
+  repeated KeptRoom kept_rooms = 16;
+}
+
+// KeptRoom is a run that waits at the controller for a node to have room, or
+// that the controller has placed there and whose command is yet to come.
+message KeptRoom {
+  // Its session, and the session's priority.
+  string session_id = 1;
+  int32 priority = 2;
+  // The memory the placed run needs: other work may start beside it. 0 for
+  // one that waits, which needs more room than there is, so nothing may.
+  int64 memory_bytes = 3;
 }
 
 // Non-secret summary of whether the organization has a centralized Cloudflare

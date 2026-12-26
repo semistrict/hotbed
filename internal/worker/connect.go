@@ -457,6 +457,8 @@ func heartbeatOnce(ctx context.Context, eng *Engine, cluster hotbedv1connect.Clu
 	}
 	eng.delivered(h)
 	eng.setProjects(reply.Projects, sent)
+	eng.setSessionPriorities(reply.SessionPriorities)
+	eng.setKeptRooms(reply.KeptRooms)
 	cfCtx, cancelCF := context.WithTimeout(ctx, cladefsHeartbeatLimit)
 	eng.applyCladefsHeartbeat(cfCtx, reply)
 	cancelCF()

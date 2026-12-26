@@ -8,6 +8,7 @@ import {
   duration,
   formatHotbedUrl,
   nodeName,
+  priorityLabel,
   useSessionDetailViewModel,
 } from "@hotbed/core";
 import { useMobileSession } from "../../src/auth/SessionProvider";
@@ -77,6 +78,9 @@ export default function SessionDetailScreen() {
               <KeyValueRow label="Session" value={vm.detail.session.id} mono />
               {vm.detail.session.agent ? <KeyValueRow label="Host" value={vm.detail.session.agent} mono /> : null}
               {vm.detail.session.model ? <KeyValueRow label="Model" value={vm.detail.session.model} mono /> : null}
+              {vm.detail.isLive && vm.detail.session.priority !== 0 ? (
+                <KeyValueRow label="Priority" value={priorityLabel(vm.detail.session.priority)} />
+              ) : null}
               <KeyValueRow label="Last active" value={ago(vm.detail.session.lastActiveAt, vm.detail.now)} mono />
               {vm.detail.isLive ? (
                 <KeyValueRow label="Idle left" value={duration(vm.detail.idleLeftMs / 1000)} mono />

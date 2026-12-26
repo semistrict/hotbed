@@ -177,6 +177,9 @@ const (
 	SessionServiceSearchSessionsProcedure = "/hotbed.v1.SessionService/SearchSessions"
 	// SessionServiceEndSessionProcedure is the procedure name of the SessionService's EndSession RPC.
 	SessionServiceEndSessionProcedure = "/hotbed.v1.SessionService/EndSession"
+	// SessionServiceSetSessionPriorityProcedure is the procedure name of the SessionService's
+	// SetSessionPriority RPC.
+	SessionServiceSetSessionPriorityProcedure = "/hotbed.v1.SessionService/SetSessionPriority"
 	// SessionServiceWatchSessionProcedure is the procedure name of the SessionService's WatchSession
 	// RPC.
 	SessionServiceWatchSessionProcedure = "/hotbed.v1.SessionService/WatchSession"
@@ -2439,6 +2442,13 @@ var (
 			Procedure:  SessionServiceEndSessionProcedure,
 		}
 	})
+	sessionServiceSetSessionPrioritySpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("SessionService").Methods().ByName("SetSessionPriority"),
+			Procedure:  SessionServiceSetSessionPriorityProcedure,
+		}
+	})
 	sessionServiceWatchSessionSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeServer,
@@ -2503,6 +2513,14 @@ type SessionServiceClient interface {
 	// A session nothing touches for an hour ends the same way; WatchSession
 	// keeps it alive.
 	EndSession(context.Context, *v1.EndSessionRequest) (*v1.Session, error)
+	// SetSessionPriority sets where a session's work stands while the nodes are
+	// full: every command it runs, those queued already too, goes ahead of the
+	// work of sessions with a lower one, whatever the commands' own priorities
+	// (CommandLimits.priority), which order work only between sessions of the
+	// same priority. Nothing running is preempted for it. Raising it puts the
+	// session ahead of everyone else's work, so it takes the user's approval;
+	// lowering it takes none.
+	SetSessionPriority(context.Context, *v1.SetSessionPriorityRequest) (*v1.Session, error)
 	// WatchSession streams the session's events after a cursor: first how it
 	// stands, then each new batch of events as it happens, and how it stands
 	// again as a keepalive when it has sent nothing for 5s. It ends when the
@@ -2580,6 +2598,14 @@ type SessionServiceHandler interface {
 	// A session nothing touches for an hour ends the same way; WatchSession
 	// keeps it alive.
 	EndSession(context.Context, *v1.EndSessionRequest) (*v1.Session, error)
+	// SetSessionPriority sets where a session's work stands while the nodes are
+	// full: every command it runs, those queued already too, goes ahead of the
+	// work of sessions with a lower one, whatever the commands' own priorities
+	// (CommandLimits.priority), which order work only between sessions of the
+	// same priority. Nothing running is preempted for it. Raising it puts the
+	// session ahead of everyone else's work, so it takes the user's approval;
+	// lowering it takes none.
+	SetSessionPriority(context.Context, *v1.SetSessionPriorityRequest) (*v1.Session, error)
 	// WatchSession streams the session's events after a cursor: first how it
 	// stands, then each new batch of events as it happens, and how it stands
 	// again as a keepalive when it has sent nothing for 5s. It ends when the
@@ -2618,6 +2644,7 @@ func RegisterSessionServiceHandler(server *connect.Server, svc SessionServiceHan
 		connect.Method{Spec: sessionServiceListSessionsSpec(), Handler: adapter.listSessions},
 		connect.Method{Spec: sessionServiceSearchSessionsSpec(), Handler: adapter.searchSessions},
 		connect.Method{Spec: sessionServiceEndSessionSpec(), Handler: adapter.endSession},
+		connect.Method{Spec: sessionServiceSetSessionPrioritySpec(), Handler: adapter.setSessionPriority},
 		connect.Method{Spec: sessionServiceWatchSessionSpec(), Handler: adapter.watchSession},
 		connect.Method{Spec: sessionServicePollSpec(), Handler: adapter.poll},
 		connect.Method{Spec: sessionServiceRecordCallsSpec(), Handler: adapter.recordCalls},
@@ -2663,6 +2690,10 @@ func (UnimplementedSessionServiceHandler) SearchSessions(context.Context, *v1.Se
 
 func (UnimplementedSessionServiceHandler) EndSession(context.Context, *v1.EndSessionRequest) (*v1.Session, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.SessionService.EndSession is not implemented")
+}
+
+func (UnimplementedSessionServiceHandler) SetSessionPriority(context.Context, *v1.SetSessionPriorityRequest) (*v1.Session, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.SessionService.SetSessionPriority is not implemented")
 }
 
 func (UnimplementedSessionServiceHandler) WatchSession(context.Context, *v1.WatchSessionRequest, SessionServiceWatchSessionServerStream) error {
@@ -2724,6 +2755,14 @@ func (c *sessionServiceClient) SearchSessions(ctx context.Context, req *v1.Searc
 func (c *sessionServiceClient) EndSession(ctx context.Context, req *v1.EndSessionRequest) (*v1.Session, error) {
 	var res v1.Session
 	if err := c.client.CallUnary(ctx, sessionServiceEndSessionSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *sessionServiceClient) SetSessionPriority(ctx context.Context, req *v1.SetSessionPriorityRequest) (*v1.Session, error) {
+	var res v1.Session
+	if err := c.client.CallUnary(ctx, sessionServiceSetSessionPrioritySpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -2825,6 +2864,18 @@ func (h sessionServiceHandler) endSession(ctx context.Context, _ connect.Spec, s
 		return err
 	}
 	res, err := h.svc.EndSession(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h sessionServiceHandler) setSessionPriority(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.SetSessionPriorityRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.SetSessionPriority(ctx, &req)
 	if err != nil {
 		return err
 	}

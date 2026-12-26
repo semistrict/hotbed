@@ -522,7 +522,7 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `--kind` |  | What it is, for history and build metrics: build, test, check, server or shell. |
 | `--soft-limit` |  | How long it runs before it is paused unless it has ended, such as 10m, counted from its start and again from each time an agent starts waiting on it (FollowLog with wait); 0 for no soft limit. |
 | `--hard-limit` |  | How long after its start it is stopped, paused or not, such as 2h; 0 for none. |
-| `--priority` |  | Scheduling priority: low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. Higher is admitted first; nothing running is preempted for it. |
+| `--priority` |  | Scheduling priority: low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. Higher is admitted first, among sessions of the same priority (Session.priority); nothing running is preempted for it. |
 | `--keep-idle` |  | Keep it running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after five minutes: for a command that rightly holds much memory while idle. |
 | `--queue-limit` |  | How long the command may stay queued waiting for capacity before it is cancelled, such as 90m; 0 uses the default (15m). |
 | `--bench` |  | Run it as a measurement: alone among measurements on the node, once running work leaves it room, on CPUs no other command uses, isolated for its whole run, never swapped or parked. |

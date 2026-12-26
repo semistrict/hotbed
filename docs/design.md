@@ -479,6 +479,24 @@ and reclaims the commands together, past Max it kills one of them inside the sli
 waits or loses a command but never takes the host down. The worker measures its memory within that
 bound. The measurement slice is outside it.
 
+**Priority.** What waits is ordered by its session's priority first (`hotbed session priority`, 0
+unless set), then by the command's own (`--priority`), then as above. An agent sets a command's
+itself; a session's is raised only with the user's approval, whose words the session keeps, so it
+outranks any a command has. Room goes to the highest in both places a run waits. On the worker, once a
+command waits for room, the work of sessions with a lower priority waits behind it, as all work does
+behind a measurement: otherwise small commands would keep taking the room a big one waits for. At
+the controller, a node that a waiting run needs is kept from runs of sessions with a lower priority
+(`cf-controller/src/capacity-waiters.ts`), CI jobs included, and only a node that will have room for
+that run once enough of the work there ends: not one too small for it, short of disk, or held up by
+the run's own busy workspace. Neither place sees the other's queue, so each is told of it. Every
+heartbeat's reply names the live sessions whose priority is not 0, so a change reaches commands queued
+already within one heartbeat, and the runs that the node's room is kept for though it has no command of
+theirs yet: one that waits at the controller, and those placed whose workspace is still made or synced.
+Lower sessions' queued commands leave them that room, but not base builds, which the run's workspace may
+wait for; and a worker whose controller stops answering forgets them after 30 s. The controller in turn
+does not count the queued commands a run goes before as taking the room it needs. Nothing running is
+stopped for any of it.
+
 ## Measurements
 
 `hotbed run --bench` makes a command a **measurement**: numbers taken from it are comparable with

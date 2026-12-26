@@ -38,6 +38,7 @@ hotbed poll                                      # what happened since the last 
 hotbed run --grep 'FAIL|panicked|test result' --tail 40 -- cargo test   # want a summary back? give hotbed the filter
 hotbed run -- bash -c 'hotbed-keep make 2>&1 | tail -3; hotbed-keep ./bench.sh 2>&1 | grep round'   # several commands, a filter each? hotbed-keep before each keeps all it wrote
 hotbed output CMD --grep 'FAIL|panicked' -C 3    # read its output, kept whole: --unfiltered for all of a filtered run's, --kept 2 for all its second hotbed-keep kept
+hotbed session priority high --approved 'yes, bump it'   # nodes full and this can't wait? ask the user first: ahead of every other session's work
 hotbed session end                               # ends session and reminds you to save any lessons learned
 ```
 
@@ -300,7 +301,18 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   want a run recorded as `build`, `test`, `check`, or `server`.
 - `--priority low|normal|high|urgent|N`: sets scheduling priority (default `normal` / `0`; `low` =
   `-10`, `high` = `10`, `urgent` = `20`, or any integer in `-100..100`). Higher-priority queued
-  commands admit ahead of lower-priority ones; nothing running is preempted for them.
+  commands admit ahead of lower-priority ones of sessions with the same priority (below); nothing
+  running is preempted for them.
+- **When the nodes are full and the session's work can't wait**, `hotbed session priority high`
+  (or `urgent`, or a number, as `--priority` takes) puts every command of the session, those queued
+  already too, ahead of all work of sessions with a lower priority, whatever `--priority` that has:
+  full nodes keep their next room for it, and nothing running is stopped. It pushes everyone else's
+  work back, so it is the user's call and never yours: ask them, saying what waits and why it is
+  urgent, and wait for their yes. This is no question to go ahead on with a best guess. Then pass
+  what they said: `--approved 'THEIR WORDS'`; it shows on the session. Set it back with
+  `hotbed session priority normal` once the urgent part is done (lowering takes no approval). It
+  ends with the session: one resumed, or the next one, starts at `normal`. The jobs of a
+  `hotbed ci run` queue by themselves and do not take the session's priority.
 - No per-command CPU or memory cgroup limits are imposed: commands use the full machine, and
   admission accounts for a command's expected peak (`--mem` or default reservation, growing to what
   it actually holds) while the host-level slice backstop and pressure holds protect the node.

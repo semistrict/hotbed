@@ -12,6 +12,11 @@ export function sessionState(s: Snapshot, session: Session): SessionState {
   return s.commands.some((c) => c.sessionId === session.id && isLive(c)) ? "working" : "idle";
 }
 
+/** A session's priority as `hotbed session priority` takes it: its word, or its number when it has none. */
+export function priorityLabel(priority: number): string {
+  return { [-10]: "low", 0: "normal", 10: "high", 20: "urgent" }[priority] ?? String(priority);
+}
+
 /** How long until an untouched live session is abandoned, in ms; 0 once it is due. */
 export function idleLeftMs(session: Session, now: number | bigint): number {
   return Math.max(0, Number(session.lastActiveAt) + SESSION_IDLE_MS - Number(now));

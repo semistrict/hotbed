@@ -3687,10 +3687,7 @@ export function createCIService(
 			}
 			// Always yield scheduled background CI when an interactive human/agent
 			// session is actively waiting for capacity on a matching architecture (#19101).
-			if (
-				run.event === "schedule" &&
-				ctrl.hasInteractiveCapacityWaiter?.(jobArch(job), nowForRetry)
-			) {
+			if (run.event === "schedule" && ctrl.capacityWaiters.waitingFor(jobArch(job))) {
 				continue;
 			}
 			if (launching.has(job.id) || batchSet.has(job.id)) continue;

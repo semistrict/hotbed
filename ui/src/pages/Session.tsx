@@ -20,6 +20,7 @@ import { T3ThreadTag } from "../components/T3ThreadTag";
 import { useActiveAgentsByThread } from "../lib/agents";
 import { resolvePersistentAgentAvatarSeed } from "../lib/persistentAgentAvatar";
 import { SessionStateLabel } from "../components/SessionLink";
+import { SessionPriorityTag } from "../components/SessionPriorityTag";
 import { IdleLeft } from "./Sessions";
 import { WorkspaceStateLabel } from "./Workspace";
 
@@ -123,6 +124,7 @@ function SessionView({ s, session, rows, commands }: { s: Snapshot; session: Ses
             </span>
           </>
         )}
+        <SessionPriorityTag session={session} />
         {persistentAgent && (
           <>
             <span>·</span>

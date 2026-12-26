@@ -243,7 +243,7 @@ func (e *Engine) Resume(ctx context.Context, id string, in Intervention) (*pb.Co
 // Start is someone's start of queued command id now: admission lets it past
 // what holds work on the node (memory, CPU and memory pressure, a full disk,
 // cladefsd's memory, a measurement waiting ahead of it), though not past what
-// it cannot start without (admissionBlockerFor). It is admitted at the next
+// it cannot start without (admissionBlocker). It is admitted at the next
 // step; until then, and while what it still waits for lasts, it stays queued.
 func (e *Engine) Start(ctx context.Context, id string, in Intervention) (*pb.Command, error) {
 	ctx = context.WithoutCancel(ctx)

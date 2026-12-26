@@ -20,7 +20,7 @@ export interface T3CodeThread {
 	url: string;
 }
 
-const SESSION_SELECT = `SELECT s.id, s.agent, p.name AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
+const SESSION_SELECT = `SELECT s.id, s.agent, p.name AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason, s.priority, s.priority_approval
 	FROM sessions s JOIN projects p ON p.id = s.project_id`;
 /** Throttle `sessions.last_active_at` SQLite updates (idle reaping is 1h). */
 const SESSION_TOUCH_THROTTLE_MS = 60_000;
@@ -73,6 +73,8 @@ export class SessionStore {
 	 * lifecycle / schedule-run state changes.
 	 */
 	private earliestLiveActiveAtCache: number | null | undefined = undefined;
+	/** The live sessions whose priority is not 0: every heartbeat's reply names them. */
+	private prioritiesCache: ReadonlyMap<string, number> | null = null;
 	private onSessionLifecycleChanged?: () => void;
 
 	constructor(
@@ -184,6 +186,7 @@ export class SessionStore {
 		this.recentCache = null;
 		this.byIdCache.clear();
 		this.liveT3Cache = null;
+		this.prioritiesCache = null;
 		this.earliestLiveActiveAtCache = undefined;
 		this.onSessionLifecycleChanged?.();
 	}
@@ -395,9 +398,38 @@ export class SessionStore {
 		}
 	}
 
+	/** The live sessions whose priority is not 0, by ID. */
+	priorities(): ReadonlyMap<string, number> {
+		if (this.prioritiesCache === null) {
+			const out = new Map<string, number>();
+			for (const r of this.sql.exec(
+				"SELECT id, priority FROM sessions INDEXED BY sessions_ended WHERE ended_at IS NULL AND priority != 0",
+			)) {
+				out.set(str(r.id), num(r.priority));
+			}
+			this.prioritiesCache = out;
+		}
+		return this.prioritiesCache;
+	}
+
+	setPriority(id: string, priority: number, approval: string): void {
+		this.sql.exec(
+			"UPDATE sessions SET priority = ?, priority_approval = ? WHERE id = ?",
+			priority,
+			approval,
+			id,
+		);
+		this.patchCachedSession(id, (s) => {
+			s.priority = priority;
+			s.priorityApproval = approval;
+		});
+		this.prioritiesCache = null;
+	}
+
+	/** Makes an ended session live again, at priority 0: what the user approved was for the work it ended. */
 	resume(id: string, nowMs: number): void {
 		this.sql.exec(
-			"UPDATE sessions SET ended_at = NULL, end_reason = '', last_active_at = ? WHERE id = ?",
+			"UPDATE sessions SET ended_at = NULL, end_reason = '', last_active_at = ?, priority = 0, priority_approval = '' WHERE id = ?",
 			nowMs,
 			id,
 		);
@@ -506,13 +538,13 @@ export class SessionStore {
 			// range-seek on sessions_ended instead of scanning every historical ended
 			// session via projects + sessions_project.
 			const rows = this.sql.rows(
-				`SELECT s.id, s.agent, p.name AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
+				`SELECT s.id, s.agent, p.name AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason, s.priority, s.priority_approval
 				 FROM (
-				   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+				   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason, priority, priority_approval
 				   FROM sessions INDEXED BY sessions_ended
 				   WHERE ended_at IS NULL
 				   UNION ALL
-				   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+				   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason, priority, priority_approval
 				   FROM sessions INDEXED BY sessions_ended
 				   WHERE ended_at >= ?
 				 ) s
@@ -542,13 +574,13 @@ export class SessionStore {
 			// historical session in the project. Splitting the two disjoint ranges into
 			// UNION ALL lets both branches range-seek on sessions_project(project_id, ended_at).
 			const rows = this.sql.rows(
-				`SELECT s.id, s.agent, ? AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
+				`SELECT s.id, s.agent, ? AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason, s.priority, s.priority_approval
 				 FROM (
-				   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+				   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason, priority, priority_approval
 				   FROM sessions INDEXED BY sessions_project
 				   WHERE project_id = ? AND ended_at IS NULL
 				   UNION ALL
-				   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+				   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason, priority, priority_approval
 				   FROM sessions INDEXED BY sessions_project
 				   WHERE project_id = ? AND ended_at >= ?
 				 ) s
@@ -767,6 +799,8 @@ export class SessionStore {
 					lastActiveAt: big(r.last_active_at),
 					endedAt: optBig(r.ended_at),
 					endReason: str(r.end_reason),
+					priority: num(r.priority),
+					priorityApproval: str(r.priority_approval),
 				}),
 			);
 		}

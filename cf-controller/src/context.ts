@@ -6,6 +6,7 @@ import {
 	CommandSchema,
 	CommandState,
 	DaemonLogLevel,
+	KeptRoomSchema,
 	ReleaseWorkspaceRequestSchema,
 	ReleaseWorkspaceResponseSchema,
 	ListCommandsRequestSchema,
@@ -20,6 +21,7 @@ import {
 	type CladefsStore,
 	type Command,
 	type HeartbeatRequest,
+	type KeptRoom,
 	type Node,
 	type Project,
 	type Resources,
@@ -30,6 +32,7 @@ import {
 import type { CallerIdentity } from "./auth.ts";
 import { describeSecrets } from "./cloud/cladefs-secrets.ts";
 import type { BuildDistributor } from "./builds.ts";
+import { CapacityWaiters } from "./capacity-waiters.ts";
 import type { CommandStoreClient } from "./command-do.ts";
 import type { WorkerStoreClient } from "./worker-do.ts";
 import { ErrorCode, codeOf, hotbedError } from "./errors.ts";
@@ -62,6 +65,14 @@ export const STREAM_KEEPALIVE_MS = 5_000;
 export const WORKER_RPC_TIMEOUT_MS = 30_000;
 export const LIVE_QUERY_TIMEOUT_MS = 2_000;
 const POST_READY_CLAIM_BRIDGE_MS = 15_000;
+
+/** Room on a node claimed for a workspace whose command is yet to come. */
+interface PendingClaim {
+	workspaceId: string;
+	nodeId: string;
+	memoryBytes: bigint;
+	diskBytes: bigint;
+}
 export const PROJECT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const REPO_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const STEP_NAME_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -143,38 +154,12 @@ export class ControllerContext {
 	/** Woken, by hostname, whenever a node's heartbeat changes what it can serve. */
 	readonly nodeChanges = new Wakeups();
 	readonly capacityChanges = new Wakeups();
-	/**
-	 * Interactive (non-CI) sessions currently waiting for worker capacity, keyed
-	 * by session ID with target arch (`""` = any) and a short TTL bridging the
-	 * client's retry loop between `waitCapacity` slices. Scheduled CI yields
-	 * matching architectures while any human/agent is waiting (#19101).
-	 */
-	readonly interactiveCapacityWaiters = new Map<string, { arch: string; untilMs: number }>();
-
-	markInteractiveCapacityWaiter(sessionId: string, arch: string, untilMs: number): void {
-		if (!sessionId) return;
-		this.interactiveCapacityWaiters.set(sessionId, { arch: arch.trim().toLowerCase(), untilMs });
-	}
-
-	clearInteractiveCapacityWaiter(sessionId: string): void {
-		if (!sessionId) return;
-		this.interactiveCapacityWaiters.delete(sessionId);
-	}
-
-	hasInteractiveCapacityWaiter(arch: string, nowMs = this.now()): boolean {
-		const target = arch.trim().toLowerCase();
-		let matched = false;
-		for (const [sid, waiter] of this.interactiveCapacityWaiters) {
-			if (waiter.untilMs <= nowMs) {
-				this.interactiveCapacityWaiters.delete(sid);
-				continue;
-			}
-			if (!target || !waiter.arch || waiter.arch === target) {
-				matched = true;
-			}
-		}
-		return matched;
-	}
+	/** The runs that wait for a node to have room for them. */
+	readonly capacityWaiters = new CapacityWaiters(
+		() => this.now(),
+		(id) => this.store.sessions.priorities().get(id) ?? 0,
+		() => this.capacityChanges.wake("*"),
+	);
 	/**
 	 * Caps how long placement waits for capacity; 0 leaves the
 	 * defaults. Only tests set it (POST /__test/config wakeWaitMs).
@@ -674,6 +659,63 @@ export class ControllerContext {
 			string,
 			{ memoryBytes: bigint; diskBytes: bigint; count: number; workspaceIds: Set<string> }
 		>();
+		for (const c of this.pendingClaims(views, nowMs)) {
+			const cur = out.get(c.nodeId);
+			if (cur) {
+				cur.memoryBytes += c.memoryBytes;
+				cur.diskBytes += c.diskBytes;
+				cur.count += 1;
+				cur.workspaceIds.add(c.workspaceId);
+			} else {
+				out.set(c.nodeId, {
+					memoryBytes: c.memoryBytes,
+					diskBytes: c.diskBytes,
+					count: 1,
+					workspaceIds: new Set([c.workspaceId]),
+				});
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * What a node is to keep room for though it has no command of it yet, so
+	 * that its queue does not give the room to a session with a lower priority:
+	 * the highest priority that waits for the node, and the runs placed there
+	 * whose workspace is still made or synced.
+	 */
+	keptRooms(nodeId: string): KeptRoom[] {
+		const priorities = this.store.sessions.priorities();
+		if (priorities.size === 0) return [];
+		const views = this.readonlyViews().filter((nv) => nv.node.id === nodeId);
+		const rooms: KeptRoom[] = [];
+		for (const nv of views) {
+			const next = this.capacityWaiters.next(nv.node.hostname);
+			if (next) {
+				rooms.push(create(KeptRoomSchema, { sessionId: next.session, priority: next.priority }));
+			}
+		}
+		for (const c of this.pendingClaims(views, this.now())) {
+			if (c.nodeId !== nodeId || !this.store.workspaces.isLive(c.workspaceId)) continue;
+			const sessionId = this.store.workspaces.get(c.workspaceId).session;
+			rooms.push(
+				create(KeptRoomSchema, {
+					sessionId,
+					priority: priorities.get(sessionId) ?? 0,
+					memoryBytes: c.memoryBytes > 0n ? c.memoryBytes : DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
+				}),
+			);
+		}
+		return rooms;
+	}
+
+	/**
+	 * The claims on nodes of runs placed there that have no live
+	 * command in views yet: pendingNodeClaims, less those that are over, and
+	 * the syncs of workspaces that had none.
+	 */
+	private pendingClaims(views: readonly ReadonlyNodeView[], nowMs: number): PendingClaim[] {
+		const out: PendingClaim[] = [];
 		if (this.pendingNodeClaims.size === 0 && this.syncingWS.size === 0) return out;
 		const liveCmdWsByNode = new Map<string, Set<string>>();
 		const vmNodes = new Set<string>();
@@ -697,22 +739,6 @@ export class ControllerContext {
 				}
 			}
 		}
-		const add = (nodeId: string, wsId: string, memoryBytes: bigint, diskBytes: bigint) => {
-			const cur = out.get(nodeId);
-			if (cur) {
-				cur.memoryBytes += memoryBytes;
-				cur.diskBytes += diskBytes;
-				cur.count += 1;
-				cur.workspaceIds.add(wsId);
-			} else {
-				out.set(nodeId, {
-					memoryBytes,
-					diskBytes,
-					count: 1,
-					workspaceIds: new Set([wsId]),
-				});
-			}
-		};
 		for (const [wsId, claim] of this.pendingNodeClaims) {
 			const isCreating = this.creatingWS.has(wsId);
 			const isSyncing = this.syncingWS.has(wsId);
@@ -727,14 +753,14 @@ export class ControllerContext {
 					continue;
 				}
 			}
-			add(claim.nodeId, wsId, claim.memoryBytes, claim.diskBytes);
+			out.push({ ...claim, workspaceId: wsId });
 		}
 		for (const [wsId, entry] of this.syncingWS) {
 			if (entry.count <= 0) continue;
-			if (out.get(entry.nodeId)?.workspaceIds.has(wsId)) continue;
+			if (out.some((c) => c.workspaceId === wsId && c.nodeId === entry.nodeId)) continue;
 			if (liveCmdWsByNode.get(entry.nodeId)?.has(wsId)) continue;
 			const mem = vmNodes.has(entry.nodeId) ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
-			add(entry.nodeId, wsId, mem, 0n);
+			out.push({ workspaceId: wsId, nodeId: entry.nodeId, memoryBytes: mem, diskBytes: 0n });
 		}
 		return out;
 	}

@@ -20,6 +20,7 @@ import {
 	type ProjectSteps,
 	type Workspace,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
+import type { RoomKeptFor } from "./capacity-waiters.ts";
 import { ErrorCode, HotbedError, hotbedError } from "./errors.ts";
 
 const MOVE_COST = 0.3;
@@ -185,6 +186,8 @@ export interface Candidate {
 	 * its disk, or predates saying so.
 	 */
 	diskRoom?: bigint;
+	/** The waiting run of a higher session priority that the node's next room is kept for. */
+	keptFor?: RoomKeptFor;
 }
 
 /** Whether the node holds new work on signal name (an admission signal's). */
@@ -254,6 +257,29 @@ function anotherWorkerFits(c: Candidate, p: Placement | undefined, fit: Candidat
 }
 
 /**
+ * Whether the node fits the run once enough of the work there ends: it is large
+ * enough, and lacks neither disk nor a working cladefsd, which that does not
+ * give it. mayRunAlone says whether an idle node takes it past the ceiling when
+ * no other is larger.
+ */
+function candidateCouldFit(
+	c: Candidate,
+	p: Placement | undefined,
+	fit: Candidate[],
+	mayRunAlone: boolean,
+): boolean {
+	return (
+		!candidateDiskShort(c, p) &&
+		!candidateHoldsOn(c, "disk-free") &&
+		!candidateHoldsOn(c, "cladefs-disk") &&
+		!candidateHoldsOn(c, "cladefsd") &&
+		(c.ram <= 0n ||
+			Number(candidateMemoryNeed(c, p)) <= Number(c.ram) * FULL_RAM_FRAC ||
+			(mayRunAlone && !anotherWorkerFits(c, p, fit)))
+	);
+}
+
+/**
  * Whether the node lacks, for long, what a new workspace needs: its cladefs
  * daemon refuses new cells while host memory is full, it is holding on memory
  * (full swap, memory reservation exhaustion, or memory PSI) or short of the
@@ -309,8 +335,11 @@ function candidateMemoryNeed(c: Candidate, p?: Placement): bigint {
 }
 
 export function candidateHasCapacity(c: Candidate, p?: Placement): boolean {
-	if (!c.tunnelConnected) return false;
-	if (c.mineBusy) return false;
+	return c.tunnelConnected && !c.mineBusy && !c.keptFor && candidateHasRoom(c, p);
+}
+
+/** Whether the node itself has room for the run now, whoever may take it. */
+function candidateHasRoom(c: Candidate, p?: Placement): boolean {
 	if (candidateHolds(c, p)) return false;
 	if (c.parked > 0) return false;
 	if (c.ram > 0n) {
@@ -697,6 +726,11 @@ export function buildCandidates(
 	projectScratchEpoch = 0n,
 	pendingByNode?: ReadonlyMap<string, PendingNodeResources>,
 	movable?: readonly MovableWorkspace[],
+	/**
+	 * Whether the node starts the run before queued command cmd, which then
+	 * neither takes room it could have nor counts as work it waits behind.
+	 */
+	goesBefore: (cmd: Command) => boolean = () => false,
 ): Candidate[] {
 	// Track active required base builds (cold or required incremental setup-step
 	// freshens) per (arch, runtime) across healthy online nodes so sibling nodes
@@ -862,9 +896,11 @@ export function buildCandidates(
 				if (vmFloor > need) need = vmFloor;
 				if (need > 0n) knownRunningMem += need;
 			} else if (cmd.state === CommandState.QUEUED) {
-				queued++;
 				if (cmd.workspaceId) accountedWorkspaces.add(cmd.workspaceId);
-				queuedMem += memLow > 0n ? memLow : vmFloor;
+				if (!goesBefore(cmd)) {
+					queued++;
+					queuedMem += memLow > 0n ? memLow : vmFloor;
+				}
 			} else if (cmd.state === CommandState.PARKED) {
 				parked++;
 				if (cmd.workspaceId) accountedWorkspaces.add(cmd.workspaceId);
@@ -1063,6 +1099,12 @@ export interface ChooseResult {
 	busyHosts?: string[];
 	/** Per-node explanation of why each eligible (and ruled-out) node cannot admit the run now. */
 	busyReasons?: string[];
+	/**
+	 * Of busyHosts, those that place the run once enough of the work there
+	 * ends. The others are too small for it, wait for more than that (disk,
+	 * their cladefsd), or have the session's own workspace, which is busy.
+	 */
+	fullHosts?: string[];
 	why: string;
 	err?: HotbedError;
 }
@@ -1084,6 +1126,11 @@ function candidateBusyReason(c: Candidate, p: Placement | undefined, fit: Candid
 	}
 	if (c.mineBusy) {
 		reasons.push("session workspace is busy");
+	}
+	if (c.keptFor) {
+		reasons.push(
+			`its next room is for session ${c.keptFor.session}, which has a higher priority (${c.keptFor.priority})`,
+		);
 	}
 	if (c.admission?.holding) {
 		for (const s of c.admission.signals) {
@@ -1114,6 +1161,26 @@ function candidateBusyReason(c: Candidate, p: Placement | undefined, fit: Candid
 		reasons.push(`RAM full (${formatMemBytes(c.ram)})`);
 	}
 	return reasons.length > 0 ? reasons.join("; ") : "currently full";
+}
+
+function everyNodeBusy(
+	ranked: Candidate[],
+	p: Placement | undefined,
+	fit: Candidate[],
+	mayRunAlone: boolean,
+): ChooseResult {
+	return {
+		allBusy: true,
+		busyHosts: ranked.map((c) => c.host),
+		busyReasons: ranked.map((c) => `${c.host}: ${candidateBusyReason(c, p, fit)}`),
+		fullHosts: ranked
+			.filter(
+				(c) =>
+					!c.mineBusy && !candidateHasRoom(c, p) && candidateCouldFit(c, p, ranked, mayRunAlone),
+			)
+			.map((c) => c.host),
+		why: "",
+	};
 }
 
 function hasReadyWorkspace(c: Candidate): boolean {
@@ -1182,29 +1249,17 @@ function pickFromFit(
 		}
 		return { chosen: primary, runnerUp, raceImmediate, why };
 	}
-	if (!pinned && waitForCapacity) {
-		return {
-			allBusy: true,
-			busyHosts: ranked.map((c) => c.host),
-			busyReasons: ranked.map((c) => `${c.host}: ${candidateBusyReason(c, p, fit)}`),
-			why: "",
-		};
-	}
+	if (!pinned && waitForCapacity) return everyNodeBusy(ranked, p, fit, false);
 	// Even on a single fit node (pinned) or a detached run (!waitForCapacity),
 	// a run whose new workspace a node lacks room for for long (its disk, its
 	// memory/swap, or its cladefs daemon's host memory, bucket or answers) does
 	// not go there to wait out the queue limit: it goes to one that only lacks
 	// room for now (e.g. CPU pressure), or, if every fit node lacks it, waits at
-	// the controller until any frees up.
-	const forkable = ranked.filter((c) => !candidateLacksRoomToFork(c, p, fit));
-	if (forkable.length === 0) {
-		return {
-			allBusy: true,
-			busyHosts: ranked.map((c) => c.host),
-			busyReasons: ranked.map((c) => `${c.host}: ${candidateBusyReason(c, p, fit)}`),
-			why: "",
-		};
-	}
+	// the controller until any frees up. Nor does it go to a node whose next
+	// room is kept for another run: that node's own queue knows nothing of runs
+	// waiting at the controller, and would give it the room.
+	const forkable = ranked.filter((c) => !c.keptFor && !candidateLacksRoomToFork(c, p, fit));
+	if (forkable.length === 0) return everyNodeBusy(ranked, p, fit, true);
 	return { chosen: forkable[0], why };
 }
 
@@ -1234,12 +1289,7 @@ export class CIMemoryQueue {
 				!c.mine &&
 				c.ram > 0n &&
 				candidateMemoryNeed(c, p) > 0n &&
-				!candidateDiskShort(c, p) &&
-				!candidateHoldsOn(c, "disk-free") &&
-				!candidateHoldsOn(c, "cladefs-disk") &&
-				!candidateHoldsOn(c, "cladefsd") &&
-				(Number(candidateMemoryNeed(c, p)) <= Number(c.ram) * FULL_RAM_FRAC ||
-					!anotherWorkerFits(c, p, fit)),
+				candidateCouldFit(c, p, fit, true),
 		);
 		const target =
 			targets.find((c) => c.view.node.id === prev?.node) ??
