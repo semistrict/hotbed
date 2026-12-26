@@ -159,9 +159,7 @@ func TestEngineSnapshotFromSnapshotAndScratchWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkspace scratch: %v", err)
 	}
-	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
-		t.Fatalf("scratch workspace state = %v (%s), want IDLE", ws.State, ws.Reason)
-	}
+	ws = waitForWorkspaceIdle(t, eng, ws)
 
 	// 2. Snapshot the scratch workspace (keeping it live).
 	snap, err := eng.SnapshotWorkspace(ctx, &pb.SnapshotWorkspaceRequest{
@@ -189,8 +187,9 @@ func TestEngineSnapshotFromSnapshotAndScratchWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkspace from_snapshot: %v", err)
 	}
-	if forked.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE || forked.BaseId != "snap-one" {
-		t.Fatalf("forked workspace = %+v, want IDLE with BaseId=snap-one", forked)
+	forked = waitForWorkspaceIdle(t, eng, forked)
+	if forked.BaseId != "snap-one" {
+		t.Fatalf("forked workspace = %+v, want BaseId=snap-one", forked)
 	}
 	if forked.CaptureBase {
 		t.Fatal("workspace forked from snapshot must never auto-capture as project base")
@@ -610,9 +609,7 @@ func TestSnapshotPreservesSetupStepHashesAndRepoTrees(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkspace orig: %v", err)
 	}
-	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
-		t.Fatalf("orig workspace state = %v (%s), want IDLE", ws.State, ws.Reason)
-	}
+	_ = waitForWorkspaceIdle(t, eng, ws)
 
 	// Simulate completed setup steps + synced checkout state on ws-orig.
 	eng.mu.Lock()
@@ -662,9 +659,7 @@ func TestSnapshotPreservesSetupStepHashesAndRepoTrees(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkspace from_snapshot: %v", err)
 	}
-	if forked.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
-		t.Fatalf("forked workspace state = %v (%s), want IDLE", forked.State, forked.Reason)
-	}
+	forked = waitForWorkspaceIdle(t, eng, forked)
 	if len(forked.Repos) != 1 || forked.Repos[0].Head != "deadbeef1111" || forked.Repos[0].Tree != "treeaaaa2222" {
 		t.Fatalf("forked repos = %+v, want head=deadbeef1111 tree=treeaaaa2222", forked.Repos)
 	}
@@ -706,4 +701,26 @@ func TestSnapshotPreservesSetupStepHashesAndRepoTrees(t *testing.T) {
 	if setupCmd == nil || setupCmd.cmd().Argv != "setup cladefs/160-bazel-build" {
 		t.Fatalf("setup command = %+v, want only cladefs/160-bazel-build", setupCmd)
 	}
+}
+
+// waitForWorkspaceIdle waits for an asynchronously prepared workspace to reach
+// IDLE, failing immediately if it enters FAILED or RELEASED (#20280).
+func waitForWorkspaceIdle(t *testing.T, eng *Engine, ws *pb.Workspace) *pb.Workspace {
+	t.Helper()
+	if ws.GetState() == pb.WorkspaceState_WORKSPACE_STATE_IDLE {
+		return ws
+	}
+	var got *pb.Workspace
+	eventuallyTrue(t, "workspace "+ws.GetId()+" to reach IDLE", func() bool {
+		cur, err := eng.Workspace(ws.GetId())
+		if err != nil {
+			return false
+		}
+		got = cur
+		if cur.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED || cur.State == pb.WorkspaceState_WORKSPACE_STATE_RELEASED {
+			t.Fatalf("workspace %s entered %v (%s), want IDLE", ws.GetId(), cur.State, cur.Reason)
+		}
+		return cur.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
+	})
+	return got
 }

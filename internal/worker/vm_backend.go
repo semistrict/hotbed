@@ -1898,7 +1898,7 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 		var health *guestdv1.HealthResponse
 		var healthErr error
 		if serr == nil && st.Running {
-			hctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			health, healthErr = c.Health(hctx)
 			cancel()
 		}

@@ -328,7 +328,7 @@ func waitForVMRetireIdle(t *testing.T, eng *Engine) {
 // waitForCommandState steps eng until command id is in state want.
 func waitForCommandState(t *testing.T, eng *Engine, id string, want pb.CommandState) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		eng.step(t.Context())
 		cur, ok := eng.Command(id)

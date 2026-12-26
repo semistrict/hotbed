@@ -160,8 +160,9 @@ func TestWorkerForgetsTheCellsOfTheBucketItsDaemonLeft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := eng.Workspace(ws.Id); got.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE || got.GetCladefsCell() == nil {
-		t.Fatalf("workspace before the move = %+v, want IDLE on a cell", got)
+	ws = waitForWorkspaceIdle(t, eng, ws)
+	if ws.GetCladefsCell() == nil {
+		t.Fatalf("workspace before the move = %+v, want IDLE on a cell", ws)
 	}
 	if held, _ := vmb.heldBases().get("cladefs"); held == nil || held.Ref.Cell != 777 {
 		t.Fatalf("held before the move = %+v, want cell 777", held)
