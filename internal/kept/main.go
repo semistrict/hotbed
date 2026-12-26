@@ -40,7 +40,8 @@ Keep everything a command writes, whatever its pipe lets through:
 
 It changes nothing else: the same output goes down the pipe, and COMMAND's exit
 status is its own. Errors are kept with 2>&1; without it they go where they
-went, to the run's own output. Read what was kept, during the run or after:
+went, to the run's own output. Like a filter, it ends once nothing COMMAND
+started holds its output any more. Read what was kept, during the run or after:
 
   hotbed output RUN --kept 1      the first command kept (--grep, --tail, ...)
   hotbed output RUN --kept all    all of them, each line marked with its number
@@ -131,54 +132,9 @@ func finish(rec *recorder, code *int) {
 	}
 }
 
-// pass copies from to stdout and to rec until it ends, or until stdout is
-// closed. Whichever end closes, the other is let go of too, so who is there
-// learns so as it would have without hotbed-keep between them. errs says that
-// what from carries is stderr as well.
-func pass(from *os.File, rec *recorder, errs bool) {
-	defer func() {
-		letGo(os.Stdout)
-		if errs {
-			letGo(os.Stderr)
-		}
-	}()
-	defer from.Close()
-	buf := make([]byte, 64<<10)
-	for {
-		n, err := from.Read(buf)
-		if n > 0 {
-			// Kept first: what comes after the pipe may stop everything. That
-			// the worker did not take it, finish says.
-			_, _ = rec.Write(buf[:n])
-			if _, werr := os.Stdout.Write(buf[:n]); werr != nil {
-				return
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-// letGo closes f, one of hotbed-keep's own, if it is a pipe: who is at its
-// other end may be waiting for that, with the command still to run on, or
-// some of its output still to be sent.
-func letGo(f *os.File) {
-	if st, err := f.Stat(); err != nil || st.Mode()&(fs.ModeNamedPipe|fs.ModeSocket) == 0 {
-		return
-	}
-	// Not left closed: whatever is opened next would be f.
-	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
-	if err != nil {
-		return
-	}
-	defer null.Close()
-	_ = unix.Dup2(int(null.Fd()), int(f.Fd()))
-}
-
 // runKept runs args, its output passed on and kept, and returns its exit
-// status as a shell has it. Like the pipe it stands in, it waits until
-// nothing holds the output any more.
+// status as a shell has it. Like who reads the pipe it stands in, it waits
+// until nothing holds the output any more; not, though, once they left.
 func runKept(args []string, rec *recorder) int {
 	path, code, err := look(args[0])
 	if err != nil {
@@ -217,7 +173,12 @@ func runKept(args []string, rec *recorder) int {
 		// has it (in the background, an interrupt), but may choose not to.
 		signal.Notify(signals, ignored...)
 	}
+	// Both are the command's alone now: what hotbed-keep still has to say is
+	// in the run's record too.
 	letGo(os.Stdin)
+	if !errs {
+		letGo(os.Stderr)
+	}
 	go passSignals(signals, cmd.Process, leaveGroup())
 	passed := make(chan struct{})
 	go func() {

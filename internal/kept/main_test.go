@@ -35,6 +35,19 @@ func TestMain(m *testing.M) {
 		<-got
 		fmt.Println("interrupted")
 		os.Exit(0)
+	case untilClosed:
+		signal.Ignore(syscall.SIGPIPE)
+		block, n := bytes.Repeat([]byte("0123456\n"), 512), 0
+		for {
+			if _, err := os.Stdout.Write(block); err != nil {
+				break
+			}
+			n++
+		}
+		if err := os.WriteFile("wrote", fmt.Append(nil, n*len(block)), 0o644); err != nil {
+			panic(err)
+		}
+		os.Exit(0)
 	case interrupts:
 		signal.Notify(got, os.Interrupt)
 		fmt.Fprintln(os.Stderr, "ready")
@@ -46,11 +59,13 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// Programs on a testRun's PATH: one runs until it is interrupted, the other
-// also says how often it was.
+// Programs on a testRun's PATH: one runs until it is interrupted, another
+// also says how often it was, and the last writes until it cannot, leaving
+// how much it could in a file.
 const (
 	interrupted = "until-interrupted"
 	interrupts  = "count-interrupts"
+	untilClosed = "write-until-closed"
 )
 
 // A testRun is a run hotbed-keep keeps output for: its worker's side, and a
@@ -74,7 +89,7 @@ func newTestRun(t *testing.T) *testRun {
 	must(t, err)
 	bin := t.TempDir()
 	must(t, Install(bin, exe))
-	for _, name := range []string{interrupted, interrupts} {
+	for _, name := range []string{interrupted, interrupts, untilClosed} {
 		must(t, os.Symlink(exe, filepath.Join(bin, name)))
 	}
 	r := &testRun{log: newTestLog(t, cmdlog.Limit{Head: 16 << 20, Tail: 16 << 20}), ended: map[int32]*pb.KeptCommand{}}
@@ -123,13 +138,27 @@ func (r *testRun) recording() error {
 func (r *testRun) bash(t *testing.T, script string) (stdout, stderr string, exit int) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-	var out, errs bytes.Buffer
-	cmd.Env, cmd.Stdout, cmd.Stderr = r.env, &out, &errs
+	// Files, as a run's are: a pipe's reader would wait for what the script
+	// left running too.
+	logs := [2]*os.File{}
+	for i := range logs {
+		f, err := os.Create(filepath.Join(t.TempDir(), "log"))
+		must(t, err)
+		defer f.Close()
+		logs[i] = f
+	}
+	cmd.Env, cmd.Stdout, cmd.Stderr = r.env, logs[0], logs[1]
 	cmd.Dir, cmd.SysProcAttr = t.TempDir(), &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
 		t.Fatal(err)
 	}
-	return out.String(), errs.String(), cmd.ProcessState.ExitCode()
+	var wrote [2]string
+	for i, f := range logs {
+		b, err := os.ReadFile(f.Name())
+		must(t, err)
+		wrote[i] = string(b)
+	}
+	return wrote[0], wrote[1], cmd.ProcessState.ExitCode()
 }
 
 // kept is what command n wrote, as it was kept.
@@ -163,7 +192,7 @@ func TestScriptRunsAsWritten(t *testing.T) {
 		{"substitution", `x=$(KEEP echo hi); echo "[$x]"`, "hi\n", 0},
 		{"no pipe", `KEEP echo x`, "x\n", 0},
 		{"killed", `KEEP sh -c 'echo x; kill -9 $$' | cat; echo "${PIPESTATUS[*]}"`, "x\n", 137},
-		{"head", `set -o pipefail; KEEP sh -c 'echo 1; sleep 0.3; echo 2; sleep 0.3; echo 3; echo never > ran' | head -1; echo $?; cat ran`, "1\n2\n", 141},
+		{"head", `set -o pipefail; KEEP sh -c 'echo 1; sleep 0.3; echo 2; sleep 0.3; echo 3; echo never > ran' | head -1; echo $?; cat ran`, "1\n", 141},
 		{"no #! line", `echo 'echo as a script $1' > s; chmod +x s; KEEP ./s x | cat`, "as a script x\n", 0},
 		{"not executable", `touch s; KEEP ./s 2>/dev/null; echo $?`, "hotbed-keep: ./s: permission denied\n", 126},
 		{"not found", `KEEP no-such-program 2>/dev/null; echo $?`, "", 127},
@@ -329,6 +358,11 @@ func TestLetsGoOfThePipes(t *testing.T) {
 		"both":       `KEEP sh -c 'echo ready; exec 1>&- 2>&-; ` + until + `' 2>&1 | (cat; touch done)`,
 		"its input":  `(trap '' PIPE; echo ready; while echo more 2>/dev/null; do sleep 0.05; done; touch done) | KEEP sh -c 'read x; echo $x; exec 0<&-; ` + until + `'`,
 		"a pipe":     `sh -c 'echo ready; exec 1>&-; ` + until + `' | PIPE (cat; touch done)`,
+		"its errors": `KEEP sh -c 'echo ready >&2; exec 2>&-; ` + until + `' 2>&1 >/dev/null | (cat; touch done)`,
+		// Nor does it wait for what a command left behind, silent, once no one
+		// reads what that might yet say.
+		"one left running":           `KEEP sh -c '(` + until + `) & echo ready' 2>&1 | head -1; touch done; while [ ! -s ran ]; do sleep 0.05; done`,
+		"one left running in a pipe": `sh -c '(` + until + `) & echo ready' | PIPE (head -1); touch done; while [ ! -s ran ]; do sleep 0.05; done`,
 	} {
 		for _, keep := range []string{"", Name} {
 			t.Run(name+" "+keep, func(t *testing.T) {
@@ -343,6 +377,63 @@ func TestLetsGoOfThePipes(t *testing.T) {
 					t.Errorf("the script shows %q (%q)", out, errs)
 				}
 			})
+		}
+	}
+}
+
+// Whoever reads a command's output may leave before the command is done, with
+// some of what it wrote on its way to them. All of that is kept, and its next
+// write fails, as it would have.
+func TestKeepsWhatWasWrittenAsTheReaderLeft(t *testing.T) {
+	t.Parallel()
+	for name, script := range map[string]string{
+		"a command":            `hotbed-keep write-until-closed 2>&1 | sleep 0.5; cat wrote`,
+		"a pipe":               `write-until-closed 2>&1 | hotbed-keep | sleep 0.5; cat wrote`,
+		"a command, at once":   `hotbed-keep write-until-closed 2>&1 | head -c 1 >/dev/null; cat wrote`,
+		"a command, under way": `hotbed-keep write-until-closed 2>&1 | head -c 1000000 >/dev/null; cat wrote`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newTestRun(t)
+			out, errs, _ := r.bash(t, script)
+			if got := len(r.kept(t, 1)); out == "" || out == "0" || fmt.Sprint(got) != out {
+				t.Errorf("of the %s bytes it wrote, %d are kept (%q)", out, got, errs)
+			}
+			if c := r.ended[1]; !c.Ended || c.Lost != "" {
+				t.Errorf("it is recorded as %v, want it whole", c)
+			}
+		})
+	}
+}
+
+// Where a pipe can only be read, not copied, what its writer adds as that
+// makes room is read too; and when the writer does not stop, that is said.
+func TestReadLast(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		writes int // of 64 KiB each
+		whole  bool
+	}{{0, true}, {1, true}, {2, true}, {10, true}, {1 << 20, false}} {
+		r, w, err := os.Pipe()
+		must(t, err)
+		wrote := make(chan int)
+		go func() {
+			defer w.Close()
+			total := 0
+			for range tc.writes {
+				n, err := w.Write(make([]byte, 64<<10))
+				total += n
+				if err != nil {
+					break
+				}
+			}
+			wrote <- total
+		}()
+		time.Sleep(50 * time.Millisecond) // until the pipe is full
+		rest, whole := readLast(r)
+		// One that is to write on for good may pause all the same.
+		if total := <-wrote; tc.whole && !whole || whole && len(rest) != total || len(rest) > total {
+			t.Errorf("of the %d bytes written it read %d, and calls that whole: %v", total, len(rest), whole)
 		}
 	}
 }

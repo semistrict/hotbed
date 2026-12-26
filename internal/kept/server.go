@@ -15,7 +15,8 @@ import (
 //	POST /kept?id=ID           the command, as a shell line -> {"number": N}
 //	POST /kept/N?offset=OFF    what it wrote from its byte OFF on
 //	POST /kept/N/end?exit=CODE how it ended; no exit for a pipe, and
-//	                           lost=WHY when the rest of it could not be sent
+//	                           lost=WHY when the rest of what it wrote is
+//	                           not here
 //
 // Each may be sent again when its answer was lost. A VM's hotbed-keep is as
 // old as its boot, so the worker must go on answering these.

@@ -47,6 +47,7 @@ type recorder struct {
 	say    func(format string, args ...any)
 	giveUp time.Duration
 	n      int32
+	cut    string // why the command's last words may be missing, though all of buf was sent
 
 	wake chan struct{} // signalled as more is written
 	done chan struct{} // closed once no more comes
@@ -122,6 +123,8 @@ func (r *recorder) finish(code *int) error {
 	if r.failed != nil {
 		how.Set("lost", r.failed.Error())
 		patience = min(patience, lastWord)
+	} else if r.cut != "" {
+		how.Set("lost", r.cut)
 	}
 	_, err := r.post(fmt.Sprintf("/%d/end?%s", r.n, how.Encode()), nil, patience)
 	return cmp.Or(r.failed, err)

@@ -5759,8 +5759,9 @@ export type KeptCommand = Message<"hotbed.v1.KeptCommand"> & {
   exitCode?: number | undefined;
 
   /**
-   * Why the rest of what it wrote is not kept, its worker having refused it
-   * or been out of reach for minutes; empty when it is all there.
+   * Why the rest of what it wrote is not kept: its worker refused it, or was
+   * out of reach for minutes, or (on macOS) it wrote on, without a pause, as
+   * what read its output left. Empty when it is all there.
    *
    * @generated from field: string lost = 4;
    */
