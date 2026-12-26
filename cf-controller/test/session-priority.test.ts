@@ -1,14 +1,20 @@
 import { create } from "@bufbuild/protobuf";
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vite-plus/test";
+import { CapacityWaiters } from "../src/capacity-waiters.ts";
+import type { ControllerContext } from "../src/context.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
-import { StampSchema } from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { SetSessionPriorityRequestSchema, StampSchema } from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { createSessionService } from "../src/services/sessions.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 
-const inController = <T>(name: string, fn: (store: ControllerStore) => T) =>
+const inContext = <T>(name: string, fn: (ctrl: ControllerContext) => T) =>
 	runInDurableObject((env as unknown as ControllerEnv).CONTROLLER.getByName(name), (instance) =>
-		fn((instance as unknown as { store: ControllerStore }).store),
+		fn((instance as unknown as { ctrl: ControllerContext }).ctrl),
 	);
+
+const inController = <T>(name: string, fn: (store: ControllerStore) => T) =>
+	inContext(name, (ctrl) => fn(ctrl.store));
 
 describe("session priorities", () => {
 	it("names the live sessions whose priority is not 0, and forgets one with the work it was for", async () => {
@@ -92,6 +98,34 @@ describe("session priorities", () => {
 			// Ending the asking session drops its elevated priority and its children's.
 			store.sessions.endAndWorkspaces("asking-elk", "done", 2_000);
 			expect(store.sessions.priorities()).toEqual(new Map());
+		});
+	});
+
+	it("has a restarted controller keep the place of a session raised between a refusal and its retry, if its time is not up (#20327)", async () => {
+		await inContext("session-priority-restart-test", async (ctrl) => {
+			const { sessions, projects, meta } = ctrl.store;
+			projects.add("prio", ["github.com/semistrict/prio"], create(StampSchema, { at: 1_000n }));
+			const now = ctrl.now();
+			const waits = { "back-elk": now + 60_000, "gone-owl": now - 1 };
+			for (const [id, untilMs] of Object.entries(waits)) {
+				sessions.start(id, "agent", "prio", { id: "", url: "" }, now);
+				ctrl.capacityWaiters.turn().retry({ session: id, arch: "", hosts: [id], untilMs });
+			}
+			// No place changes from here on: raising them is what writes them down.
+			for (const id of Object.keys(waits)) {
+				await createSessionService(ctrl).setSessionPriority!(
+					create(SetSessionPriorityRequestSchema, { id, priority: 10, approval: "yes, bump it" }),
+					{} as never,
+				);
+			}
+			const restarted = new CapacityWaiters(
+				() => now,
+				(id) => sessions.priorities().get(id) ?? 0,
+				() => {},
+				meta,
+			);
+			expect(restarted.next("back-elk")).toEqual({ session: "back-elk", priority: 10 });
+			expect(restarted.next("gone-owl")).toBeUndefined();
 		});
 	});
 });

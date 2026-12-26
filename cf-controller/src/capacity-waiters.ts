@@ -1,3 +1,26 @@
+import type { MetaKV } from "./builds.ts";
+
+/** The key in kv_meta of the waits to remember across a restart. */
+const REMEMBERED_KEY = "capacity-waiters";
+
+/**
+ * How long a restarted controller keeps the places of the runs that waited at
+ * the one before: long enough for their clients to ask again. As long as a
+ * worker keeps the room it was last told of (keptRoomsFor).
+ */
+const RETURN_MS = 30_000;
+
+/** A place in line as remembered. */
+interface RememberedWait extends Omit<CapacityWait, "untilMs"> {
+	/** The end of one a restart left, which another does not put off; none while its client is here. */
+	untilMs?: number;
+}
+
+/** A wait that a restart left, by the key it is kept under: no client's to replace or end. */
+class LeftWait {
+	constructor(readonly untilMs: number) {}
+}
+
 /** A run that waits at the controller for a node to have room for it. */
 export interface CapacityWait {
 	/** The session whose run it is. */
@@ -24,8 +47,11 @@ function normalArch(arch: string): string {
  * The agents' and the user's runs that wait for room on a node, CI jobs (which
  * queue by themselves) left out. The nodes' next room is theirs before that of
  * a session with a lower priority (Session.priority) or of scheduled CI
- * (#19101). They wait in memory only: a client whose controller restarts asks
- * again.
+ * (#19101). They wait in memory: a client whose controller restarts asks again.
+ * Meanwhile the room would go to others, so the places of sessions with a raised
+ * priority, few and seldom, are written down (#20327). Which client a place was
+ * of is not known after a restart, so it stands until its time is up, though
+ * its run may be placed before that.
  */
 export class CapacityWaiters {
 	private readonly waits = new Map<unknown, CapacityWait>();
@@ -36,7 +62,16 @@ export class CapacityWaiters {
 		readonly priorityOf: (sessionId: string) => number,
 		/** Called when room kept from others no longer is: they are to look again. */
 		private readonly onRoomFreed: () => void,
-	) {}
+		/** Outlives the controller; without one, a restart forgets who waits. */
+		private readonly memory?: MetaKV,
+	) {
+		for (const { untilMs = now() + RETURN_MS, ...w } of JSON.parse(
+			memory?.get(REMEMBERED_KEY) || "[]",
+		) as RememberedWait[]) {
+			this.waits.set(new LeftWait(untilMs), { ...w, untilMs });
+		}
+		this.remember();
+	}
 
 	/** A run's place in line, from its placement's start to its end. */
 	turn(): CapacityTurn {
@@ -78,6 +113,7 @@ export class CapacityWaiters {
 		if (!wait.session) return;
 		this.waits.delete(instead);
 		this.waits.set(key, { ...wait, arch: normalArch(wait.arch) });
+		this.remember();
 	}
 
 	/** Forgets the wait under key; CapacityTurn's to call. */
@@ -85,16 +121,42 @@ export class CapacityWaiters {
 		const gone = this.waits.get(key);
 		if (!gone) return;
 		this.waits.delete(key);
+		this.remember();
 		const priority = this.priorityOf(gone.session);
 		if (this.live().some((w) => this.priorityOf(w.session) < priority)) this.onRoomFreed();
 	}
 
 	private live(): CapacityWait[] {
-		const now = this.now();
-		for (const [key, w] of this.waits) {
-			if (w.untilMs <= now) this.waits.delete(key);
-		}
+		if (this.prune()) this.remember();
 		return [...this.waits.values()];
+	}
+
+	/** Forgets the waits whose time is up, and says whether there were any. */
+	private prune(): boolean {
+		const now = this.now();
+		let gone = false;
+		for (const [key, w] of this.waits) {
+			if (w.untilMs <= now) gone = this.waits.delete(key);
+		}
+		return gone;
+	}
+
+	/**
+	 * Writes down the places of the sessions with a raised priority, if they
+	 * changed: also to be called when a session's priority did.
+	 */
+	remember(): void {
+		if (!this.memory) return;
+		this.prune();
+		const places = new Set<string>();
+		for (const [key, { session, arch, hosts }] of this.waits) {
+			if (this.priorityOf(session) <= 0) continue;
+			const untilMs = key instanceof LeftWait ? key.untilMs : undefined;
+			const place: RememberedWait = { session, arch, hosts: [...hosts].sort(), untilMs };
+			places.add(JSON.stringify(place));
+		}
+		const next = `[${[...places].sort().join(",")}]`;
+		if (next !== (this.memory.get(REMEMBERED_KEY) || "[]")) this.memory.set(REMEMBERED_KEY, next);
 	}
 }
 

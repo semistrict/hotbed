@@ -1,13 +1,15 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import type { MetaKV } from "../src/builds.ts";
 import { CapacityWaiters, type CapacityWait } from "../src/capacity-waiters.ts";
 
-function setup(priorities: Record<string, number> = {}) {
-	const clock = { now: 1_000 };
+function setup(priorities: Record<string, number> = {}, memory?: MetaKV, now = 1_000) {
+	const clock = { now };
 	const freed = vi.fn();
 	const waiters = new CapacityWaiters(
 		() => clock.now,
 		(id) => priorities[id] ?? 0,
 		freed,
+		memory,
 	);
 	const wait = (session: string, over: Partial<CapacityWait> = {}): CapacityWait => ({
 		session,
@@ -89,6 +91,87 @@ describe("CapacityWaiters", () => {
 		plain.wait(wait("owl"));
 		raised.done("elk");
 		expect(freed).toHaveBeenCalledOnce();
+	});
+
+	describe("across a controller's restart (#20327)", () => {
+		function kv() {
+			const values = new Map<string, string>();
+			const set = vi.fn((key: string, value: string) => void values.set(key, value));
+			return { get: (key: string) => values.get(key) ?? null, set };
+		}
+		const raised = () => ({ elk: 10 });
+
+		it("keeps raised sessions' places for a while, whichever client is back first", () => {
+			const memory = kv();
+			const before = setup(raised(), memory);
+			for (const host of ["a", "b"]) {
+				before.waiters.turn().wait(before.wait("elk", { hosts: [host] }));
+			}
+			before.waiters.turn().wait(before.wait("owl", { hosts: ["c"] }));
+
+			const back = setup(raised(), memory);
+			expect(back.waiters.next("a")).toEqual({ session: "elk", priority: 10 });
+			expect(back.waiters.keptFor("a", "elk")).toBeUndefined();
+			expect(back.waiters.next("c")).toBeUndefined();
+			// One is placed; the other's client is still to ask.
+			const turn = back.waiters.turn();
+			turn.wait(back.wait("elk"));
+			turn.done("elk");
+			expect(back.waiters.next("b")?.session).toBe("elk");
+
+			back.clock.now += 29_999;
+			expect(back.waiters.next("b")?.session).toBe("elk");
+			back.clock.now += 1;
+			expect(back.waiters.next("a")).toBeUndefined();
+			expect(back.waiters.next("b")).toBeUndefined();
+		});
+
+		it("remembers no place that was given up", () => {
+			const memory = kv();
+			const before = setup(raised(), memory);
+			const turn = before.waiters.turn();
+			turn.wait(before.wait("elk"));
+			turn.done("elk");
+			expect(setup(raised(), memory).waiters.next("a")).toBeUndefined();
+		});
+
+		it("does not put off the end of a place with every restart", () => {
+			const memory = kv();
+			const before = setup(raised(), memory);
+			before.waiters.turn().wait(before.wait("elk"));
+			const start = before.clock.now;
+			for (const [after, kept] of [
+				[0, true],
+				[25_000, true],
+				[31_000, false],
+			] as const) {
+				const again = setup(raised(), memory, start + after);
+				if (after > 0) expect(!!again.waiters.next("a")).toBe(kept);
+			}
+		});
+
+		it("remembers the place of a session raised between a refusal and its retry", () => {
+			const memory = kv();
+			const before = setup({}, memory);
+			before.waiters.turn().retry(before.wait("elk"));
+			expect(setup(raised(), memory).waiters.next("a")).toBeUndefined();
+			before.priorities.elk = 10;
+			before.waiters.remember();
+			expect(setup(raised(), memory).waiters.next("a")?.session).toBe("elk");
+		});
+
+		it("writes only when a raised session's place changes", () => {
+			const memory = kv();
+			const { waiters, wait } = setup(raised(), memory);
+			const plain = waiters.turn();
+			plain.wait(wait("owl"));
+			plain.done("owl");
+			expect(memory.set).not.toHaveBeenCalled();
+			const turn = waiters.turn();
+			for (let i = 0; i < 3; i++) turn.wait(wait("elk", { untilMs: 20_000 + i }));
+			turn.retry(wait("elk"));
+			expect(memory.set).toHaveBeenCalledOnce();
+		});
 	});
 
 	it("matches architectures as scheduled CI asks", () => {

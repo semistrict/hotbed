@@ -449,6 +449,7 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 		listeners = append(listeners, l)
 	}
 
+	eng.HoldUntilHeard()
 	g, gctx := errgroup.WithContext(ctx)
 	for _, l := range listeners {
 		g.Go(func() error {

@@ -157,11 +157,7 @@ export class ControllerContext {
 	readonly nodeChanges = new Wakeups();
 	readonly capacityChanges = new Wakeups();
 	/** The runs that wait for a node to have room for them. */
-	readonly capacityWaiters = new CapacityWaiters(
-		() => this.now(),
-		(id) => this.store.sessions.priorities().get(id) ?? 0,
-		() => this.capacityChanges.wake("*"),
-	);
+	readonly capacityWaiters: CapacityWaiters;
 	/**
 	 * Caps how long placement waits for capacity; 0 leaves the
 	 * defaults. Only tests set it (POST /__test/config wakeWaitMs).
@@ -299,6 +295,12 @@ export class ControllerContext {
 		this.allowLocalRepos = opts.allowLocalRepos ?? false;
 		this.nowFn = opts.nowFn ?? (() => Date.now());
 		this.bootedAtMs = this.nowFn();
+		this.capacityWaiters = new CapacityWaiters(
+			() => this.now(),
+			(id) => this.store.sessions.priorities().get(id) ?? 0,
+			() => this.capacityChanges.wake("*"),
+			this.store.meta,
+		);
 	}
 
 	now(): number {

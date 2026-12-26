@@ -507,7 +507,10 @@ heartbeat's reply names the live sessions whose priority is not 0, so a change r
 already within one heartbeat, and the runs that the node's room is kept for though it has no command of
 theirs yet: one that waits at the controller, and those placed whose workspace is still made or synced.
 Lower sessions' queued commands leave them that room, but not base builds, which the run's workspace may
-wait for; and a worker whose controller stops answering forgets them after 30 s. The controller in turn
+wait for; and a worker whose controller stops answering forgets them after 30 s. Neither side's restart
+lets others past: the controller stores the places of raised sessions and keeps them for 30 s after it
+starts, for their clients to ask again, and a worker that starts holds queued work until the controller
+has told it who goes first, for 30 s at most. The controller in turn
 does not count the queued commands a run goes before as taking the room it needs. Nothing running is
 stopped for any of it. A CI run's jobs work in sessions of their own, which take the priority of the
 session that started the run (`parent_session_id`) as it is at the time; a run from a schedule or a

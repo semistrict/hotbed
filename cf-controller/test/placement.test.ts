@@ -2215,9 +2215,9 @@ describe("syncing workspace placement reservations (#19275)", () => {
 		};
 	}
 
-	function mkCtrl(nowRef: { ms: number }): ControllerContext {
+	function mkCtrl(nowRef: { ms: number }, store: object = {}): ControllerContext {
 		return new ControllerContext({
-			store: {} as never,
+			store: store as never,
 			commands: {} as never,
 			workers: {} as never,
 			tunnel: { isConnected: () => true } as never,
@@ -2403,6 +2403,27 @@ describe("syncing workspace placement reservations (#19275)", () => {
 			create(CommandSchema, { id: "c1", workspaceId: "ws-raised", state: CommandState.QUEUED }),
 		];
 		expect(kept("n-ubu1")).toEqual([]);
+	});
+
+	it("goes on keeping room for a raised session's run after a restart, until its client asks again (#20327)", () => {
+		const values = new Map<string, string>();
+		const start = () => {
+			const ctrl = mkCtrl(
+				{ ms: 3_000_000 },
+				{
+					meta: {
+						get: (key: string) => values.get(key) ?? null,
+						set: (key: string, value: string) => void values.set(key, value),
+					},
+					sessions: { priorities: () => new Map([["raised", 10]]) },
+				},
+			);
+			ctrl.readonlyViews = () => [mkVmView("n-ubu1", "ubu1", 16, 20n, {})];
+			return ctrl;
+		};
+		const wait = { session: "raised", arch: "", hosts: ["ubu1"], untilMs: 3_060_000 };
+		start().capacityWaiters.turn().wait(wait);
+		expect(start().keptRooms("n-ubu1")).toMatchObject([{ sessionId: "raised", priority: 10 }]);
 	});
 
 	it("accounts for syncing workspaces from nv.workspaces without double-counting live commands or base R2 uploads", () => {

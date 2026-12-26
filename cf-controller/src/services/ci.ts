@@ -4869,7 +4869,6 @@ export function createCIService(
 				}
 				if (job.status === "queued" || job.status === "running") {
 					launchingAbort.get(job.id)?.abort();
-					forgetRetries(job.id);
 					if (dedupReason) {
 						ctrl.store.ci.updateJob(job.id, {
 							status: "completed",
@@ -4898,6 +4897,9 @@ export function createCIService(
 				durationMs: run.startedAt > 0 ? Math.max(0, nowMs - run.startedAt) : 0,
 			});
 		});
+		// Not in the transaction: were it rolled back, the jobs would still be
+		// queued, without their place in line.
+		for (const id of cancelledJobIds) forgetRetries(id);
 
 		for (const item of toStop) {
 			if (item.commandId) {

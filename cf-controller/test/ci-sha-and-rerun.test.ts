@@ -11,7 +11,7 @@ import {
 } from "@connectrpc/connect";
 import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { signGitHubWebhookBody } from "../src/ci-github.ts";
 import {
 	GzippedBodyTooLargeError,
@@ -960,6 +960,41 @@ describe("PR priority over scheduled workflows", () => {
 		await h.runner.tickCI();
 		await h.flush();
 		expect(nightly("check").status).toBe("running");
+	});
+
+	it("gives up a cancelled job's place in line only once the cancellation is stored (#20327)", async () => {
+		const h = makeInMemoryCIHarness();
+		const pr = await start(h, "pull_request", check);
+		const { id, runId } = pr("check");
+		const { capacityWaiters, store } = h.ctrl;
+		capacityWaiters.set(
+			id,
+			{ session: "elk", arch: "amd64", hosts: ["a"], untilMs: h.ctrl.now() + 60_000 },
+			id,
+		);
+		const cancel = async () =>
+			h.impl.cancelCIRun(create(CancelCIRunRequestSchema, { runId }), makeFakeHandlerCtx());
+
+		// As SqlKernel.tx: what throws leaves the jobs as they were.
+		const tx = <T>(fn: () => T): T => {
+			const before = [...h.jobs].map(([key, job]) => [key, { ...job }] as const);
+			try {
+				return fn();
+			} catch (err) {
+				for (const [key, job] of before) h.jobs.set(key, job);
+				throw err;
+			}
+		};
+		Object.assign(store, { kernel: { tx } });
+		vi.spyOn(store.ci, "updateRun").mockImplementationOnce(() => {
+			throw new Error("disk I/O error");
+		});
+		await expect(cancel()).rejects.toThrow("disk I/O error");
+		expect(pr("check").status).toBe("queued");
+		expect(capacityWaiters.waitingFor("amd64")).toBe(true);
+		await cancel();
+		expect(pr("check").conclusion).toBe("cancelled");
+		expect(capacityWaiters.waitingFor("amd64")).toBe(false);
 	});
 
 	it("caps concurrent scheduled CI jobs globally across overlapping cron runs without blocking PRs", async () => {

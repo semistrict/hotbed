@@ -554,6 +554,7 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 					req.priority,
 					req.priority > 0 ? approval || sess.priorityApproval : "",
 				);
+				ctrl.capacityWaiters.remember();
 				// Runs that wait at the controller go by it at once, workers from
 				// their next heartbeat.
 				ctrl.capacityChanges.wake("*");

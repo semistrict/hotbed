@@ -669,6 +669,7 @@ func (nd *node) start() {
 	// Read here, not in the goroutine: the controller's restart rewrites it
 	// from the test's goroutine.
 	clusterID := nd.c.id
+	eng.HoldUntilHeard()
 	go func() { defer wg.Done(); eng.Run(ctx) }()
 	go func() {
 		defer wg.Done()

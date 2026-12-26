@@ -394,8 +394,12 @@ type Engine struct {
 	// (HeartbeatResponse.kept_rooms), to go by until keptRoomsUntil.
 	keptRooms      []*pb.KeptRoom
 	keptRoomsUntil time.Time
-	disk           *pb.DiskUsage
-	diskBytes      int64
+	// unheardUntil is when queued work starts though the controller has not
+	// yet said, since this worker started, which sessions go first; zero once
+	// it has (HoldUntilHeard).
+	unheardUntil time.Time
+	disk         *pb.DiskUsage
+	diskBytes    int64
 	// governed is what cladefsd's disk governor allows the workspaces'
 	// cells, as last measured; nil where no cladefsd keeps them, or until
 	// measured.

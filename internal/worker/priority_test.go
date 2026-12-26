@@ -12,6 +12,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/sysinfo"
 )
 
 // reclaimingUnits wraps fake.Units to simulate Linux cgroup memory.reclaim
@@ -288,6 +289,73 @@ func TestLowerSessionsLeaveKeptRoom(t *testing.T) {
 				t.Fatalf("once no room is kept, small is %v (%q)", got, e.commands["small"].cmd().Reason)
 			}
 		})
+	}
+}
+
+// TestRestartedWorkerHoldsUntilHeard verifies that a worker which just started
+// starts no queued command before the controller has told it whose go first,
+// but for one started by hand, nor waits forever for a controller that is gone
+// (#20327).
+func TestRestartedWorkerHoldsUntilHeard(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		start func(e *Engine, now *time.Time)
+		want  pb.CommandState
+	}{
+		{"nothing heard", func(*Engine, *time.Time) {}, queued},
+		{"heard that a raised run waits", func(e *Engine, _ *time.Time) {
+			e.setKeptRooms([]*pb.KeptRoom{{SessionId: "bumped", Priority: 10}})
+		}, queued},
+		{"heard that none does", func(e *Engine, _ *time.Time) { e.setKeptRooms(nil) }, running},
+		{"no controller for long", func(_ *Engine, now *time.Time) { *now = now.Add(keptRoomsFor) }, running},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e, units, _, now := parkEngine(t)
+			queueInSession(t, e, units, now, "small", "a", "plain", 4<<30, nil)
+			e.HoldUntilHeard()
+			tc.start(e, now)
+			e.admit(t.Context())
+			if got := e.state("small"); got != tc.want {
+				t.Fatalf("small is %v (%q), want %v", got, e.commands["small"].cmd().Reason, tc.want)
+			}
+		})
+	}
+}
+
+// hookedSystem calls hook as the node's memory is read.
+type hookedSystem struct {
+	System
+	hook func()
+}
+
+func (s hookedSystem) Meminfo() (sysinfo.Mem, error) {
+	s.hook()
+	return s.System.Meminfo()
+}
+
+// TestAdmissionUnderWayStaysUnheard verifies that an admission which put the
+// queue in order before the controller said whose work goes first starts none of
+// it when the word comes meanwhile, and the next one goes by it.
+func TestAdmissionUnderWayStaysUnheard(t *testing.T) {
+	t.Parallel()
+	e, units, _, now := parkEngine(t)
+	queueInSession(t, e, units, now, "urgent", "a", "plain", 12<<30, &pb.CommandLimits{Priority: maxPriority})
+	queueInSession(t, e, units, now, "raised", "b", "bumped", 12<<30, nil)
+	e.HoldUntilHeard()
+	e.cfg.System = hookedSystem{e.cfg.System, func() {
+		e.setSessionPriorities(map[string]int32{"bumped": 10})
+		e.setKeptRooms(nil)
+	}}
+
+	e.admit(t.Context())
+	if raised, urgent := e.state("raised"), e.state("urgent"); raised != queued || urgent != queued {
+		t.Fatalf("as the word comes: raised=%v urgent=%v, want both queued", raised, urgent)
+	}
+	e.admit(t.Context())
+	if raised, urgent := e.state("raised"), e.state("urgent"); raised != running || urgent != queued {
+		t.Fatalf("after it: raised=%v urgent=%v, want running/queued", raised, urgent)
 	}
 }
 

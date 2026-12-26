@@ -849,6 +849,19 @@ func (e *Engine) setKeptRooms(rooms []*pb.KeptRoom) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.keptRooms, e.keptRoomsUntil = rooms, e.now().Add(keptRoomsFor)
+	e.unheardUntil = time.Time{}
+}
+
+// HoldUntilHeard makes a worker that starts under a controller admit queued
+// work only once a heartbeat's reply has said which sessions go first: what the
+// worker before it was told went with it, and the first command admitted would
+// take the room kept for a raised session's run (#20327). It waits no
+// longer than it would go by the last word, so that a node works on without its
+// controller.
+func (e *Engine) HoldUntilHeard() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.unheardUntil = e.now().Add(keptRoomsFor)
 }
 
 // keptRoomFrom is the kept room that c, of a session with a lower priority,
@@ -887,6 +900,10 @@ type line struct {
 	// work of sessions with a lower priority waits behind it, or small
 	// commands would keep taking the room it waits for.
 	first *command
+	// unheard is set when, as the admission began, the controller had not yet
+	// said whose work goes first: the order is not to be gone by, even if it
+	// says so meanwhile.
+	unheard bool
 }
 
 // wait notes that c waits; holds says that it is for room later work would
@@ -1432,6 +1449,7 @@ func oomReason(st unit.State, peakBytes int64) string {
 func (e *Engine) admit(ctx context.Context) {
 	e.mu.Lock()
 	e.weighHold(e.now())
+	before := line{unheard: e.now().Before(e.unheardUntil)}
 	focus := e.focusSessionLocked()
 	var waiting []*command
 	for _, c := range e.commands {
@@ -1458,7 +1476,6 @@ func (e *Engine) admit(ctx context.Context) {
 			mem, hasMem = m, true
 		}
 	}
-	var before line
 	recordWaitLocked := func(c *command, kind, reason string, holds bool) {
 		// The numbers change every step and go in heartbeats; the kind of
 		// wait is an event.
@@ -1999,6 +2016,10 @@ func (e *Engine) admissionBlocker(c *command, before line, mem sysinfo.Mem, hasM
 	// Started by hand: past the node's holds, the room it has and work
 	// waiting ahead, not past a measurement's quiet volume.
 	byHand := api.StartedByHand(c.cmd())
+	// A base build may be what a run ahead waits for, as in keptRoomFrom.
+	if before.unheard && !byHand && !c.isFreshen() {
+		return "controller", "waiting to hear from the controller which sessions go first: the worker just started", false
+	}
 	if first := before.first; first != nil && !byHand && e.sessionPriority(c) < e.sessionPriority(first) {
 		return "behind-priority", fmt.Sprintf("waiting behind %s, which waits for room: its session %s has a higher priority", first.cmd().Id, first.cmd().SessionId), false
 	}
