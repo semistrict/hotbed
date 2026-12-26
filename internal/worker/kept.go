@@ -167,7 +167,7 @@ func (e *Engine) admitKept(c *command) (done func(), err error) {
 	defer e.mu.Unlock()
 	w := e.workspaces[c.cmd().WorkspaceId]
 	switch {
-	case e.closing || e.restarting:
+	case e.closing || e.restarting || e.drainingTransfers:
 		return nil, errWorkerStopping
 	case e.commands[c.cmd().Id] != c, w != nil && w.migrationFrozen:
 		return nil, errors.New("the run is moving to another worker")

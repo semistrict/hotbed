@@ -158,7 +158,7 @@ func (e *Engine) registerProgress(c *command) {
 func (e *Engine) guardTransfer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
-		if e.restarting {
+		if e.restarting || e.drainingTransfers {
 			e.mu.Unlock()
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "worker restarting", http.StatusServiceUnavailable)

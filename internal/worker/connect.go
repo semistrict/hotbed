@@ -565,6 +565,7 @@ func (f *Follow) toWhenSafe(ctx context.Context, eng *Engine, b *pb.Build, stage
 		if f != nil {
 			f.clearDeferred()
 		}
+		eng.cancelTransferDrain()
 		return nil
 	}
 	if !f.mayUpgrade(eng, b) {
@@ -589,6 +590,7 @@ func (f *Follow) toWhenSafe(ctx context.Context, eng *Engine, b *pb.Build, stage
 func (f *Follow) installStaged(eng *Engine, b *pb.Build, result stagedBuild) error {
 	tmp, source, err := result.path, result.source, result.err
 	if err != nil {
+		eng.cancelTransferDrain()
 		slog.Error("install the controller's build", "build", b.Number, "err", err)
 		return nil
 	}

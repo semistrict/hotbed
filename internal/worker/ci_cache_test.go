@@ -131,3 +131,104 @@ func TestCIWorkerCacheRestart(t *testing.T) {
 	e.cancelRestart()
 	check(http.StatusOK)
 }
+
+// Regression test for #20140: when a worker upgrade or config restart is
+// waiting solely on in-flight /kept or /cache transfers, drainingTransfers
+// refuses new /kept and /cache requests with 503 + Retry-After so overlapping
+// guest connections (slow /cache uploads or unread pipelined /kept replies)
+// cannot hold off a restart indefinitely.
+func TestPendingRestartDrainsOverlappingKeptAndCacheTransfers(t *testing.T) {
+	t.Parallel()
+	e := &Engine{
+		ciCache:    cicache.New(t.TempDir()),
+		commands:   map[string]*command{},
+		workspaces: map[string]*workspace{},
+		cfg:        EngineConfig{Dir: t.TempDir()},
+	}
+	p, err := cmdprogress.Start(cmdprogress.Config{StateDir: t.TempDir(), Handler: engineProgressHandler{e: e}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	e.progress = p
+	token := cmdprogress.NewToken()
+	cmd := &command{rec: &pb.CommandRecord{
+		Command:       &pb.Command{Id: "build", WorkspaceId: "ws-vm", State: running},
+		ProgressToken: token,
+		Project:       "p",
+		Env:           []string{"HOTBED_CI_CACHE_REPO=demo"},
+	}}
+	e.commands["build"] = cmd
+	e.workspaces["ws-vm"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "ws-vm", Runtime: "vm"}}}
+	e.vmWorkspaces.Store("ws-vm", struct{}{})
+	e.registerProgress(cmd)
+
+	cacheURL := p.HostURL(token) + "/cache/ac/" + strings.Repeat("b", 64)
+	keptURL := p.HostURL(token) + "/kept?id=k1"
+
+	// Simulate one in-flight transfer (e.g., slow /cache PUT or blocked /kept Flush).
+	e.mu.Lock()
+	e.transfers = 1
+	e.systemUpgradeRuns = 1 // non-transfer hold present too
+	e.mu.Unlock()
+
+	f := &Follow{Build: 1}
+	target := &pb.Build{Number: 2}
+
+	const actionResult = "\x2a\x06result"
+	// Non-transfer hold present: must NOT start draining transfers.
+	if f.mayUpgrade(e, target) {
+		t.Fatal("mayUpgrade returned true while transfer + system hold active")
+	}
+	if w := httptest.NewRecorder(); func() int {
+		p.ServeHTTP(w, httptest.NewRequest(http.MethodPut, cacheURL, strings.NewReader(actionResult)))
+		return w.Code
+	}() != http.StatusOK {
+		t.Fatalf("cache PUT while non-transfer hold active = %d, want 200", w.Code)
+	}
+
+	// Clear the non-transfer hold so transfers are the sole blocker:
+	// mayUpgrade latches drainingTransfers and refuses new /cache and /kept requests.
+	e.mu.Lock()
+	e.systemUpgradeRuns = 0
+	e.mu.Unlock()
+
+	if f.mayUpgrade(e, target) {
+		t.Fatal("mayUpgrade returned true while transfer active")
+	}
+	for _, tc := range []struct {
+		name   string
+		method string
+		url    string
+		body   string
+	}{
+		{"cache", http.MethodGet, cacheURL, ""},
+		{"kept", http.MethodPost, keptURL, "echo hi"},
+	} {
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, httptest.NewRequest(tc.method, tc.url, strings.NewReader(tc.body)))
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s while drainingTransfers = %d, want 503", tc.name, w.Code)
+		}
+		if w.Header().Get("Retry-After") == "" {
+			t.Errorf("%s missing Retry-After header on 503", tc.name)
+		}
+	}
+
+	// Once the in-flight transfer finishes, mayUpgrade + commitUpgrade succeed.
+	e.mu.Lock()
+	e.transfers = 0
+	e.mu.Unlock()
+	if !f.mayUpgrade(e, target) {
+		t.Fatal("mayUpgrade returned false after in-flight transfer drained")
+	}
+	if !f.commitUpgrade(e, target) {
+		t.Fatal("commitUpgrade returned false after in-flight transfer drained")
+	}
+	e.cancelRestart()
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, httptest.NewRequest(http.MethodGet, cacheURL, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("cache GET after cancelRestart = %d, want 200", w.Code)
+	}
+}

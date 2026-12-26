@@ -53,6 +53,10 @@ func (h restartHold) none() bool {
 	return h == restartHold{}
 }
 
+func (h restartHold) onlyTransfers() bool {
+	return h.transfers > 0 && h == restartHold{transfers: h.transfers}
+}
+
 func (h restartHold) attrs() []any {
 	return []any{"transfers", h.transfers, "bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
 		"captures", h.captures, "snapshots", h.snapshots, "retiring", h.retiring, "migrations", h.migrations, "releases", h.releases, "syncs", h.syncs, "system", h.system}
@@ -141,7 +145,50 @@ func (e *Engine) tryBeginRestart() (restartHold, bool) {
 		return h, false
 	}
 	e.restarting = true
+	e.drainingTransfers = false
 	return h, true
+}
+
+// canUpgradeOrDrain reports whether eng is clear to start an upgrade now; if
+// only in-flight /kept or /cache transfers are holding it, it latches
+// drainingTransfers so new transfers receive 503 until the existing ones finish
+// (#20140). Non-transfer holds clear drainingTransfers so routine work is not
+// disrupted while a long sync or fork runs.
+func (e *Engine) canUpgradeOrDrain() (restartHold, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	h := e.restartHoldLocked()
+	if h.none() {
+		return h, true
+	}
+	e.drainingTransfers = h.onlyTransfers()
+	return h, false
+}
+
+// tryBeginRestartOrDrain atomically commits e.restarting when idle, or latches
+// drainingTransfers when only /kept or /cache transfers remain (#20140).
+func (e *Engine) tryBeginRestartOrDrain() (restartHold, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	h := e.restartHoldLocked()
+	if h.none() {
+		e.restarting = true
+		e.drainingTransfers = false
+		return h, true
+	}
+	e.drainingTransfers = h.onlyTransfers()
+	return h, false
+}
+
+// cancelTransferDrain clears drainingTransfers when a pending upgrade is no
+// longer needed or staging failed.
+func (e *Engine) cancelTransferDrain() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.drainingTransfers = false
+	e.mu.Unlock()
 }
 
 // cancelRestart clears e.restarting if a committed restart fails before
@@ -149,6 +196,7 @@ func (e *Engine) tryBeginRestart() (restartHold, bool) {
 func (e *Engine) cancelRestart() {
 	e.mu.Lock()
 	e.restarting = false
+	e.drainingTransfers = false
 	e.mu.Unlock()
 	select {
 	case e.kick <- struct{}{}:
@@ -246,13 +294,14 @@ func (f *Follow) clearDeferred() {
 }
 
 // mayUpgrade says whether the worker may start downloading b now: once nothing
-// a restart would cut short runs on eng. Until then it remembers b.
+// a restart would cut short runs on eng. Until then it remembers b, and if
+// only transfers are holding it, stops admitting new ones so they drain (#20140).
 func (f *Follow) mayUpgrade(eng *Engine, b *pb.Build) bool {
 	if eng == nil {
 		return true
 	}
-	h := eng.restartHold()
-	if h.none() {
+	h, ok := eng.canUpgradeOrDrain()
+	if ok {
 		return true
 	}
 	f.recordDeferredUpgrade(b, h)
@@ -265,7 +314,7 @@ func (f *Follow) commitUpgrade(eng *Engine, b *pb.Build) bool {
 	if eng == nil {
 		return true
 	}
-	h, ok := eng.tryBeginRestart()
+	h, ok := eng.tryBeginRestartOrDrain()
 	if ok {
 		return true
 	}
@@ -289,7 +338,7 @@ func (f *Follow) recordDeferredUpgrade(b *pb.Build, h restartHold) {
 // effect via re-exec without disrupting work.
 func (f *Follow) restartWhenSafe(eng *Engine, reason string) error {
 	if eng != nil {
-		if h, ok := eng.tryBeginRestart(); !ok {
+		if h, ok := eng.tryBeginRestartOrDrain(); !ok {
 			f.mu.Lock()
 			wasPending := f.wantRestart
 			f.wantRestart = true

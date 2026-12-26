@@ -299,7 +299,11 @@ type Engine struct {
 	// restarting is set atomically under e.mu once tryBeginRestart observes an
 	// empty restartHold and commits to exec'ing a new build or config, preventing
 	// admit() from starting a new command in the TOCTOU gap before ctx cancels (#16091).
-	restarting bool
+	// drainingTransfers is latched while an upgrade or config restart is waiting
+	// solely on in-flight /kept or /cache transfers, refusing new ones with 503
+	// so overlapping guest requests cannot starve a worker restart (#20140).
+	restarting        bool
+	drainingTransfers bool
 	// cladefsStore is what the node's cladefs daemon runs with
 	// (readCladefsStore), as heartbeats report it; nil with no daemon.
 	cladefsStore *pb.CladefsStore
