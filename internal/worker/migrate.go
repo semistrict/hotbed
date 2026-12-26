@@ -136,6 +136,7 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		e.mu.Lock()
 		w.migrating = false
 		w.migrationFrozen = false
+		w.migrationVMFrozen = false
 		w.migratingSince = time.Time{}
 		if w.migrationWaiters == 0 {
 			e.maybeStartCaptureLocked(w)
@@ -410,6 +411,12 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 	if mgr := b.Manager(); mgr != nil {
 		if inst := mgr.Get(wsID); inst != nil {
 			if st, serr := mgr.Status(ctx, wsID); serr == nil && st.Running {
+				// A nested-KVM VM may have booted between Prepare and Freeze;
+				// Firecracker cannot snapshot nested vCPU state, so refuse
+				// before pausing without leaving the VM suspended.
+				if inst.NestedKVM {
+					return nil, api.Errorf(api.CodePlatformNotSupported, "cannot live-migrate nested VM %s; wait for VM shutdown and migrate the disk", wsID)
+				}
 				hasLiveVM = true
 			}
 		}
@@ -420,8 +427,15 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 		if err != nil {
 			return nil, fmt.Errorf("freeze VM %s for migration: %w", wsID, err)
 		}
+		e.mu.Lock()
+		w.migrationVMFrozen = true
+		e.mu.Unlock()
 		if frozen.Memory.Ephemeral || frozen.Memory.Version == 0 {
-			_ = b.Manager().AbortFrozenMigration(context.WithoutCancel(ctx), wsID)
+			if aerr := b.Manager().AbortFrozenMigration(context.WithoutCancel(ctx), wsID); aerr == nil {
+				e.mu.Lock()
+				w.migrationVMFrozen = false
+				e.mu.Unlock()
+			}
 			return nil, api.Errorf(api.CodePlatformNotSupported, "frozen VM %s memory snapshot remained ephemeral (version=%d)", wsID, frozen.Memory.Version)
 		}
 		if err := b.Manager().SyncMemoryCell(ctx, wsID); err != nil {
@@ -777,6 +791,7 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 	}
 	w.migrationOp = true
 	frozen := w.migrationFrozen
+	vmFrozen := w.migrationVMFrozen
 	var startedCmds []*command
 	for _, c := range e.commands {
 		if c.cmd().WorkspaceId == wsID && started(c.cmd().State) {
@@ -794,10 +809,14 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 				firstErr = err
 			}
 		}
-		// Only resume a paused VM when disk ownership was not lost to the
-		// target node (or controller explicitly provided a re-fencing token).
+		// Only reopen rootfs & resume a VM that FreezeForMigration actually
+		// suspended (vmFrozen), when disk ownership was not lost to the target
+		// node (or controller explicitly provided a re-fencing token). Calling
+		// AbortFrozenMigration on a VM that failed before suspending (e.g.
+		// nested KVM) or was already resumed returns FailedPrecondition
+		// ("MACHINE_STATE_RUNNING, not SUSPENDED").
 		canResumeVM := diskAbortErr == nil || req.GetFencingToken() > 0
-		if frozen && canResumeVM && b.Manager() != nil && b.Manager().Get(wsID) != nil {
+		if vmFrozen && canResumeVM && b.Manager() != nil && b.Manager().Get(wsID) != nil {
 			if err := b.Manager().AbortFrozenMigration(ctx, wsID); err != nil {
 				if firstErr == nil {
 					firstErr = err
@@ -819,6 +838,7 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 	e.mu.Lock()
 	w.migrating = false
 	w.migrationFrozen = false
+	w.migrationVMFrozen = false
 	w.migrationOp = false
 	w.migratingSince = time.Time{}
 	e.notify()

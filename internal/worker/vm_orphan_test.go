@@ -48,7 +48,7 @@ type strictVMCladefsClient struct {
 	dropped         []uint64
 	nextCellID      uint64
 	nextVersion     uint64
-	forkHook func(context.Context, *cladefsdv1.ForkCellRequest) error
+	forkHook        func(context.Context, *cladefsdv1.ForkCellRequest) error
 	// createHook, versionHook and dropHook, when set, run before CreateCell,
 	// MakeVersion and DropCell; an error they return is the call's.
 	createHook  func(context.Context, *cladefsdv1.CreateCellRequest) error
@@ -364,7 +364,7 @@ func startFakeGuestdDialer(t *testing.T) func(string) guestd.DialFunc {
 	}
 }
 
-func newTestVMBackend(t *testing.T, api *strictVMCladefsClient, fl *fakeVMLauncher) (*VMBackend, string) {
+func newTestVMBackend(t *testing.T, api *strictVMCladefsClient, fl vm.VMM) (*VMBackend, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	runDir, err := os.MkdirTemp("/tmp", "hb-vmrun-")
@@ -378,7 +378,7 @@ func newTestVMBackend(t *testing.T, api *strictVMCladefsClient, fl *fakeVMLaunch
 // newTestVMBackendAt is a VM backend whose worker directory is workerDir and
 // whose VMs' run directory is runDir, reaching guestd through dialer: a
 // second one made on the same is the first's worker restarted.
-func newTestVMBackendAt(t *testing.T, api *strictVMCladefsClient, fl *fakeVMLauncher, workerDir, runDir string, dialer func(string) guestd.DialFunc) *VMBackend {
+func newTestVMBackendAt(t *testing.T, api *strictVMCladefsClient, fl vm.VMM, workerDir, runDir string, dialer func(string) guestd.DialFunc) *VMBackend {
 	t.Helper()
 	ctx := context.Background()
 	cellRoot := filepath.Join(workerDir, "cells")

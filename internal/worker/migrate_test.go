@@ -3,7 +3,9 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/settle"
+	"github.com/semistrict/hotbed/internal/vm"
 )
 
 // newMigrationEngines are the workers on two nodes a workspace moves between,
@@ -690,4 +693,166 @@ func TestFreezeAbortedAsItWaitsStaysAborted(t *testing.T) {
 	if err := refusal(); err != nil {
 		t.Errorf("after the abort the workspace refuses changes: %v", err)
 	}
+}
+
+type fakeLiveMigratorLauncher struct {
+	*fakeVMLauncher
+	freezeErr   error
+	freezeCalls atomic.Int32
+	abortCalls  atomic.Int32
+}
+
+func (l *fakeLiveMigratorLauncher) SupportsLiveMigration(vm.Config) bool { return true }
+func (l *fakeLiveMigratorLauncher) PromoteMemoryCell(context.Context, string, uint64) error {
+	return nil
+}
+func (l *fakeLiveMigratorLauncher) SyncMemoryCell(context.Context, string) error { return nil }
+func (l *fakeLiveMigratorLauncher) PreCopySnapshot(context.Context, vm.Machine, vm.Booted) (vm.PersistedMemory, error) {
+	return vm.PersistedMemory{Tenant: 1, Cell: 100, Version: 1}, nil
+}
+func (l *fakeLiveMigratorLauncher) FreezeForMigration(context.Context, vm.Machine, vm.Booted) (vm.FrozenVMState, error) {
+	l.freezeCalls.Add(1)
+	if l.freezeErr != nil {
+		return vm.FrozenVMState{}, l.freezeErr
+	}
+	return vm.FrozenVMState{
+		VMStateBytes: []byte("state"),
+		Memory:       vm.PersistedMemory{Tenant: 1, Cell: 100, Version: 2},
+	}, nil
+}
+func (l *fakeLiveMigratorLauncher) AbortFrozenMigration(context.Context, vm.Machine, vm.Booted) error {
+	l.abortCalls.Add(1)
+	return nil
+}
+func (l *fakeLiveMigratorLauncher) RestoreMigrated(context.Context, vm.Machine, vm.RestoreSpec, vm.Config) (vm.Booted, error) {
+	return vm.Booted{}, nil
+}
+
+// Regression test for two live-migration abort bugs observed on ubu1:
+//  1. A nested-KVM VM booting between Prepare and Freeze must be refused cleanly
+//     with PLATFORM_NOT_SUPPORTED before pausing, and AbortWorkspaceMigration
+//     must not call AbortFrozenMigration on the still-running VM.
+//  2. Any FreezeForMigration failure (which resumes the VM internally) must not
+//     trigger AbortFrozenMigration on AbortWorkspaceMigration; only an actually
+//     suspended VM (FreezeForMigration succeeded) should invoke it.
+func TestFreezeNestedKVMOrFailedVMFreezeAbortsCleanly(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	newEngineWithMigrator := func(t *testing.T, lm *fakeLiveMigratorLauncher) (*Engine, *VMBackend) {
+		t.Helper()
+		capi := newStrictVMCladefsClient()
+		vmb, _ := newTestVMBackend(t, capi, lm)
+		vmb.imagesMu.Lock()
+		vmb.baseImages[vmb.baseKeyFor(baseimage.Spec{})] = cladefs.CellRef{Tenant: 1, Cell: 999, Version: 1}
+		vmb.imagesMu.Unlock()
+		units := &fake.Units{}
+		t.Cleanup(units.Close)
+		eng, err := NewEngine(ctx, EngineConfig{
+			Dir:              t.TempDir(),
+			NodeID:           "n-src",
+			Host:             "vm-src",
+			ControllerNodeID: "ctrl-1",
+			Store:            &fake.Store{Root: t.TempDir()},
+			VM:               vmb,
+			Units:            units,
+			System:           fake.NewSystem(),
+		})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		t.Cleanup(func() { eng.Close() })
+		return eng, vmb
+	}
+
+	seedRunningVM := func(lm *fakeLiveMigratorLauncher, vmb *VMBackend, ws string, nestedKVM bool) {
+		unitName := "hotbed-vm-" + ws
+		lm.mu.Lock()
+		lm.running[unitName] = true
+		lm.mu.Unlock()
+		vmb.Manager().SeedInstanceForTest(&vm.Instance{
+			ID:         ws,
+			UnitName:   unitName,
+			VCPUs:      4,
+			MemMiB:     4096,
+			MemoryCell: "1/100",
+			NestedKVM:  nestedKVM,
+		})
+	}
+
+	t.Run("nested KVM booted between Prepare and Freeze aborts without reopening running VM", func(t *testing.T) {
+		t.Parallel()
+		lm := &fakeLiveMigratorLauncher{fakeVMLauncher: newFakeVMLauncher()}
+		eng, vmb := newEngineWithMigrator(t, lm)
+		const ws = "ws-kvm-late"
+		idleWorkspace(t, eng, ws)
+		if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
+			t.Fatalf("PrepareWorkspaceMigration: %v", err)
+		}
+		seedRunningVM(lm, vmb, ws, true)
+
+		_, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2})
+		if api.CodeOf(err) != api.CodePlatformNotSupported {
+			t.Fatalf("FreezeWorkspaceMigration(nested KVM) = %v, want PLATFORM_NOT_SUPPORTED", err)
+		}
+		if got := lm.freezeCalls.Load(); got != 0 {
+			t.Fatalf("FreezeForMigration called %d times for nested KVM VM, want 0", got)
+		}
+		if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
+			t.Fatalf("AbortWorkspaceMigration: %v", err)
+		}
+		if got := lm.abortCalls.Load(); got != 0 {
+			t.Fatalf("AbortFrozenMigration called %d times for still-running nested KVM VM, want 0", got)
+		}
+	})
+
+	t.Run("failed FreezeForMigration does not call AbortFrozenMigration on abort", func(t *testing.T) {
+		t.Parallel()
+		lm := &fakeLiveMigratorLauncher{
+			fakeVMLauncher: newFakeVMLauncher(),
+			freezeErr:      errors.New("snapshot failed before suspend"),
+		}
+		eng, vmb := newEngineWithMigrator(t, lm)
+		const ws = "ws-freeze-err"
+		idleWorkspace(t, eng, ws)
+		if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
+			t.Fatalf("PrepareWorkspaceMigration: %v", err)
+		}
+		seedRunningVM(lm, vmb, ws, false)
+
+		if _, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2}); err == nil {
+			t.Fatal("FreezeWorkspaceMigration succeeded, want error")
+		}
+		if got := lm.freezeCalls.Load(); got != 1 {
+			t.Fatalf("FreezeForMigration calls = %d, want 1", got)
+		}
+		if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
+			t.Fatalf("AbortWorkspaceMigration: %v", err)
+		}
+		if got := lm.abortCalls.Load(); got != 0 {
+			t.Fatalf("AbortFrozenMigration called %d times after failed freeze, want 0", got)
+		}
+	})
+
+	t.Run("succeeded FreezeForMigration calls AbortFrozenMigration on abort", func(t *testing.T) {
+		t.Parallel()
+		lm := &fakeLiveMigratorLauncher{fakeVMLauncher: newFakeVMLauncher()}
+		eng, vmb := newEngineWithMigrator(t, lm)
+		const ws = "ws-freeze-ok"
+		idleWorkspace(t, eng, ws)
+		if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
+			t.Fatalf("PrepareWorkspaceMigration: %v", err)
+		}
+		seedRunningVM(lm, vmb, ws, false)
+
+		if _, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2}); err != nil {
+			t.Fatalf("FreezeWorkspaceMigration: %v", err)
+		}
+		if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
+			t.Fatalf("AbortWorkspaceMigration: %v", err)
+		}
+		if got := lm.abortCalls.Load(); got != 1 {
+			t.Fatalf("AbortFrozenMigration calls = %d, want 1", got)
+		}
+	})
 }

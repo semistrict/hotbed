@@ -78,7 +78,7 @@ const (
 	// migration lock without re-fencing.
 	staleFrozenMigrationAfter = 3 * time.Minute
 	keepEnded                 = 2 * time.Minute
-	keepReleased = 10 * time.Minute
+	keepReleased              = 10 * time.Minute
 	// keepProfiles is how long a command's profile file stays when the
 	// controller may lack it: as long as the controller keeps history.
 	keepProfiles = 30 * 24 * time.Hour
@@ -321,8 +321,8 @@ type Engine struct {
 	// pendingFreshens holds deferred low-priority optional base freshens waiting
 	// for the node to be quiet (no active user work) before running in the
 	// background. Keyed by "<runtime>:<project>".
-	pendingFreshens  map[string]*pendingOptionalFreshen
-	bgFreshenCancels map[string]*bgFreshenHandle
+	pendingFreshens   map[string]*pendingOptionalFreshen
+	bgFreshenCancels  map[string]*bgFreshenHandle
 	lastUserWorkAt    time.Time
 	lastHungTaskCheck time.Time
 	// wedgedVMTimeout overrides defaultWedgedVMTimeout in tests.
@@ -387,8 +387,8 @@ type Engine struct {
 	// measured.
 	governed     *governedDisk
 	governedWarn daemonlog.RepeatLimiter
-	oomKills    int64
-	objectStore *pb.ObjectStoreStats
+	oomKills     int64
+	objectStore  *pb.ObjectStoreStats
 	// sampleObjectStore samples the node's cladefsd (cladefsBackend's
 	// SampleObjectStore); nil, nil when the node has none. Tests replace it.
 	sampleObjectStore func(context.Context) (*pb.ObjectStoreStats, error)
@@ -572,17 +572,20 @@ type workspace struct {
 	snapshotting bool
 	snapshotDone chan struct{}
 	// migrating says a cross-node workspace migration is in flight on this
-	// worker; migrationFrozen is true while the VM is paused for cutover
-	// (until FinalizeWorkspaceMigration or AbortWorkspaceMigration): moving
-	// and cutOver refuse what each rules out.
+	// worker; migrationFrozen is true once cutover has begun (blocking new
+	// commands/syncs/writes until FinalizeWorkspaceMigration or
+	// AbortWorkspaceMigration), while migrationVMFrozen is true only when the
+	// Firecracker VM itself was actually suspended with its root cell released
+	// by FreezeForMigration and therefore needs AbortFrozenMigration on abort.
 	// migrationOp is true while a migration RPC is actively executing, and
 	// migratingSince records when the last migration step started/finished so
 	// reapStaleMigrations can abort migrations orphaned by a controller reset.
 	// Guarded by e.mu.
-	migrating       bool
-	migrationFrozen bool
-	migrationOp     bool
-	migratingSince  time.Time
+	migrating         bool
+	migrationFrozen   bool
+	migrationVMFrozen bool
+	migrationOp       bool
+	migratingSince    time.Time
 	// baseRequiresSteps says its project had setup steps when it forked, so
 	// auto-capture refuses it while it has none of them (rec.StepHashes): an
 	// unstepped bare OS image is never a project base.
