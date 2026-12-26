@@ -5,7 +5,11 @@ import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it } from "vite-plus/test";
 import type { BuildDistributor } from "../src/builds.ts";
-import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
+import {
+	MAINTENANCE_STEP_TIMEOUT_MS,
+	type ControllerDO,
+	type ControllerEnv,
+} from "../src/controller-do.ts";
 import {
 	AbortWorkspaceMigrationRequestSchema,
 	AbortWorkspaceMigrationResponseSchema,
@@ -59,6 +63,9 @@ import {
 	capabilitiesCommandsNeed,
 	hasPendingMigrations,
 	PENDING_MIGRATIONS_META_KEY,
+	RECONCILE_RPC_TIMEOUT_MS,
+	RECONCILE_STEP_BUDGET_MS,
+	reconcilePendingMigrations,
 	type PendingMigrationRecord,
 } from "../src/services/migration.ts";
 import type { TunnelDownMessage, TunnelUpMessage } from "../src/tunnel.ts";
@@ -1513,6 +1520,113 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		}
 
 		await Promise.all([closeSocket(srcWorker.ws), closeSocket(dstWorker.ws)]);
+	});
+
+	it("reconciles pending migrations concurrently within a bounded budget below MAINTENANCE_STEP_TIMEOUT_MS", async () => {
+		expect(RECONCILE_RPC_TIMEOUT_MS).toBeLessThan(RECONCILE_STEP_BUDGET_MS);
+		expect(RECONCILE_STEP_BUDGET_MS).toBeLessThan(MAINTENANCE_STEP_TIMEOUT_MS);
+
+		const nowMs = 1_800_000_000_000;
+		const metaMap = new Map<string, string>();
+		metaMap.set(
+			PENDING_MIGRATIONS_META_KEY,
+			JSON.stringify({
+				"ws-hung": {
+					workspaceId: "ws-hung",
+					sourceId: "node-hung",
+					sourceHost: "hung-host",
+					targetId: "node-dst",
+					targetHost: "dst-host",
+					phase: "finalizing",
+					sessionId: "s-hung",
+					startedAt: nowMs - 5_000,
+					phaseAt: nowMs - 4_000,
+				},
+				"ws-fast": {
+					workspaceId: "ws-fast",
+					sourceId: "node-fast",
+					sourceHost: "fast-host",
+					targetId: "node-dst",
+					targetHost: "dst-host",
+					phase: "finalizing",
+					sessionId: "s-fast",
+					startedAt: nowMs - 5_000,
+					phaseAt: nowMs - 4_000,
+				},
+			}),
+		);
+
+		let hungSignalAborted = false;
+		let fastFinishedWhileHungInFlight = false;
+		let hungInFlight = false;
+		const seenTimeouts: number[] = [];
+
+		const ctrl = {
+			now: () => nowMs,
+			activeMigrations: new Set<string>(),
+			activeMigrationPromises: new Map<string, Promise<void>>(),
+			store: {
+				meta: {
+					get: (k: string) => metaMap.get(k) ?? null,
+					set: (k: string, v: string) => {
+						metaMap.set(k, v);
+					},
+					delete: (k: string) => {
+						metaMap.delete(k);
+					},
+				},
+				workspaces: {
+					get: (id: string) => ({ id, node: "node-dst", session: "s", released: false }),
+				},
+				daemonLogs: {
+					log: () => {},
+				},
+			},
+			tunnel: {
+				isConnected: () => true,
+				callUnary: (
+					nodeId: string,
+					_host: string,
+					_proc: string,
+					_reqSchema: unknown,
+					_reqMsg: unknown,
+					_resSchema: unknown,
+					timeoutMs?: number,
+					signal?: AbortSignal,
+				) => {
+					if (timeoutMs !== undefined) seenTimeouts.push(timeoutMs);
+					if (nodeId === "node-hung") {
+						hungInFlight = true;
+						return new Promise((_resolve, reject) => {
+							signal?.addEventListener("abort", () => {
+								hungSignalAborted = true;
+								hungInFlight = false;
+								reject(new Error("aborted by reconcile budget"));
+							});
+						});
+					}
+					if (hungInFlight) fastFinishedWhileHungInFlight = true;
+					return Promise.resolve(create(FinalizeWorkspaceMigrationResponseSchema));
+				},
+			},
+		};
+
+		const t0 = Date.now();
+		await reconcilePendingMigrations(ctrl as never, { rpcTimeoutMs: 50, budgetMs: 80 });
+		const elapsed = Date.now() - t0;
+
+		expect(elapsed).toBeLessThan(2_000);
+		expect(seenTimeouts).toEqual([50, 50]);
+		expect(fastFinishedWhileHungInFlight).toBe(true);
+		expect(hungSignalAborted).toBe(true);
+		expect(ctrl.activeMigrations.size).toBe(0);
+
+		// ws-fast was cleared while ws-hung remains pending for the next maintenance pass.
+		const remaining = JSON.parse(metaMap.get(PENDING_MIGRATIONS_META_KEY) ?? "{}") as Record<
+			string,
+			unknown
+		>;
+		expect(Object.keys(remaining)).toEqual(["ws-hung"]);
 	});
 });
 

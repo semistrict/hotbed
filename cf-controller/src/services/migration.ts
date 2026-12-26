@@ -38,6 +38,10 @@ export const PENDING_MIGRATIONS_META_KEY = "pending_migrations";
 const PENDING_IMPORT_ABORT_GRACE_MS = 10_000;
 /** Stop retrying an unrecoverable pending migration after 15 minutes so a permanently dead node never leaks alarms. */
 const PENDING_MIGRATION_EXPIRE_MS = 15 * 60_000;
+/** Per-RPC timeout during background migration reconciliation (kept well below MAINTENANCE_STEP_TIMEOUT_MS = 45s). */
+export const RECONCILE_RPC_TIMEOUT_MS = 10_000;
+/** Overall budget for one reconcilePendingMigrations pass so hung workers never trip the 45s maintenance step timeout. */
+export const RECONCILE_STEP_BUDGET_MS = 30_000;
 
 export type PendingMigrationPhase = "preparing" | "freezing" | "importing" | "finalizing";
 
@@ -616,6 +620,7 @@ export function capabilitiesCommandsNeed(commands: Command[]): string[] {
 export async function reconcilePendingMigration(
 	ctrl: ControllerContext,
 	workspaceId: string,
+	opts?: { rpcTimeoutMs?: number; signal?: AbortSignal },
 ): Promise<void> {
 	if (ctrl.activeMigrations.has(workspaceId)) {
 		await ctrl.activeMigrationPromises?.get(workspaceId);
@@ -623,6 +628,9 @@ export async function reconcilePendingMigration(
 	}
 	const rec = readPendingMigrationMap(ctrl.store.meta)[workspaceId];
 	if (!rec) return;
+
+	const rpcTimeoutMs = opts?.rpcTimeoutMs ?? RECONCILE_RPC_TIMEOUT_MS;
+	const signal = opts?.signal;
 
 	ctrl.activeMigrations.add(workspaceId);
 	let resolveDone!: () => void;
@@ -641,7 +649,8 @@ export async function reconcilePendingMigration(
 					FinalizeWorkspaceMigrationRequestSchema,
 					create(FinalizeWorkspaceMigrationRequestSchema, { workspaceId }),
 					FinalizeWorkspaceMigrationResponseSchema,
-					WORKER_RPC_TIMEOUT_MS,
+					rpcTimeoutMs,
+					signal,
 				);
 				return true;
 			} catch (err) {
@@ -674,7 +683,8 @@ export async function reconcilePendingMigration(
 						fencingToken: token,
 					}),
 					AbortWorkspaceMigrationResponseSchema,
-					WORKER_RPC_TIMEOUT_MS,
+					rpcTimeoutMs,
+					signal,
 				);
 				return true;
 			} catch (err) {
@@ -747,7 +757,8 @@ export async function reconcilePendingMigration(
 						GetWorkspaceRequestSchema,
 						create(GetWorkspaceRequestSchema, { id: workspaceId }),
 						WorkspaceSchema,
-						WORKER_RPC_TIMEOUT_MS,
+						rpcTimeoutMs,
+						signal,
 					);
 					if (got.state === WorkspaceState.RELEASED) {
 						targetMissing = true;
@@ -785,7 +796,8 @@ export async function reconcilePendingMigration(
 							ListCommandsRequestSchema,
 							create(ListCommandsRequestSchema, { sessionId: rec.sessionId }),
 							ListCommandsResponseSchema,
-							WORKER_RPC_TIMEOUT_MS,
+							rpcTimeoutMs,
+							signal,
 						);
 						targetCmds = listed.commands.filter((c) => c.workspaceId === workspaceId);
 					} catch {
@@ -868,12 +880,30 @@ export async function reconcilePendingMigration(
 }
 
 /** Reconciles every orphaned pending migration left behind by a ControllerDO reset or disconnect. */
-export async function reconcilePendingMigrations(ctrl: ControllerContext): Promise<void> {
+export async function reconcilePendingMigrations(
+	ctrl: ControllerContext,
+	opts?: { rpcTimeoutMs?: number; budgetMs?: number },
+): Promise<void> {
 	if (!hasPendingMigrations(ctrl.store.meta)) return;
-	const ids = Object.keys(readPendingMigrationMap(ctrl.store.meta));
-	for (const id of ids) {
-		// Never block maintenance or heartbeats awaiting a normal in-flight migration.
-		if (ctrl.activeMigrations.has(id)) continue;
-		await reconcilePendingMigration(ctrl, id);
+	// Never block maintenance or heartbeats awaiting a normal in-flight migration.
+	const eligible = Object.keys(readPendingMigrationMap(ctrl.store.meta)).filter(
+		(id) => !ctrl.activeMigrations.has(id),
+	);
+	if (eligible.length === 0) return;
+
+	const budgetMs = opts?.budgetMs ?? RECONCILE_STEP_BUDGET_MS;
+	const rpcTimeoutMs = Math.min(opts?.rpcTimeoutMs ?? RECONCILE_RPC_TIMEOUT_MS, budgetMs);
+	const ac = new AbortController();
+	const timer = setTimeout(() => {
+		ac.abort(new Error(`reconcilePendingMigrations budget (${budgetMs}ms) exceeded`));
+	}, budgetMs);
+	try {
+		await Promise.allSettled(
+			eligible.map((id) =>
+				reconcilePendingMigration(ctrl, id, { rpcTimeoutMs, signal: ac.signal }),
+			),
+		);
+	} finally {
+		clearTimeout(timer);
 	}
 }
