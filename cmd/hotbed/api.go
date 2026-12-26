@@ -57,6 +57,9 @@ func (c *apiCommand) Exec(ctx context.Context, d deps) (any, error) {
 	if err := c.Load(d.readFile); err != nil {
 		return nil, err
 	}
+	if c.Args.Session != "" {
+		d.call.inSession(c.Args.Session)
+	}
 	return c.runAPI(ctx, d, cliSessions{d}, c.Command, c.Args)
 }
 
@@ -155,10 +158,10 @@ type cliHooks struct {
 	streamHTTP        *http.Client
 	controllerBaseURL string
 	gitAuth           hotbedv1connect.GitAuthServiceClient
-	cfAuth  hotbedv1connect.CloudflareAuthServiceClient
-	reviews hotbedv1connect.ReviewServiceClient
-	openURL func(ctx context.Context, url string) error
-	t3URL   func(ctx context.Context, threadID string) string
+	cfAuth            hotbedv1connect.CloudflareAuthServiceClient
+	reviews           hotbedv1connect.ReviewServiceClient
+	openURL           func(ctx context.Context, url string) error
+	t3URL             func(ctx context.Context, threadID string) string
 	// checkT3Project fails unless a folder is a project of the local T3 Code.
 	checkT3Project func(ctx context.Context, dir string) error
 	// repo is the registered repo this checkout is of.

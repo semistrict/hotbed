@@ -431,7 +431,7 @@ List a session's commands, those of hotbed run and hotbed shell alike, live and 
 
 Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw.
 
-*MCP tool: `output` · waits (no short deadline)*
+*MCP tool: `output` · uses `-s/--session` · waits (no short deadline)*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
@@ -1589,6 +1589,7 @@ List recent CI workflow runs for the project (or every project with --all).
 | `-a`, `--all` |  | List runs across all projects. |
 | `-n`, `--limit` |  | Maximum runs to return (default: 50). |
 | `--sha` |  | Optional git commit SHA (full or prefix) to filter runs by. |
+| `-r`, `--repo` |  | Optional repo ID to filter runs by (resolves its project when --project is omitted). |
 
 ### `hotbed ci show RUN-ID`
 

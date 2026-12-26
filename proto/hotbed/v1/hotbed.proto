@@ -620,6 +620,7 @@ service WorkspaceService {
     option (command) = {
       name: "output"
       help: "Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw."
+      session: true
       read_only: true
       waits: true
       format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with filterNote .}}\n[{{.}}]{{end}}{{with keptNote .}}\n[{{.}}]{{end}}{{with .omitted}}\n[{{.}}]{{end}}{{with .warning}}\n[{{.}}]{{end}}"
@@ -10659,6 +10660,8 @@ message ListCIRunsRequest {
   }];
   // Optional git commit SHA (full or prefix) to filter runs by.
   string sha = 6;
+  // Optional repo ID to filter runs by (resolves its project when --project is omitted).
+  string repo = 7 [(param) = {short: "r"}];
 }
 
 message ListCIRunsResponse {

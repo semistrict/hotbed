@@ -5884,14 +5884,43 @@ export function createCIService(
 		},
 
 		listCIRuns(req) {
+			let repoFilter = "";
+			let inferredProject = "";
+			const rawRepo = req.repo.trim();
+			if (rawRepo) {
+				const allRepos = ctrl.store.projects.listRepos();
+				const canon = canonicalRemote(rawRepo);
+				const found =
+					allRepos.find((r) => r.id === rawRepo) ??
+					allRepos.find((r) => r.aliasIds.includes(rawRepo)) ??
+					allRepos.find((r) => canonicalRemote(r.url) === canon);
+				if (!found) {
+					throw hotbedError(ErrorCode.NotFound, `no repo ${rawRepo}`).withSuggestion(
+						"hotbed repo ls",
+					);
+				}
+				repoFilter = found.id;
+				if (!req.all && !req.project) {
+					const holding = ctrl.store.projects.holding(canonicalRemote(found.url));
+					if (holding.length === 1) {
+						inferredProject = holding[0].name;
+					}
+				}
+			}
 			const project = req.all
 				? ""
-				: listedProject(ctrl, {
-						scope: req.project ? { case: "project", value: req.project } : { case: undefined },
-						sessionId: req.sessionId,
-						remote: req.checkoutRemote,
-					});
-			const rows = ctrl.store.ci.listRuns(project, req.limit, req.sha);
+				: req.project
+					? ctrl.store.projects.get(req.project).name
+					: inferredProject
+						? inferredProject
+						: repoFilter
+							? ""
+							: listedProject(ctrl, {
+									scope: { case: undefined },
+									sessionId: req.sessionId,
+									remote: req.checkoutRemote,
+								});
+			const rows = ctrl.store.ci.listRuns(project, req.limit, req.sha, repoFilter);
 			const countsByRun = ctrl.store.ci.listRunJobCounts(rows.map((r) => r.id));
 			const medianCache = new Map<string, number>();
 			const workflowMedian = (proj: string, wfName: string): number => {

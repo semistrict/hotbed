@@ -78,6 +78,10 @@ func TestRunDetachesAfterItsWaitAndOutputReadsItAll(t *testing.T) {
 	if code != exitOK || !strings.HasPrefix(text, wantPlain) {
 		t.Fatalf("output --tail 2: exit %d, %q (stderr %q), want prefix %q", code, text, stderr, wantPlain)
 	}
+	code, sessText, stderr := c.hotbed("output", "-s", "slow-owl", id, "--tail", "2")
+	if code != exitOK || !strings.HasPrefix(sessText, wantPlain) {
+		t.Fatalf("output -s slow-owl --tail 2: exit %d, %q (stderr %q), want prefix %q", code, sessText, stderr, wantPlain)
+	}
 	code, timedText, stderr := c.hotbed("output", id, "--tail", "2", "--timestamps")
 	wantTimedRe := regexp.MustCompile(`^300     \d\d:\d\d:\d\d\.\d\d\d  line 300\n301     \d\d:\d\d:\d\d\.\d\d\d  error: boom\n\[` + regexp.QuoteMeta(id) + ` running · 301 lines · next --after 301\]\n`)
 	if code != exitOK || !wantTimedRe.MatchString(timedText) {

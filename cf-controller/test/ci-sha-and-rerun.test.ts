@@ -2806,6 +2806,79 @@ jobs:
 		expect(resAll.runs.length).toBeGreaterThanOrEqual(160);
 	}, 30_000);
 
+	it("listCIRuns filters by -r/--repo, infers its project, and rejects unknown repos", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const suffix = crypto.randomUUID().slice(0, 6);
+		const proj = `ci-repo-${suffix}`;
+		const repoA = `repo-a-${suffix}`;
+		const repoB = `repo-b-${suffix}`;
+		const { cluster, ci } = makeClients();
+		await cluster.addProject({
+			name: proj,
+			repos: [`https://github.com/acme/${repoA}.git`, `https://github.com/acme/${repoB}.git`],
+		});
+		await cluster.putRepo({
+			project: proj,
+			repo: { id: repoA, url: `https://github.com/acme/${repoA}.git` },
+		});
+		await cluster.putRepo({
+			project: proj,
+			repo: { id: repoB, url: `https://github.com/acme/${repoB}.git` },
+		});
+
+		const stub = testEnv.CONTROLLER.get(testEnv.CONTROLLER.idFromName("default"));
+		await runInDurableObject(stub, (inst) => {
+			const store = (inst as unknown as { store: ControllerStore }).store;
+			const now = Date.now();
+			for (const [id, repo] of [
+				[`ci-repo-run-a-${suffix}`, repoA],
+				[`ci-repo-run-b-${suffix}`, repoB],
+			] as const) {
+				store.ci.insertRun({
+					id,
+					project: proj,
+					repo,
+					workflowName: "CI",
+					workflowFile: ".github/workflows/ci.yml",
+					workflowYaml: "name: CI\non: [push]\njobs:\n  t:\n    steps:\n      - run: echo ok\n",
+					ref: "refs/heads/main",
+					sha: "a".repeat(40),
+					treeSha: "",
+					event: "push",
+					actor: "tester",
+					status: "completed",
+					conclusion: "success",
+					sessionId: "",
+					keepOnFail: 0,
+					keepWorkspace: 0,
+					extraEnvJson: "{}",
+					inputsJson: "{}",
+					webhookId: "",
+					githubRepo: "",
+					githubPrNumber: 0,
+					githubDeliveryId: "",
+					clean: 1,
+					fresh: 0,
+					bundleObjectKey: "",
+					startedAt: now - 1000,
+					endedAt: now,
+					durationMs: 1000,
+					createdAt: now,
+				});
+			}
+		});
+
+		const onlyA = await ci.listCIRuns({ repo: repoA });
+		expect(onlyA.runs.map((r) => r.id)).toEqual([`ci-repo-run-a-${suffix}`]);
+
+		const onlyBByUrl = await ci.listCIRuns({ repo: `https://github.com/acme/${repoB}.git` });
+		expect(onlyBByUrl.runs.map((r) => r.id)).toEqual([`ci-repo-run-b-${suffix}`]);
+
+		await expect(ci.listCIRuns({ repo: `no-such-repo-${suffix}` })).rejects.toThrow(
+			`no repo no-such-repo-${suffix}`,
+		);
+	});
+
 	it("recentCompletedJobCommandIds finds completed matrix legs behind >10 newer running/cancelled runs (#14974)", async () => {
 		const proj = `hist-mem-${crypto.randomUUID().slice(0, 6)}`;
 		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("default");

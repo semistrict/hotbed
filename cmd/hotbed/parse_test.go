@@ -143,21 +143,37 @@ func TestPooledParserResetsStateAcrossCalls(t *testing.T) {
 	}
 
 	// 4. Generated API command after a flag-heavy parse must not leak prior Set flags.
-	inv3, err := parse([]string{"ci", "ls", "-a", "-n", "7", "--sha", "abc123"}, io.Discard, noEnv)
+	inv3, err := parse([]string{"ci", "ls", "-a", "-n", "7", "--sha", "abc123", "-r", "myrepo"}, io.Discard, noEnv)
 	if err != nil {
 		t.Fatalf("ci ls (flags): %v", err)
 	}
-	if len(inv3.cmd.(*apiCommand).Args.Given) < 3 {
-		t.Fatalf("ci ls expected >=3 given params, got %d", len(inv3.cmd.(*apiCommand).Args.Given))
+	if len(inv3.cmd.(*apiCommand).Args.Given) < 4 {
+		t.Fatalf("ci ls expected >=4 given params, got %d", len(inv3.cmd.(*apiCommand).Args.Given))
 	}
 	inv4, err := parse([]string{"ci", "ls"}, io.Discard, noEnv)
 	if err != nil {
 		t.Fatalf("ci ls (bare): %v", err)
 	}
 	for p := range inv4.cmd.(*apiCommand).Args.Given {
-		if p.Name == "all" || p.Name == "sha" {
+		if p.Name == "all" || p.Name == "sha" || p.Name == "repo" {
 			t.Fatalf("bare ci ls leaked flag %q from previous parse", p.Name)
 		}
+	}
+
+	// 5. output accepts -s / --session without requiring it.
+	inv5, err := parse([]string{"output", "-s", "brave-otter", "cmd-123"}, io.Discard, noEnv)
+	if err != nil {
+		t.Fatalf("output -s: %v", err)
+	}
+	if got := inv5.cmd.(*apiCommand).Args.Session; got != "brave-otter" {
+		t.Fatalf("output -s session = %q, want brave-otter", got)
+	}
+	inv6, err := parse([]string{"output", "cmd-123"}, io.Discard, noEnv)
+	if err != nil {
+		t.Fatalf("output bare: %v", err)
+	}
+	if got := inv6.cmd.(*apiCommand).Args.Session; got != "" {
+		t.Fatalf("output bare leaked session %q", got)
 	}
 }
 

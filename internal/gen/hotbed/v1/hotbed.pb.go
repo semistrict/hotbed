@@ -51626,7 +51626,9 @@ type ListCIRunsRequest struct {
 	SessionId      string `protobuf:"bytes,4,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	CheckoutRemote string `protobuf:"bytes,5,opt,name=checkout_remote,json=checkoutRemote,proto3" json:"checkout_remote,omitempty"`
 	// Optional git commit SHA (full or prefix) to filter runs by.
-	Sha           string `protobuf:"bytes,6,opt,name=sha,proto3" json:"sha,omitempty"`
+	Sha string `protobuf:"bytes,6,opt,name=sha,proto3" json:"sha,omitempty"`
+	// Optional repo ID to filter runs by (resolves its project when --project is omitted).
+	Repo          string `protobuf:"bytes,7,opt,name=repo,proto3" json:"repo,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -51699,6 +51701,13 @@ func (x *ListCIRunsRequest) GetCheckoutRemote() string {
 func (x *ListCIRunsRequest) GetSha() string {
 	if x != nil {
 		return x.Sha
+	}
+	return ""
+}
+
+func (x *ListCIRunsRequest) GetRepo() string {
+	if x != nil {
+		return x.Repo
 	}
 	return ""
 }
@@ -68157,7 +68166,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x05dirty\x18\x11 \x01(\bR\x05dirty\x12\x19\n" +
 	"\btree_sha\x18\x12 \x01(\tR\atreeSha\x12#\n" +
 	"\x06inputs\x18\x13 \x03(\tB\v\x82\xb5\x18\a\n" +
-	"\x05inputR\x06inputs\"\x8c\x02\n" +
+	"\x05inputR\x06inputs\"\xa9\x02\n" +
 	"\x11ListCIRunsRequest\x125\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12\x19\n" +
 	"\x03all\x18\x02 \x01(\bB\a\x82\xb5\x18\x03\x12\x01aR\x03all\x12!\n" +
@@ -68165,7 +68174,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x04 \x01(\tB\x0f\x82\xb5\x18\v*\asession8\x01R\tsessionId\x12@\n" +
 	"\x0fcheckout_remote\x18\x05 \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\x12\x10\n" +
-	"\x03sha\x18\x06 \x01(\tR\x03sha\":\n" +
+	"\x03sha\x18\x06 \x01(\tR\x03sha\x12\x1b\n" +
+	"\x04repo\x18\a \x01(\tB\a\x82\xb5\x18\x03\x12\x01rR\x04repo\":\n" +
 	"\x12ListCIRunsResponse\x12$\n" +
 	"\x04runs\x18\x01 \x03(\v2\x10.hotbed.v1.CIRunR\x04runs\"2\n" +
 	"\x0fGetCIRunRequest\x12\x1f\n" +
@@ -69810,7 +69820,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0eSummarizeCalls\x12 .hotbed.v1.SummarizeCallsRequest\x1a!.hotbed.v1.SummarizeCallsResponse\"(\x82\xb5\x18!\n" +
 	"\n" +
 	"call stats\x18\x01P\x01b\x0f{{callStats .}}\x90\x02\x02\x1ay\x82\xb5\x18u\n" +
-	"\x04call\x12mSee how sessions use hotbed itself: each hotbed command and MCP tool call, how long it took and how it ended.2\x91-\n" +
+	"\x04call\x12mSee how sessions use hotbed itself: each hotbed command and MCP tool call, how long it took and how it ended.2\x93-\n" +
 	"\x10WorkspaceService\x12J\n" +
 	"\x0fCreateWorkspace\x12!.hotbed.v1.CreateWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\x12I\n" +
 	"\fGetWorkspace\x12\x1e.hotbed.v1.GetWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\"\x03\x90\x02\x02\x12O\n" +
@@ -69847,9 +69857,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rResumeCommand\x12\x1f.hotbed.v1.ResumeCommandRequest\x1a\x12.hotbed.v1.Command\x12B\n" +
 	"\fStartCommand\x12\x1e.hotbed.v1.StartCommandRequest\x1a\x12.hotbed.v1.Command\x12D\n" +
 	"\tFollowLog\x12\x1b.hotbed.v1.FollowLogRequest\x1a\x13.hotbed.v1.LogChunk\"\x03\x90\x02\x020\x01\x12H\n" +
-	"\vGetLogLines\x12\x1d.hotbed.v1.GetLogLinesRequest\x1a\x15.hotbed.v1.CommandLog\"\x03\x90\x02\x02\x12\xcf\x05\n" +
-	"\vQueryOutput\x12\x1d.hotbed.v1.QueryOutputRequest\x1a\x16.hotbed.v1.OutputQuery\"\x88\x05\x82\xb5\x18\x80\x05\n" +
-	"\x06output\x12\x8a\x01Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw.H\x01P\x01b\xe4\x03{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n" +
+	"\vGetLogLines\x12\x1d.hotbed.v1.GetLogLinesRequest\x1a\x15.hotbed.v1.CommandLog\"\x03\x90\x02\x02\x12\xd1\x05\n" +
+	"\vQueryOutput\x12\x1d.hotbed.v1.QueryOutputRequest\x1a\x16.hotbed.v1.OutputQuery\"\x8a\x05\x82\xb5\x18\x82\x05\n" +
+	"\x06output\x12\x8a\x01Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw.\x18\x01H\x01P\x01b\xe4\x03{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n" +
 	"{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with filterNote .}}\n" +
 	"[{{.}}]{{end}}{{with keptNote .}}\n" +
 	"[{{.}}]{{end}}{{with .omitted}}\n" +

@@ -275,10 +275,12 @@ export class CIStore {
 		return out;
 	}
 
-	listRuns(project: string, limit = 50, shaFilter = ""): CIRunRow[] {
+	listRuns(project: string, limit = 50, shaFilter = "", repoFilter = ""): CIRunRow[] {
 		const cap = Math.max(1, Math.min(200, limit || 50));
 		const conds = [];
 		if (project) conds.push(eq(ciRuns.project, project));
+		const repo = repoFilter.trim();
+		if (repo) conds.push(eq(ciRuns.repo, repo));
 		const sha = shaFilter.trim().toLowerCase();
 		if (sha) {
 			// Include sha != '' so SQLite can use the partial index ci_runs_project_sha,
