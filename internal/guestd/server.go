@@ -131,6 +131,7 @@ type managedCmd struct {
 	id            string
 	group         *unit.ProcGroup // its process group, signalled only until reaped
 	cg            *cmdCgroup
+	unfollow      func() // Profiler.Follow's, nil if no profiler follows it
 	logPath       string
 	logFile       *os.File
 	state         guestdv1.CommandState
@@ -470,6 +471,10 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 	cmd.SysProcAttr = attr
 
 	cg := createCmdCgroup(req.Id, req, uid, gid)
+	var unfollow func()
+	if s.profiler != nil && cg != nil {
+		unfollow = s.profiler.Follow(req.Id, cg.path)
+	}
 	usedCgroupFD, closeCgroupFD := attachCgroupAttr(attr, cg)
 	err = cmd.Start()
 	closeCgroupFD()
@@ -482,6 +487,9 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 		if cg != nil {
 			cg.remove()
 		}
+		if unfollow != nil {
+			unfollow()
+		}
 		s.mu.Unlock()
 		return nil, startCommandError(req.Argv, err)
 	}
@@ -492,15 +500,16 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 	setCmdOOMScoreAdj(pid, 1000)
 
 	mc := &managedCmd{
-		id:      req.Id,
-		group:   unit.NewProcGroup(cmd),
-		cg:      cg,
-		logPath: logPath,
-		logFile: logFile,
-		state:   guestdv1.CommandState_COMMAND_STATE_RUNNING,
-		mainPID: pid,
-		started: time.Now().UnixMilli(),
-		done:    make(chan struct{}),
+		id:       req.Id,
+		group:    unit.NewProcGroup(cmd),
+		cg:       cg,
+		unfollow: unfollow,
+		logPath:  logPath,
+		logFile:  logFile,
+		state:    guestdv1.CommandState_COMMAND_STATE_RUNNING,
+		mainPID:  pid,
+		started:  time.Now().UnixMilli(),
+		done:     make(chan struct{}),
 	}
 	if master != nil {
 		mc.master, mc.slave, mc.pumped, mc.ttyInput = master, slave, make(chan struct{}), req.GetTtyInput()
@@ -562,6 +571,9 @@ func (s *Server) waitCommand(mc *managedCmd) {
 		finalStats = mc.cg.stats()
 		mc.cg.killAll()
 		mc.cg.remove()
+	}
+	if mc.unfollow != nil {
+		mc.unfollow() // before the worker learns it exited, and reads its profile
 	}
 	mc.state = guestdv1.CommandState_COMMAND_STATE_EXITED
 	mc.exit = code

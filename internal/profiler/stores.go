@@ -24,6 +24,16 @@ func (s *Stores) of(req *pb.GetProfileRequest) *Store {
 	return s.CPU
 }
 
+// recordWait records sample, a thread just back on its CPU, as the wait it is of.
+func (s *Stores) recordWait(sample Sample, wait sampledWait) {
+	sample.Frames = waitFrames(sample.Frames, wait.forCPU())
+	sample.Waited = wait.stands().Milliseconds()
+	if wait.took() >= waitPeriod {
+		sample.Since = sample.Timestamp.Add(-wait.took())
+	}
+	s.Waits.Record(sample)
+}
+
 func (s *Stores) Query(cmdID string, req *pb.GetProfileRequest, live bool) *pb.CommandProfile {
 	of := s.of(req)
 	return of.Query(cmdID, req, live, s.StatusOf(of.kind))
@@ -37,6 +47,9 @@ func (s *Stores) QueryNode(node string, req *pb.GetProfileRequest) *pb.CommandPr
 func (s *Stores) Snapshot(cmdID string) *pb.CommandProfile {
 	return WithWaits(s.CPU.Snapshot(cmdID, s.StatusOf(s.CPU.kind)), s.Waits.Snapshot(cmdID, s.StatusOf(s.Waits.kind)))
 }
+
+// Follow does nothing: a Profiler that samples overrides it.
+func (s *Stores) Follow(string, string) (unfollow func()) { return func() {} }
 
 func (s *Stores) Forget(cmdID string) {
 	s.CPU.Forget(cmdID)

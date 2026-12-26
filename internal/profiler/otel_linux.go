@@ -57,6 +57,7 @@ type OTelProfiler struct {
 	sampleHz   int
 	// noWaits says why waits are not sampled, empty when they are to be.
 	noWaits string
+	notes   *noteTaker
 
 	// lifeMu serializes Start and Stop. Loading the eBPF programs can take
 	// many seconds (under nested virtualization especially), so it is held
@@ -116,6 +117,7 @@ func NewOTel(sampleHz int, noWaits string) *OTelProfiler {
 		pidCache:   map[libpf.PID]pidCacheEntry{},
 	}
 	p.Stores = NewStores(int32(sampleHz), p.status)
+	p.notes = newNoteTaker(newWaitNotes(p.recordWait), p.resolveFrame)
 	return p
 }
 
@@ -194,7 +196,7 @@ func (p *OTelProfiler) startOTelReceiver(ctx context.Context) (xreceiver.Profile
 	host := receiverHost{}
 	if p.noWaits == "" {
 		cfg.Probes = []component.ID{waitProbeID}
-		host[waitProbeID] = waitExtension{&waitProbe{failed: p.setWaitErr}}
+		host[waitProbeID] = waitExtension{&waitProbe{failed: p.setWaitErr, notes: p.notes}}
 	}
 
 	enricher := process.MetaEnricherFunc(func(procBase string, meta *process.Meta) {
@@ -307,6 +309,20 @@ func (p *OTelProfiler) status(kind pb.ProfileKind) *pb.ProfilerStatus {
 	}
 }
 
+// Follow is Profiler's.
+func (p *OTelProfiler) Follow(cmdID, cgroupDir string) (unfollow func()) {
+	return p.notes.follow(cmdID, cgroupDir)
+}
+
+// Query is Stores', with every wait of an ended command: the last may just have
+// ended with it.
+func (p *OTelProfiler) Query(cmdID string, req *pb.GetProfileRequest, live bool) *pb.CommandProfile {
+	if !live && req.GetKind() == pb.ProfileKind_PROFILE_KIND_WAIT {
+		p.notes.settle(cmdID)
+	}
+	return p.Stores.Query(cmdID, req, live)
+}
+
 func (p *OTelProfiler) lookupPIDOwner(pid libpf.PID) processOwner {
 	now := time.Now()
 	p.pidMu.RLock()
@@ -383,20 +399,14 @@ func (r *hotbedReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.Trac
 		Frames:    frames,
 	}
 	if waited {
-		r.owner.recordWait(sample, sampledWait(meta.ContextValues[0]))
+		wait := sampledWait(meta.ContextValues[0])
+		if r.owner.notes.sampled(waitID{uint32(meta.TID), wait}) {
+			r.owner.recordWait(sample, wait)
+		}
 		return nil
 	}
 	r.owner.CPU.Record(sample) // one without frames only counts
 	return nil
-}
-
-func (p *OTelProfiler) recordWait(sample Sample, wait sampledWait) {
-	sample.Frames = waitFrames(sample.Frames, wait.forCPU())
-	sample.Waited = wait.stands().Milliseconds()
-	if wait.took() >= waitPeriod {
-		sample.Since = sample.Timestamp.Add(-wait.took())
-	}
-	p.Waits.Record(sample)
 }
 
 func (p *OTelProfiler) resolveFrame(fr libpf.Frame) ResolvedFrame {

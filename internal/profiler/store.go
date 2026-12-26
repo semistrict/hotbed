@@ -66,6 +66,10 @@ type Profiler interface {
 	// QueryNode is what was sampled across the whole machine (Store.QueryNode).
 	QueryNode(node string, req *pb.GetProfileRequest) *pb.CommandProfile
 	Snapshot(cmdID string) *pb.CommandProfile
+	// Follow tells of command cmdID, before it starts, whose processes all run
+	// in the cgroup at cgroupDir or below: without it, the waits of those that
+	// live shortest are missing. unfollow is to be called once they are gone.
+	Follow(cmdID, cgroupDir string) (unfollow func())
 	Forget(cmdID string)
 }
 

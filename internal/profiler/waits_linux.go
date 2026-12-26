@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
+	"slices"
 
 	cebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -17,16 +17,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 )
-
-// waitPeriod is how much waiting one sample stands for. A thread's wait is
-// sampled when it ends, a shorter one with a chance of its share of waitPeriod:
-// what is sampled adds up to the time waited, and a node that switches threads
-// a million times a second for a microsecond each costs ten stacks a second.
-//
-// ebpf-profiler's own probes/offcpu takes a set share of all switches instead.
-// At one that is cheap enough it misses nearly every long wait, and makes a
-// hundred of the one it sees.
-const waitPeriod = 100 * time.Millisecond
 
 // maxWaiting is how many threads' waits are followed at once. Those of more are
 // not seen.
@@ -39,22 +29,13 @@ var waitSamples = &samples.TypeMetadata{
 	AppendValues: samples.AppendFirstContextValue,
 }
 
-// sampledWait is how many nanoseconds a thread was off its CPU, shifted left by
-// one to make room for whether it could have run all the while.
-type sampledWait uint64
-
-func (w sampledWait) took() time.Duration { return time.Duration(w >> 1) }
-func (w sampledWait) forCPU() bool        { return w&1 != 0 }
-
-// stands is how much waiting the sample stands for.
-func (w sampledWait) stands() time.Duration { return max(w.took(), waitPeriod) }
-
 // waitProbe samples threads that were off their CPU as they get back on one,
 // with the stack they left it in.
 type waitProbe struct {
 	// failed is told why the probe could not load, which leaves the receiver
 	// it is for as it was: CPUs are sampled all the same.
 	failed func(error)
+	notes  *noteTaker
 	open   []interface{ Close() error } // the last opened last
 }
 
@@ -84,11 +65,16 @@ func (p *waitProbe) load(pc *tracer.ProbeContext) error {
 		return fmt.Errorf("create the map of waiting threads: %w", err)
 	}
 	p.open = append(p.open, left)
+	followed, ring, err := p.notes.open(pc.KernelSymbolizer)
+	if err != nil {
+		return err
+	}
+	p.open = append(p.open, followed, ring, p.notes)
 	leave, err := p.program("wait_leave", cebpf.TracePoint, leaveCPU(left))
 	if err != nil {
 		return err
 	}
-	back, err := p.program("wait_back", cebpf.Kprobe, backOnCPU(left, collect.CtxMap, next))
+	back, err := p.program("wait_back", cebpf.Kprobe, backOnCPU(left, collect.CtxMap, next, takeNote(followed, ring, "collect")))
 	if err != nil {
 		return err
 	}
@@ -188,7 +174,8 @@ func leaveCPU(left *cebpf.Map) asm.Instructions {
 }
 
 // backOnCPU decides whether to sample the wait of the current thread, just back
-// on a CPU, and if so has its stack collected with the sampledWait:
+// on a CPU, and if so notes it (takeNote) and has its stack collected with the
+// sampledWait:
 //
 //	u32 tid = bpf_get_current_pid_tgid();
 //	u64 *at = left[tid];
@@ -199,10 +186,12 @@ func leaveCPU(left *cebpf.Map) asm.Instructions {
 //	u64 took = bpf_ktime_get_ns() - (noted >> 1);
 //	if (took <= (u64)bpf_get_prandom_u32() * waitPeriod >> 32)
 //		return 0;
-//	value[0] = took << 1 | noted & 1;
+//	u64 wait = took << 1 | noted & 1;
+//	note(wait);
+//	value[0] = wait;
 //	bpf_tail_call(ctx, collect, 0);
-func backOnCPU(left, value, collect *cebpf.Map) asm.Instructions {
-	return asm.Instructions{
+func backOnCPU(left, value, collect *cebpf.Map, note asm.Instructions) asm.Instructions {
+	sample := asm.Instructions{
 		asm.Mov.Reg(asm.R6, asm.R1),
 		asm.FnGetCurrentPidTgid.Call(),
 		asm.StoreMem(asm.RFP, -4, asm.R0, asm.Word),
@@ -233,7 +222,9 @@ func backOnCPU(left, value, collect *cebpf.Map) asm.Instructions {
 		asm.JLE.Reg(asm.R8, asm.R0, "out"),
 		asm.LSh.Imm(asm.R8, 1),
 		asm.Or.Reg(asm.R8, asm.R7),
-		asm.StoreImm(asm.RFP, -4, 0, asm.Word),
+	}
+	return slices.Concat(sample, note, asm.Instructions{
+		asm.StoreImm(asm.RFP, -4, 0, asm.Word).WithSymbol("collect"),
 		asm.LoadMapPtr(asm.R1, value.FD()),
 		asm.Mov.Reg(asm.R2, asm.RFP),
 		asm.Add.Imm(asm.R2, -4),
@@ -246,7 +237,7 @@ func backOnCPU(left, value, collect *cebpf.Map) asm.Instructions {
 		asm.FnTailCall.Call(),
 		asm.Mov.Imm(asm.R0, 0).WithSymbol("out"),
 		asm.Return(),
-	}
+	})
 }
 
 // waitProbeID names waitProbe's extension to the receiver, which enables the

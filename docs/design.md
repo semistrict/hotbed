@@ -414,6 +414,13 @@ while `host`-runtime workspaces run directly on macOS.
   threads a little, so hosts, on which all VMs' vCPUs switch, and VMs booted for a measurement
   (`HOTBED_MEASURED`) go without. A finished command's waits are stored inside its CPU profile
   (`CommandProfile.waits`).
+- **A command's waits are noted by the probe itself too.** ebpf-profiler drops the stacks of a process
+  until it has looked it up, which the first one makes it do, and hands over the others four times a
+  second: the only wait of a short process never came, nor did the last one before a command ends,
+  whose profile is read right then. So the probe writes its own note of each sampled wait in a
+  command's cgroup, with the kernel's part of the stack, and the note counts when ebpf-profiler's
+  sample of the same wait does not come in time (`waitNotes`). Holding up the end of every command for
+  that sample would cost more than the user's part of the last stack is worth.
 
 ## Getting code in
 
