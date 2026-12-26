@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // hotbed-keep speaks to its run's worker over the run's private endpoint
@@ -26,6 +27,11 @@ const Path = "/kept"
 // maxPiece bounds the output one request carries.
 const maxPiece = 1 << 20
 
+// defaultReplyWriteTimeout bounds flushing a /kept reply so a guest that stops
+// reading its socket cannot hold Admit's transfer guard for the HTTP server's
+// full WriteTimeout (#20140). Every /kept reply is tiny (<1 KiB).
+const defaultReplyWriteTimeout = 5 * time.Second
+
 type started struct {
 	Number int32 `json:"number"`
 }
@@ -43,6 +49,16 @@ type Handler struct {
 	// it has come. It refuses it for now, or returns what to call once the
 	// request is done with.
 	Admit func() (done func(), err error)
+	// ReplyWriteTimeout bounds flushing the HTTP reply while Admit's guard is
+	// held. Zero defaults to defaultReplyWriteTimeout (5s).
+	ReplyWriteTimeout time.Duration
+}
+
+func (h *Handler) replyWriteTimeout() time.Duration {
+	if h.ReplyWriteTimeout > 0 {
+		return h.ReplyWriteTimeout
+	}
+	return defaultReplyWriteTimeout
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -69,8 +85,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer func() {
 			// Flush the response before releasing the restart/migration guard
-			// so hotbed-keep sees its answer before the worker re-execs.
-			_ = http.NewResponseController(w).Flush()
+			// so hotbed-keep sees its answer before the worker re-execs, with
+			// a short write deadline so an unread guest socket cannot pin the
+			// guard for the server's full WriteTimeout (#20140).
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Now().Add(h.replyWriteTimeout()))
+			_ = rc.Flush()
 			done()
 		}()
 	}
@@ -114,8 +134,11 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request, command string) 
 		refuse(w, err)
 		return
 	}
+	data, _ := json.Marshal(started{Number: n})
+	data = append(data, '\n')
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(started{Number: n})
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 func (h *Handler) end(w http.ResponseWriter, r *http.Request, n int32) {
