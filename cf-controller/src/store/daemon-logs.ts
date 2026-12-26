@@ -112,16 +112,13 @@ export class DaemonLogStore {
 			params.push(qLower, qLower);
 		}
 		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-		const rows = this.sql
-			.exec(
-				`SELECT at, level, msg, attrs_json, source_loc FROM daemon_logs ${where} ORDER BY at DESC, id DESC LIMIT ?`,
-				...params,
-				limit + 1,
-			)
-			.toArray();
 		const entries: DaemonLogEntry[] = [];
 		let truncated = false;
-		for (const r of rows) {
+		for (const r of this.sql.exec(
+			`SELECT at, level, msg, attrs_json, source_loc FROM daemon_logs ${where} ORDER BY at DESC, id DESC LIMIT ?`,
+			...params,
+			limit + 1,
+		)) {
 			if (entries.length >= limit) {
 				truncated = true;
 				break;

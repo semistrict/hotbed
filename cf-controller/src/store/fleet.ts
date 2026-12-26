@@ -101,11 +101,9 @@ export class FleetStore {
 		if (this.activeListCache !== null && this.activeByIdCache !== null) {
 			return { list: this.activeListCache, byId: this.activeByIdCache };
 		}
-		const rows = this.sql
-			.exec(
-				"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE retired_at IS NULL ORDER BY hostname, id",
-			)
-			.toArray();
+		const rows = this.sql.rows(
+			"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE retired_at IS NULL ORDER BY hostname, id",
+		);
 		const list = rows.map((r) => {
 			const row = this.toNodeRow(r);
 			const live = this.liveBeats.get(row.node.id);
@@ -166,7 +164,7 @@ export class FleetStore {
 
 	has(id: string): boolean {
 		if (this.activeByIdCache?.has(id)) return true;
-		return this.sql.exec("SELECT 1 FROM nodes WHERE id = ?", id).toArray().length > 0;
+		return this.sql.first("SELECT 1 FROM nodes WHERE id = ?", id) !== undefined;
 	}
 
 	/** Whether id joined and was not retired since. */
@@ -189,16 +187,14 @@ export class FleetStore {
 		if (cached) {
 			return shallowCloneNodeRow(cached);
 		}
-		const rows = this.sql
-			.exec(
-				"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE id = ?",
-				id,
-			)
-			.toArray();
-		if (rows.length === 0) {
+		const row = this.sql.first(
+			"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE id = ?",
+			id,
+		);
+		if (!row) {
 			throw hotbedError(ErrorCode.NotFound, `no node ${id}`);
 		}
-		return this.toNodeRow(rows[0]);
+		return this.toNodeRow(row);
 	}
 
 	private toNodeRow(r: Row): NodeRow {

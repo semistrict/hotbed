@@ -46,8 +46,7 @@ export class ProjectStore {
 	private loadRepos(): Repo[] {
 		if (this.reposCache === null) {
 			this.reposCache = this.sql
-				.exec("SELECT doc FROM repos ORDER BY id")
-				.toArray()
+				.rows("SELECT doc FROM repos ORDER BY id")
 				.map((r) => unmarshal(RepoSchema, str(r.doc)));
 		}
 		return this.reposCache;
@@ -83,20 +82,11 @@ export class ProjectStore {
 				byRemote: this.projectsByRemoteCache,
 			};
 		}
-		const rows = this.sql
-			.exec("SELECT id, name, created_at, setup FROM projects ORDER BY name")
-			.toArray();
-		const repoRows = this.sql
-			.exec("SELECT project_id, remote FROM project_repos ORDER BY project_id, remote")
-			.toArray();
-		const aliasRows = this.sql
-			.exec("SELECT project_id, alias FROM project_aliases ORDER BY project_id, alias")
-			.toArray();
-		const repoAliasRows = this.sql
-			.exec("SELECT project_id, remote FROM project_repo_aliases ORDER BY project_id, remote")
-			.toArray();
+		const rows = this.sql.rows("SELECT id, name, created_at, setup FROM projects ORDER BY name");
 		const byPid = new Map<number, string[]>();
-		for (const r of repoRows) {
+		for (const r of this.sql.exec(
+			"SELECT project_id, remote FROM project_repos ORDER BY project_id, remote",
+		)) {
 			const pid = num(r.project_id);
 			let list = byPid.get(pid);
 			if (!list) {
@@ -106,7 +96,9 @@ export class ProjectStore {
 			list.push(str(r.remote));
 		}
 		const aliasesByPid = new Map<number, string[]>();
-		for (const r of aliasRows) {
+		for (const r of this.sql.exec(
+			"SELECT project_id, alias FROM project_aliases ORDER BY project_id, alias",
+		)) {
 			const pid = num(r.project_id);
 			let list = aliasesByPid.get(pid);
 			if (!list) {
@@ -116,7 +108,9 @@ export class ProjectStore {
 			list.push(str(r.alias));
 		}
 		const repoAliasesByPid = new Map<number, string[]>();
-		for (const r of repoAliasRows) {
+		for (const r of this.sql.exec(
+			"SELECT project_id, remote FROM project_repo_aliases ORDER BY project_id, remote",
+		)) {
 			const pid = num(r.project_id);
 			let list = repoAliasesByPid.get(pid);
 			if (!list) {
@@ -408,16 +402,14 @@ export class ProjectStore {
 	stepsSince(p: Project, since: bigint): Step[] | undefined {
 		if (since === 0n) return p.steps;
 		if (since === p.setupRevision) return [];
-		const rows = this.sql
-			.exec(
-				"SELECT setup FROM project_setups WHERE project_id = ? AND revision = ?",
-				this.idByName(p.name),
-				since,
-			)
-			.toArray();
-		if (rows.length === 0) return undefined;
+		const row = this.sql.first(
+			"SELECT setup FROM project_setups WHERE project_id = ? AND revision = ?",
+			this.idByName(p.name),
+			since,
+		);
+		if (!row) return undefined;
 		const had = new Set(
-			unmarshal(ProjectSchema, str(rows[0].setup)).steps.map((s) => `${s.name}\0${s.hash}`),
+			unmarshal(ProjectSchema, str(row.setup)).steps.map((s) => `${s.name}\0${s.hash}`),
 		);
 		return p.steps.filter((s) => !had.has(`${s.name}\0${s.hash}`));
 	}
@@ -448,11 +440,10 @@ export class ProjectStore {
 	history(name: string): ProjectChange[] {
 		const pid = this.idByName(name);
 		return this.sql
-			.exec(
+			.rows(
 				"SELECT seq, what, repo, at, session, host, reason FROM project_changes WHERE project_id = ? ORDER BY seq",
 				pid,
 			)
-			.toArray()
 			.map((r) =>
 				create(ProjectChangeSchema, {
 					seq: big(r.seq),

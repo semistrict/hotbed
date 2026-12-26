@@ -216,9 +216,11 @@ export class CladefsStore {
 				const c = b.cell!;
 				if (!this.knownCells.has(key)) {
 					const known =
-						this.sql
-							.exec("SELECT 1 FROM shared_bases WHERE tenant = ? AND cell = ?", tenant, cell)
-							.toArray().length > 0;
+						this.sql.first(
+							"SELECT 1 FROM shared_bases WHERE tenant = ? AND cell = ?",
+							tenant,
+							cell,
+						) !== undefined;
 					if (!known) {
 						this.sql.exec(
 							`UPDATE shared_bases SET replaced_at = ?
@@ -313,9 +315,8 @@ export class CladefsStore {
 		let recorded: RecordedSharedBaseKey | undefined;
 		this.sql.tx(() => {
 			const known =
-				this.sql
-					.exec("SELECT 1 FROM shared_bases WHERE tenant = ? AND cell = ?", tenant, cell)
-					.toArray().length > 0;
+				this.sql.first("SELECT 1 FROM shared_bases WHERE tenant = ? AND cell = ?", tenant, cell) !==
+				undefined;
 			if (!known) {
 				this.sql.exec(
 					`UPDATE shared_bases SET replaced_at = ?
@@ -371,15 +372,12 @@ export class CladefsStore {
 	 */
 	basesToRetire(nodeId: string, nowMs: number, graceMs: number): CladefsCell[] {
 		if (this.retireCandidatesCache === null) {
-			const rows = this.sql
-				.exec(
-					`SELECT node_id, replaced_at, unheld_since, seen_at, base FROM shared_bases
-					 WHERE replaced_at IS NOT NULL AND unheld_since IS NOT NULL
-					 ORDER BY seen_at`,
-				)
-				.toArray();
 			const out: RetireCandidate[] = [];
-			for (const r of rows) {
+			for (const r of this.sql.exec(
+				`SELECT node_id, replaced_at, unheld_since, seen_at, base FROM shared_bases
+				 WHERE replaced_at IS NOT NULL AND unheld_since IS NOT NULL
+				 ORDER BY seen_at`,
+			)) {
 				const cell = unmarshal(SharedBaseSchema, str(r.base)).cell;
 				if (!cell) continue;
 				out.push({
@@ -405,13 +403,10 @@ export class CladefsStore {
 	private loadLatestBases(): Map<string, LatestSharedBaseEntry[]> {
 		if (this.latestBasesCache !== null) return this.latestBasesCache;
 		const byKey = new Map<string, LatestSharedBaseEntry[]>();
-		const rows = this.sql
-			.exec(
-				`SELECT project, arch, runtime, tenant, seen_at, base FROM shared_bases
-				 WHERE replaced_at IS NULL`,
-			)
-			.toArray();
-		for (const r of rows) {
+		for (const r of this.sql.exec(
+			`SELECT project, arch, runtime, tenant, seen_at, base FROM shared_bases
+			 WHERE replaced_at IS NULL`,
+		)) {
 			const entry: LatestSharedBaseEntry = {
 				project: str(r.project),
 				arch: str(r.arch),
@@ -488,7 +483,7 @@ export class CladefsStore {
 	hasLegacyTenantZeroData(): boolean {
 		if (this.legacyTenantZeroCache !== null) return this.legacyTenantZeroCache;
 		const found =
-			this.sql.exec("SELECT 1 FROM shared_bases WHERE tenant = '0' LIMIT 1").toArray().length > 0;
+			this.sql.first("SELECT 1 FROM shared_bases WHERE tenant = '0' LIMIT 1") !== undefined;
 		this.legacyTenantZeroCache = found;
 		return found;
 	}
@@ -518,11 +513,10 @@ export class CladefsStore {
 	listPendingDecommissions(sinceMs: number): bigint[] {
 		if (this.retiredIncarnationsCache === null) {
 			this.retiredIncarnationsCache = this.sql
-				.exec(
+				.rows(
 					`SELECT incarnation, retired_at FROM cladefs_retired_incarnations
 					 ORDER BY retired_at ASC`,
 				)
-				.toArray()
 				.map((r) => ({
 					incarnation: BigInt(str(r.incarnation)),
 					retiredAt: num(r.retired_at),

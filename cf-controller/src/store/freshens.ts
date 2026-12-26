@@ -111,12 +111,12 @@ export class FreshenStore {
 		if (cached !== undefined) {
 			return cached ? clone(BaseFreshenSchema, cached.freshen) : null;
 		}
-		const rows = this.sql.exec("SELECT doc FROM base_freshens WHERE id = ?", id).toArray();
-		if (rows.length === 0) {
+		const row = this.sql.first("SELECT doc FROM base_freshens WHERE id = ?", id);
+		if (!row) {
 			this.putByIdCache(id, null);
 			return null;
 		}
-		const doc = str(rows[0].doc);
+		const doc = str(row.doc);
 		const freshen = unmarshal(BaseFreshenSchema, doc);
 		this.putByIdCache(id, { doc, freshen });
 		return clone(BaseFreshenSchema, freshen);
@@ -124,11 +124,15 @@ export class FreshenStore {
 
 	/** The freshens that built this base, on any node, newest first. */
 	ofBase(baseId: string): BaseFreshen[] {
-		return this.sql
-			.exec("SELECT doc FROM base_freshens WHERE base_id = ? ORDER BY created_at DESC", baseId)
-			.toArray()
-			.map((r) => unmarshal(BaseFreshenSchema, str(r.doc)))
-			.filter((f) => !isSyntheticWarmBaseFreshen(f));
+		const out: BaseFreshen[] = [];
+		for (const r of this.sql.exec(
+			"SELECT doc FROM base_freshens WHERE base_id = ? ORDER BY created_at DESC",
+			baseId,
+		)) {
+			const f = unmarshal(BaseFreshenSchema, str(r.doc));
+			if (!isSyntheticWarmBaseFreshen(f)) out.push(f);
+		}
+		return out;
 	}
 
 	/**

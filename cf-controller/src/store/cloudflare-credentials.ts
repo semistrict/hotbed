@@ -52,9 +52,9 @@ export class CloudflareCredentialStore {
 	private loadAll(): Map<string, StoredCloudflareCredential> {
 		if (this.byNameCache !== null) return this.byNameCache;
 		const map = new Map<string, StoredCloudflareCredential>();
-		for (const r of this.sql
-			.exec("SELECT name, doc, secret FROM cloudflare_credentials ORDER BY name")
-			.toArray()) {
+		for (const r of this.sql.exec(
+			"SELECT name, doc, secret FROM cloudflare_credentials ORDER BY name",
+		)) {
 			map.set(str(r.name), {
 				cred: unmarshal(CloudflareCredentialSchema, str(r.doc)),
 				secret: JSON.parse(str(r.secret)) as CloudflareCredentialSecret,

@@ -27,11 +27,9 @@ export class WorkerConfigStore {
 	private loadAll(): Map<string, WorkerConfig> {
 		if (this.byScopeCache !== null) return this.byScopeCache;
 		const map = new Map<string, WorkerConfig>();
-		for (const r of this.sql
-			.exec(
-				"SELECT scope, revision, doc, updated_at, updated_by FROM worker_configs ORDER BY scope ASC",
-			)
-			.toArray()) {
+		for (const r of this.sql.exec(
+			"SELECT scope, revision, doc, updated_at, updated_by FROM worker_configs ORDER BY scope ASC",
+		)) {
 			const cfg = this.decodeRow(r);
 			map.set(cfg.node, cfg);
 		}

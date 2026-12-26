@@ -295,16 +295,17 @@ export class NodeStateStore {
 			};
 			let cursor = this.streamCursorCache.get(nodeId);
 			if (cursor === undefined) {
-				const stRows = this.sql
-					.exec("SELECT epoch, applied, applied_at FROM nodes WHERE id = ?", nodeId)
-					.toArray();
-				if (stRows.length === 0) {
+				const stRow = this.sql.first(
+					"SELECT epoch, applied, applied_at FROM nodes WHERE id = ?",
+					nodeId,
+				);
+				if (!stRow) {
 					throw hotbedError(ErrorCode.NotJoined, `node ${nodeId} has not joined this cluster`);
 				}
 				cursor = {
-					epoch: str(stRows[0].epoch),
-					applied: big(stRows[0].applied),
-					appliedAt: big(stRows[0].applied_at),
+					epoch: str(stRow.epoch),
+					applied: big(stRow.applied),
+					appliedAt: big(stRow.applied_at),
 				};
 				this.streamCursorCache.set(nodeId, cursor);
 			}
@@ -526,12 +527,10 @@ export class NodeStateStore {
 		// Live workspaces recorded on this node. Any row created in the same
 		// worker epoch at a seq > cp.seq finished creating after this checkpoint
 		// was built and must not be judged missing by a stale checkpoint (#17430).
-		const liveRows = this.sql
-			.exec(
-				"SELECT id, fork_millis, node_epoch, created_seq FROM workspaces WHERE node_id = ? AND released_at IS NULL",
-				nodeId,
-			)
-			.toArray();
+		const liveRows = this.sql.rows(
+			"SELECT id, fork_millis, node_epoch, created_seq FROM workspaces WHERE node_id = ? AND released_at IS NULL",
+			nodeId,
+		);
 		const newerThanCheckpoint = new Set<string>();
 		for (const w of liveRows) {
 			if (
@@ -799,14 +798,13 @@ export class NodeStateStore {
 				cached = warmView.bases.filter((b) => b.state === BaseState.BUILDING);
 			} else {
 				cached = this.sql
-					.exec(
+					.rows(
 						`SELECT doc FROM node_state
 						 WHERE node_id = ? AND kind = 'base'
 						   AND json_extract(doc, '$.state') = 'BASE_STATE_BUILDING'
 						 ORDER BY id`,
 						nodeId,
 					)
-					.toArray()
 					.map((r) => unmarshal(BaseSchema, str(r.doc)));
 			}
 			this.buildingBasesCache.set(nodeId, cached);

@@ -58,11 +58,9 @@ export class ScheduleStore {
 	countByProject(): Map<string, number> {
 		if (!this.countByProjectCache) {
 			const out = new Map<string, number>();
-			for (const r of this.sql
-				.exec(
-					"SELECT p.name, COUNT(*) AS cnt FROM schedules s JOIN projects p ON p.id = s.project_id GROUP BY p.name",
-				)
-				.toArray()) {
+			for (const r of this.sql.exec(
+				"SELECT p.name, COUNT(*) AS cnt FROM schedules s JOIN projects p ON p.id = s.project_id GROUP BY p.name",
+			)) {
 				out.set(str(r.name), num(r.cnt));
 			}
 			this.countByProjectCache = out;
@@ -107,16 +105,14 @@ export class ScheduleStore {
 			const found = this.listAllCache.find((sc) => sc.name === name);
 			return found && clone(ScheduledCommandSchema, found);
 		}
-		const rows = this.sql
-			.exec(
-				"SELECT s.doc, s.next_at, p.name AS project FROM schedules s JOIN projects p ON p.id = s.project_id WHERE s.name = ?",
-				name,
-			)
-			.toArray();
-		if (rows.length === 0) return undefined;
-		const sc = unmarshal(ScheduledCommandSchema, str(rows[0].doc));
-		sc.project = str(rows[0].project);
-		sc.nextAt = optBig(rows[0].next_at);
+		const row = this.sql.first(
+			"SELECT s.doc, s.next_at, p.name AS project FROM schedules s JOIN projects p ON p.id = s.project_id WHERE s.name = ?",
+			name,
+		);
+		if (!row) return undefined;
+		const sc = unmarshal(ScheduledCommandSchema, str(row.doc));
+		sc.project = str(row.project);
+		sc.nextAt = optBig(row.next_at);
 		return sc;
 	}
 
@@ -126,8 +122,7 @@ export class ScheduleStore {
 				this.hasActiveCache = this.listAllCache.some((sc) => sc.nextAt !== undefined);
 			} else {
 				this.hasActiveCache =
-					this.sql.exec("SELECT 1 FROM schedules WHERE next_at IS NOT NULL LIMIT 1").toArray()
-						.length > 0;
+					this.sql.first("SELECT 1 FROM schedules WHERE next_at IS NOT NULL LIMIT 1") !== undefined;
 			}
 		}
 		return this.hasActiveCache;
@@ -140,12 +135,11 @@ export class ScheduleStore {
 	private ensureListAll(): ScheduledCommand[] {
 		if (!this.listAllCache) {
 			this.listAllCache = this.sql
-				.exec(
+				.rows(
 					`SELECT s.doc, s.next_at, p.name AS project
 					 FROM schedules s JOIN projects p ON p.id = s.project_id
 					 ORDER BY s.name`,
 				)
-				.toArray()
 				.map((r) => {
 					const sc = unmarshal(ScheduledCommandSchema, str(r.doc));
 					sc.project = str(r.project);
@@ -230,20 +224,17 @@ export class ScheduleStore {
 	}
 
 	getRun(id: bigint): ScheduledRun {
-		const rows = this.sql
-			.exec("SELECT id, doc FROM schedule_runs WHERE id = ?", Number(id))
-			.toArray();
-		if (rows.length === 0) throw hotbedError(ErrorCode.NotFound, `no scheduled run ${id}`);
-		return runRow(rows[0]);
+		const row = this.sql.first("SELECT id, doc FROM schedule_runs WHERE id = ?", Number(id));
+		if (!row) throw hotbedError(ErrorCode.NotFound, `no scheduled run ${id}`);
+		return runRow(row);
 	}
 
 	private ensureAllLiveRuns(): ScheduledRun[] {
 		if (!this.allLiveRunsCache) {
 			this.allLiveRunsCache = this.sql
-				.exec(
+				.rows(
 					"SELECT id, doc FROM schedule_runs INDEXED BY schedule_runs_live WHERE ended_at IS NULL ORDER BY id",
 				)
-				.toArray()
 				.map(runRow);
 		}
 		return this.allLiveRunsCache;
@@ -275,12 +266,11 @@ export class ScheduleStore {
 
 	runs(schedule: string, limit: number): ScheduledRun[] {
 		return this.sql
-			.exec(
+			.rows(
 				"SELECT id, doc FROM schedule_runs WHERE schedule = ? ORDER BY id DESC LIMIT ?",
 				schedule,
 				limit,
 			)
-			.toArray()
 			.map(runRow);
 	}
 
@@ -293,13 +283,11 @@ export class ScheduleStore {
 				// `perSchedule` newest runs per schedule instead of scanning up to KEEP_RUNS
 				// historical rows per schedule with a ROW_NUMBER() window sort.
 				for (const sc of schedules) {
-					const rows = this.sql
-						.exec(
-							"SELECT id, doc FROM schedule_runs INDEXED BY schedule_runs_schedule WHERE schedule = ? ORDER BY id DESC LIMIT ?",
-							sc.name,
-							perSchedule,
-						)
-						.toArray();
+					const rows = this.sql.rows(
+						"SELECT id, doc FROM schedule_runs INDEXED BY schedule_runs_schedule WHERE schedule = ? ORDER BY id DESC LIMIT ?",
+						sc.name,
+						perSchedule,
+					);
 					if (rows.length > 0) {
 						bySchedule.set(sc.name, rows.map(runRow));
 					}

@@ -86,10 +86,8 @@ export class CloudStore {
 			const hit = this.nodesCache.find((n) => n.hostname === hostname);
 			return hit ? clone(CloudNodeSchema, hit) : null;
 		}
-		const rows = this.sql
-			.exec("SELECT doc FROM cloud_nodes WHERE hostname = ?", hostname)
-			.toArray();
-		return rows.length > 0 ? unmarshal(CloudNodeSchema, str(rows[0].doc)) : null;
+		const row = this.sql.first("SELECT doc FROM cloud_nodes WHERE hostname = ?", hostname);
+		return row ? unmarshal(CloudNodeSchema, str(row.doc)) : null;
 	}
 
 	get(hostname: string): CloudNode {
@@ -104,17 +102,16 @@ export class CloudStore {
 
 	/** The cloud node whose first boot authenticates with this join token. */
 	byJoinToken(joinTokenId: string): CloudNode | null {
-		const rows = this.sql
-			.exec("SELECT doc FROM cloud_nodes WHERE join_token_id = ?", joinTokenId)
-			.toArray();
-		return rows.length > 0 ? unmarshal(CloudNodeSchema, str(rows[0].doc)) : null;
+		const row = this.sql.first("SELECT doc FROM cloud_nodes WHERE join_token_id = ?", joinTokenId);
+		return row ? unmarshal(CloudNodeSchema, str(row.doc)) : null;
 	}
 
 	joinTokenOf(hostname: string): string {
-		const rows = this.sql
-			.exec("SELECT join_token_id FROM cloud_nodes WHERE hostname = ?", hostname)
-			.toArray();
-		return rows.length > 0 ? str(rows[0].join_token_id) : "";
+		const row = this.sql.first(
+			"SELECT join_token_id FROM cloud_nodes WHERE hostname = ?",
+			hostname,
+		);
+		return row ? str(row.join_token_id) : "";
 	}
 
 	private loadAll(): CloudNode[] {

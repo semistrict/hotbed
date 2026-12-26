@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm";
 import * as dbSchema from "../db/schema.ts";
+import { str } from "../sql-values.ts";
 import type { SqlKernel } from "./kernel.ts";
 
 /**
@@ -75,13 +76,15 @@ export class MetaStore {
 			throw new Error(`listPrefix requires a ':'-terminated prefix, got ${JSON.stringify(prefix)}`);
 		}
 		const upper = `${prefix.slice(0, -1)};`;
-		return this.sql
-			.exec<{ key: string; value: string }>(
-				"SELECT key, value FROM kv_meta WHERE key >= ? AND key < ?",
-				prefix,
-				upper,
-			)
-			.toArray();
+		const out: Array<{ key: string; value: string }> = [];
+		for (const r of this.sql.exec(
+			"SELECT key, value FROM kv_meta WHERE key >= ? AND key < ?",
+			prefix,
+			upper,
+		)) {
+			out.push({ key: str(r.key), value: str(r.value) });
+		}
+		return out;
 	}
 
 	/** Deletes every key starting with `prefix` (must end with `:` so ASCII range seeks the PK B-tree). */

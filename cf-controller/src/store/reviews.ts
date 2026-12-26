@@ -416,22 +416,29 @@ export class ReviewStore {
 	 */
 	unresolvedFor(sessionIds: readonly string[], limit: number): UnresolvedReview[] {
 		const ids = [...new Set(sessionIds.filter(Boolean))];
-		if (ids.length === 0) return [];
-		const rows = this.sql.rows(
-			`SELECT r.id, p.name AS project, r.doc FROM reviews r INDEXED BY reviews_requester
-			 JOIN projects p ON p.id = r.project_id
-			 WHERE r.requested_by IN (${ids.map(() => "?").join(",")}) AND r.state = ?
-			   AND EXISTS (SELECT 1 FROM review_findings f INDEXED BY review_findings_unresolved
-			               WHERE f.review_id = r.id AND ${UNRESOLVED_FINDING})
-			 ORDER BY r.id LIMIT ?`,
-			...ids,
-			stateName(ReviewState.DONE),
-			limit,
-		);
-		return rows.map((row) => {
-			const review = unmarshal(ReviewSchema, str(row.doc));
-			review.id = num(row.id);
-			review.project = str(row.project);
+		if (ids.length === 0 || limit <= 0) return [];
+		const doneState = stateName(ReviewState.DONE);
+		const byId = new Map<number, { project: string; doc: string }>();
+		for (const chunk of idChunks(ids)) {
+			for (const row of this.sql.exec(
+				`SELECT r.id, p.name AS project, r.doc FROM reviews r INDEXED BY reviews_requester
+				 JOIN projects p ON p.id = r.project_id
+				 WHERE r.requested_by IN (${chunk.ph}) AND r.state = ?
+				   AND EXISTS (SELECT 1 FROM review_findings f INDEXED BY review_findings_unresolved
+				               WHERE f.review_id = r.id AND ${UNRESOLVED_FINDING})
+				 ORDER BY r.id LIMIT ?`,
+				...chunk.ids,
+				doneState,
+				limit,
+			)) {
+				byId.set(num(row.id), { project: str(row.project), doc: str(row.doc) });
+			}
+		}
+		const picked = [...byId.entries()].sort((a, b) => a[0] - b[0]).slice(0, limit);
+		return picked.map(([id, row]) => {
+			const review = unmarshal(ReviewSchema, row.doc);
+			review.id = id;
+			review.project = row.project;
 			const open: number[] = [];
 			const accepted: number[] = [];
 			for (const fr of this.sql.exec(

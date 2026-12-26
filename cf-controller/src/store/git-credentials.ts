@@ -36,8 +36,7 @@ export class GitCredentialStore {
 	private loadAll(): StoredGitCredential[] {
 		if (this.cache !== null) return this.cache;
 		this.cache = this.sql
-			.exec("SELECT doc, secret FROM git_credentials ORDER BY name")
-			.toArray()
+			.rows("SELECT doc, secret FROM git_credentials ORDER BY name")
 			.map((r) => ({
 				cred: unmarshal(GitCredentialSchema, str(r.doc)),
 				secret: JSON.parse(str(r.secret)) as GitCredentialSecret,

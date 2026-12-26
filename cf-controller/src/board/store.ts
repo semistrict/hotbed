@@ -289,7 +289,9 @@ function normalizeLeaseSeconds(seconds: number): number {
 	if (seconds < LEASE_MIN_S || seconds > LEASE_CAP_S) {
 		throw hotbedError(
 			ErrorCode.InvalidArgs,
-			`lease must be between ${LEASE_MIN_S} and ${LEASE_CAP_S} seconds`,
+			`lease must be between ${LEASE_MIN_S} and ${LEASE_CAP_S} seconds (30s–1h, got ${seconds}s)`,
+		).withSuggestion(
+			"pass --lease 1h (or renew periodically with `hotbed board task renew ID`; active hotbed runs also auto-renew leases)",
 		);
 	}
 	return seconds;
@@ -600,29 +602,36 @@ export class BoardStore {
 	listActors(projectId: number | null, ids: string[]): { actors: BoardActor[]; cursor: bigint } {
 		const cursor = BigInt(this.latestEventCursor());
 		if (ids.length > 0) {
-			const cleanIds = ids.slice(0, 100);
-			const ph = cleanIds.map(() => "?").join(", ");
-			const rows = this.sql
-				.exec(
-					`SELECT doc FROM board_actors WHERE id IN (${ph}) ORDER BY handle_lower ASC`,
-					...cleanIds,
-				)
-				.toArray();
-			return { actors: rows.map((r) => unmarshalActor(str(r.doc))), cursor };
+			const collected: Array<{ handleLower: string; actor: BoardActor }> = [];
+			for (const c of idChunks([...new Set(ids)].slice(0, 100))) {
+				for (const r of this.sql.exec(
+					`SELECT handle_lower, doc FROM board_actors WHERE id IN (${c.ph})`,
+					...c.ids,
+				)) {
+					collected.push({ handleLower: str(r.handle_lower), actor: unmarshalActor(str(r.doc)) });
+				}
+			}
+			collected.sort((a, b) =>
+				a.handleLower < b.handleLower ? -1 : a.handleLower > b.handleLower ? 1 : 0,
+			);
+			return { actors: collected.map((e) => e.actor), cursor };
 		}
+		const actors: BoardActor[] = [];
 		if (projectId !== null) {
-			const rows = this.sql
-				.exec(
-					`SELECT a.doc FROM board_actors a
-					 WHERE EXISTS (SELECT 1 FROM board_messages m WHERE m.project_id = ? AND m.by_actor = a.id)
-					 ORDER BY a.handle_lower ASC`,
-					projectId,
-				)
-				.toArray();
-			return { actors: rows.map((r) => unmarshalActor(str(r.doc))), cursor };
+			for (const r of this.sql.exec(
+				`SELECT a.doc FROM board_actors a
+				 WHERE EXISTS (SELECT 1 FROM board_messages m WHERE m.project_id = ? AND m.by_actor = a.id)
+				 ORDER BY a.handle_lower ASC`,
+				projectId,
+			)) {
+				actors.push(unmarshalActor(str(r.doc)));
+			}
+			return { actors, cursor };
 		}
-		const rows = this.sql.exec("SELECT doc FROM board_actors ORDER BY handle_lower ASC").toArray();
-		return { actors: rows.map((r) => unmarshalActor(str(r.doc))), cursor };
+		for (const r of this.sql.exec("SELECT doc FROM board_actors ORDER BY handle_lower ASC")) {
+			actors.push(unmarshalActor(str(r.doc)));
+		}
+		return { actors, cursor };
 	}
 
 	private resolveByTarget(raw: string): {

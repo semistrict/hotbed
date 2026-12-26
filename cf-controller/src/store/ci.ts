@@ -448,20 +448,21 @@ export class CIStore {
 	 * `reapIdle()`.
 	 */
 	reconcileOrphanedJobs(nowMs: number): number {
-		const updated = this.sql
-			.exec(
-				`UPDATE ci_jobs
-				 SET status = 'completed',
-				     conclusion = CASE WHEN conclusion != '' THEN conclusion ELSE 'cancelled' END,
-				     ended_at = CASE WHEN ended_at > 0 THEN ended_at ELSE ? END
-				 WHERE status IN ('queued', 'running')
-				   AND EXISTS (
-				     SELECT 1 FROM ci_runs r WHERE r.id = ci_jobs.run_id AND r.status = 'completed'
-				   )
-				 RETURNING id`,
-				nowMs,
-			)
-			.toArray().length;
+		let updated = 0;
+		for (const _ of this.sql.exec(
+			`UPDATE ci_jobs
+			 SET status = 'completed',
+			     conclusion = CASE WHEN conclusion != '' THEN conclusion ELSE 'cancelled' END,
+			     ended_at = CASE WHEN ended_at > 0 THEN ended_at ELSE ? END
+			 WHERE status IN ('queued', 'running')
+			   AND EXISTS (
+			     SELECT 1 FROM ci_runs r WHERE r.id = ci_jobs.run_id AND r.status = 'completed'
+			   )
+			 RETURNING id`,
+			nowMs,
+		)) {
+			updated++;
+		}
 		if (updated > 0) {
 			this.hasRunningRunCache = null;
 			this.clearDurationCaches();

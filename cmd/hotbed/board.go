@@ -1191,7 +1191,7 @@ type boardTaskCreateCmd struct {
 	Needs          []int64  `help:"Prerequisite task ID(s). Repeatable."`
 	For            string   `help:"Assign task to this handle/actor ID."`
 	Claim          bool     `help:"Atomically claim the task upon creation."`
-	Lease          string   `help:"Claim lease duration when --claim is set (e.g. 15m, 1h)."`
+	Lease          string   `help:"Claim lease duration when --claim is set (30s–1h; default 15m, e.g. 15m, 1h)."`
 	IdempotencyKey string   `name:"idempotency-key" help:"Deduplication key."`
 }
 
@@ -1303,7 +1303,7 @@ type boardTaskClaimCmd struct {
 	AllProjects bool     `name:"all-projects" help:"Claim from ready tasks across all projects."`
 	Label       []string `short:"l" name:"label" help:"Filter ready tasks by label. Repeatable."`
 	From        []string `help:"Filter ready tasks by owner(s). Repeatable."`
-	Lease       string   `help:"Lease duration (default 15m, e.g. 5m, 1h)."`
+	Lease       string   `help:"Lease duration (30s–1h; default 15m, e.g. 5m, 1h)."`
 	Wait        string   `help:"Wait up to this duration for a ready task (with --ready)."`
 }
 
@@ -1370,7 +1370,7 @@ type boardTaskRunCmd struct {
 	AllProjects bool     `name:"all-projects" help:"Claim from ready tasks across all projects."`
 	Label       []string `short:"l" name:"label" help:"Filter ready tasks by label. Repeatable."`
 	From        []string `help:"Filter ready tasks by owner(s). Repeatable."`
-	Lease       string   `default:"15m" help:"Claim lease duration (renewed automatically every 1/3 lease)."`
+	Lease       string   `default:"15m" help:"Claim lease duration (30s–1h; renewed automatically every 1/3 lease)."`
 	Wait        string   `help:"Wait up to this duration for a ready task (with --ready)."`
 	dashArgs    []string `kong:"-"`
 }
@@ -1544,7 +1544,7 @@ type boardTaskRenewCmd struct {
 	controllerClient
 	boardActorFlags
 	ID    int64  `arg:"" help:"Task ID to renew."`
-	Lease string `help:"Optional new lease duration (omit to preserve the claim's original lease duration)."`
+	Lease string `help:"Optional new lease duration (30s–1h; omit to preserve the claim's original lease duration)."`
 }
 
 func (c *boardTaskRenewCmd) Exec(ctx context.Context, d deps) (any, error) {

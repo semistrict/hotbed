@@ -3221,4 +3221,179 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(startRem).toContain("short_summary` <= 60 chars");
 		expect(startRem).toContain("locations: [{path, start_line, end_line, excerpt}]");
 	});
+
+	it("chunks ReviewStore.unresolvedFor and BoardStore.listActors past 100 SQL params and explains lease bounds", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("chunked-in-and-lease-bounds"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const board = new BoardStore(state.storage, store.projects);
+				const now = 1_790_000_000_000;
+				const stamp = (session: string, offset = 0) =>
+					create(StampSchema, { at: BigInt(now + offset), session, host: "test-host" });
+				store.projects.add("chunk-proj", [], stamp("init"));
+
+				// Create 120 session IDs; place done reviews with unresolved findings on sessions
+				// in both chunk 1 (index 5, index 40) and chunk 2 (index 95, index 115), inserted
+				// out of session-array order so chunk merge must sort by r.id ASC.
+				const sessionIds = Array.from(
+					{ length: 120 },
+					(_, i) => `sess-${String(i).padStart(3, "0")}`,
+				);
+				const addDoneUnresolved = (sess: string, offset: number, decision: FindingDecision) => {
+					const r = store.reviews.add(
+						"chunk-proj",
+						create(ReviewSchema, {
+							title: `rev-${sess}`,
+							state: ReviewState.DONE,
+							requested: stamp(sess, offset),
+							updatedAt: BigInt(now + offset),
+						}),
+					);
+					const added = store.reviews.addFindings(
+						r.id,
+						stamp("rev", offset + 1),
+						() => ({ reviewerId: 1, stamp: stamp("rev", offset + 1) }),
+						[
+							create(FindingSchema, {
+								severity: FindingSeverity.IMPORTANT,
+								decision: FindingDecision.OPEN,
+								title: "Finding",
+								reviewerId: 1,
+							}),
+						],
+						"",
+					);
+					if (decision === FindingDecision.ACCEPTED) {
+						store.reviews.changeFindings(
+							r.id,
+							[added[0].id],
+							"accepted",
+							stamp(sess, offset + 2),
+							(_r, f) => {
+								f.decision = FindingDecision.ACCEPTED;
+							},
+						);
+					}
+					return r.id;
+				};
+
+				const idChunk2First = addDoneUnresolved(sessionIds[115]!, 10, FindingDecision.OPEN);
+				const idChunk1First = addDoneUnresolved(sessionIds[5]!, 20, FindingDecision.ACCEPTED);
+				const idChunk2Second = addDoneUnresolved(sessionIds[95]!, 30, FindingDecision.OPEN);
+				const idChunk1Second = addDoneUnresolved(sessionIds[40]!, 40, FindingDecision.OPEN);
+
+				const allUnresolved = store.reviews.unresolvedFor(sessionIds, 10);
+				const topTwo = store.reviews.unresolvedFor(sessionIds, 2);
+
+				// Upsert 100 actors so listActors(null, ids) spans two 90-ID chunks; pass a duplicate
+				// across the chunk boundary to confirm deduplication and handle_lower ASC ordering.
+				const actorIds: string[] = [];
+				for (let i = 0; i < 100; i++) {
+					const id = `actor-${String(i).padStart(3, "0")}`;
+					const handle = `h-${String(99 - i).padStart(3, "0")}`;
+					actorIds.push(id);
+					board.upsertActor(
+						create(BoardActorSchema, {
+							id,
+							kind: BoardActorKind.AGENT,
+							handle,
+							name: handle,
+						}),
+						now + i,
+					);
+				}
+				const listedActors = board.listActors(null, [...actorIds, actorIds[0]!, actorIds[95]!]);
+
+				// Out-of-bounds lease errors should state the valid 30s–1h range and give a suggestion.
+				let tooLongErr = "";
+				let tooLongSuggestion = "";
+				let tooShortErr = "";
+				const identity = {
+					isAdmin: false,
+					author: create(BoardAuthorSchema, {
+						actor: actorIds[0]!,
+						principal: "user:alice",
+						profile: "h-099",
+						sessionId: "sess-000",
+					}),
+					actor: create(BoardActorSchema, {
+						id: actorIds[0]!,
+						kind: BoardActorKind.AGENT,
+						handle: "h-099",
+						name: "h-099",
+						viaName: "alice",
+						sessionId: "sess-000",
+						verified: true,
+					}),
+				};
+				try {
+					board.createTask({
+						project: "chunk-proj",
+						re: 0,
+						text: "long lease",
+						labels: {},
+						attachmentIds: [],
+						idempotencyKey: "",
+						needs: [],
+						forActor: "",
+						claim: true,
+						leaseSeconds: 7200,
+						identity,
+						nowMs: now,
+					});
+				} catch (err) {
+					tooLongErr = err instanceof Error ? err.message : String(err);
+					tooLongSuggestion = (err as { suggestion?: string })?.suggestion ?? "";
+				}
+				try {
+					board.createTask({
+						project: "chunk-proj",
+						re: 0,
+						text: "short lease",
+						labels: {},
+						attachmentIds: [],
+						idempotencyKey: "",
+						needs: [],
+						forActor: "",
+						claim: true,
+						leaseSeconds: 10,
+						identity,
+						nowMs: now,
+					});
+				} catch (err) {
+					tooShortErr = err instanceof Error ? err.message : String(err);
+				}
+
+				return {
+					expectedOrder: [idChunk2First, idChunk1First, idChunk2Second, idChunk1Second],
+					allUnresolvedIds: allUnresolved.map((u) => u.review.id),
+					allUnresolvedAcceptedLens: allUnresolved.map((u) => u.accepted.length),
+					allUnresolvedOpenLens: allUnresolved.map((u) => u.open.length),
+					topTwoIds: topTwo.map((u) => u.review.id),
+					actorCount: listedActors.actors.length,
+					firstHandle: listedActors.actors[0]?.handle ?? "",
+					lastHandle: listedActors.actors[listedActors.actors.length - 1]?.handle ?? "",
+					actorsSorted: listedActors.actors.every(
+						(a, i) => i === 0 || a.handle > listedActors.actors[i - 1]!.handle,
+					),
+					tooLongErr,
+					tooLongSuggestion,
+					tooShortErr,
+				};
+			},
+		);
+
+		expect(res.allUnresolvedIds).toEqual(res.expectedOrder);
+		expect(res.allUnresolvedAcceptedLens).toEqual([0, 1, 0, 0]);
+		expect(res.allUnresolvedOpenLens).toEqual([1, 0, 1, 1]);
+		expect(res.topTwoIds).toEqual(res.expectedOrder.slice(0, 2));
+		expect(res.actorCount).toBe(100);
+		expect(res.firstHandle).toBe("h-000");
+		expect(res.lastHandle).toBe("h-099");
+		expect(res.actorsSorted).toBe(true);
+		expect(res.tooLongErr).toContain("30s–1h, got 7200s");
+		expect(res.tooLongSuggestion).toContain("--lease 1h");
+		expect(res.tooShortErr).toContain("30s–1h, got 10s");
+	});
 });

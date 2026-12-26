@@ -208,8 +208,7 @@ export class SessionStore {
 				this.hasLiveCache = any;
 			} else {
 				this.hasLiveCache =
-					this.sql.exec("SELECT 1 FROM sessions WHERE ended_at IS NULL LIMIT 1").toArray().length >
-					0;
+					this.sql.first("SELECT 1 FROM sessions WHERE ended_at IS NULL LIMIT 1") !== undefined;
 			}
 		}
 		return this.hasLiveCache;
@@ -218,11 +217,9 @@ export class SessionStore {
 	liveByProject(): Map<string, number> {
 		if (!this.liveByProjectCache) {
 			const out = new Map<string, number>();
-			for (const r of this.sql
-				.exec(
-					"SELECT p.name, COUNT(*) AS cnt FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.ended_at IS NULL GROUP BY p.name",
-				)
-				.toArray()) {
+			for (const r of this.sql.exec(
+				"SELECT p.name, COUNT(*) AS cnt FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.ended_at IS NULL GROUP BY p.name",
+			)) {
 				out.set(str(r.name), num(r.cnt));
 			}
 			this.liveByProjectCache = out;
@@ -268,9 +265,9 @@ export class SessionStore {
 	tryGet(id: string): Session | null {
 		const cached = this.cachedSession(id);
 		if (cached) return clone(SessionSchema, cached);
-		const rows = this.sql.exec(`${SESSION_SELECT} WHERE s.id = ?`, id).toArray();
-		if (rows.length === 0) return null;
-		const sess = this.hydrateAll(rows)[0];
+		const row = this.sql.first(`${SESSION_SELECT} WHERE s.id = ?`, id);
+		if (!row) return null;
+		const sess = this.hydrateAll([row])[0];
 		this.cacheById(sess);
 		return clone(SessionSchema, sess);
 	}
@@ -448,18 +445,18 @@ export class SessionStore {
 		if (this.earliestLiveActiveAtCache !== undefined && cutoffMs < this.earliestLiveActiveAtCache) {
 			return [];
 		}
-		const ids = this.sql
-			.exec(
-				`SELECT s.id FROM sessions s
-				 WHERE s.ended_at IS NULL
-				   AND s.last_active_at <= ?
-				   AND NOT EXISTS (
-				     SELECT 1 FROM schedule_runs sr WHERE sr.session_id = s.id AND sr.ended_at IS NULL
-				   )`,
-				cutoffMs,
-			)
-			.toArray()
-			.map((r) => str(r.id));
+		const ids: string[] = [];
+		for (const r of this.sql.exec(
+			`SELECT s.id FROM sessions s
+			 WHERE s.ended_at IS NULL
+			   AND s.last_active_at <= ?
+			   AND NOT EXISTS (
+			     SELECT 1 FROM schedule_runs sr WHERE sr.session_id = s.id AND sr.ended_at IS NULL
+			   )`,
+			cutoffMs,
+		)) {
+			ids.push(str(r.id));
+		}
 		if (ids.length === 0) {
 			const row = this.sql
 				.exec(
@@ -508,24 +505,22 @@ export class SessionStore {
 			// Split the two disjoint ended_at ranges into UNION ALL so both branches
 			// range-seek on sessions_ended instead of scanning every historical ended
 			// session via projects + sessions_project.
-			const rows = this.sql
-				.exec(
-					`SELECT s.id, s.agent, p.name AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
-					 FROM (
-					   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
-					   FROM sessions INDEXED BY sessions_ended
-					   WHERE ended_at IS NULL
-					   UNION ALL
-					   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
-					   FROM sessions INDEXED BY sessions_ended
-					   WHERE ended_at >= ?
-					 ) s
-					 JOIN projects p ON p.id = s.project_id
-					 ORDER BY s.last_active_at DESC
-					 LIMIT 500`,
-					sinceMs,
-				)
-				.toArray();
+			const rows = this.sql.rows(
+				`SELECT s.id, s.agent, p.name AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
+				 FROM (
+				   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+				   FROM sessions INDEXED BY sessions_ended
+				   WHERE ended_at IS NULL
+				   UNION ALL
+				   SELECT id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+				   FROM sessions INDEXED BY sessions_ended
+				   WHERE ended_at >= ?
+				 ) s
+				 JOIN projects p ON p.id = s.project_id
+				 ORDER BY s.last_active_at DESC
+				 LIMIT 500`,
+				sinceMs,
+			);
 			const hydrated = this.hydrateAll(rows);
 			const byId = new Map<string, Session>();
 			for (const s of hydrated) {
@@ -546,26 +541,24 @@ export class SessionStore {
 			// `project_id = ? AND (ended_at IS NULL OR ended_at >= ?)` and scans every
 			// historical session in the project. Splitting the two disjoint ranges into
 			// UNION ALL lets both branches range-seek on sessions_project(project_id, ended_at).
-			const rows = this.sql
-				.exec(
-					`SELECT s.id, s.agent, ? AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
-					 FROM (
-					   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
-					   FROM sessions INDEXED BY sessions_project
-					   WHERE project_id = ? AND ended_at IS NULL
-					   UNION ALL
-					   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
-					   FROM sessions INDEXED BY sessions_project
-					   WHERE project_id = ? AND ended_at >= ?
-					 ) s
-					 ORDER BY s.last_active_at DESC
-					 LIMIT 500`,
-					project,
-					pid,
-					pid,
-					sinceMs,
-				)
-				.toArray();
+			const rows = this.sql.rows(
+				`SELECT s.id, s.agent, ? AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
+				 FROM (
+				   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+				   FROM sessions INDEXED BY sessions_project
+				   WHERE project_id = ? AND ended_at IS NULL
+				   UNION ALL
+				   SELECT id, agent, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, ended_at, end_reason
+				   FROM sessions INDEXED BY sessions_project
+				   WHERE project_id = ? AND ended_at >= ?
+				 ) s
+				 ORDER BY s.last_active_at DESC
+				 LIMIT 500`,
+				project,
+				pid,
+				pid,
+				sinceMs,
+			);
 			return this.hydrateAll(rows);
 		}
 		const clauses: string[] = ["(s.ended_at IS NULL OR s.ended_at >= ?)"];
@@ -578,15 +571,13 @@ export class SessionStore {
 			clauses.push("s.t3code_thread_id = ? AND s.t3code_thread_id != ''");
 			args.push(t3codeThreadId);
 		}
-		const rows = this.sql
-			.exec(
-				`${SESSION_SELECT}
-				 WHERE ${clauses.join(" AND ")}
-				 ORDER BY s.last_active_at DESC
-				 LIMIT 500`,
-				...args,
-			)
-			.toArray();
+		const rows = this.sql.rows(
+			`${SESSION_SELECT}
+			 WHERE ${clauses.join(" AND ")}
+			 ORDER BY s.last_active_at DESC
+			 LIMIT 500`,
+			...args,
+		);
 		return this.hydrateAll(rows);
 	}
 
@@ -597,31 +588,33 @@ export class SessionStore {
 	 */
 	idsInThread(threadId: string, limit: number): string[] {
 		if (!threadId) return [];
-		return this.sql
-			.exec(
-				`SELECT id FROM sessions INDEXED BY sessions_t3code_thread_id
-				 WHERE t3code_thread_id = ? AND t3code_thread_id != ''
-				 ORDER BY last_active_at DESC LIMIT ?`,
-				threadId,
-				limit,
-			)
-			.toArray()
-			.map((r) => str(r.id));
+		const out: string[] = [];
+		for (const r of this.sql.exec(
+			`SELECT id FROM sessions INDEXED BY sessions_t3code_thread_id
+			 WHERE t3code_thread_id = ? AND t3code_thread_id != ''
+			 ORDER BY last_active_at DESC LIMIT ?`,
+			threadId,
+			limit,
+		)) {
+			out.push(str(r.id));
+		}
+		return out;
 	}
 
 	/** Live (unended) sessions bound to the same T3 Code thread, most recent first. */
 	liveIdsInThread(threadId: string, limit: number): string[] {
 		if (!threadId) return [];
-		return this.sql
-			.exec(
-				`SELECT id FROM sessions INDEXED BY sessions_t3code_thread_id
-				 WHERE t3code_thread_id = ? AND t3code_thread_id != '' AND ended_at IS NULL
-				 ORDER BY last_active_at DESC LIMIT ?`,
-				threadId,
-				limit,
-			)
-			.toArray()
-			.map((r) => str(r.id));
+		const out: string[] = [];
+		for (const r of this.sql.exec(
+			`SELECT id FROM sessions INDEXED BY sessions_t3code_thread_id
+			 WHERE t3code_thread_id = ? AND t3code_thread_id != '' AND ended_at IS NULL
+			 ORDER BY last_active_at DESC LIMIT ?`,
+			threadId,
+			limit,
+		)) {
+			out.push(str(r.id));
+		}
+		return out;
 	}
 
 	searchByT3CodeThread(
@@ -708,22 +701,29 @@ export class SessionStore {
 		if (this.liveT3Cache === null) {
 			// Pin sessions_ended so SQLite walks only currently live (ended_at IS NULL)
 			// rows instead of scanning all historical T3 sessions via sessions_t3code_thread_id.
-			const rows = this.sql
-				.exec(
-					`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at, s.last_active_at
-					 FROM sessions s INDEXED BY sessions_ended
-					 JOIN projects p ON p.id = s.project_id
-					 WHERE s.ended_at IS NULL AND s.t3code_thread_id != ''
-					 ORDER BY s.last_active_at DESC, s.id ASC`,
-				)
-				.toArray();
-			this.liveT3Cache = rows.map((r) => ({
-				id: str(r.id),
-				project: str(r.project),
-				t3codeThreadId: str(r.t3code_thread_id),
-				startedAt: big(r.started_at),
-				lastActiveAt: big(r.last_active_at),
-			}));
+			const list: Array<{
+				id: string;
+				project: string;
+				t3codeThreadId: string;
+				startedAt: bigint;
+				lastActiveAt: bigint;
+			}> = [];
+			for (const r of this.sql.exec(
+				`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at, s.last_active_at
+				 FROM sessions s INDEXED BY sessions_ended
+				 JOIN projects p ON p.id = s.project_id
+				 WHERE s.ended_at IS NULL AND s.t3code_thread_id != ''
+				 ORDER BY s.last_active_at DESC, s.id ASC`,
+			)) {
+				list.push({
+					id: str(r.id),
+					project: str(r.project),
+					t3codeThreadId: str(r.t3code_thread_id),
+					startedAt: big(r.started_at),
+					lastActiveAt: big(r.last_active_at),
+				});
+			}
+			this.liveT3Cache = list;
 		}
 		const out: Array<{
 			id: string;
@@ -869,10 +869,9 @@ export class SessionStore {
 			if (cached.endedAt !== undefined) return false;
 			return this.recordEvent(sessionId, atMs, ev);
 		}
-		const rows = this.sql
-			.exec("SELECT 1 FROM sessions WHERE id = ? AND ended_at IS NULL", sessionId)
-			.toArray();
-		if (rows.length === 0) return false;
+		if (!this.sql.first("SELECT 1 FROM sessions WHERE id = ? AND ended_at IS NULL", sessionId)) {
+			return false;
+		}
 		return this.recordEvent(sessionId, atMs, ev);
 	}
 

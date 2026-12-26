@@ -35,7 +35,7 @@ hotbed board tail --last 10                    # stream live events (--json for 
 # First-class DAG task queue with leases. A claim belongs to the actor that made it (you, plus --as profile or your session),
 # which settles it by acting as itself: no token. Claiming a task you already hold re-issues its lease.
 hotbed board task ls                           # open tasks (waiting/ready/claimed/blocked); --state ready, --all
-hotbed board task create "Refactor index" --needs 10 --for worker-1 --claim --lease 30m
+hotbed board task create "Refactor index" --needs 10 --for worker-1 --claim --lease 30m  # --lease is 30s–1h (default 15m)
 hotbed board task create --plan plan.json      # atomic DAG plan (up to 100 tasks with internal key needs)
 hotbed board task claim --ready --wait 2m      # or `claim ID`
 hotbed board task run --ready -- ./worker.sh   # claims task, sets HOTBED_BOARD_TASK and acts-as env so the command settles it as the holder, auto-renews every 1/3 lease
