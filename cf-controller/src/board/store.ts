@@ -527,11 +527,9 @@ export class BoardStore {
 
 	private getEarliestClaimLeaseMs(): number {
 		if (this.earliestClaimLeaseMs === null) {
-			const row = this.sql
-				.exec(
-					"SELECT MIN(task_lease_until) AS m FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL",
-				)
-				.toArray()[0];
+			const row = this.first(
+				"SELECT MIN(task_lease_until) AS m FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL",
+			);
 			this.earliestClaimLeaseMs =
 				row && row.m !== null && row.m !== undefined ? num(row.m) : Number.POSITIVE_INFINITY;
 		}
@@ -540,11 +538,9 @@ export class BoardStore {
 
 	private getEarliestScheduleNextAtMs(): number {
 		if (this.earliestScheduleNextAtMs === null) {
-			const row = this.sql
-				.exec(
-					"SELECT MIN(next_at) AS m FROM board_schedules INDEXED BY board_schedules_due WHERE state = 'pending' AND next_at IS NOT NULL",
-				)
-				.toArray()[0];
+			const row = this.first(
+				"SELECT MIN(next_at) AS m FROM board_schedules INDEXED BY board_schedules_due WHERE state = 'pending' AND next_at IS NOT NULL",
+			);
 			this.earliestScheduleNextAtMs =
 				row && row.m !== null && row.m !== undefined ? num(row.m) : Number.POSITIVE_INFINITY;
 		}
@@ -564,8 +560,8 @@ export class BoardStore {
 
 	private latestEventCursor(): number {
 		if (this.latestEventSeq === null) {
-			const rows = this.sql.exec("SELECT COALESCE(MAX(seq), 0) AS c FROM board_events").toArray();
-			this.latestEventSeq = rows.length > 0 ? num(rows[0].c) : 0;
+			const row = this.first("SELECT COALESCE(MAX(seq), 0) AS c FROM board_events");
+			this.latestEventSeq = row ? num(row.c) : 0;
 		}
 		return this.latestEventSeq;
 	}
@@ -823,13 +819,10 @@ export class BoardStore {
 		for (let i = 0; i < handleTokens.length; i += 50) {
 			const batch = handleTokens.slice(i, i + 50);
 			const ph = batch.map(() => "?").join(", ");
-			const rows = this.sql
-				.exec(
-					`SELECT handle_lower, doc FROM board_actors WHERE handle_lower IN (${ph}) ORDER BY handle_lower ASC`,
-					...batch,
-				)
-				.toArray();
-			for (const r of rows) {
+			for (const r of this.sql.exec(
+				`SELECT handle_lower, doc FROM board_actors WHERE handle_lower IN (${ph}) ORDER BY handle_lower ASC`,
+				...batch,
+			)) {
 				const actor = unmarshalActor(str(r.doc));
 				collected.set(actor.id, { handleLower: str(r.handle_lower), actor });
 				const h = actor.handle.toLowerCase();
@@ -850,13 +843,10 @@ export class BoardStore {
 					const suffix = `/${h}`;
 					return [suffix, suffix];
 				});
-				const rows = this.sql
-					.exec(
-						`SELECT handle_lower, doc FROM board_actors WHERE ${clauses} ORDER BY handle_lower ASC`,
-						...vals,
-					)
-					.toArray();
-				for (const r of rows) {
+				for (const r of this.sql.exec(
+					`SELECT handle_lower, doc FROM board_actors WHERE ${clauses} ORDER BY handle_lower ASC`,
+					...vals,
+				)) {
 					const actor = unmarshalActor(str(r.doc));
 					if (!collected.has(actor.id)) {
 						collected.set(actor.id, { handleLower: str(r.handle_lower), actor });
@@ -873,14 +863,14 @@ export class BoardStore {
 		const prefer = (candidates: readonly { id: string; handle: string; name: string }[]) => {
 			if (threadRootId === null) return null;
 			if (!threadParticipants) {
-				const rows = this.sql
-					.exec(
-						"SELECT DISTINCT by_actor FROM board_messages WHERE id = ? OR re = ?",
-						threadRootId,
-						threadRootId,
-					)
-					.toArray();
-				threadParticipants = new Set(rows.map((r) => str(r.by_actor)));
+				threadParticipants = new Set<string>();
+				for (const r of this.sql.exec(
+					"SELECT DISTINCT by_actor FROM board_messages WHERE id = ? OR re = ?",
+					threadRootId,
+					threadRootId,
+				)) {
+					threadParticipants.add(str(r.by_actor));
+				}
 			}
 			const inThread = candidates.filter((c) => threadParticipants!.has(c.id));
 			return inThread.length === 1 ? inThread[0] : null;
@@ -915,23 +905,23 @@ export class BoardStore {
 				builtIn: true,
 			}),
 		);
-		const rows = this.sql
-			.exec(
-				"SELECT id, name, version, description, schema_json, by_actor, created_at FROM board_schemas ORDER BY name ASC, version ASC",
-			)
-			.toArray();
-		const custom = rows.map((r) =>
-			create(BoardSchemaSchema, {
-				id: str(r.id),
-				name: str(r.name),
-				version: num(r.version),
-				description: str(r.description),
-				schemaJson: str(r.schema_json),
-				builtIn: false,
-				by: str(r.by_actor),
-				createdAt: BigInt(num(r.created_at)),
-			}),
-		);
+		const custom: BoardSchema[] = [];
+		for (const r of this.sql.exec(
+			"SELECT id, name, version, description, schema_json, by_actor, created_at FROM board_schemas ORDER BY name ASC, version ASC",
+		)) {
+			custom.push(
+				create(BoardSchemaSchema, {
+					id: str(r.id),
+					name: str(r.name),
+					version: num(r.version),
+					description: str(r.description),
+					schemaJson: str(r.schema_json),
+					builtIn: false,
+					by: str(r.by_actor),
+					createdAt: BigInt(num(r.created_at)),
+				}),
+			);
+		}
 		return [...builtIns, ...custom];
 	}
 
@@ -961,14 +951,11 @@ export class BoardStore {
 				};
 			}
 		}
-		const rows = this.sql
-			.exec(
-				"SELECT id, name, version, description, schema_json, by_actor, created_at FROM board_schemas WHERE id = ?",
-				id,
-			)
-			.toArray();
-		if (rows.length === 0) return null;
-		const r = rows[0];
+		const r = this.first(
+			"SELECT id, name, version, description, schema_json, by_actor, created_at FROM board_schemas WHERE id = ?",
+			id,
+		);
+		if (!r) return null;
 		const schemaJson = str(r.schema_json);
 		return {
 			proto: create(BoardSchemaSchema, {
@@ -1043,8 +1030,8 @@ export class BoardStore {
 					`${id} is already registered with a different definition; register a new version instead`,
 				).withSuggestion(`hotbed board schema show ${id}`);
 			}
-			const countRows = this.sql.exec("SELECT COUNT(*) AS n FROM board_schemas").toArray();
-			if (num(countRows[0]?.n) >= SCHEMAS_MAX) {
+			const countRow = this.sql.exec("SELECT COUNT(*) AS n FROM board_schemas").one();
+			if (num(countRow.n) >= SCHEMAS_MAX) {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
 					`at most ${SCHEMAS_MAX} custom schemas are allowed`,
@@ -1315,8 +1302,8 @@ export class BoardStore {
 				opts.actor?.id ?? "",
 				opts.beforeMsg ? marshalMsg(opts.beforeMsg) : null,
 			)
-			.toArray();
-		const seq = num(ins[0].seq);
+			.one();
+		const seq = num(ins.seq);
 		ev.cursor = BigInt(seq);
 		if (opts.afterMsg) {
 			opts.afterMsg.version = BigInt(seq);
@@ -1340,13 +1327,10 @@ export class BoardStore {
 		re: number | null;
 		msg: BoardMessage;
 	} {
-		const rows = this.sql
-			.exec("SELECT id, project_id, re, doc FROM board_messages WHERE id = ?", id)
-			.toArray();
-		if (rows.length === 0) {
+		const r = this.first("SELECT id, project_id, re, doc FROM board_messages WHERE id = ?", id);
+		if (!r) {
 			throw hotbedError(ErrorCode.NotFound, `board message #${id} not found`);
 		}
-		const r = rows[0];
 		return {
 			id: num(r.id),
 			projectId: num(r.project_id),
@@ -1462,14 +1446,12 @@ export class BoardStore {
 				rootId = target.re ?? target.id;
 				replyToId = target.re !== null ? target.id : null;
 				if (opts.afterId > 0) {
-					const latestRows = this.sql
-						.exec(
-							"SELECT MAX(id) AS newest FROM board_messages WHERE id = ? OR re = ?",
-							rootId,
-							rootId,
-						)
-						.toArray();
-					const newest = num(latestRows[0]?.newest);
+					const latestRow = this.first(
+						"SELECT MAX(id) AS newest FROM board_messages WHERE id = ? OR re = ?",
+						rootId,
+						rootId,
+					);
+					const newest = num(latestRow?.newest);
 					if (newest > opts.afterId) {
 						throw hotbedError(
 							ErrorCode.Conflict,
@@ -1488,14 +1470,12 @@ export class BoardStore {
 			// Scoped idempotency key per principal
 			const scopedKey = idempKey ? `${opts.identity.author.principal}:${idempKey}` : "";
 			if (scopedKey) {
-				const existingRows = this.sql
-					.exec(
-						"SELECT doc FROM board_messages INDEXED BY board_messages_idempotency WHERE idempotency_key IS NOT NULL AND idempotency_key = ?",
-						scopedKey,
-					)
-					.toArray();
-				if (existingRows.length > 0) {
-					const existing = this.unmarshalMsg(str(existingRows[0].doc));
+				const existingRow = this.first(
+					"SELECT doc FROM board_messages INDEXED BY board_messages_idempotency WHERE idempotency_key IS NOT NULL AND idempotency_key = ?",
+					scopedKey,
+				);
+				if (existingRow) {
+					const existing = this.unmarshalMsg(str(existingRow.doc));
 					if (
 						existing.project === projectName &&
 						Number(existing.re) === (rootId ?? 0) &&
@@ -1557,8 +1537,8 @@ export class BoardStore {
 					opts.nowMs,
 					marshalMsg(msg),
 				)
-				.toArray();
-			const id = num(ins[0].id);
+				.one();
+			const id = num(ins.id);
 			msg.id = BigInt(id);
 			const threadId = rootId ?? id;
 			const seq = this.appendEvent({
@@ -1763,13 +1743,11 @@ export class BoardStore {
 			this.persistMessage(msg);
 
 			if (row.re !== null) {
-				const stats = this.sql
-					.exec(
-						`SELECT COUNT(*) AS cnt, MAX(id) AS last_id, MAX(created_at) AS last_at
-						 FROM board_messages WHERE re = ? AND deleted = 0`,
-						row.re,
-					)
-					.toArray()[0];
+				const stats = this.first(
+					`SELECT COUNT(*) AS cnt, MAX(id) AS last_id, MAX(created_at) AS last_at
+					 FROM board_messages WHERE re = ? AND deleted = 0`,
+					row.re,
+				);
 				const cnt = num(stats?.cnt);
 				const rootRow = this.getMessageRow(row.re);
 				const lastId = cnt > 0 ? num(stats?.last_id) : row.re;
@@ -2373,13 +2351,10 @@ export class BoardStore {
 		const queryIds = unique.filter((nid) => nid > 0 && nid !== selfId);
 		const byId = new Map<number, { deleted: number; hasTask: number; taskState: string }>();
 		for (const c of idChunks(queryIds)) {
-			const rows = this.sql
-				.exec(
-					`SELECT id, deleted, has_task, task_state FROM board_messages WHERE id IN (${c.ph})`,
-					...c.ids,
-				)
-				.toArray();
-			for (const r of rows) {
+			for (const r of this.sql.exec(
+				`SELECT id, deleted, has_task, task_state FROM board_messages WHERE id IN (${c.ph})`,
+				...c.ids,
+			)) {
 				byId.set(num(r.id), {
 					deleted: num(r.deleted),
 					hasTask: num(r.has_task),
@@ -2421,19 +2396,16 @@ export class BoardStore {
 		while (level.length > 0) {
 			const depsById = new Map<number, number[]>();
 			for (const c of idChunks(level)) {
-				const rows = this.sql
-					.exec(
-						`SELECT t.message_id, t.value
-						 FROM board_terms t
-						 JOIN board_messages m ON m.id = t.message_id
-						 WHERE t.term = ? AND t.message_id IN (${c.ph})
-						   AND m.deleted = 0 AND m.has_task = 1 AND m.task_state != ?`,
-						NEEDS_TERM,
-						...c.ids,
-						completedState,
-					)
-					.toArray();
-				for (const r of rows) {
+				for (const r of this.sql.exec(
+					`SELECT t.message_id, t.value
+					 FROM board_terms t
+					 JOIN board_messages m ON m.id = t.message_id
+					 WHERE t.term = ? AND t.message_id IN (${c.ph})
+					   AND m.deleted = 0 AND m.has_task = 1 AND m.task_state != ?`,
+					NEEDS_TERM,
+					...c.ids,
+					completedState,
+				)) {
 					const mid = num(r.message_id);
 					const dep = Number(str(r.value));
 					if (!Number.isFinite(dep) || dep <= 0) continue;
@@ -2497,18 +2469,21 @@ export class BoardStore {
 	}
 
 	private readyDependents(completedId: number, nowMs: number): string[] {
-		const depRows = this.sql
-			.exec(
-				`SELECT m.id, m.project_id, m.doc FROM board_messages m
-				 JOIN board_terms t ON t.message_id = m.id
-				 WHERE t.term = ? AND t.value = ? AND m.task_state = 'waiting'`,
-				NEEDS_TERM,
-				String(completedId),
-			)
-			.toArray();
+		// Materialize candidate waiting rows before persisting state transitions
+		// so updates to board_messages don't interfere with an active cursor.
+		const depRows: Array<{ id: number; projectId: number; doc: string }> = [];
+		for (const r of this.sql.exec(
+			`SELECT m.id, m.project_id, m.doc FROM board_messages m
+			 JOIN board_terms t ON t.message_id = m.id
+			 WHERE t.term = ? AND t.value = ? AND m.task_state = 'waiting'`,
+			NEEDS_TERM,
+			String(completedId),
+		)) {
+			depRows.push({ id: num(r.id), projectId: num(r.project_id), doc: str(r.doc) });
+		}
 		const wokenProjects: string[] = [];
 		for (const r of depRows) {
-			const depMsg = this.unmarshalMsg(str(r.doc));
+			const depMsg = this.unmarshalMsg(r.doc);
 			if (!depMsg.task || depMsg.task.state !== BoardTaskState.WAITING) continue;
 			if (!this.allNeedsCompleted(depMsg.task.needs, completedId)) continue;
 			const before = clone(BoardMessageSchema, depMsg);
@@ -2516,11 +2491,11 @@ export class BoardStore {
 			this.syncTaskLabel(depMsg);
 			const seq = this.appendEvent({
 				at: nowMs,
-				projectId: num(r.project_id),
+				projectId: r.projectId,
 				projectName: depMsg.project,
 				type: "task.ready",
-				messageId: num(r.id),
-				threadId: num(r.id),
+				messageId: r.id,
+				threadId: r.id,
 				beforeMsg: before,
 				afterMsg: depMsg,
 			});
@@ -2944,20 +2919,18 @@ export class BoardStore {
 				? `${opts.identity.author.principal}:${opts.idempotencyKey.trim()}`
 				: "";
 			if (scopedKey) {
-				const found = this.sql
-					.exec(
-						"SELECT request_digest, task_ids_json FROM board_task_batches WHERE idempotency_key = ?",
-						scopedKey,
-					)
-					.toArray();
-				if (found.length > 0) {
-					if (str(found[0].request_digest) !== digest) {
+				const found = this.first(
+					"SELECT request_digest, task_ids_json FROM board_task_batches WHERE idempotency_key = ?",
+					scopedKey,
+				);
+				if (found) {
+					if (str(found.request_digest) !== digest) {
 						throw hotbedError(
 							ErrorCode.Conflict,
 							`duplicate_id: batch idempotency key ${JSON.stringify(opts.idempotencyKey)} was already used for a different plan`,
 						);
 					}
-					const ids = JSON.parse(str(found[0].task_ids_json)) as number[];
+					const ids = JSON.parse(str(found.task_ids_json)) as number[];
 					return {
 						tasks: ids.map((id) => this.getMessageRow(id).msg),
 						project: opts.project,
@@ -4165,8 +4138,8 @@ export class BoardStore {
 					opts.identity.actor.id,
 					marshalSchedule(sched),
 				)
-				.toArray();
-			const id = num(ins[0].id);
+				.one();
+			const id = num(ins.id);
 			sched.id = BigInt(id);
 			this.sql.exec("UPDATE board_schedules SET doc = ? WHERE id = ?", marshalSchedule(sched), id);
 			this.invalidateScheduleCache();
@@ -4384,9 +4357,9 @@ export class BoardStore {
 		// Live thread counts are maintained transactionally on `projects` by
 		// SQLite triggers on `board_messages`, so every-second snapshots read
 		// O(#projects) instead of scanning every undeleted board root (#16598).
-		for (const r of this.sql
-			.exec("SELECT name, board_threads_count AS n FROM projects WHERE board_threads_count > 0")
-			.toArray()) {
+		for (const r of this.sql.exec(
+			"SELECT name, board_threads_count AS n FROM projects WHERE board_threads_count > 0",
+		)) {
 			get(str(r.name)).threads = num(r.n);
 		}
 		// Open task counts read their own partial index, touching only open
@@ -4395,22 +4368,20 @@ export class BoardStore {
 		// cached map stays exact until either a board_messages write occurs or
 		// nowMs crosses that expiry.
 		let nextLeaseExpiryMs = Number.POSITIVE_INFINITY;
-		for (const r of this.sql
-			.exec(
-				`SELECT p.name, t.task_state, t.lapsed, t.n, t.next_expiry FROM (
-				   SELECT project_id, task_state,
-				          (task_lease_until IS NOT NULL AND task_lease_until <= ?) AS lapsed,
-				          COUNT(*) AS n,
-				          MIN(CASE WHEN task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until > ? THEN task_lease_until END) AS next_expiry
-				   FROM board_messages INDEXED BY board_messages_open_tasks
-				   WHERE re IS NULL AND deleted = 0 AND has_task = 1
-				     AND task_state IN ('waiting','ready','claimed','blocked')
-				   GROUP BY project_id, task_state, lapsed
-				 ) t JOIN projects p ON p.id = t.project_id`,
-				nowMs,
-				nowMs,
-			)
-			.toArray()) {
+		for (const r of this.sql.exec(
+			`SELECT p.name, t.task_state, t.lapsed, t.n, t.next_expiry FROM (
+			   SELECT project_id, task_state,
+			          (task_lease_until IS NOT NULL AND task_lease_until <= ?) AS lapsed,
+			          COUNT(*) AS n,
+			          MIN(CASE WHEN task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until > ? THEN task_lease_until END) AS next_expiry
+			   FROM board_messages INDEXED BY board_messages_open_tasks
+			   WHERE re IS NULL AND deleted = 0 AND has_task = 1
+			     AND task_state IN ('waiting','ready','claimed','blocked')
+			   GROUP BY project_id, task_state, lapsed
+			 ) t JOIN projects p ON p.id = t.project_id`,
+			nowMs,
+			nowMs,
+		)) {
 			const c = get(str(r.name));
 			const n = num(r.n);
 			const state = str(r.task_state);
@@ -4467,9 +4438,9 @@ export class BoardStore {
 			const resolveProject = (name: string): number => {
 				const cached = projectIdCache.get(name);
 				if (cached !== undefined) return cached;
-				const rows = this.sql.exec("SELECT id FROM projects WHERE name = ?", name).toArray();
-				if (rows.length > 0) {
-					const pid = num(rows[0].id);
+				const row = this.first("SELECT id FROM projects WHERE name = ?", name);
+				if (row) {
+					const pid = num(row.id);
 					projectIdCache.set(name, pid);
 					return pid;
 				}
@@ -4499,14 +4470,12 @@ export class BoardStore {
 				if (!extId) return null;
 				const inMap = idMap[extId];
 				if (inMap !== undefined) return Number(inMap);
-				const rows = this.sql
-					.exec(
-						"SELECT id FROM board_messages INDEXED BY board_messages_external_id WHERE external_id IS NOT NULL AND external_id = ?",
-						extId,
-					)
-					.toArray();
-				if (rows.length > 0) {
-					const local = num(rows[0].id);
+				const row = this.first(
+					"SELECT id FROM board_messages INDEXED BY board_messages_external_id WHERE external_id IS NOT NULL AND external_id = ?",
+					extId,
+				);
+				if (row) {
+					const local = num(row.id);
 					idMap[extId] = BigInt(local);
 					return local;
 				}
@@ -4543,9 +4512,8 @@ export class BoardStore {
 				// Preserve original numeric ID if preferredId > 0 and unused.
 				let explicitId: number | null = null;
 				const pref = Number(m.preferredId);
-				if (pref > 0) {
-					const clash = this.sql.exec("SELECT 1 FROM board_messages WHERE id = ?", pref).toArray();
-					if (clash.length === 0) explicitId = pref;
+				if (pref > 0 && !this.first("SELECT 1 FROM board_messages WHERE id = ?", pref)) {
+					explicitId = pref;
 				}
 
 				const parsedBlocks = blocksIn(m.text).map((b) =>
@@ -4682,8 +4650,8 @@ export class BoardStore {
 							taskLeaseUntil,
 							marshalMsg(msg),
 						)
-						.toArray();
-					id = num(ins[0].id);
+						.one();
+					id = num(ins.id);
 					msg.id = BigInt(id);
 					this.sql.exec(
 						"UPDATE board_messages SET last_activity_id = ?, doc = ? WHERE id = ?",
@@ -4715,13 +4683,11 @@ export class BoardStore {
 
 			// Recompute replies_count + last_activity for any roots that received replies
 			for (const rootId of touchedRoots) {
-				const stats = this.sql
-					.exec(
-						`SELECT COUNT(*) AS cnt, MAX(id) AS last_id, MAX(created_at) AS last_at
-						 FROM board_messages WHERE re = ? AND deleted = 0`,
-						rootId,
-					)
-					.toArray()[0];
+				const stats = this.first(
+					`SELECT COUNT(*) AS cnt, MAX(id) AS last_id, MAX(created_at) AS last_at
+					 FROM board_messages WHERE re = ? AND deleted = 0`,
+					rootId,
+				);
 				const cnt = num(stats?.cnt);
 				const rootRow = this.getMessageRow(rootId);
 				const lastId = cnt > 0 ? num(stats?.last_id) : rootId;
@@ -4737,11 +4703,10 @@ export class BoardStore {
 
 			// 4. Finalize cross-batch task needs
 			if (req.finalizeNeeds) {
-				const pending = this.sql
-					.exec("SELECT message_id, need_external_id FROM board_import_needs")
-					.toArray();
 				const byMsg = new Map<number, number[]>();
-				for (const p of pending) {
+				for (const p of this.sql.exec(
+					"SELECT message_id, need_external_id FROM board_import_needs",
+				)) {
 					const mid = num(p.message_id);
 					const local = lookupExt(str(p.need_external_id));
 					if (local === null) continue;
@@ -4762,15 +4727,13 @@ export class BoardStore {
 
 			// Advance sqlite_sequence past maxInsertedId if needed
 			if (maxInsertedId > 0) {
-				const seqRows = this.sql
-					.exec("SELECT seq FROM sqlite_sequence WHERE name = 'board_messages'")
-					.toArray();
-				if (seqRows.length === 0) {
+				const seqRow = this.first("SELECT seq FROM sqlite_sequence WHERE name = 'board_messages'");
+				if (!seqRow) {
 					this.sql.exec(
 						"INSERT INTO sqlite_sequence (name, seq) VALUES ('board_messages', ?)",
 						maxInsertedId,
 					);
-				} else if (num(seqRows[0].seq) < maxInsertedId) {
+				} else if (num(seqRow.seq) < maxInsertedId) {
 					this.sql.exec(
 						"UPDATE sqlite_sequence SET seq = ? WHERE name = 'board_messages'",
 						maxInsertedId,

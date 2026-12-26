@@ -252,13 +252,30 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 		t.Fatalf("board task run failed: code=%d out=%s err=%s", runCode, runOut, runErr)
 	}
 	// Fail t2 (still held by this actor after run), reopen, block, unblock, assign, needs, cancel
-	_ = cliJSON("board", "task", "fail", t2ID, "flaky test", "--as", "worker-c")
+	_ = cliJSON("board", "task", "fail", t2ID, "--reason", "flaky test", "--as", "worker-c")
 	_ = cliJSON("board", "task", "reopen", t2ID)
-	_ = cliJSON("board", "task", "block", t2ID, "--kind", "review", "needs sign-off")
+	_ = cliJSON("board", "task", "block", t2ID, "--kind", "review", "--reason", "needs sign-off")
 	_ = cliJSON("board", "task", "unblock", t2ID)
 	_ = cliJSON("board", "task", "assign", t2ID, "--unassign")
 	_ = cliJSON("board", "task", "needs", t2ID, t3ID)
-	_ = cliJSON("board", "task", "cancel", t2ID, "superseded")
+	_ = cliJSON("board", "task", "cancel", t2ID, "--reason", "superseded")
+
+	// Verify natural CLI aliases: board show/thread, board task list/add.
+	shown := cliJSON("board", "show", t2ID)
+	if msg, _ := shown["message"].(map[string]any); fmt.Sprintf("%v", msg["id"]) != t2ID {
+		t.Fatalf("board show %s returned unexpected message: %v", t2ID, shown)
+	}
+	shownThread := cliJSON("board", "thread", t2ID)
+	if msg, _ := shownThread["message"].(map[string]any); fmt.Sprintf("%v", msg["id"]) != t2ID {
+		t.Fatalf("board thread %s returned unexpected message: %v", t2ID, shownThread)
+	}
+	added := cliJSON("board", "task", "add", "-p", "cladefs", "created via add alias")
+	addedID := fmt.Sprintf("%v", added["task"].(map[string]any)["id"])
+	listedTasks := cliJSON("board", "task", "list", "-p", "cladefs")
+	if len(listedTasks["tasks"].([]any)) == 0 {
+		t.Fatalf("board task list returned no tasks after add %s: %v", addedID, listedTasks)
+	}
+	_ = cliJSON("board", "task", "cancel", addedID, "cleanup")
 
 	// 6. Import from mock @vercel/board HTTP server (dry-run + real import + idempotent re-import)
 	mockBoard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

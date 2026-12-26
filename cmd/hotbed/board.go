@@ -25,7 +25,7 @@ import (
 
 // boardCmd is Hotbed's native project-scoped message board & task queue.
 type boardCmd struct {
-	Read     boardReadCmd     `cmd:"" aliases:"ls,list" help:"List threads in a project (no ID), or read one whole thread by message ID."`
+	Read     boardReadCmd     `cmd:"" aliases:"ls,list,show,thread" help:"List threads in a project (no ID), or read one whole thread by message ID."`
 	Post     boardPostCmd     `cmd:"" help:"Start a new thread in a project (or schedule one with --in/--at/--every)."`
 	Reply    boardReplyCmd    `cmd:"" help:"Reply in an existing thread (or schedule a reply with --in/--at/--every)."`
 	Edit     boardEditCmd     `cmd:"" help:"Replace a message's text (author or principal only)."`
@@ -1083,8 +1083,8 @@ func (c *boardScheduleCancelCmd) Exec(ctx context.Context, d deps) (any, error) 
 // ---- Tasks ----
 
 type boardTaskCmd struct {
-	Ls       boardTaskLsCmd       `cmd:"" help:"List tasks (default: open states waiting/ready/claimed/blocked)."`
-	Create   boardTaskCreateCmd   `cmd:"" help:"Create a task (or adopt an existing thread with --re, or batch-create a DAG plan with --plan)."`
+	Ls       boardTaskLsCmd       `cmd:"" aliases:"list" help:"List tasks (default: open states waiting/ready/claimed/blocked)."`
+	Create   boardTaskCreateCmd   `cmd:"" aliases:"add" help:"Create a task (or adopt an existing thread with --re, or batch-create a DAG plan with --plan)."`
 	Claim    boardTaskClaimCmd    `cmd:"" help:"Claim a specific task by ID, or claim the oldest ready task (--ready)."`
 	Run      boardTaskRunCmd      `cmd:"" help:"Claim a task, run a command with HOTBED_BOARD_TASK and automatic lease renewal, and release on signal."`
 	Renew    boardTaskRenewCmd    `cmd:"" help:"Extend a held task claim's lease (defaults to preserving the original lease duration)."`
@@ -1625,8 +1625,9 @@ func (c *boardTaskCompleteCmd) Exec(ctx context.Context, d deps) (any, error) {
 type boardTaskFailCmd struct {
 	controllerClient
 	boardActorFlags
-	ID     int64    `arg:"" help:"Task ID to fail."`
-	Reason []string `arg:"" optional:"" help:"Why the task failed (<= 1000 chars; put long details in a reply)."`
+	ID         int64    `arg:"" help:"Task ID to fail."`
+	Reason     []string `arg:"" optional:"" help:"Why the task failed (<= 1000 chars; put long details in a reply)."`
+	ReasonFlag string   `name:"reason" help:"Why the task failed (<= 1000 chars; alias for positional reason)."`
 }
 
 func (c *boardTaskFailCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -1638,10 +1639,14 @@ func (c *boardTaskFailCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	reason := strings.TrimSpace(c.ReasonFlag)
+	if reason == "" {
+		reason = strings.TrimSpace(strings.Join(c.Reason, " "))
+	}
 	return cl.board.FailBoardTask(ctx, &pb.FailBoardTaskRequest{
 		Id:        c.ID,
 		Epoch:     boardTaskRunEpoch(d, c.ID),
-		Reason:    strings.TrimSpace(strings.Join(c.Reason, " ")),
+		Reason:    reason,
 		SessionId: sess,
 		AsProfile: c.As,
 	})
@@ -1650,9 +1655,10 @@ func (c *boardTaskFailCmd) Exec(ctx context.Context, d deps) (any, error) {
 type boardTaskBlockCmd struct {
 	controllerClient
 	boardActorFlags
-	ID     int64    `arg:"" help:"Task ID to hold."`
-	Reason []string `arg:"" optional:"" help:"Why the task is blocked (<= 1000 chars; put long details in a reply)."`
-	Kind   string   `help:"Optional hold category (e.g. needs-review, waiting-vendor)."`
+	ID         int64    `arg:"" help:"Task ID to hold."`
+	Reason     []string `arg:"" optional:"" help:"Why the task is blocked (<= 1000 chars; put long details in a reply)."`
+	ReasonFlag string   `name:"reason" help:"Why the task is blocked (<= 1000 chars; alias for positional reason)."`
+	Kind       string   `help:"Optional hold category (e.g. needs-review, waiting-vendor)."`
 }
 
 func (c *boardTaskBlockCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -1664,10 +1670,14 @@ func (c *boardTaskBlockCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	reason := strings.TrimSpace(c.ReasonFlag)
+	if reason == "" {
+		reason = strings.TrimSpace(strings.Join(c.Reason, " "))
+	}
 	return cl.board.BlockBoardTask(ctx, &pb.BlockBoardTaskRequest{
 		Id:        c.ID,
 		Epoch:     boardTaskRunEpoch(d, c.ID),
-		Reason:    strings.TrimSpace(strings.Join(c.Reason, " ")),
+		Reason:    reason,
 		Kind:      c.Kind,
 		SessionId: sess,
 		AsProfile: c.As,
@@ -1771,8 +1781,9 @@ func (c *boardTaskNeedsCmd) Exec(ctx context.Context, d deps) (any, error) {
 type boardTaskCancelCmd struct {
 	controllerClient
 	boardActorFlags
-	ID     int64    `arg:"" help:"Task ID to cancel."`
-	Reason []string `arg:"" optional:"" help:"Why the task is being canceled."`
+	ID         int64    `arg:"" help:"Task ID to cancel."`
+	Reason     []string `arg:"" optional:"" help:"Why the task is being canceled."`
+	ReasonFlag string   `name:"reason" help:"Why the task is being canceled (alias for positional reason)."`
 }
 
 func (c *boardTaskCancelCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -1784,9 +1795,13 @@ func (c *boardTaskCancelCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	reason := strings.TrimSpace(c.ReasonFlag)
+	if reason == "" {
+		reason = strings.TrimSpace(strings.Join(c.Reason, " "))
+	}
 	return cl.board.CancelBoardTask(ctx, &pb.CancelBoardTaskRequest{
 		Id:        c.ID,
-		Reason:    strings.TrimSpace(strings.Join(c.Reason, " ")),
+		Reason:    reason,
 		SessionId: sess,
 		AsProfile: c.As,
 	})
