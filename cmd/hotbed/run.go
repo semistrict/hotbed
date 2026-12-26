@@ -1031,7 +1031,7 @@ func (c *runCmd) discard(ctx context.Context, d deps, ws *pb.Workspace) {
 // SIGHUP, non-TTY SIGINT, or a vanished client leaves the job running on the
 // node and prints how to re-attach or stop it.
 func attach(ctx context.Context, wk workerClients, id, session string, interactive bool, w, stderr io.Writer) (c *pb.Command, code int, err error) {
-	c, code, err = follow(ctx, wk, id, w, stderr)
+	c, code, err = followAttached(ctx, wk, id, w, stderr)
 	if ctx.Err() != nil {
 		return nil, handleAttachCancel(ctx, wk, id, session, interactive, stderr), nil
 	}

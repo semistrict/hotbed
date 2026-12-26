@@ -192,7 +192,12 @@ func (g Git) command(ctx context.Context, args ...string) (*exec.Cmd, *cappedBuf
 			}
 			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
-		cmd.WaitDelay = 5 * time.Second
+		// Give pipe-draining goroutines ample headroom after a normal exit on
+		// CPU/memory-starved hosts (e.g. 40 concurrent git processes under
+		// -race where 5s triggered spurious exec.ErrWaitDelay on clean exits,
+		// #20077) while still bounding truly leaked grandchildren. When ctx is
+		// cancelled, cmd.Cancel already SIGKILLs the whole process group.
+		cmd.WaitDelay = 30 * time.Second
 	}
 	cmd.Env = append(os.Environ(), g.Env...)
 	stderr := newCappedBuffer(maxStderr)

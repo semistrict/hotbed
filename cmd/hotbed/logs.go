@@ -29,7 +29,19 @@ var followRideOut = 10 * time.Minute
 // to read the diagnostics taken of it. c is the command as it ended; nil
 // when it did not see it end.
 func follow(ctx context.Context, wk workerClients, id string, w, stderr io.Writer) (c *pb.Command, code int, err error) {
-	c, err = followLog(ctx, wk, id, w, stderr)
+	return followMode(ctx, wk, id, true, w, stderr)
+}
+
+// followAttached is follow for a command `hotbed run` just started: it never
+// sends FollowLogRequest.Wait, so attaching after a short --soft-limit has
+// already paused the command (or reconnecting across a drop) reports the pause
+// (exit 124) rather than silently resuming it (#20077).
+func followAttached(ctx context.Context, wk workerClients, id string, w, stderr io.Writer) (c *pb.Command, code int, err error) {
+	return followMode(ctx, wk, id, false, w, stderr)
+}
+
+func followMode(ctx context.Context, wk workerClients, id string, resumePaused bool, w, stderr io.Writer) (c *pb.Command, code int, err error) {
+	c, err = followLogMode(ctx, wk, id, resumePaused, w, stderr)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -39,7 +51,7 @@ func follow(ctx context.Context, wk workerClients, id string, w, stderr io.Write
 
 func followTimed(ctx context.Context, wk workerClients, id string, w, stderr io.Writer) (int, error) {
 	tw := &timestampLineWriter{w: w, now: time.Now()}
-	c, err := followLogStream(ctx, wk, id, true, tw.WriteChunk, stderr)
+	c, err := followLogStream(ctx, wk, id, true, true, tw.WriteChunk, stderr)
 	if ferr := tw.Flush(); err == nil && ferr != nil {
 		err = ferr
 	}
@@ -202,13 +214,17 @@ var (
 // parked, it writes a deduplicated status line to stderr so the caller sees why
 // it is waiting instead of staring at silence.
 func followLog(ctx context.Context, wk workerClients, id string, w, stderr io.Writer) (*pb.Command, error) {
-	return followLogStream(ctx, wk, id, false, func(p []byte, _ int64) error {
+	return followLogMode(ctx, wk, id, true, w, stderr)
+}
+
+func followLogMode(ctx context.Context, wk workerClients, id string, resumePaused bool, w, stderr io.Writer) (*pb.Command, error) {
+	return followLogStream(ctx, wk, id, false, resumePaused, func(p []byte, _ int64) error {
 		_, err := w.Write(p)
 		return err
 	}, stderr)
 }
 
-func followLogStream(ctx context.Context, wk workerClients, id string, timestamps bool, writeChunk func([]byte, int64) error, stderr io.Writer) (*pb.Command, error) {
+func followLogStream(ctx context.Context, wk workerClients, id string, timestamps, resumePaused bool, writeChunk func([]byte, int64) error, stderr io.Writer) (*pb.Command, error) {
 	var offset int64
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
@@ -294,8 +310,13 @@ func followLogStream(ctx context.Context, wk workerClients, id string, timestamp
 			return true
 		}
 	}
+	// Send Wait=true at most once (when explicitly resuming/waiting via logs -f
+	// or output --wait): once a stream has connected and delivered any chunk or
+	// ended cleanly, subsequent reconnects must not silently resume a command
+	// whose soft limit paused it while disconnected (#20077).
+	waitOnFirst := resumePaused
 	for {
-		in, err := wk.stream.FollowLog(ctx, &pb.FollowLogRequest{Id: id, Offset: offset, Follow: true, Wait: true, Timestamps: timestamps})
+		in, err := wk.stream.FollowLog(ctx, &pb.FollowLogRequest{Id: id, Offset: offset, Follow: true, Wait: waitOnFirst, Timestamps: timestamps})
 		if err != nil {
 			if api.FromConnect(err).Retryable && wk.resetStream != nil {
 				wk.resetStream()
@@ -314,6 +335,7 @@ func followLogStream(ctx context.Context, wk workerClients, id string, timestamp
 			chunk, err := in.Receive()
 			if err != nil {
 				if errors.Is(err, io.EOF) {
+					waitOnFirst = false
 					down = time.Time{}
 				} else {
 					broke = err
@@ -323,6 +345,7 @@ func followLogStream(ctx context.Context, wk workerClients, id string, timestamp
 				}
 				break
 			}
+			waitOnFirst = false
 			down = time.Time{}
 			if len(chunk.Data) > 0 {
 				lastActivity.Store(time.Now().UnixNano())

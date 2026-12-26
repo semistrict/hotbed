@@ -567,6 +567,55 @@ func TestAWaitThatCannotResumeFails(t *testing.T) {
 	}
 }
 
+// If a command started by `hotbed run` already hits its soft limit before the
+// client's FollowLog attaches (e.g. on a slow/starved host), attach must report
+// the pause (exit 124) rather than calling WaitOn and resuming it (#20077).
+func TestRunLateAttachReportsSoftLimitPauseWithoutResuming(t *testing.T) {
+	t.Parallel()
+	workerClock := newFrozenClock(time.Now())
+	c := newCluster(t, func(cfg *worker.EngineConfig) {
+		cfg.Now = workerClock.Now
+		cfg.Units = stuckThaw{cfg.Units}
+	})
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "late-eel")
+	c.workspace("late-eel", nil)
+
+	// Start detached with a 5s soft limit, advance past it so the command is
+	// already PAUSED before attach() calls FollowLog.
+	var startedCmd pb.Command
+	c.ok(&startedCmd, "run", "-s", "late-eel", "-r", "app", "--detach", "--mem", "256M", "-d", "late attach test", "--soft-limit", "5s", "--", "sleep", "300")
+	id := startedCmd.Id
+	c.eventually("command admitted", func() bool {
+		return c.commandOf("late-eel", id).GetState() == pb.CommandState_COMMAND_STATE_RUNNING
+	})
+	workerClock.advance(6 * time.Second)
+	c.eventually("command paused by soft limit", func() bool {
+		return c.commandOf("late-eel", id).GetState() == pb.CommandState_COMMAND_STATE_PAUSED
+	})
+
+	// attach (used by `hotbed run`) must report exit 124 without trying to thaw.
+	ws := c.workspaces()
+	wk := workerClients{calls: ws, stream: ws, controller: ws}
+	var stdout, stderr bytes.Buffer
+	got, attachCode, err := attach(t.Context(), wk, id, "late-eel", false, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("late attach failed (tried to resume?): %v (stderr=%q)", err, stderr.String())
+	}
+	if attachCode != exitPaused || got.GetState() != pb.CommandState_COMMAND_STATE_PAUSED {
+		t.Fatalf("late attach = (code=%d state=%v stderr=%q), want (124, PAUSED)", attachCode, got.GetState(), stderr.String())
+	}
+	if st := c.commandOf("late-eel", id).GetState(); st != pb.CommandState_COMMAND_STATE_PAUSED {
+		t.Fatalf("command state after late attach = %v, want PAUSED", st)
+	}
+
+	// Explicit `logs -f` still tries to resume and reports the thaw failure.
+	logsCode, _, logsErr := c.hotbed("logs", "-f", "-s", "late-eel", id)
+	if want := "hotbed: INTERNAL: resume " + id + ": the freezer is stuck\n"; logsCode != exitError || logsErr != want {
+		t.Fatalf("logs -f after late attach: exit %d, stderr %q; want exit 1, %q", logsCode, logsErr, want)
+	}
+}
+
 // A base build shows in every session's commands and its project's, so a
 // parked one can be seen, but in no session's own (board 7422).
 func TestPsShowsBaseBuilds(t *testing.T) {

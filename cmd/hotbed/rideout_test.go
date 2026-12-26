@@ -707,6 +707,9 @@ type interruptedLog struct {
 func (s *interruptedLog) FollowLog(_ context.Context, r *pb.FollowLogRequest, stream hotbedv1connect.WorkspaceServiceFollowLogServerStream) error {
 	switch s.calls.Add(1) {
 	case 1:
+		if !r.Wait || !r.Follow {
+			return api.Errorf(api.CodeInvalidArgs, "initial follow must set Wait and Follow: %v", r)
+		}
 		if err := stream.Send(&pb.LogChunk{Data: []byte("one\n"), NextOffset: 4}); err != nil {
 			return err
 		}
@@ -717,7 +720,9 @@ func (s *interruptedLog) FollowLog(_ context.Context, r *pb.FollowLogRequest, st
 		}
 		return connect.NewError(connect.CodeInternal, "Network connection lost.").WithDetail(detail)
 	case 2:
-		if r.Offset == 4 && r.Wait && r.Follow {
+		// Reconnects after a mid-stream drop must carry the offset forward with
+		// Wait=false so they cannot silently resume a soft-limit pause (#20077).
+		if r.Offset == 4 && !r.Wait && r.Follow {
 			return stream.Send(&pb.LogChunk{Data: []byte("two\n"), NextOffset: 8, State: pb.CommandState_COMMAND_STATE_SUCCEEDED})
 		}
 	}
