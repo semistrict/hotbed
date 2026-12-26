@@ -2250,7 +2250,10 @@ type RepoHead struct {
 	// available, else head) in /work/<repo>.
 	AnchorCommit string `protobuf:"bytes,3,opt,name=anchor_commit,json=anchorCommit,proto3" json:"anchor_commit,omitempty"`
 	// Committer Unix timestamp (seconds) of anchor_commit (or head), or 0.
-	CommitTime    int64 `protobuf:"varint,4,opt,name=commit_time,json=commitTime,proto3" json:"commit_time,omitempty"`
+	CommitTime int64 `protobuf:"varint,4,opt,name=commit_time,json=commitTime,proto3" json:"commit_time,omitempty"`
+	// True when /work/<repo> has uncommitted tracked edits or HEAD is a
+	// synthetic "hotbed sync" snapshot commit (#20218).
+	Dirty         bool `protobuf:"varint,5,opt,name=dirty,proto3" json:"dirty,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2311,6 +2314,13 @@ func (x *RepoHead) GetCommitTime() int64 {
 		return x.CommitTime
 	}
 	return 0
+}
+
+func (x *RepoHead) GetDirty() bool {
+	if x != nil {
+		return x.Dirty
+	}
+	return false
 }
 
 type ShutdownResponse struct {
@@ -2538,13 +2548,14 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\async_fs\x18\x01 \x01(\bR\x06syncFs\x12#\n" +
 	"\rstop_commands\x18\x02 \x01(\bR\fstopCommands\x12\x1b\n" +
 	"\tpower_off\x18\x03 \x01(\bR\bpowerOff\x120\n" +
-	"\x14normalize_work_owner\x18\x04 \x01(\bR\x12normalizeWorkOwner\"x\n" +
+	"\x14normalize_work_owner\x18\x04 \x01(\bR\x12normalizeWorkOwner\"\x8e\x01\n" +
 	"\bRepoHead\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x12\n" +
 	"\x04head\x18\x02 \x01(\tR\x04head\x12#\n" +
 	"\ranchor_commit\x18\x03 \x01(\tR\fanchorCommit\x12\x1f\n" +
 	"\vcommit_time\x18\x04 \x01(\x03R\n" +
-	"commitTime\"F\n" +
+	"commitTime\x12\x14\n" +
+	"\x05dirty\x18\x05 \x01(\bR\x05dirty\"F\n" +
 	"\x10ShutdownResponse\x122\n" +
 	"\n" +
 	"repo_heads\x18\x01 \x03(\v2\x13.guestd.v1.RepoHeadR\trepoHeads*|\n" +

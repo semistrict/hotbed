@@ -370,6 +370,9 @@ message RepoHead {
   string anchor_commit = 3;
   // Committer Unix timestamp (seconds) of anchor_commit (or head), or 0.
   int64 commit_time = 4;
+  // True when /work/<repo> has uncommitted tracked edits or HEAD is a
+  // synthetic "hotbed sync" snapshot commit (#20218).
+  bool dirty = 5;
 }
 
 message ShutdownResponse {

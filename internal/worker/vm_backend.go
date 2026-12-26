@@ -1577,6 +1577,11 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 	delete(b.wsNormalized, wsID)
 	delete(b.wsCaptureRepoHeads, wsID)
 	b.mu.Unlock()
+	if meta != nil && meta.RejectDirty {
+		if dirty := dirtyProbedRepos(probedHeads); len(dirty) > 0 {
+			return nil, nil, fmt.Errorf("%w: %s", errDirtyWorkspaceCapture, strings.Join(dirty, ", "))
+		}
+	}
 	if !isBucket {
 		if _, err := b.promoteAfterStop(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
 			return nil, nil, fmt.Errorf("promote ephemeral cell %d/%d for workspace %s: %w", cellRef.Tenant, cellRef.Cell, wsID, err)
@@ -2101,6 +2106,21 @@ func (b *VMBackend) StopVMForCapture(ctx context.Context, wsID string) error {
 	}
 	b.mu.Unlock()
 	return nil
+}
+
+// errDirtyWorkspaceCapture is returned by CaptureWorkspaceBase when an
+// automatic project-base capture finds uncommitted edits (or a synthetic
+// "hotbed sync" dirty-worktree snapshot) in any repo under /work (#20218).
+var errDirtyWorkspaceCapture = errors.New("workspace has uncommitted edits")
+
+func dirtyProbedRepos(heads []*guestdv1.RepoHead) []string {
+	var dirty []string
+	for _, rh := range heads {
+		if rh.GetDirty() && rh.GetRepo() != "" {
+			dirty = append(dirty, rh.GetRepo())
+		}
+	}
+	return dirty
 }
 
 // applyCaptureRepoHeads merges repo HEADs probed inside the guest right before

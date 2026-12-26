@@ -27,6 +27,7 @@ import (
 	"github.com/semistrict/hotbed/internal/fake"
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/httpx"
 	"github.com/semistrict/hotbed/internal/runtime"
@@ -3087,4 +3088,155 @@ func TestRetireVMsSkipsSpeculativeCaptureUnderPressureAndSerializesCaptureTeardo
 		defer eng.mu.Unlock()
 		return !wsCap2.vmRetiring && !wsCap2.vmRetiringForCapture
 	})
+}
+
+// TestDirtyWorkspaceExcludedFromAutoCaptureAndPromotion verifies board #20218:
+//   - a workspace created with Dirty=true sets NoCapture=true unless explicit
+//     --capture-base is requested, so neither auto-capture nor auto-promote runs;
+//   - a dirty Sync taints an initially clean workspace permanently (even if a
+//     later Sync is clean);
+//   - guest-probed dirty repos abort automatic CaptureWorkspaceBase before
+//     promoting or publishing a base, while explicit PreserveCaptureCell still
+//     allows capture.
+func TestDirtyWorkspaceExcludedFromAutoCaptureAndPromotion(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. VMBackend.CaptureWorkspaceBase rejects dirty probed heads when RejectDirty is set.
+	b := &VMBackend{
+		wsCells:      map[string]cladefs.CellRef{"ws-dirty-guest": {Tenant: 1, Cell: 77, Version: 1}},
+		wsCapture:    map[string]bool{},
+		wsNormalized: map[string]uint64{"ws-dirty-guest": 77},
+		wsCaptureRepoHeads: map[string][]*guestdv1.RepoHead{
+			"ws-dirty-guest": {{Repo: "falsim", Head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Dirty: true}},
+		},
+	}
+	_, _, err := b.CaptureWorkspaceBase(ctx, "ws-dirty-guest", "falsim", 1, &projectBase{RejectDirty: true})
+	if !errors.Is(err, errDirtyWorkspaceCapture) {
+		t.Fatalf("CaptureWorkspaceBase(RejectDirty=true) err = %v, want errDirtyWorkspaceCapture", err)
+	}
+
+	// 2. Sync with Dirty=true permanently taints an initially clean workspace
+	// (including one with pending auto-capture), while leaving explicit
+	// PreserveCaptureCell workspaces eligible.
+	repoDir := t.TempDir()
+	rg := gitops.Git{Dir: repoDir}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+	} {
+		if _, err := rg.Run(ctx, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rg.Run(ctx, "add", "a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rg.Run(ctx, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	repoHead, err := rg.Run(ctx, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoHead = strings.TrimSpace(repoHead)
+
+	store := &fake.Store{Root: t.TempDir()}
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir: t.TempDir(), NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: units, System: fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	seed := func(id string, preserve bool) *workspace {
+		vol := wsVolume(id)
+		volPath := store.Path(vol)
+		dst := filepath.Join(volPath, "work", "app")
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (gitops.Git{}).Run(ctx, "clone", "--no-hardlinks", repoDir, dst); err != nil {
+			t.Fatal(err)
+		}
+		w := &workspace{
+			rec: &pb.WorkspaceRecord{
+				Workspace: &pb.Workspace{
+					Id:      id,
+					Project: "app",
+					State:   idle,
+					Repos:   []*pb.WorkspaceRepo{{Repo: "app", BaseCommit: repoHead, Head: repoHead}},
+				},
+				Volume:              vol,
+				CaptureBase:         preserve,
+				PreserveCaptureCell: preserve,
+			},
+			capturePending:   true,
+			captureEphemeral: !preserve,
+		}
+		eng.mu.Lock()
+		eng.workspaces[id] = w
+		eng.saveWorkspace(w, change{what: "ready"})
+		eng.mu.Unlock()
+		return w
+	}
+
+	wAuto := seed("ws-dirty-sync", false)
+	wExplicit := seed("ws-explicit-dirty", true)
+
+	snap, err := gitops.Snapshot(ctx, repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncDirty := func(wsID string, dirty bool) {
+		t.Helper()
+		var buf bytes.Buffer
+		br, err := gitops.BundleForSync(ctx, snap, repoHead, &buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hdr := &pb.SyncHeader{
+			WorkspaceId: wsID,
+			Repo:        "app",
+			Dir:         repoDir,
+			Commit:      br.Commit,
+			Tree:        snap.Tree,
+			Dirty:       dirty,
+		}
+		if _, err := eng.Sync(ctx, hdr, bytes.NewReader(buf.Bytes())); err != nil {
+			t.Fatalf("Sync(%s, dirty=%v): %v", wsID, dirty, err)
+		}
+	}
+
+	syncDirty(wAuto.ws().Id, true)
+	eng.mu.Lock()
+	if !wAuto.rec.NoCapture || wAuto.capturePending || wAuto.captureEphemeral {
+		t.Fatalf("dirty sync did not taint auto-capture workspace: NoCapture=%v pending=%v ephem=%v",
+			wAuto.rec.NoCapture, wAuto.capturePending, wAuto.captureEphemeral)
+	}
+	eng.mu.Unlock()
+
+	// A subsequent clean sync must NOT clear the taint on wAuto.
+	syncDirty(wAuto.ws().Id, false)
+	eng.mu.Lock()
+	if !wAuto.rec.NoCapture {
+		t.Fatal("clean follow-up sync cleared NoCapture taint on dirty workspace")
+	}
+	eng.mu.Unlock()
+
+	// An explicit PreserveCaptureCell (--capture-base) workspace stays eligible.
+	syncDirty(wExplicit.ws().Id, true)
+	eng.mu.Lock()
+	if wExplicit.rec.NoCapture {
+		t.Fatal("dirty sync unexpectedly set NoCapture on explicit PreserveCaptureCell workspace")
+	}
+	eng.mu.Unlock()
 }

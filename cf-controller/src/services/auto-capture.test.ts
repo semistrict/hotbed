@@ -346,6 +346,55 @@ describe("shouldCaptureProjectBase", () => {
 			}),
 		).toBe(true);
 	});
+
+	it("skips auto-capture for dirty worktrees unless explicit --capture-base or --resume-capture is set (#20218)", () => {
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					syncDir: "/repo",
+					dirty: true,
+				}),
+				hosted,
+				latest: undefined,
+				inFlight: false,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(false);
+
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					syncDir: "/repo",
+					dirty: true,
+					captureBase: true,
+				}),
+				hosted,
+				latest: freshBase,
+				inFlight: true,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(true);
+
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					syncDir: "/repo",
+					dirty: true,
+					resumeCapture: "cap-1",
+				}),
+				hosted,
+				latest: freshBase,
+				inFlight: true,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(true);
+	});
 });
 
 describe("ControllerContext.isBaseCaptureInFlight", () => {

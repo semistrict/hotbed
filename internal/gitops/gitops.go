@@ -277,11 +277,31 @@ func (g Git) streamWithStdin(ctx context.Context, stdin io.Reader, fn func(r io.
 // the commit's gitlinks name the submodules' snapshots, so its tree says
 // the whole state.
 type Snap struct {
-	Root   string // the worktree's top directory
-	Commit string
-	Tree   string
-	Head   string // the worktree's HEAD, "" if unborn; Commit when it matches HEAD
-	Subs   []Sub  // its populated submodules
+	Root     string // the worktree's top directory
+	Commit   string
+	Tree     string
+	Head     string // the worktree's HEAD, "" if unborn; Commit when it matches HEAD
+	HeadTree string // HEAD's tree OID, "" if unborn
+	Subs     []Sub  // its populated submodules
+}
+
+// Dirty reports whether the snapshotted worktree had uncommitted edits
+// (including staged changes, untracked non-ignored files, unborn HEAD, or
+// dirty submodules).
+func (s Snap) Dirty() bool {
+	return s.Head == "" || s.Tree != s.HeadTree
+}
+
+// WorktreeDirty reports whether the git worktree at dir has uncommitted edits
+// (tracked modifications, staged changes, untracked non-ignored files, or
+// dirty submodules). Fails safe (returns true) when git status fails.
+func WorktreeDirty(ctx context.Context, dir string) bool {
+	g := Git{Dir: dir, Env: []string{"GIT_TERMINAL_PROMPT=0"}}
+	out, err := g.Run(ctx, "status", "--porcelain", "--ignore-submodules=none")
+	if err != nil {
+		return true
+	}
+	return strings.TrimSpace(out) != ""
 }
 
 // Sub is a submodule's snapshot, at Path in the worktree holding it.
@@ -437,6 +457,7 @@ func snapshot(ctx context.Context, root, gitDir string, always bool) (Snap, erro
 		if len(fields) == 3 {
 			head, headTree, when := fields[0], fields[1], fields[2]
 			snap.Head = head
+			snap.HeadTree = headTree
 			if headTree == snap.Tree && !always {
 				snap.Commit = head
 				return snap, nil

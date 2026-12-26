@@ -120,11 +120,28 @@ func (s *Server) probeCaptureRepoHeads(ctx context.Context) []*guestdv1.RepoHead
 		if tsStr, err := g.Run(pctx, "show", "--no-patch", "--format=%ct", anchor, "--"); err == nil {
 			commitTime, _ = strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64)
 		}
+		dirty := false
+		if subj, err := g.Run(pctx, "log", "-1", "--format=%s", "HEAD", "--"); err == nil && strings.TrimSpace(subj) == "hotbed sync" {
+			// gitops.Snapshot always creates a "hotbed sync" commit on top of
+			// HEAD; it carried uncommitted edits iff its tree differs from its
+			// parent's tree (or has no parent, e.g. unborn HEAD / tree-only sync).
+			headTree, err1 := g.Run(pctx, "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
+			parentTree, err2 := g.Run(pctx, "rev-parse", "--verify", "--quiet", "HEAD^1^{tree}")
+			if err1 != nil || err2 != nil || strings.TrimSpace(headTree) != strings.TrimSpace(parentTree) {
+				dirty = true
+			}
+		}
+		if !dirty {
+			if st, err := g.Run(pctx, "status", "--porcelain", "--untracked-files=no"); err == nil && strings.TrimSpace(st) != "" {
+				dirty = true
+			}
+		}
 		out = append(out, &guestdv1.RepoHead{
 			Repo:         name,
 			Head:         head,
 			AnchorCommit: anchor,
 			CommitTime:   commitTime,
+			Dirty:        dirty,
 		})
 	}
 	return out

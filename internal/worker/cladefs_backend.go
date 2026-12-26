@@ -1572,7 +1572,8 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 		repos = append(repos, &pb.WorkspaceRepo{Repo: r.GetId()})
 	}
 	noCapture := req.GetNoCapture() || req.GetPlacement().GetBench() || req.GetBaseImage() != "" ||
-		((req.GetFromSnapshot() != "" || req.GetFromSnapshotCell() != nil) && !req.GetCaptureBase())
+		((req.GetFromSnapshot() != "" || req.GetFromSnapshotCell() != nil) && !req.GetCaptureBase()) ||
+		(req.GetDirty() && !req.GetCaptureBase() && req.GetResumeCapture() == "")
 	w := &workspace{rec: &pb.WorkspaceRecord{
 		Workspace: &pb.Workspace{
 			Id: req.Id, Project: p.Name, BaseId: l.base, NodeId: e.cfg.NodeID, Agent: req.Agent,
@@ -2477,10 +2478,26 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	project := ws.Project
 	fencingToken := ws.GetCladefsCell().GetFencingToken()
 	meta, _ := workspaceCaptureMetaLocked(w, e.nowMs())
+	if meta != nil && !w.rec.PreserveCaptureCell {
+		meta.RejectDirty = true
+	}
 	e.mu.Unlock()
 
 	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, fencingToken, meta)
 	if err != nil {
+		if errors.Is(err, errDirtyWorkspaceCapture) {
+			slog.Info("skipping auto-capture: workspace has uncommitted edits",
+				"workspace", wsID, "project", project, "err", err)
+			e.mu.Lock()
+			w.capturePending = false
+			w.captureEphemeral = false
+			if !w.rec.PreserveCaptureCell {
+				w.rec.NoCapture = true
+				e.saveWorkspace(w, change{what: "no-capture", detail: err.Error()})
+			}
+			e.mu.Unlock()
+			return
+		}
 		slog.Warn("auto-capture workspace base failed (keeping previous project base)",
 			"workspace", wsID, "project", project, "err", err)
 		e.mu.Lock()

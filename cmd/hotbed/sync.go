@@ -285,6 +285,7 @@ func syncToPrepared(ctx context.Context, w workerClients, ws *pb.Workspace, repo
 		Steps:          steps,
 		SetupPlacement: setup,
 		RepoFiles:      cachedRepoFingerprint(ctx, w.cache, snap.Root, snap.Tree),
+		Dirty:          snap.Dirty(),
 	}
 	if snap.Tree == r.Tree {
 		if len(steps) == 0 {

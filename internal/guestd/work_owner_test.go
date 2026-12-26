@@ -421,7 +421,51 @@ func TestShutdownNormalizeWorkOwnerCompactsMultiPackReposBeforeSync(t *testing.T
 		t.Fatalf("capture Shutdown RepoHeads = %+v, want 1 entry", capResp.GetRepoHeads())
 	}
 	rh := capResp.GetRepoHeads()[0]
-	if rh.GetRepo() != "myrepo" || rh.GetHead() != wantHead || rh.GetAnchorCommit() != wantAnchor || rh.GetCommitTime() <= 0 {
-		t.Fatalf("capture Shutdown RepoHead = %+v, want repo=myrepo head=%s anchor=%s commitTime>0", rh, wantHead, wantAnchor)
+	// The 3 synced snapshots above came from uncommitted edits in agent ("hotbed sync"
+	// synthetic commit), so probeCaptureRepoHeads must report Dirty=true (#20218).
+	if rh.GetRepo() != "myrepo" || rh.GetHead() != wantHead || rh.GetAnchorCommit() != wantAnchor || rh.GetCommitTime() <= 0 || !rh.GetDirty() {
+		t.Fatalf("capture Shutdown RepoHead = %+v, want repo=myrepo head=%s anchor=%s commitTime>0 dirty=true", rh, wantHead, wantAnchor)
+	}
+
+	// Checking out a clean non-snapshot commit (and a clean "hotbed sync"
+	// commit whose tree matches its parent) must report Dirty=false.
+	runGit(wsRepo, "checkout", "-q", base)
+	cleanResp, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
+		SyncFs:             true,
+		NormalizeWorkOwner: true,
+	})
+	if err != nil {
+		t.Fatalf("Shutdown(clean commit): %v", err)
+	}
+	if len(cleanResp.GetRepoHeads()) != 1 || cleanResp.GetRepoHeads()[0].GetDirty() {
+		t.Fatalf("clean commit RepoHeads = %+v, want Dirty=false", cleanResp.GetRepoHeads())
+	}
+
+	// Empty "hotbed sync" commit on top of base (clean worktree sync) must report Dirty=false.
+	runGit(wsRepo, "commit", "--allow-empty", "-m", "hotbed sync")
+	cleanSyncResp, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
+		SyncFs:             true,
+		NormalizeWorkOwner: true,
+	})
+	if err != nil {
+		t.Fatalf("Shutdown(clean hotbed sync commit): %v", err)
+	}
+	if len(cleanSyncResp.GetRepoHeads()) != 1 || cleanSyncResp.GetRepoHeads()[0].GetDirty() {
+		t.Fatalf("clean hotbed sync RepoHeads = %+v, want Dirty=false", cleanSyncResp.GetRepoHeads())
+	}
+
+	// Modifying a tracked file in /work/myrepo must report Dirty=true (#20218).
+	if err := os.WriteFile(filepath.Join(wsRepo, "a.txt"), []byte("uncommitted edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirtyResp, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
+		SyncFs:             true,
+		NormalizeWorkOwner: true,
+	})
+	if err != nil {
+		t.Fatalf("Shutdown(dirty tracked file): %v", err)
+	}
+	if len(dirtyResp.GetRepoHeads()) != 1 || !dirtyResp.GetRepoHeads()[0].GetDirty() {
+		t.Fatalf("dirty tracked file RepoHeads = %+v, want Dirty=true", dirtyResp.GetRepoHeads())
 	}
 }

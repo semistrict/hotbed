@@ -492,10 +492,16 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		})
 	}
 	anchorCtx, cancelAnchor := context.WithCancel(ctx)
-	var preWG sync.WaitGroup
+	var (
+		preWG         sync.WaitGroup
+		worktreeDirty bool
+	)
 	if dir != "" {
 		preWG.Go(func() {
 			baseCommit, baseCommitTime = gitops.AnchorCommit(anchorCtx, dir)
+		})
+		preWG.Go(func() {
+			worktreeDirty = gitops.WorktreeDirty(anchorCtx, dir)
 		})
 	}
 	startupPhase(d.stderr, "checking CI coverage for %s", repo)
@@ -568,6 +574,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			FromSnapshot:    c.FromSnapshot,
 			BaseCommit:      baseCommit,
 			BaseCommitTime:  baseCommitTime,
+			Dirty:           worktreeDirty,
 		}, queueWait)
 		if err != nil {
 			return 0, false, err

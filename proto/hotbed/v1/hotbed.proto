@@ -1916,6 +1916,11 @@ message CreateWorkspaceRequest {
   // repo heads/trees) so forked workspaces do not re-run already-completed
   // setup steps.
   WorkspaceCaptureMeta from_snapshot_meta = 33;
+  // True when the caller's local checkout has uncommitted edits (tracked
+  // modifications, staged changes, untracked non-ignored files, or dirty
+  // submodules). Dirty runs never auto-capture into the project's shared base
+  // unless explicit capture_base / resume_capture is requested (#20218).
+  bool dirty = 34;
 }
 
 // Placement narrows where a run may go. The controller picks among the nodes
@@ -2030,6 +2035,10 @@ message SyncHeader {
   // bundle hydrating those missing promisor objects without treating them as a
   // terminal apply error (#19280).
   bool hydrate_missing_objects = 14;
+  // True when the synced snapshot carries uncommitted edits (synthetic
+  // "hotbed sync" commit, unborn HEAD, or dirty submodules). Marks the
+  // workspace ineligible for automatic project-base capture/promotion (#20218).
+  bool dirty = 16;
 }
 
 // SyncSubmodule is a submodule snapshot a sync carries, as a git bundle.

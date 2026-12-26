@@ -1252,6 +1252,13 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		w.bootTimeouts = 0
 		w.ws().Reason = prevReason
 	}
+	if h.GetDirty() && !w.rec.PreserveCaptureCell {
+		// Any sync carrying uncommitted edits taints the workspace against
+		// automatic project-base capture/promotion for its lifetime (#20218).
+		w.rec.NoCapture = true
+		w.capturePending = false
+		w.captureEphemeral = false
+	}
 	w.ws().LastActiveAt = e.nowMs()
 	refreshWorkspaceCaptureMetaLocked(w)
 	e.saveWorkspace(w, change{what: "synced", detail: fmt.Sprintf("%s: %d files changed", r.Repo, changed)})

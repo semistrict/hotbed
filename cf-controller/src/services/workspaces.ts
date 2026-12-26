@@ -180,6 +180,9 @@ export function shouldCaptureProjectBase(opts: {
 	// the command ends; never auto-capture them into the shared project base
 	// (board #20109). Explicit --capture-base (checked above) still opts in.
 	if (req.throwaway) return false;
+	// Checkouts with uncommitted edits must not auto-capture into the shared
+	// project base (board #20218). Explicit --capture-base still opts in.
+	if (req.dirty) return false;
 	if (inFlight) return false;
 	if (!latest) return true;
 	if (latest.base.scratchEpoch < hosted.scratchEpoch) return true;
@@ -899,7 +902,9 @@ export function createWorkspaceService(
 				Boolean(req.baseImage) ||
 				reqRuntime === "host" ||
 				(req.placement?.bench ?? false) ||
-				(Boolean(req.fromSnapshot) && !explicitCapture),
+				(Boolean(req.fromSnapshot) && !explicitCapture) ||
+				(req.dirty && !explicitCapture),
+			dirty: req.dirty,
 			captureBase,
 			captureId,
 			preserveCaptureCell: explicitCapture,

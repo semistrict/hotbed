@@ -34,6 +34,7 @@ type projectBase struct {
 	ScratchEpoch int64             `json:"scratchEpoch,omitempty"`
 	Repos        map[string]string `json:"repos"`                // repoID -> checked-out HEAD / anchor commit
 	SyncedHeads  map[string]string `json:"-"`                    // transient capture-time workspace r.Head map to detect in-guest git checkout/fetch (#19823)
+	RejectDirty  bool              `json:"-"`                    // transient capture-time flag: abort auto-capture if any guest repo has uncommitted edits (#20218)
 	StepHashes   map[string]string `json:"stepHashes,omitempty"` // step name -> last executed script hash
 	// The project's setup revision it was built for; nil for one built
 	// before bases recorded it.

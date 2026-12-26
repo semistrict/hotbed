@@ -8921,8 +8921,13 @@ type CreateWorkspaceRequest struct {
 	// repo heads/trees) so forked workspaces do not re-run already-completed
 	// setup steps.
 	FromSnapshotMeta *WorkspaceCaptureMeta `protobuf:"bytes,33,opt,name=from_snapshot_meta,json=fromSnapshotMeta,proto3" json:"from_snapshot_meta,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// True when the caller's local checkout has uncommitted edits (tracked
+	// modifications, staged changes, untracked non-ignored files, or dirty
+	// submodules). Dirty runs never auto-capture into the project's shared base
+	// unless explicit capture_base / resume_capture is requested (#20218).
+	Dirty         bool `protobuf:"varint,34,opt,name=dirty,proto3" json:"dirty,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateWorkspaceRequest) Reset() {
@@ -9156,6 +9161,13 @@ func (x *CreateWorkspaceRequest) GetFromSnapshotMeta() *WorkspaceCaptureMeta {
 		return x.FromSnapshotMeta
 	}
 	return nil
+}
+
+func (x *CreateWorkspaceRequest) GetDirty() bool {
+	if x != nil {
+		return x.Dirty
+	}
+	return false
 }
 
 // Placement narrows where a run may go. The controller picks among the nodes
@@ -9697,8 +9709,12 @@ type SyncHeader struct {
 	// bundle hydrating those missing promisor objects without treating them as a
 	// terminal apply error (#19280).
 	HydrateMissingObjects bool `protobuf:"varint,14,opt,name=hydrate_missing_objects,json=hydrateMissingObjects,proto3" json:"hydrate_missing_objects,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// True when the synced snapshot carries uncommitted edits (synthetic
+	// "hotbed sync" commit, unborn HEAD, or dirty submodules). Marks the
+	// workspace ineligible for automatic project-base capture/promotion (#20218).
+	Dirty         bool `protobuf:"varint,16,opt,name=dirty,proto3" json:"dirty,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SyncHeader) Reset() {
@@ -9832,6 +9848,13 @@ func (x *SyncHeader) GetRepoFiles() *RepoFileFingerprint {
 func (x *SyncHeader) GetHydrateMissingObjects() bool {
 	if x != nil {
 		return x.HydrateMissingObjects
+	}
+	return false
+}
+
+func (x *SyncHeader) GetDirty() bool {
+	if x != nil {
+		return x.Dirty
 	}
 	return false
 }
@@ -63963,7 +63986,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rfiles_changed\x18\x05 \x01(\x05R\ffilesChanged\x12\x19\n" +
 	"\bsync_dir\x18\x06 \x01(\tR\asyncDir\x12(\n" +
 	"\x10base_commit_time\x18\a \x01(\x03R\x0ebaseCommitTime\x12#\n" +
-	"\ranchor_commit\x18\b \x01(\tR\fanchorCommit\"\xc9\t\n" +
+	"\ranchor_commit\x18\b \x01(\tR\fanchorCommit\"\xdf\t\n" +
 	"\x16CreateWorkspaceRequest\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x14\n" +
 	"\x05agent\x18\x02 \x01(\tR\x05agent\x122\n" +
@@ -64000,7 +64023,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x15preserve_capture_cell\x18\x1f \x01(\bR\x13preserveCaptureCell\x12\x1d\n" +
 	"\n" +
 	"base_image\x18  \x01(\tR\tbaseImage\x12M\n" +
-	"\x12from_snapshot_meta\x18! \x01(\v2\x1f.hotbed.v1.WorkspaceCaptureMetaR\x10fromSnapshotMetaJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
+	"\x12from_snapshot_meta\x18! \x01(\v2\x1f.hotbed.v1.WorkspaceCaptureMetaR\x10fromSnapshotMeta\x12\x14\n" +
+	"\x05dirty\x18\" \x01(\bR\x05dirtyJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
 	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\xd4\x02\n" +
 	"\tPlacement\x12\x12\n" +
 	"\x04node\x18\x01 \x01(\tR\x04node\x12\x12\n" +
@@ -64033,7 +64057,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vSyncRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x15.hotbed.v1.SyncHeaderH\x00R\x06header\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\x05\n" +
-	"\x03msg\"\xcb\x04\n" +
+	"\x03msg\"\xe1\x04\n" +
 	"\n" +
 	"SyncHeader\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x16\n" +
@@ -64057,7 +64081,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0fsetup_placement\x18\r \x01(\v2\x14.hotbed.v1.PlacementR\x0esetupPlacement\x12=\n" +
 	"\n" +
 	"repo_files\x18\x0f \x01(\v2\x1e.hotbed.v1.RepoFileFingerprintR\trepoFiles\x126\n" +
-	"\x17hydrate_missing_objects\x18\x0e \x01(\bR\x15hydrateMissingObjects\"^\n" +
+	"\x17hydrate_missing_objects\x18\x0e \x01(\bR\x15hydrateMissingObjects\x12\x14\n" +
+	"\x05dirty\x18\x10 \x01(\bR\x05dirty\"^\n" +
 	"\rSyncSubmodule\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
 	"\x06commit\x18\x02 \x01(\tR\x06commit\x12!\n" +
