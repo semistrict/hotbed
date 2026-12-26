@@ -113,9 +113,9 @@ hotbed review finish 7 [--reviewer 1] --summary "One race, one nit."   # or: hot
 - When multiple reviewers are active in the same session (e.g. concurrent sub-agents sharing
   `T3CODE_THREAD_ID` / `HOTBED_SESSION`), pass `--reviewer ID` (or `--model` / `--subagent`) to
   `findings`, `finish` and `fail` so each finding and report is attributed to the right reviewer.
-- A finding is ReportFindings' JSON (severity `important`, `pre_existing` or `nit`; verdict
-  `CONFIRMED`, `PLAUSIBLE` or none), with any number of `locations` besides, or none. Put the
-  lines in `excerpt`: the cockpit shows them without the code. Flag real **pre-existing**
+- A finding is ReportFindings' JSON (`short_summary` at most **60 characters**; severity `important`,
+  `pre_existing` or `nit`; verdict `CONFIRMED`, `PLAUSIBLE` or none), with any number of `locations`
+  besides, or none. Put the lines in `excerpt`: the cockpit shows them without the code. Flag real **pre-existing**
   (out-of-diff) issues noticed in surrounding code with `severity: "pre_existing"` — after the
   implementer triages them (marking real out-of-scope ones `hotbed review defer`, false positives
   `invalid`, etc.), the review, closing by itself once none is left open or accepted, submits every

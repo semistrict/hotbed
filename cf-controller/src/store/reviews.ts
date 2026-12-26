@@ -188,12 +188,10 @@ export class ReviewStore {
 		if (r.implementer?.t3codeThreadId) threadIds.add(r.implementer.t3codeThreadId);
 		if (r.implementer?.session) sessionCandidates.add(r.implementer.session);
 
-		const wtRows = this.sql
-			.exec("SELECT doc FROM review_walkthroughs WHERE review_id = ?", r.id)
-			.toArray();
-		if (wtRows.length > 0) {
+		const wtRow = this.sql.first("SELECT doc FROM review_walkthroughs WHERE review_id = ?", r.id);
+		if (wtRow) {
 			try {
-				const wt = unmarshal(ReviewWalkthroughSchema, str(wtRows[0].doc));
+				const wt = unmarshal(ReviewWalkthroughSchema, str(wtRow.doc));
 				if (wt.authored?.t3codeThreadId) threadIds.add(wt.authored.t3codeThreadId);
 				if (wt.authored?.session) {
 					sessionCandidates.add(wt.authored.session);
@@ -293,16 +291,14 @@ export class ReviewStore {
 	}
 
 	get(id: number, withDetail: boolean): Review {
-		const rows = this.sql
-			.exec(
-				"SELECT r.id, p.name AS project, r.doc FROM reviews r JOIN projects p ON p.id = r.project_id WHERE r.id = ?",
-				id,
-			)
-			.toArray();
-		if (rows.length === 0) throw hotbedError(ErrorCode.NotFound, `no review ${id}`);
-		const r = unmarshal(ReviewSchema, str(rows[0].doc));
-		r.id = num(rows[0].id);
-		r.project = str(rows[0].project);
+		const row = this.sql.first(
+			"SELECT r.id, p.name AS project, r.doc FROM reviews r JOIN projects p ON p.id = r.project_id WHERE r.id = ?",
+			id,
+		);
+		if (!row) throw hotbedError(ErrorCode.NotFound, `no review ${id}`);
+		const r = unmarshal(ReviewSchema, str(row.doc));
+		r.id = num(row.id);
+		r.project = str(row.project);
 		this.normalizeLegacy(r);
 		this.attachCountsAndDetails(r, withDetail);
 		return r;
@@ -324,7 +320,9 @@ export class ReviewStore {
 		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 		const reviews: Review[] = [];
 		for (const row of this.sql.exec(
-			`SELECT r.id, p.name AS project, r.doc FROM reviews r JOIN projects p ON p.id = r.project_id
+			`SELECT r.id, p.name AS project,
+			        CASE WHEN json_valid(r.doc) THEN json_remove(r.doc, '$.report') ELSE r.doc END AS doc
+			 FROM reviews r JOIN projects p ON p.id = r.project_id
 			 ${where}
 			 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
 			...args,
@@ -375,35 +373,31 @@ export class ReviewStore {
 		if (!this.countsCache) {
 			const active = new Map<string, number>();
 			const toDecide = new Map<string, number>();
-			for (const r of this.sql
-				.exec(
-					`SELECT p.name, COUNT(*) AS cnt
-					 FROM projects p
-					 CROSS JOIN reviews r INDEXED BY reviews_project ON r.project_id = p.id
-					 WHERE r.state IN (?, ?)
-					 GROUP BY p.name`,
-					stateName(ReviewState.REQUESTED),
-					stateName(ReviewState.IN_PROGRESS),
-				)
-				.toArray()) {
+			for (const r of this.sql.exec(
+				`SELECT p.name, COUNT(*) AS cnt
+				 FROM projects p
+				 CROSS JOIN reviews r INDEXED BY reviews_project ON r.project_id = p.id
+				 WHERE r.state IN (?, ?)
+				 GROUP BY p.name`,
+				stateName(ReviewState.REQUESTED),
+				stateName(ReviewState.IN_PROGRESS),
+			)) {
 				active.set(str(r.name), num(r.cnt));
 			}
 			// From the unresolved findings (their partial index, which INDEXED BY
 			// names so a WHERE that drifts from it fails) to their reviews: not every
 			// finished review's every finding, each time the snapshot asks (CROSS
 			// JOIN keeps SQLite to that order).
-			for (const r of this.sql
-				.exec(
-					`SELECT p.name, COUNT(DISTINCT r.id) AS cnt
-					 FROM review_findings f INDEXED BY review_findings_unresolved
-					 CROSS JOIN reviews r ON r.id = f.review_id
-					 JOIN projects p ON p.id = r.project_id
-					 WHERE ${UNRESOLVED_FINDING}
-					   AND r.state = ?
-					 GROUP BY p.name`,
-					stateName(ReviewState.DONE),
-				)
-				.toArray()) {
+			for (const r of this.sql.exec(
+				`SELECT p.name, COUNT(DISTINCT r.id) AS cnt
+				 FROM review_findings f INDEXED BY review_findings_unresolved
+				 CROSS JOIN reviews r ON r.id = f.review_id
+				 JOIN projects p ON p.id = r.project_id
+				 WHERE ${UNRESOLVED_FINDING}
+				   AND r.state = ?
+				 GROUP BY p.name`,
+				stateName(ReviewState.DONE),
+			)) {
 				toDecide.set(str(r.name), num(r.cnt));
 			}
 			this.countsCache = { active, toDecide };
@@ -423,32 +417,28 @@ export class ReviewStore {
 	unresolvedFor(sessionIds: readonly string[], limit: number): UnresolvedReview[] {
 		const ids = [...new Set(sessionIds.filter(Boolean))];
 		if (ids.length === 0) return [];
-		const rows = this.sql
-			.exec(
-				`SELECT r.id, p.name AS project, r.doc FROM reviews r INDEXED BY reviews_requester
-				 JOIN projects p ON p.id = r.project_id
-				 WHERE r.requested_by IN (${ids.map(() => "?").join(",")}) AND r.state = ?
-				   AND EXISTS (SELECT 1 FROM review_findings f INDEXED BY review_findings_unresolved
-				               WHERE f.review_id = r.id AND ${UNRESOLVED_FINDING})
-				 ORDER BY r.id LIMIT ?`,
-				...ids,
-				stateName(ReviewState.DONE),
-				limit,
-			)
-			.toArray();
+		const rows = this.sql.rows(
+			`SELECT r.id, p.name AS project, r.doc FROM reviews r INDEXED BY reviews_requester
+			 JOIN projects p ON p.id = r.project_id
+			 WHERE r.requested_by IN (${ids.map(() => "?").join(",")}) AND r.state = ?
+			   AND EXISTS (SELECT 1 FROM review_findings f INDEXED BY review_findings_unresolved
+			               WHERE f.review_id = r.id AND ${UNRESOLVED_FINDING})
+			 ORDER BY r.id LIMIT ?`,
+			...ids,
+			stateName(ReviewState.DONE),
+			limit,
+		);
 		return rows.map((row) => {
 			const review = unmarshal(ReviewSchema, str(row.doc));
 			review.id = num(row.id);
 			review.project = str(row.project);
 			const open: number[] = [];
 			const accepted: number[] = [];
-			for (const fr of this.sql
-				.exec(
-					`SELECT f.id, f.doc FROM review_findings f INDEXED BY review_findings_unresolved
-					 WHERE f.review_id = ? AND ${UNRESOLVED_FINDING} ORDER BY f.id`,
-					review.id,
-				)
-				.toArray()) {
+			for (const fr of this.sql.exec(
+				`SELECT f.id, f.doc FROM review_findings f INDEXED BY review_findings_unresolved
+				 WHERE f.review_id = ? AND ${UNRESOLVED_FINDING} ORDER BY f.id`,
+				review.id,
+			)) {
 				const f = unmarshal(FindingSchema, str(fr.doc));
 				(f.decision === FindingDecision.ACCEPTED ? accepted : open).push(num(fr.id));
 			}
@@ -627,15 +617,13 @@ export class ReviewStore {
 			const f = e.findingId !== 0 ? this.getFinding(r.id, e.findingId) : null;
 			check(r, f);
 			if (afterSeq > 0n) {
-				const newer = this.sql
-					.exec(
-						"SELECT seq FROM review_events WHERE review_id = ? AND seq > ? ORDER BY seq",
-						r.id,
-						afterSeq,
-					)
-					.toArray();
-				if (newer.length > 0) {
-					const latest = big(newer[newer.length - 1].seq);
+				const newer = this.sql.first(
+					"SELECT seq FROM review_events WHERE review_id = ? AND seq > ? ORDER BY seq DESC LIMIT 1",
+					r.id,
+					afterSeq,
+				);
+				if (newer) {
+					const latest = big(newer.seq);
 					throw hotbedError(
 						ErrorCode.Conflict,
 						`review ${r.id} has newer events (latest is ${latest}, not ${afterSeq})`,
@@ -773,15 +761,12 @@ export class ReviewStore {
 	}
 
 	recentBatchesForBridge(sinceMs: number, limit = 50): ReviewBridgeNotice[] {
-		const rows = this.sql
-			.exec(
-				"SELECT id, doc FROM review_batches WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?",
-				BigInt(Math.max(0, Math.floor(sinceMs))),
-				limit,
-			)
-			.toArray();
 		const out: ReviewBridgeNotice[] = [];
-		for (const row of rows) {
+		for (const row of this.sql.exec(
+			"SELECT id, doc FROM review_batches WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?",
+			BigInt(Math.max(0, Math.floor(sinceMs))),
+			limit,
+		)) {
 			try {
 				const notice = unmarshal(ReviewBridgeNoticeSchema, str(row.doc));
 				if (notice.batch && notice.targetT3codeThreadIds.length > 0) {
@@ -799,12 +784,10 @@ export class ReviewStore {
 	getWalkthrough(reviewId: number): ReviewWalkthrough {
 		// Verify the review exists so missing review vs missing walkthrough have
 		// distinct, actionable error messages.
-		const rev = this.sql.exec("SELECT id FROM reviews WHERE id = ?", reviewId).toArray();
-		if (rev.length === 0) throw hotbedError(ErrorCode.NotFound, `no review ${reviewId}`);
-		const rows = this.sql
-			.exec("SELECT doc FROM review_walkthroughs WHERE review_id = ?", reviewId)
-			.toArray();
-		if (rows.length === 0) {
+		const rev = this.sql.first("SELECT id FROM reviews WHERE id = ?", reviewId);
+		if (!rev) throw hotbedError(ErrorCode.NotFound, `no review ${reviewId}`);
+		const row = this.sql.first("SELECT doc FROM review_walkthroughs WHERE review_id = ?", reviewId);
+		if (!row) {
 			throw hotbedError(
 				ErrorCode.NotFound,
 				`review ${reviewId} has no walkthrough yet`,
@@ -812,7 +795,7 @@ export class ReviewStore {
 				`hotbed review walkthrough ${reviewId} --from-commits (or --from-diff / --plan-file FILE)`,
 			);
 		}
-		const wt = unmarshal(ReviewWalkthroughSchema, str(rows[0].doc));
+		const wt = unmarshal(ReviewWalkthroughSchema, str(row.doc));
 		wt.reviewId = reviewId;
 		return wt;
 	}
@@ -900,22 +883,23 @@ export class ReviewStore {
 	}
 
 	private getFinding(reviewId: number, fid: number): Finding {
-		const rows = this.sql
-			.exec("SELECT id, doc FROM review_findings WHERE review_id = ? AND id = ?", reviewId, fid)
-			.toArray();
-		if (rows.length === 0) {
+		const row = this.sql.first(
+			"SELECT id, doc FROM review_findings WHERE review_id = ? AND id = ?",
+			reviewId,
+			fid,
+		);
+		if (!row) {
 			throw hotbedError(ErrorCode.NotFound, `review ${reviewId} has no finding ${fid}`);
 		}
-		const f = unmarshal(FindingSchema, str(rows[0].doc));
-		f.id = num(rows[0].id);
+		const f = unmarshal(FindingSchema, str(row.doc));
+		f.id = num(row.id);
 		f.reviewId = reviewId;
 		return f;
 	}
 
 	/**
 	 * Attaches finding and response counts to a list of reviews in two chunked
-	 * SQLite queries instead of 2*N queries + full Finding/ReviewEvent JSON
-	 * unmarshaling per review.
+	 * SQLite aggregate queries instead of streaming every Finding row across FFI.
 	 */
 	private attachCountsBatch(reviews: Review[]): void {
 		if (reviews.length === 0) return;
@@ -932,41 +916,27 @@ export class ReviewStore {
 			byId.set(r.id, r);
 		}
 		for (const chunk of idChunks([...byId.keys()])) {
-			for (const fr of this.sql.rows(
+			for (const fr of this.sql.exec(
 				`SELECT review_id,
-				        json_extract(doc, '$.severity') AS severity,
-				        json_extract(doc, '$.decision') AS decision,
-				        COALESCE(json_extract(doc, '$.reviewerId'), json_extract(doc, '$.reviewer_id'), 0) AS reviewer_id
+				        COALESCE(json_extract(doc, '$.reviewerId'), json_extract(doc, '$.reviewer_id'), 0) AS reviewer_id,
+				        COUNT(*) AS total,
+				        SUM(CASE WHEN json_extract(doc, '$.severity') IN ('FINDING_SEVERITY_IMPORTANT', 1) THEN 1 ELSE 0 END) AS important,
+				        SUM(CASE WHEN json_extract(doc, '$.severity') IN ('FINDING_SEVERITY_PRE_EXISTING', 2) THEN 1 ELSE 0 END) AS pre_existing,
+				        SUM(CASE WHEN json_extract(doc, '$.severity') IN ('FINDING_SEVERITY_NIT', 3) THEN 1 ELSE 0 END) AS nits,
+				        SUM(CASE WHEN COALESCE(json_extract(doc, '$.decision'), '') IN ('', 'FINDING_DECISION_OPEN', 'FINDING_DECISION_UNSPECIFIED', 0, 1) THEN 1 ELSE 0 END) AS open_cnt,
+				        SUM(CASE WHEN json_extract(doc, '$.decision') IN ('FINDING_DECISION_ACCEPTED', 2) THEN 1 ELSE 0 END) AS accepted_cnt
 				 FROM review_findings
-				 WHERE review_id IN (${chunk.ph})`,
+				 WHERE review_id IN (${chunk.ph})
+				 GROUP BY review_id, reviewer_id`,
 				...chunk.ids,
 			)) {
 				const r = byId.get(num(fr.review_id));
 				if (!r) continue;
-				const sev = fr.severity;
-				if (sev === "FINDING_SEVERITY_IMPORTANT" || sev === FindingSeverity.IMPORTANT) {
-					r.important++;
-				} else if (
-					sev === "FINDING_SEVERITY_PRE_EXISTING" ||
-					sev === FindingSeverity.PRE_EXISTING
-				) {
-					r.preExisting++;
-				} else if (sev === "FINDING_SEVERITY_NIT" || sev === FindingSeverity.NIT) {
-					r.nits++;
-				}
-				const dec = fr.decision;
-				if (
-					dec == null ||
-					dec === "" ||
-					dec === "FINDING_DECISION_OPEN" ||
-					dec === "FINDING_DECISION_UNSPECIFIED" ||
-					dec === FindingDecision.OPEN ||
-					dec === FindingDecision.UNSPECIFIED
-				) {
-					r.open++;
-				} else if (dec === "FINDING_DECISION_ACCEPTED" || dec === FindingDecision.ACCEPTED) {
-					r.accepted++;
-				}
+				r.important += num(fr.important);
+				r.preExisting += num(fr.pre_existing);
+				r.nits += num(fr.nits);
+				r.open += num(fr.open_cnt);
+				r.accepted += num(fr.accepted_cnt);
 				const rvid = num(fr.reviewer_id) || (r.reviewers.length === 1 ? r.reviewers[0].id : 0);
 				if (rvid > 0) {
 					let m = reviewerCounts.get(r.id);
@@ -974,10 +944,10 @@ export class ReviewStore {
 						m = new Map<number, number>();
 						reviewerCounts.set(r.id, m);
 					}
-					m.set(rvid, (m.get(rvid) ?? 0) + 1);
+					m.set(rvid, (m.get(rvid) ?? 0) + num(fr.total));
 				}
 			}
-			for (const er of this.sql.rows(
+			for (const er of this.sql.exec(
 				`SELECT review_id, COUNT(*) AS cnt
 				 FROM review_events
 				 WHERE review_id IN (${chunk.ph}) AND what = 'responded'

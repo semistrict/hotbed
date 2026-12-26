@@ -1,4 +1,4 @@
-import { create, toJsonString, type JsonValue } from "@bufbuild/protobuf";
+import { clone, create, toJsonString, type JsonValue } from "@bufbuild/protobuf";
 import type { ServiceImpl } from "@connectrpc/connect";
 import { isOrgAdminCaller } from "../auth.ts";
 import {
@@ -4069,6 +4069,29 @@ export function createCIService(
 	}
 
 	const CI_ARTIFACT_DOWNLOAD_TOKEN_TTL_MS = 15 * 60_000;
+	const COMPLETED_RUN_ARTIFACTS_CACHE_TTL_MS = 60_000;
+	const COMPLETED_RUN_ARTIFACTS_CACHE_MAX = 200;
+	const completedRunArtifactsCache = new Map<string, { cachedAtMs: number; items: CIArtifact[] }>();
+
+	function cacheCompletedRunArtifacts(runId: string, nowMs: number, items: CIArtifact[]): void {
+		completedRunArtifactsCache.delete(runId);
+		if (completedRunArtifactsCache.size >= COMPLETED_RUN_ARTIFACTS_CACHE_MAX) {
+			const oldest = completedRunArtifactsCache.keys().next().value;
+			if (oldest !== undefined) completedRunArtifactsCache.delete(oldest);
+		}
+		completedRunArtifactsCache.set(runId, {
+			cachedAtMs: nowMs,
+			items: items.map((a) =>
+				create(CIArtifactSchema, {
+					runId: a.runId,
+					name: a.name,
+					sizeBytes: a.sizeBytes,
+					uploadedAt: a.uploadedAt,
+					expiresAt: a.expiresAt,
+				}),
+			),
+		});
+	}
 
 	function artifactDownloadURL(safeRun: string, safeName: string): string {
 		const path = `/ci-artifacts/${ctrl.clusterId}/${safeRun}/${safeName}`;
@@ -4076,11 +4099,23 @@ export function createCIService(
 		return origin ? `${origin}${path}` : path;
 	}
 
-	async function listRunArtifacts(runId: string, includeTokens: boolean): Promise<CIArtifact[]> {
+	async function listRunArtifacts(
+		runId: string,
+		includeTokens: boolean,
+		completedRun = false,
+	): Promise<CIArtifact[]> {
 		if (!gcBucket) return [];
+		const nowMs = ctrl.now();
+		if (!includeTokens && completedRun) {
+			const cached = completedRunArtifactsCache.get(runId);
+			if (cached && nowMs - cached.cachedAtMs < COMPLETED_RUN_ARTIFACTS_CACHE_TTL_MS) {
+				return cached.items
+					.filter((a) => a.expiresAt === 0n || Number(a.expiresAt) > nowMs)
+					.map((a) => clone(CIArtifactSchema, a));
+			}
+		}
 		const safeRun = sanitizeKey(runId);
 		const prefix = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/artifacts/${safeRun}/`;
-		const nowMs = ctrl.now();
 		let downloadToken = "";
 		if (includeTokens && artifactSecret) {
 			downloadToken = await signCIArtifactReadToken(
@@ -4122,6 +4157,9 @@ export function createCIService(
 			cursor = page.cursor;
 		}
 		artifacts.sort((a, b) => a.name.localeCompare(b.name));
+		if (completedRun) {
+			cacheCompletedRunArtifacts(runId, nowMs, artifacts);
+		}
 		return artifacts;
 	}
 
@@ -4193,7 +4231,7 @@ export function createCIService(
 		});
 		let artifacts: CIArtifact[] = [];
 		try {
-			artifacts = await listRunArtifacts(run.id, false);
+			artifacts = await listRunArtifacts(run.id, false, run.status === "completed");
 		} catch {
 			// Best effort: never fail GetCIRun if R2 listing transiently errors.
 		}
@@ -5976,6 +6014,7 @@ export function createCIService(
 				rerunJobIds.push(job.id);
 			}
 
+			completedRunArtifactsCache.delete(run.id);
 			ctrl.store.ci.updateRun(run.id, {
 				status: "running",
 				conclusion: "",
@@ -6264,7 +6303,7 @@ export function createCIService(
 
 		async listCIArtifacts(req) {
 			const run = ctrl.store.ci.getRun(req.runId);
-			const artifacts = await listRunArtifacts(run.id, true);
+			const artifacts = await listRunArtifacts(run.id, true, run.status === "completed");
 			return create(ListCIArtifactsResponseSchema, {
 				runId: run.id,
 				artifacts,

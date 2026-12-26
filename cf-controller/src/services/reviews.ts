@@ -58,7 +58,7 @@ const FULL_COMMIT_RE = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 const FINDINGS_INFO = "json hotbed-findings";
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
-const REPORT_EXAMPLE = `end the report with\n\`\`\`${FINDINGS_INFO}\n{"findings": [{"summary": "...", "failure_scenario": "...", "severity": "important", "short_summary": "...", "file": "a.go", "line": 12}]}\n\`\`\`\n({"findings": []} when none survive)`;
+const REPORT_EXAMPLE = `end the report with\n\`\`\`${FINDINGS_INFO}\n{"findings": [{"summary": "...", "failure_scenario": "...", "severity": "important", "short_summary": "<= 60 chars", "file": "a.go", "line": 12}]}\n\`\`\`\n({"findings": []} when none survive)`;
 
 function isReviewEnded(st: ReviewState): boolean {
 	return (
@@ -303,7 +303,7 @@ function toFinding(rf: ReportedFinding): Finding {
 		if (rf.shortSummary) {
 			throw hotbedError(
 				ErrorCode.InvalidArgs,
-				`short_summary "${rf.shortSummary}" is longer than ${MAX_TITLE} characters`,
+				`short_summary "${rf.shortSummary}" is longer than ${MAX_TITLE} characters (got ${runes.length})`,
 			);
 		}
 		title = `${runes.slice(0, MAX_TITLE - 1).join("")}…`;
