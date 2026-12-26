@@ -529,7 +529,14 @@ export const reviewEvents = sqliteTable(
 		startLine: integer("start_line").notNull().default(0),
 		endLine: integer("end_line").notNull().default(0),
 	},
-	(t) => [index("review_events_review").on(t.reviewId, t.seq)],
+	(t) => [
+		index("review_events_review").on(t.reviewId, t.seq),
+		// ReviewStore.attachCountsBatch counts responded events per review as a
+		// covering partial index without fetching large review_events.doc heap rows.
+		index("review_events_responded")
+			.on(t.reviewId)
+			.where(sql`${t.what} = 'responded'`),
+	],
 );
 
 // PR walkthrough payload per review (immutable diff files/hunks + ordered

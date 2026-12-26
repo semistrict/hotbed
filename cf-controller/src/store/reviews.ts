@@ -1077,7 +1077,7 @@ export class ReviewStore {
 			}
 			for (const er of this.sql.exec(
 				`SELECT review_id, COUNT(*) AS cnt
-				 FROM review_events
+				 FROM review_events INDEXED BY review_events_responded
 				 WHERE review_id IN (${chunk.ph}) AND what = 'responded'
 				 GROUP BY review_id`,
 				...chunk.ids,

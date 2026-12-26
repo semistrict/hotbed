@@ -1,0 +1,1 @@
+CREATE INDEX `review_events_responded` ON `review_events` (`review_id`) WHERE "review_events"."what" = 'responded';

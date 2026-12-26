@@ -325,6 +325,15 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					1,
 					"REVIEW_STATE_CLOSED",
 				),
+				reviewEventsRespondedBatch: planOf(
+					`SELECT review_id, COUNT(*) AS cnt
+					 FROM review_events INDEXED BY review_events_responded
+					 WHERE review_id IN (?, ?, ?) AND what = 'responded'
+					 GROUP BY review_id`,
+					1,
+					2,
+					3,
+				),
 			};
 		});
 
@@ -397,6 +406,8 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 			"COVERING INDEX reviews_project_state_requested_at",
 		);
 		expect(plans.reviewsListByProjectState).not.toContain("TEMP B-TREE");
+		expect(plans.reviewEventsRespondedBatch).toContain("COVERING INDEX review_events_responded");
+		expect(plans.reviewEventsRespondedBatch).not.toContain("TEMP B-TREE");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {
