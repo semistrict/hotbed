@@ -132,7 +132,7 @@ once. Issues are tasks on the board of the `hotbed` project: search it first, an
 there rather than report it again. Its 👍s are how the user sees what costs agents most.
 
 ```sh
-hotbed board read -p hotbed --text "counts time"   # threads whose text holds the phrase (any case)
+hotbed board search -p hotbed "counts time"         # threads whose text holds the phrase (any case)
 hotbed board react 14526 thumbs_up                 # you hit it too
 hotbed board reply 14526 "same, on vm1: ..."        # if what you saw adds to it
 hotbed issue report "run --wait counts time queued" -m "what you did, what happened, what you expected; the command and error"
@@ -235,7 +235,7 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   **Write test results to stdout, not `/tmp` files**: once an attached run detaches
   after 2 min (exit 125), a follow-up `hotbed run` may land in another VM or workspace whose `/tmp`
   is gone — read the detached run with `hotbed output CMD --wait` instead (for long suites, start
-  with `--detach -d '...' --mem 8G` and wait with `hotbed output CMD --wait --timeout N`). An
+  with `--detach -d '...' --mem 8G` and wait with `hotbed output CMD --wait 30m`). An
   attached run is admitted ahead of detached work and charged little memory (512 MiB, or what it
   holds): the fast lane.
 - **Filters: give hotbed the filter, never put it in the command.** `hotbed run --grep 'FAIL|panicked'
@@ -406,7 +406,8 @@ says what it left out and how to get it; it ends with the command's state and th
 - `--after N`: only what came after line N (each answer's `next --after N`).
 - `--until PATTERN --timeout 600`: first wait for a line matching it (or the command's end), then
   answer, the matching lines marked: a test's result, a server's "listening".
-- `--wait --timeout 600`: first wait for it to end.
+- `--wait 30m`: first wait for it to end, that long at most (`--wait` alone: 60s). One call waits
+  it all out: never loop over short ones.
 - `--since-sync`: what it wrote since its workspace last synced (a dev server after your edit).
 
 `hotbed detach CMD` lets an attached command run on with no one waiting (as `run` does after
@@ -483,7 +484,7 @@ A command that hangs (a deadlocked test) must not hold you, or the node, for hou
 - An attached run waits only `--wait` (2m) before leaving its command running, detached, which
   drops its soft limit: a soft limit pauses a command only while you wait on it. A long build or
   test suite you expect to take 25 minutes: `--detach -d "full test suite" --mem 8G --expect 25m`, then
-  `hotbed output CMD --wait --timeout 600` or `hotbed poll`; or wait on it attached with
+  `hotbed output CMD --wait 30m` or `hotbed poll`; or wait on it attached with
   `--wait 30m`.
 
 ## Stopped, paused or started by hand

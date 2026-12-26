@@ -8,7 +8,6 @@ package spec
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -114,7 +113,14 @@ type Param struct {
 	// Unless is the param whose being given drops this one's default and
 	// hook; nil for none.
 	Unless *Param
-	Help   string
+	// Duration is the param given the time this bool flag may be given on
+	// the command line (--wait 30m), in whole seconds; nil for none.
+	Duration *Param
+	Help     string
+
+	// unless and duration are the paths of the params Unless and Duration
+	// are, until the command has all its params to find them among.
+	unless, duration string
 }
 
 // Field is the param's field.
@@ -535,7 +541,7 @@ func readCommand(m protoreflect.MethodDescriptor, cs *pb.CommandSpec) (*Command,
 		c.Fixed = append(c.Fixed, Fixed{Field: f, Value: fx.GetValue()})
 		fixed[f] = true
 	}
-	params, unless, err := readParams(req, nil, fixed)
+	params, err := readParams(req, nil, fixed)
 	if err != nil {
 		return nil, err
 	}
@@ -560,9 +566,23 @@ func readCommand(m protoreflect.MethodDescriptor, cs *pb.CommandSpec) (*Command,
 		}
 		p.Required = p.Required || cp.GetRequired()
 	}
-	for p, path := range unless {
-		if p.Unless = byPath[path]; p.Unless == nil || p.Unless == p {
-			return nil, fmt.Errorf("%s: unless %q is no other param of the command", p.Field().FullName(), path)
+	// other is the param of the command a param's option names.
+	other := func(p *Param, option, path string) (*Param, error) {
+		if path == "" {
+			return nil, nil
+		}
+		o := byPath[path]
+		if o == nil || o == p {
+			return nil, fmt.Errorf("%s: %s %q is no other param of the command", p.Field().FullName(), option, path)
+		}
+		return o, nil
+	}
+	for _, p := range params {
+		if p.Unless, err = other(p, "unless", p.unless); err != nil {
+			return nil, err
+		}
+		if p.Duration, err = other(p, "duration", p.duration); err != nil {
+			return nil, err
 		}
 	}
 	if in := cs.GetInput(); in != nil {
@@ -603,32 +623,31 @@ func omit(params []*Param, paths []string) ([]*Param, error) {
 }
 
 // readParams are msg's fields as params, under path; fixed fields are none.
-// unless is each param's unless, a path the command resolves.
-func readParams(msg protoreflect.MessageDescriptor, path []protoreflect.FieldDescriptor, fixed map[protoreflect.FieldDescriptor]bool) (out []*Param, unless map[*Param]string, err error) {
-	unless = map[*Param]string{}
+// The params they name are left as paths, which the command resolves.
+func readParams(msg protoreflect.MessageDescriptor, path []protoreflect.FieldDescriptor, fixed map[protoreflect.FieldDescriptor]bool) ([]*Param, error) {
+	var out []*Param
 	for i := range msg.Fields().Len() {
 		f := msg.Fields().Get(i)
 		pj, err := paramOption(f)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", f.FullName(), err)
+			return nil, fmt.Errorf("%s: %w", f.FullName(), err)
 		}
 		if fixed[f] {
 			if pj.GetLocal() {
-				return nil, nil, fmt.Errorf("%s is local and fixed: a fixed field is the server's to read", f.FullName())
+				return nil, fmt.Errorf("%s is local and fixed: a fixed field is the server's to read", f.FullName())
 			}
 			continue
 		}
 		at := append(slices.Clone(path), f)
 		if pj.GetFlatten() {
 			if f.Message() == nil || f.IsList() || f.IsMap() {
-				return nil, nil, fmt.Errorf("%s: only a message field flattens", f.FullName())
+				return nil, fmt.Errorf("%s: only a message field flattens", f.FullName())
 			}
-			inner, innerUnless, err := readParams(f.Message(), at, nil)
+			inner, err := readParams(f.Message(), at, nil)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			out = append(out, inner...)
-			maps.Copy(unless, innerUnless)
 			continue
 		}
 		name := pj.GetName()
@@ -639,14 +658,12 @@ func readParams(msg protoreflect.MessageDescriptor, path []protoreflect.FieldDes
 			Name: name, Path: at, Short: pj.GetShort(), Positional: pj.GetPositional(),
 			Default: pj.GetDefault(), Hook: pj.GetHook(), Hidden: pj.GetHidden(), Every: pj.GetEvery(), Local: pj.GetLocal(), Required: pj.GetRequired(), Optional: pj.GetOptional(),
 			FileFlag: pj.GetFileFlag(), Parse: pj.GetParse(), Passthrough: pj.GetPassthrough(), Switch: pj.GetSwitchValue(),
-			Help: oneParagraph(comment(f)),
-		}
-		if u := pj.GetUnless(); u != "" {
-			unless[p] = u
+			Help:   oneParagraph(comment(f)),
+			unless: pj.GetUnless(), duration: pj.GetDuration(),
 		}
 		out = append(out, p)
 	}
-	return out, unless, nil
+	return out, nil
 }
 
 // check refuses what a command cannot mean.
@@ -728,6 +745,10 @@ func (c *Command) check() error {
 			return fmt.Errorf("%s: switch_value is for a flag of one value", what)
 		case p.Unless != nil && p.Default == "" && p.Hook == "":
 			return fmt.Errorf("%s: unless drops its default or hook, and it has neither", what)
+		case p.Duration != nil && (f.Kind() != protoreflect.BoolKind || f.IsList() || p.Positional || p.Hidden || p.Text() || p.Switch != ""):
+			return fmt.Errorf("%s: duration is for a bool flag", what)
+		case p.Duration != nil && !p.Duration.seconds():
+			return fmt.Errorf("%s: duration's param %s is no optional flag of whole seconds", what, p.Duration.Field().FullName())
 		}
 		if p.Positional && !p.Hidden {
 			if listPos != "" {
@@ -767,6 +788,14 @@ func (c *Command) check() error {
 		}
 	}
 	return nil
+}
+
+// seconds says whether the param is a flag of a whole number, which can be
+// one of seconds, that need not be given: a duration gives it once the
+// command line is parsed, too late for a required one.
+func (p *Param) seconds() bool {
+	f := p.Field()
+	return (f.Kind() == protoreflect.Int32Kind || f.Kind() == protoreflect.Int64Kind) && !f.IsList() && !p.Hidden && !p.Positional && !p.Required && !p.Text() && p.Switch == ""
 }
 
 // oneofMember says whether f is in a oneof, not proto3 optional's.

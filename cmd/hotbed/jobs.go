@@ -383,7 +383,7 @@ func detachedHelp(id string, wait time.Duration) string {
 	return fmt.Sprintf("hotbed: %s still runs after %s, detached: its output is kept whole. "+
 		"Re-attach: hotbed logs -f %s; read it: hotbed output %s (--grep PATTERN, --tail N); "+
 		"wait for a line: hotbed output %s --until PATTERN --timeout 600; "+
-		"its end: hotbed output %s --wait --timeout 600, or hotbed poll. Stop it: hotbed stop %s",
+		"its end: hotbed output %s --wait 30m, or hotbed poll. Stop it: hotbed stop %s",
 		id, wait, id, id, id, id, id)
 }
 

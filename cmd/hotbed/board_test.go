@@ -265,6 +265,27 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 	if msg, _ := shown["message"].(map[string]any); fmt.Sprintf("%v", msg["id"]) != t2ID {
 		t.Fatalf("board show %s returned unexpected message: %v", t2ID, shown)
 	}
+	taskShown := cliJSON("board", "task", "show", t2ID)
+	if !reflect.DeepEqual(taskShown, shown) {
+		t.Fatalf("board task show %s = %v, want what board show says: %v", t2ID, taskShown, shown)
+	}
+	// Unquoted words are one phrase, found in any case, in the project asked.
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"-p", "cladefs", "STANDALONE", "task"}, 1},
+		{[]string{"-p", "cladefs", "task standalone"}, 0},
+		{[]string{"-p", "hotbed", "standalone task"}, 0},
+		{[]string{"--all-projects", "standalone task"}, 1},
+	} {
+		found := cliJSON(append([]string{"board", "search"}, tc.args...)...)
+		threads, _ := found["threads"].([]any)
+		if len(threads) != tc.want {
+			t.Fatalf("board search %q = %v, want %d threads", tc.args, found, tc.want)
+		}
+	}
+	cliFail("board", "search", "-p", "cladefs", " ")
 	shownThread := cliJSON("board", "thread", t2ID)
 	if msg, _ := shownThread["message"].(map[string]any); fmt.Sprintf("%v", msg["id"]) != t2ID {
 		t.Fatalf("board thread %s returned unexpected message: %v", t2ID, shownThread)

@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/alecthomas/kong"
 )
 
 func TestTopLevelHelpIsCompactGroupedAndHidesPlumbing(t *testing.T) {
@@ -128,6 +131,37 @@ func TestCLIHelpDoesNotLeakInternalRPCNames(t *testing.T) {
 			if strings.Contains(stdout.String(), bad) {
 				t.Errorf("hotbed %v help leaked internal symbol %q:\n%s", tc.args, bad, stdout.String())
 			}
+		}
+	}
+}
+
+// Every command that takes a command's ID takes -s too: an agent that names
+// its session on run, logs and stop names it on the rest, and one that
+// refused it (output, once) failed hundreds of times in a loop.
+func TestEveryCommandTakingACommandIDTakesASession(t *testing.T) {
+	t.Parallel()
+	p, err := acquireCLIParser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseCLIParser(p)
+	var checked []string
+	for _, leaf := range p.parser.Model.Leaves(false) {
+		if !slices.ContainsFunc(leaf.Positional, func(v *kong.Positional) bool {
+			help := strings.ToLower(v.Help)
+			return strings.Contains(help, "command's id") || strings.Contains(help, "command id")
+		}) {
+			continue
+		}
+		name := commandName(leaf)
+		checked = append(checked, name)
+		if !slices.ContainsFunc(leaf.Flags, func(f *kong.Flag) bool { return f.Name == "session" && f.Short == 's' }) {
+			t.Errorf("hotbed %s takes a command's ID but no -s", name)
+		}
+	}
+	for _, name := range []string{"output", "logs", "stop", "diagnostics", "samples show", "freshen show"} {
+		if !slices.Contains(checked, name) {
+			t.Errorf("hotbed %s was not checked, only %q", name, checked)
 		}
 	}
 }

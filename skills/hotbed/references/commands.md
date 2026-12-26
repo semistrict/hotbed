@@ -177,7 +177,7 @@ List active and historical base freshens with phase/step timing summaries, cold-
 
 Inspect one base freshen in detail: phase and step breakdown, cold reason, memory guarantee vs peak, waiting workspaces, timeline, and node admission.
 
-*MCP tool: `freshen_show`*
+*MCP tool: `freshen_show` · uses `-s/--session`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
@@ -198,7 +198,7 @@ Everything the cockpit shows: nodes, repos, bases, workspaces, commands, session
 
 Show diagnostics captured when a command was stopped or paused.
 
-*MCP tool: `diagnostics`*
+*MCP tool: `diagnostics` · uses `-s/--session`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
@@ -214,7 +214,7 @@ List and inspect saved command activity samples.
 
 List saved activity samples for a command.
 
-*MCP tool: `samples_ls`*
+*MCP tool: `samples_ls` · uses `-s/--session`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
@@ -224,7 +224,7 @@ List saved activity samples for a command.
 
 Show a saved activity sample in full.
 
-*MCP tool: `samples_show`*
+*MCP tool: `samples_show` · uses `-s/--session`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
@@ -422,7 +422,7 @@ List a session's commands, those of hotbed run and hotbed shell alike, live and 
 | `-p`, `--project` |  | Every session's commands in this project. |
 | `-e`, `--ended` |  | Commands that ended long ago too, as history keeps them (30 days), not only live and just-ended ones. |
 | `-m`, `--match` |  | Only commands whose command line, description or piped-in script holds this text, as written (case-sensitive). |
-| `-n`, `--limit` |  | At most this many of the commands that ended, the newest to end (default 50); 0 for every one. Commands not yet ended are all listed. |
+| `-n`, `--limit` |  | At most this many of the commands that ended, the newest to end (default 50); 0 for as many as one answer takes from history: 1000, fewer if they are long (about 4 MiB in all). Commands not yet ended are all listed. |
 | `-a`, `--all` |  | Every session's commands. |
 
 ## `output`
@@ -446,8 +446,8 @@ Read, search, or wait on a command's output (live or finished), settled or raw, 
 | `--after` |  | Only lines after this line number: what came since an earlier answer's next line. |
 | `--since-sync` |  | Only lines written since its workspace last synced: what a dev server logged since your last edit reached it. |
 | `--until` |  | Wait, first, until a line (after --after) matches this RE2 regular expression or the command ends; then answer, the matching lines marked. |
-| `--wait` |  | Wait, first, until the command ends. |
-| `--timeout` |  | How long --until or --wait waits at most, in seconds (default 60, at most 600). |
+| `--wait` |  | Wait, first, until the command ends. May be given how long, in place of --timeout: --wait 30m. |
+| `--timeout` |  | How long --until or --wait waits at most, in seconds (default 60). One call of the API waits at most 600; the hotbed command line, and hotbed mcp, make as many as it takes. |
 | `--raw` |  | Lines as written, escape sequences and redraws included, not settled: all of them, as unfiltered reads them, unless the query gives a filter of its own. |
 | `--max` |  | At most this many lines in the answer (default 200, at most 5000). |
 | `-t`, `--timestamps` |  | Prefix each line with the local time it was received (HH:MM:SS.mmm) in plain-text output. JSON output always includes received_at. |

@@ -94,7 +94,7 @@ func TestPsSearchesHistory(t *testing.T) {
 
 	// The plain listing says what the limit left out, and -a aliases --all.
 	code, stdout, stderr := c.hotbed("ps", "--all", "-e", "-m", "alpha", "-n", "1")
-	if code != 0 || !strings.HasSuffix(stdout, "\n(+1 older ended, not shown: --limit 0 for every one)\n") || strings.Contains(stdout, one) {
+	if code != 0 || !strings.HasSuffix(stdout, "\n(+1 older ended, not shown: raise --limit, up to 1000, or narrow with --match, -s or -p)\n") || strings.Contains(stdout, one) {
 		t.Errorf("ps -n 1: exit %d, stdout %q (stderr %q); want two rows and a line saying 1 more", code, stdout, stderr)
 	}
 	codeShort, stdoutShort, stderrShort := c.hotbed("ps", "-a", "-e", "-m", "alpha", "-n", "1")

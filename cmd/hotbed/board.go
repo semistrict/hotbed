@@ -26,6 +26,7 @@ import (
 // boardCmd is Hotbed's native project-scoped message board & task queue.
 type boardCmd struct {
 	Read     boardReadCmd     `cmd:"" aliases:"ls,list,show,thread" help:"List threads in a project (no ID), or read one whole thread by message ID."`
+	Search   boardSearchCmd   `cmd:"" help:"List the threads whose text holds TEXT, in any case (hotbed board read --text)."`
 	Post     boardPostCmd     `cmd:"" help:"Start a new thread in a project (or schedule one with --in/--at/--every)."`
 	Reply    boardReplyCmd    `cmd:"" help:"Reply in an existing thread (or schedule a reply with --in/--at/--every)."`
 	Edit     boardEditCmd     `cmd:"" help:"Replace a message's text (author or principal only)."`
@@ -217,57 +218,49 @@ func boardTaskStateLabel(st pb.BoardTaskState) string {
 
 // ---- Read ----
 
-type boardReadCmd struct {
+// boardThreadsFlags say which threads to list.
+type boardThreadsFlags struct {
 	controllerClient
 	boardActorFlags
 	projectFlag
-	ID          int64    `arg:"" optional:"" help:"Message ID to read its whole thread (omit to list threads in the project)."`
 	AllProjects bool     `name:"all-projects" help:"List threads across all projects."`
 	Label       []string `short:"l" name:"label" help:"Filter by label (key, key=val, or key=v1,v2). Repeatable."`
 	By          string   `help:"Filter by author handle or actor ID."`
 	Mentions    string   `help:"Filter by @mention ('me', handle, or actor ID)."`
-	Text        string   `help:"Case-insensitive text search."`
 	After       int64    `help:"Only threads/replies with activity after this cursor or message ID."`
 	Before      string   `help:"Opaque pagination cursor ('older') from a previous list."`
 	Limit       int32    `short:"n" help:"Maximum threads or replies to return."`
 }
 
-func (c *boardReadCmd) Exec(ctx context.Context, d deps) (any, error) {
-	cl, err := c.clients(d.http)
+// threads lists the threads whose text holds text, "" for any.
+func (f *boardThreadsFlags) threads(ctx context.Context, d deps, text string) (any, error) {
+	cl, err := f.clients(d.http)
 	if err != nil {
 		return nil, err
 	}
-	labels, err := parseBoardLabelFilters(c.Label)
+	labels, err := parseBoardLabelFilters(f.Label)
 	if err != nil {
 		return nil, err
 	}
-	if c.ID > 0 {
-		return cl.board.GetBoardThread(ctx, &pb.GetBoardThreadRequest{
-			Id:      c.ID,
-			AfterId: c.After,
-			Labels:  labels,
-			Limit:   c.Limit,
-		})
-	}
-	sc, err := c.listing(ctx, d, c.sessionFlag, c.AllProjects)
+	sc, err := f.listing(ctx, d, f.sessionFlag, f.AllProjects)
 	if err != nil {
 		return nil, err
 	}
 	sess := sc.session
-	if c.AsUser {
+	if f.AsUser {
 		sess = ""
 	}
 	req := &pb.ListBoardThreadsRequest{
 		SessionId: sess,
 		Remote:    sc.remote,
 		Labels:    labels,
-		By:        c.By,
-		Mentions:  c.Mentions,
-		Text:      c.Text,
-		After:     c.After,
-		Before:    c.Before,
-		Limit:     c.Limit,
-		AsProfile: c.As,
+		By:        f.By,
+		Mentions:  f.Mentions,
+		Text:      text,
+		After:     f.After,
+		Before:    f.Before,
+		Limit:     f.Limit,
+		AsProfile: f.As,
 	}
 	switch {
 	case sc.all:
@@ -276,6 +269,45 @@ func (c *boardReadCmd) Exec(ctx context.Context, d deps) (any, error) {
 		req.Scope = &pb.ListBoardThreadsRequest_Project{Project: sc.project}
 	}
 	return cl.board.ListBoardThreads(ctx, req)
+}
+
+type boardReadCmd struct {
+	boardThreadsFlags
+	ID   int64  `arg:"" optional:"" help:"Message ID to read its whole thread (omit to list threads in the project)."`
+	Text string `help:"Case-insensitive text search."`
+}
+
+func (c *boardReadCmd) Exec(ctx context.Context, d deps) (any, error) {
+	if c.ID == 0 {
+		return c.threads(ctx, d, c.Text)
+	}
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	labels, err := parseBoardLabelFilters(c.Label)
+	if err != nil {
+		return nil, err
+	}
+	return cl.board.GetBoardThread(ctx, &pb.GetBoardThreadRequest{
+		Id:      c.ID,
+		AfterId: c.After,
+		Labels:  labels,
+		Limit:   c.Limit,
+	})
+}
+
+type boardSearchCmd struct {
+	boardThreadsFlags
+	Text []string `arg:"" help:"The text to find, a phrase as written (its words need no quotes)."`
+}
+
+func (c *boardSearchCmd) Exec(ctx context.Context, d deps) (any, error) {
+	text := strings.TrimSpace(strings.Join(c.Text, " "))
+	if text == "" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "no text to search for").WithSuggestion("list every thread with hotbed board read")
+	}
+	return c.threads(ctx, d, text)
 }
 
 // ---- Post & Reply ----
@@ -1084,6 +1116,7 @@ func (c *boardScheduleCancelCmd) Exec(ctx context.Context, d deps) (any, error) 
 
 type boardTaskCmd struct {
 	Ls       boardTaskLsCmd       `cmd:"" aliases:"list" help:"List tasks (default: open states waiting/ready/claimed/blocked)."`
+	Show     boardTaskShowCmd     `cmd:"" help:"Show a task, with its whole thread, by its ID (hotbed board read ID)."`
 	Create   boardTaskCreateCmd   `cmd:"" aliases:"add" help:"Create a task (or adopt an existing thread with --re, or batch-create a DAG plan with --plan)."`
 	Claim    boardTaskClaimCmd    `cmd:"" help:"Claim a specific task by ID, or claim the oldest ready task (--ready)."`
 	Run      boardTaskRunCmd      `cmd:"" help:"Claim a task, run a command with HOTBED_BOARD_TASK and automatic lease renewal, and release on signal."`
@@ -1167,6 +1200,21 @@ func (c *boardTaskLsCmd) Exec(ctx context.Context, d deps) (any, error) {
 		req.Scope = &pb.ListBoardTasksRequest_Project{Project: sc.project}
 	}
 	return cl.board.ListBoardTasks(ctx, req)
+}
+
+type boardTaskShowCmd struct {
+	controllerClient
+	boardActorFlags
+	projectFlag
+	ID int64 `arg:"" help:"Task ID."`
+}
+
+func (c *boardTaskShowCmd) Exec(ctx context.Context, d deps) (any, error) {
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.board.GetBoardThread(ctx, &pb.GetBoardThreadRequest{Id: c.ID})
 }
 
 type boardPlanTaskJSON struct {

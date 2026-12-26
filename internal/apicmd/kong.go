@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/alecthomas/kong"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -51,12 +52,22 @@ type Parsed struct {
 	File string
 	// Files is the file each file flag given names, by its param.
 	Files map[*spec.Param]string
+	// Durations is the time each bool flag given one was (--wait 30m), by
+	// the flag's param.
+	Durations map[*spec.Param]time.Duration
 }
 
-// Load reads what Parsed names to read: each file flag's file into its
-// param, and the command's JSON from --file or stdin, unless what stands
-// in for it was given. read reads a file, "-" for stdin; nil for none.
+// Load puts in Args what was given beside it: each flag's time into the
+// param it is for, each file flag's file, read, into its param, and the
+// command's JSON from --file or stdin, unless what stands in for it was
+// given. read reads a file, "-" for stdin; nil for none.
 func (p *Parsed) Load(read func(path string) ([]byte, error)) error {
+	for flag, d := range p.Durations {
+		if _, ok := p.Args.Given[flag.Duration]; ok {
+			return api.Errorf(api.CodeInvalidArgs, "give --%s %s or --%s, not both", flag.Name, d, flag.Duration.Name).WithSuggestion(helpOf(p.Command))
+		}
+		p.Args.Given[flag.Duration] = int64(d / time.Second)
+	}
 	for param, path := range p.Files {
 		if _, ok := p.Args.Given[param]; ok {
 			return api.Errorf(api.CodeInvalidArgs, "give --%s or --%s, not both", param.Name, param.FileFlag).WithSuggestion(helpOf(p.Command))
@@ -172,7 +183,7 @@ func (k *Kong) Selected(n *kong.Node) (p Parsed, ok bool) {
 	if !ok {
 		return Parsed{}, false
 	}
-	p = Parsed{Command: leaf.cmd, Args: Args{Given: map[*spec.Param]any{}}, Files: map[*spec.Param]string{}}
+	p = Parsed{Command: leaf.cmd, Args: Args{Given: map[*spec.Param]any{}}, Files: map[*spec.Param]string{}, Durations: map[*spec.Param]time.Duration{}}
 	// What was given, from the command line or the environment, even if
 	// zero: --x=false is given.
 	set := map[string]bool{}
@@ -193,11 +204,53 @@ func (k *Kong) Selected(n *kong.Node) (p Parsed, ok bool) {
 			if set[f.fileOf.FileFlag] && v.String() != "" {
 				p.Files[f.fileOf] = v.String()
 			}
+		case set[f.param.Name] && f.param.Duration != nil:
+			t := v.Interface().(timedSwitch)
+			p.Args.Given[f.param] = t.On
+			if t.For > 0 {
+				p.Durations[f.param] = t.For
+			}
 		case set[f.param.Name] && !noWord(f.param, v):
 			p.Args.Given[f.param] = v.Interface()
 		}
 	}
 	return p, true
+}
+
+// timedSwitch is a bool flag that may be given how long: --wait, --wait 30m
+// or --wait=30m.
+type timedSwitch struct {
+	On  bool
+	For time.Duration // 0 when not given
+}
+
+// IsBool lets the flag stand alone.
+func (*timedSwitch) IsBool() bool { return true }
+
+// Decode takes the word after the flag as its time only if it is one, with
+// its unit: anything else is the command's next argument.
+func (t *timedSwitch) Decode(ctx *kong.DecodeContext) error {
+	*t = timedSwitch{On: true}
+	next := ctx.Scan.Peek()
+	word, isWord := next.Value.(string)
+	if next.Type != kong.FlagValueToken { // not --wait=...
+		if d, err := time.ParseDuration(word); isWord && err == nil && d >= time.Second && d%time.Second == 0 {
+			ctx.Scan.Pop()
+			t.For = d
+		}
+		return nil
+	}
+	ctx.Scan.Pop()
+	if b, err := strconv.ParseBool(fmt.Sprint(next.Value)); err == nil {
+		t.On = b
+		return nil
+	}
+	d, err := time.ParseDuration(word)
+	if err != nil || d < time.Second || d%time.Second != 0 {
+		return fmt.Errorf("want whole seconds, such as 90s or 30m, got %q", fmt.Sprint(next.Value))
+	}
+	t.For = d
+	return nil
 }
 
 // noWord says whether v is an enum flag's "", its default, not a word given.
@@ -288,6 +341,9 @@ func paramField(p *spec.Param) (reflect.Type, reflect.StructTag) {
 	switch {
 	case p.Switch != "":
 		return reflect.TypeFor[bool](), tags(append(kv, "name", p.Name)...)
+	case p.Duration != nil:
+		kv[1] = timedHelp(p)
+		t = reflect.TypeFor[timedSwitch]()
 	case p.Text():
 		t = reflect.TypeFor[string]()
 	default:
@@ -321,6 +377,12 @@ func paramField(p *spec.Param) (reflect.Type, reflect.StructTag) {
 		kv = append(kv, "xor", string(o.Name()))
 	}
 	return t, tags(kv...)
+}
+
+// timedHelp is the help, on the command line, of a flag that may be given how
+// long.
+func timedHelp(p *spec.Param) string {
+	return fmt.Sprintf("%s May be given how long, in place of --%s: --%s 30m.", p.Help, p.Duration.Name, p.Name)
 }
 
 // scalarField is the Go type of one value of a param given as its field's

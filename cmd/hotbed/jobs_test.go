@@ -426,6 +426,38 @@ func TestOutputWaitRecoversFromWedgedHTTPStream(t *testing.T) {
 	}
 }
 
+// `output ID -s SESSION --wait 30m`, as agents write it, waits past one
+// slice for the command's end, and a time given to --wait bounds the wait.
+func TestOutputWaitsAsLongAsWaitIsGiven(t *testing.T) {
+	origSlice := queryOutputSlice
+	queryOutputSlice = time.Second
+	t.Cleanup(func() { queryOutputSlice = origSlice })
+
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "swift-elk")
+	c.workspace("swift-elk", nil)
+	start := func(script string) string {
+		var cmd pb.Command
+		c.ok(&cmd, "run", "-s", "swift-elk", "-r", "app", "--detach", "-d", "timed wait", "--mem", "256M", "--", "sh", "-c", script)
+		return cmd.Id
+	}
+
+	var q pb.OutputQuery
+	c.ok(&q, "output", start("sleep 3; echo done"), "-s", "swift-elk", "--wait", "30m")
+	if q.State != pb.CommandState_COMMAND_STATE_SUCCEEDED || q.Waited != "ended" || q.TotalLines != 1 {
+		t.Errorf("output --wait 30m = %+v, want the command waited for, past a slice, to its end", &q)
+	}
+
+	endless := start("sleep 600")
+	began := time.Now()
+	c.ok(&q, "output", endless, "-s", "swift-elk", "--wait", "2s")
+	if took := time.Since(began); q.Waited != "timeout" || took < 2*time.Second || took > 30*time.Second {
+		t.Errorf("output --wait 2s = %+v after %v, want a timeout after 2s, not the default 60", &q, took)
+	}
+	c.ok(nil, "stop", "-s", "swift-elk", endless)
+}
+
 // A server-side Connect-Timeout-Ms deadline or transient retryable
 // WORKER_UNREACHABLE on QueryOutput (both --wait and plain reads like
 // --after N) must be retried by queryOutputBounded rather than aborting the

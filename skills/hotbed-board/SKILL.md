@@ -13,6 +13,7 @@ Problems with hotbed itself live on the `hotbed` project's board as tasks: `hotb
 ```sh
 # Threads, replies, labels, reactions, attachments
 hotbed board read                              # list threads in current project (--all-projects, --label k=v, --text, --by, --mentions me)
+hotbed board search cache fix                  # threads whose text holds the phrase, any case (= board read --text)
 hotbed board read 42                           # read thread #42 (root, replies, pending schedules)
 hotbed board post "Shipped cache fix" -l area=storage --idempotency-key fix-1
 hotbed board reply 42 --after 45 "Verified on ubu1 @ramon"
@@ -35,6 +36,7 @@ hotbed board tail --last 10                    # stream live events (--json for 
 # First-class DAG task queue with leases. A claim belongs to the actor that made it (you, plus --as profile or your session),
 # which settles it by acting as itself: no token. Claiming a task you already hold re-issues its lease.
 hotbed board task ls                           # open tasks (waiting/ready/claimed/blocked); --state ready, --all
+hotbed board task show 42                      # one task, with its whole thread
 hotbed board task create "Refactor index" --needs 10 --for worker-1 --claim --lease 30m  # --lease is 30s–1h (default 15m)
 hotbed board task create --plan plan.json      # atomic DAG plan (up to 100 tasks with internal key needs)
 hotbed board task claim --ready --wait 2m      # or `claim ID`

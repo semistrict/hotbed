@@ -47,6 +47,9 @@ service JobService {
   rpc Report(ReportRequest) returns (Job) {
     option (hotbed.v1.command) = {name: "job report", input: {unless: "report"}};
   }
+  rpc Watch(WatchRequest) returns (Job) {
+    option (hotbed.v1.command) = {name: "job watch"};
+  }
 }
 message Job {
   string name = 1;
@@ -69,6 +72,12 @@ message PutJobRequest {
   string session_id = 5 [(hotbed.v1.param) = {hidden: true, default: "session", unless: "actor"}];
   string remote = 6 [(hotbed.v1.param) = {hidden: true, default: "checkout_remote"}];
   string repo = 7 [(hotbed.v1.param) = {default: "env:GIVE_REPO", hook: "JobRepo"}];
+}
+message WatchRequest {
+  string id = 1 [(hotbed.v1.param) = {positional: true, required: true}];
+  string label = 2 [(hotbed.v1.param) = {positional: true, optional: true}];
+  bool wait = 3 [(hotbed.v1.param) = {duration: "timeout_seconds"}];
+  int32 timeout_seconds = 4 [(hotbed.v1.param) = {name: "timeout"}];
 }
 message ReportRequest {
   repeated Job jobs = 1;
@@ -265,6 +274,71 @@ func TestSwitchUnlessAndCheckoutRemote(t *testing.T) {
 	}
 	if req, _, err = givingRunner().Build(t.Context(), p.Command, p.Args); err != nil || get(req, "actor").Enum() != 0 || get(req, "session_id").String() != "brave-otter" {
 		t.Errorf("built %v (%v) with --as-user=false, want it not given", req, err)
+	}
+}
+
+// A bool flag with a duration may be given how long, which goes to the param
+// it names in whole seconds; a word that is no time stays the command's next
+// argument.
+func TestTimedSwitch(t *testing.T) {
+	s := givingSchema(t)
+	for _, tc := range []struct {
+		args    string
+		wait    bool
+		seconds int64
+		label   string
+	}{
+		{"j1", false, 0, ""},
+		{"j1 --wait", true, 0, ""},
+		{"j1 --wait 30m", true, 1800, ""},
+		{"--wait 90s j1", true, 90, ""},
+		{"--wait j1", true, 0, ""},
+		{"--wait j1 5", true, 0, "5"},
+		{"j1 --wait nightly", true, 0, "nightly"},
+		{"j1 --wait 1h30m nightly", true, 5400, "nightly"},
+		{"j1 --wait=30m", true, 1800, ""},
+		{"j1 --wait=true --timeout 5", true, 5, ""},
+		{"j1 --wait=false", false, 0, ""},
+		{"j1 --wait --timeout 5", true, 5, ""},
+	} {
+		p, err := parse(t, s, "", append([]string{"job", "watch"}, strings.Fields(tc.args)...)...)
+		if err != nil {
+			t.Errorf("%s: %v", tc.args, err)
+			continue
+		}
+		req, _, err := givingRunner().Build(t.Context(), p.Command, p.Args)
+		if err != nil {
+			t.Errorf("%s: %v", tc.args, err)
+			continue
+		}
+		if id, wait, seconds, label := get(req, "id").String(), get(req, "wait").Bool(), get(req, "timeout_seconds").Int(), get(req, "label").String(); id != "j1" || wait != tc.wait || seconds != tc.seconds || label != tc.label {
+			t.Errorf("%s: built %v, want j1, wait %v for %ds, label %q", tc.args, req, tc.wait, tc.seconds, tc.label)
+		}
+	}
+	for _, tc := range []struct{ args, says string }{
+		{"j1 --wait 30m --timeout 5", "give --wait 30m0s or --timeout, not both"},
+		{"j1 --wait=soon", `want whole seconds, such as 90s or 30m, got "soon"`},
+		{"j1 --wait=1500ms", "want whole seconds"},
+		{"j1 --wait=-5m", "want whole seconds"},
+		{"j1 --wait 2000000h", "--timeout"}, // past an int32 of seconds
+	} {
+		p, err := parse(t, s, "", append([]string{"job", "watch"}, strings.Fields(tc.args)...)...)
+		if err == nil {
+			_, _, err = givingRunner().Build(t.Context(), p.Command, p.Args)
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%s = %v, want an error saying %q", tc.args, err, tc.says)
+		}
+	}
+	// MCP gives the wait and its time each as itself.
+	for _, tool := range s.Tools() {
+		if tool.Name != "job_watch" {
+			continue
+		}
+		wait, _ := tool.InputSchema["properties"].(map[string]any)["wait"].(map[string]any)
+		if wait["type"] != "boolean" {
+			t.Errorf("MCP's wait = %v, want a boolean", wait)
+		}
 	}
 }
 
@@ -475,6 +549,11 @@ func TestBadGivingAnnotationsFail(t *testing.T) {
 		{"unless naming nothing", get, `string a = 1 [(hotbed.v1.param) = {default: "'x'", unless: "nope"}];`, `unless "nope" is no other param`},
 		{"omit naming nothing", `option (hotbed.v1.command) = {name: "thing get", omit: ["nope"]};`, `string a = 1;`, `omit "nope" names no param`},
 		{"params naming nothing", `option (hotbed.v1.command) = {name: "thing get", params: [{field: "nope", name: "x"}]};`, `string a = 1;`, `params names "nope"`},
+		{"duration of a string", get, `string a = 1 [(hotbed.v1.param) = {duration: "n"}]; int32 n = 2;`, "duration is for a bool flag"},
+		{"duration naming nothing", get, `bool a = 1 [(hotbed.v1.param) = {duration: "nope"}];`, `duration "nope" is no other param`},
+		{"duration to a string", get, `bool a = 1 [(hotbed.v1.param) = {duration: "b"}]; string b = 2;`, "is no optional flag of whole seconds"},
+		{"duration to a required flag", get, `bool a = 1 [(hotbed.v1.param) = {duration: "n"}]; int32 n = 2 [(hotbed.v1.param) = {required: true}];`, "is no optional flag of whole seconds"},
+		{"duration to a positional", get, `bool a = 1 [(hotbed.v1.param) = {duration: "n"}]; int32 n = 2 [(hotbed.v1.param) = {positional: true, optional: true}];`, "is no optional flag of whole seconds"},
 		{"input unless naming nothing", `option (hotbed.v1.command) = {name: "thing get", input: {unless: "nope"}};`, `string a = 1;`, `input unless "nope" is no param given`},
 		{"alias of two words", `option (hotbed.v1.command) = {name: "thing get", aliases: ["two words"]};`, `string a = 1;`, "is not one word"},
 		{"checkout_remote of a number", get, `int32 n = 1 [(hotbed.v1.param) = {default: "checkout_remote"}];`, `"checkout_remote" is string, not int32`},

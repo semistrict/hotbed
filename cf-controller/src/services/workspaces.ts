@@ -3301,7 +3301,7 @@ export function createWorkspaceService(
 			if (req.limit !== undefined && req.limit < 0) {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
-					`limit ${req.limit}: give 0 for every ended command, or a positive number`,
+					`limit ${req.limit}: give 0 for as many ended commands as one answer takes, or a positive number`,
 				);
 			}
 			let sess: Session | null = null;

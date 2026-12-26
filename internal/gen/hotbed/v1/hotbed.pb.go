@@ -14324,8 +14324,9 @@ type QueryOutputRequest struct {
 	Until string `protobuf:"bytes,11,opt,name=until,proto3" json:"until,omitempty"`
 	// Wait, first, until the command ends.
 	Wait bool `protobuf:"varint,12,opt,name=wait,proto3" json:"wait,omitempty"`
-	// How long --until or --wait waits at most, in seconds (default 60, at
-	// most 600).
+	// How long --until or --wait waits at most, in seconds (default 60). One
+	// call of the API waits at most 600; the hotbed command line, and hotbed
+	// mcp, make as many as it takes.
 	TimeoutSeconds int32 `protobuf:"varint,13,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
 	// Lines as written, escape sequences and redraws included, not settled:
 	// all of them, as unfiltered reads them, unless the query gives a filter
@@ -15155,7 +15156,9 @@ type ListCommandsRequest struct {
 	// this text, as written (case-sensitive).
 	Match string `protobuf:"bytes,4,opt,name=match,proto3" json:"match,omitempty"`
 	// At most this many of the commands that ended, the newest to end
-	// (default 50); 0 for every one. Commands not yet ended are all listed.
+	// (default 50); 0 for as many as one answer takes from history: 1000,
+	// fewer if they are long (about 4 MiB in all). Commands not yet ended
+	// are all listed.
 	Limit *int32 `protobuf:"varint,5,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
 	// Every session's commands.
 	All           bool `protobuf:"varint,6,opt,name=all,proto3" json:"all,omitempty"`
@@ -15239,7 +15242,8 @@ type ListCommandsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Oldest first.
 	Commands []*Command `protobuf:"bytes,1,rep,name=commands,proto3" json:"commands,omitempty"`
-	// How many older ended commands matched but the limit left out.
+	// How many older ended commands matched but were left out, by the limit
+	// or by what one answer holds.
 	More          int32 `protobuf:"varint,2,opt,name=more,proto3" json:"more,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -62632,7 +62636,11 @@ type ParamSpec struct {
 	SwitchValue string `protobuf:"bytes,16,opt,name=switch_value,json=switchValue,proto3" json:"switch_value,omitempty"`
 	// A param, by its field's path, whose being given drops this one's
 	// default and hook: the session, unless acting as the user.
-	Unless        string `protobuf:"bytes,17,opt,name=unless,proto3" json:"unless,omitempty"`
+	Unless string `protobuf:"bytes,17,opt,name=unless,proto3" json:"unless,omitempty"`
+	// A bool flag that may be given how long (--wait, or --wait 30m): a param,
+	// by its field's path, that the time is then given to, in whole seconds.
+	// The command line's alone: MCP gives each param itself.
+	Duration      string `protobuf:"bytes,18,opt,name=duration,proto3" json:"duration,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -62775,6 +62783,13 @@ func (x *ParamSpec) GetSwitchValue() string {
 func (x *ParamSpec) GetUnless() string {
 	if x != nil {
 		return x.Unless
+	}
+	return ""
+}
+
+func (x *ParamSpec) GetDuration() string {
+	if x != nil {
+		return x.Duration
 	}
 	return ""
 }
@@ -64341,7 +64356,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fmemory_bytes\x18\x01 \x01(\x03B\x0f\x82\xb5\x18\v\n" +
 	"\x03memr\x04SizeR\vmemoryBytes\x12\x18\n" +
 	"\aseconds\x18\x02 \x01(\x03R\aseconds\x12\x16\n" +
-	"\x06source\x18\x03 \x01(\tR\x06source\"\xd6\x04\n" +
+	"\x06source\x18\x03 \x01(\tR\x06source\"\xee\x04\n" +
 	"\x12QueryOutputRequest\x12\x18\n" +
 	"\x02id\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x02id\x12\x1b\n" +
 	"\x04grep\x18\x02 \x03(\tB\a\x82\xb5\x18\x03\x12\x01gR\x04grep\x125\n" +
@@ -64359,8 +64374,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	" \x01(\bB\x10\x82\xb5\x18\f\n" +
 	"\n" +
 	"since-syncR\tsinceSync\x12\x14\n" +
-	"\x05until\x18\v \x01(\tR\x05until\x12\x12\n" +
-	"\x04wait\x18\f \x01(\bR\x04wait\x126\n" +
+	"\x05until\x18\v \x01(\tR\x05until\x12*\n" +
+	"\x04wait\x18\f \x01(\bB\x16\x82\xb5\x18\x12\x92\x01\x0ftimeout_secondsR\x04wait\x126\n" +
 	"\x0ftimeout_seconds\x18\r \x01(\x05B\r\x82\xb5\x18\t\n" +
 	"\atimeoutR\x0etimeoutSeconds\x12\x10\n" +
 	"\x03raw\x18\x0e \x01(\bR\x03raw\x12&\n" +
@@ -69342,7 +69357,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tInputSpec\x12\x14\n" +
 	"\x05field\x18\x01 \x01(\tR\x05field\x12\x12\n" +
 	"\x04hook\x18\x02 \x01(\tR\x04hook\x12\x16\n" +
-	"\x06unless\x18\x03 \x01(\tR\x06unless\"\xb4\x03\n" +
+	"\x06unless\x18\x03 \x01(\tR\x06unless\"\xd0\x03\n" +
 	"\tParamSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05short\x18\x02 \x01(\tR\x05short\x12\x1e\n" +
@@ -69362,7 +69377,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x05parse\x18\x0e \x01(\tR\x05parse\x12 \n" +
 	"\vpassthrough\x18\x0f \x01(\bR\vpassthrough\x12!\n" +
 	"\fswitch_value\x18\x10 \x01(\tR\vswitchValue\x12\x16\n" +
-	"\x06unless\x18\x11 \x01(\tR\x06unlessJ\x04\b\x04\x10\x05R\x03env\"\xcf\x02\n" +
+	"\x06unless\x18\x11 \x01(\tR\x06unless\x12\x1a\n" +
+	"\bduration\x18\x12 \x01(\tR\bdurationJ\x04\b\x04\x10\x05R\x03env\"\xcf\x02\n" +
 	"\x15CIFailureBridgeNotice\x120\n" +
 	"\x14candidate_thread_ids\x18\x01 \x03(\tR\x12candidateThreadIds\x12\x1f\n" +
 	"\vgithub_host\x18\x02 \x01(\tR\n" +
@@ -69680,7 +69696,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x1cTHREAD_LAUNCH_STATE_STARTING\x10\x02\x12\x1f\n" +
 	"\x1bTHREAD_LAUNCH_STATE_STARTED\x10\x03\x12\x1e\n" +
 	"\x1aTHREAD_LAUNCH_STATE_FAILED\x10\x04\x12\"\n" +
-	"\x1eTHREAD_LAUNCH_STATE_SUPERSEDED\x10\x052\xf7F\n" +
+	"\x1eTHREAD_LAUNCH_STATE_SUPERSEDED\x10\x052\xffF\n" +
 	"\x0eClusterService\x127\n" +
 	"\x04Join\x12\x16.hotbed.v1.JoinRequest\x1a\x17.hotbed.v1.JoinResponse\x12I\n" +
 	"\n" +
@@ -69731,22 +69747,22 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{end}}\x90\x02\x02\x12f\n" +
 	"\fListFreshens\x12\x1e.hotbed.v1.ListFreshensRequest\x1a\x1f.hotbed.v1.ListFreshensResponse\"\x15\x82\xb5\x18\x0e\n" +
 	"\n" +
-	"freshen lsP\x01\x90\x02\x02\x12b\n" +
+	"freshen lsP\x01\x90\x02\x02\x12d\n" +
 	"\n" +
-	"GetFreshen\x12\x1c.hotbed.v1.GetFreshenRequest\x1a\x1d.hotbed.v1.GetFreshenResponse\"\x17\x82\xb5\x18\x10\n" +
-	"\ffreshen showP\x01\x90\x02\x02\x12V\n" +
+	"GetFreshen\x12\x1c.hotbed.v1.GetFreshenRequest\x1a\x1d.hotbed.v1.GetFreshenResponse\"\x19\x82\xb5\x18\x12\n" +
+	"\ffreshen show\x18\x01P\x01\x90\x02\x02\x12V\n" +
 	"\vGetSnapshot\x12\x1d.hotbed.v1.GetSnapshotRequest\x1a\x13.hotbed.v1.Snapshot\"\x13\x82\xb5\x18\f\n" +
-	"\bsnapshotP\x01\x90\x02\x02\x12\xc3\x01\n" +
-	"\x15GetCommandDiagnostics\x12'.hotbed.v1.GetCommandDiagnosticsRequest\x1a(.hotbed.v1.GetCommandDiagnosticsResponse\"W\x82\xb5\x18P\n" +
-	"\vdiagnostics\x12?Show diagnostics captured when a command was stopped or paused.P\x01\x90\x02\x02\x12m\n" +
-	"\x16SaveCommandDiagnostics\x12(.hotbed.v1.SaveCommandDiagnosticsRequest\x1a).hotbed.v1.SaveCommandDiagnosticsResponse\x12\xc9\x03\n" +
-	"\x12ListCommandSamples\x12$.hotbed.v1.ListCommandSamplesRequest\x1a%.hotbed.v1.ListCommandSamplesResponse\"\xe5\x02\x82\xb5\x18\xdd\x02\n" +
+	"\bsnapshotP\x01\x90\x02\x02\x12\xc5\x01\n" +
+	"\x15GetCommandDiagnostics\x12'.hotbed.v1.GetCommandDiagnosticsRequest\x1a(.hotbed.v1.GetCommandDiagnosticsResponse\"Y\x82\xb5\x18R\n" +
+	"\vdiagnostics\x12?Show diagnostics captured when a command was stopped or paused.\x18\x01P\x01\x90\x02\x02\x12m\n" +
+	"\x16SaveCommandDiagnostics\x12(.hotbed.v1.SaveCommandDiagnosticsRequest\x1a).hotbed.v1.SaveCommandDiagnosticsResponse\x12\xcb\x03\n" +
+	"\x12ListCommandSamples\x12$.hotbed.v1.ListCommandSamplesRequest\x1a%.hotbed.v1.ListCommandSamplesResponse\"\xe7\x02\x82\xb5\x18\xdf\x02\n" +
 	"\n" +
-	"samples ls\x12*List saved activity samples for a command.P\x01b\xa0\x02{{range .samples}}#{{pad 4 .seq}}  {{with .by}}{{ts .at}}  {{end}}{{.durationSeconds}}s  {{if .pid}}pid {{.pid}}{{else}}all pids{{end}}{{with .by}}{{if .session}}  by {{.session}}{{else if .host}}  by {{.host}}{{end}}{{end}}{{with .truncated}}  ({{.}}){{end}}\n" +
+	"samples ls\x12*List saved activity samples for a command.\x18\x01P\x01b\xa0\x02{{range .samples}}#{{pad 4 .seq}}  {{with .by}}{{ts .at}}  {{end}}{{.durationSeconds}}s  {{if .pid}}pid {{.pid}}{{else}}all pids{{end}}{{with .by}}{{if .session}}  by {{.session}}{{else if .host}}  by {{.host}}{{end}}{{end}}{{with .truncated}}  ({{.}}){{end}}\n" +
 	"{{else}}(no samples)\n" +
-	"{{end}}\x90\x02\x02\x12\x90\x01\n" +
-	"\x10GetCommandSample\x12\".hotbed.v1.GetCommandSampleRequest\x1a\x18.hotbed.v1.CommandSample\">\x82\xb5\x187\n" +
-	"\fsamples show\x12%Show a saved activity sample in full.P\x01\x90\x02\x02\x12^\n" +
+	"{{end}}\x90\x02\x02\x12\x92\x01\n" +
+	"\x10GetCommandSample\x12\".hotbed.v1.GetCommandSampleRequest\x1a\x18.hotbed.v1.CommandSample\"@\x82\xb5\x189\n" +
+	"\fsamples show\x12%Show a saved activity sample in full.\x18\x01P\x01\x90\x02\x02\x12^\n" +
 	"\x11SaveCommandSample\x12#.hotbed.v1.SaveCommandSampleRequest\x1a$.hotbed.v1.SaveCommandSampleResponse\x12c\n" +
 	"\x11PushCommandOutput\x12#.hotbed.v1.PushCommandOutputRequest\x1a$.hotbed.v1.PushCommandOutputResponse\"\x03\x90\x02\x02\x12Z\n" +
 	"\x0ePushDaemonLogs\x12 .hotbed.v1.PushDaemonLogsRequest\x1a!.hotbed.v1.PushDaemonLogsResponse\"\x03\x90\x02\x02\x12\x94\a\n" +
@@ -69820,7 +69836,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0eSummarizeCalls\x12 .hotbed.v1.SummarizeCallsRequest\x1a!.hotbed.v1.SummarizeCallsResponse\"(\x82\xb5\x18!\n" +
 	"\n" +
 	"call stats\x18\x01P\x01b\x0f{{callStats .}}\x90\x02\x02\x1ay\x82\xb5\x18u\n" +
-	"\x04call\x12mSee how sessions use hotbed itself: each hotbed command and MCP tool call, how long it took and how it ended.2\x93-\n" +
+	"\x04call\x12mSee how sessions use hotbed itself: each hotbed command and MCP tool call, how long it took and how it ended.2\xb7-\n" +
 	"\x10WorkspaceService\x12J\n" +
 	"\x0fCreateWorkspace\x12!.hotbed.v1.CreateWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\x12I\n" +
 	"\fGetWorkspace\x12\x1e.hotbed.v1.GetWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\"\x03\x90\x02\x02\x12O\n" +
@@ -69847,10 +69863,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"RunCommand\x12\x1c.hotbed.v1.RunCommandRequest\x1a\x12.hotbed.v1.Command\x12F\n" +
 	"\tOpenShell\x12\x1b.hotbed.v1.OpenShellRequest\x1a\x1c.hotbed.v1.OpenShellResponse\x12C\n" +
 	"\n" +
-	"GetCommand\x12\x1c.hotbed.v1.GetCommandRequest\x1a\x12.hotbed.v1.Command\"\x03\x90\x02\x02\x12\xce\x03\n" +
-	"\fListCommands\x12\x1e.hotbed.v1.ListCommandsRequest\x1a\x1f.hotbed.v1.ListCommandsResponse\"\xfc\x02\x82\xb5\x18\xf4\x02\n" +
-	"\x02ps\x18\x01P\x01b\xe9\x02{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .progress}}[{{progress .progress}}]  {{end}}{{if .description}}{{.description}} · {{short 40 .argv}}{{else if .input}}{{.argv}} < {{short 50 .input}}{{else}}{{short 60 .argv}}{{end}}\n" +
-	"{{end}}{{if .more}}(+{{.more}} older ended, not shown: --limit 0 for every one)\n" +
+	"GetCommand\x12\x1c.hotbed.v1.GetCommandRequest\x1a\x12.hotbed.v1.Command\"\x03\x90\x02\x02\x12\xf2\x03\n" +
+	"\fListCommands\x12\x1e.hotbed.v1.ListCommandsRequest\x1a\x1f.hotbed.v1.ListCommandsResponse\"\xa0\x03\x82\xb5\x18\x98\x03\n" +
+	"\x02ps\x18\x01P\x01b\x8d\x03{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .progress}}[{{progress .progress}}]  {{end}}{{if .description}}{{.description}} · {{short 40 .argv}}{{else if .input}}{{.argv}} < {{short 50 .input}}{{else}}{{short 60 .argv}}{{end}}\n" +
+	"{{end}}{{if .more}}(+{{.more}} older ended, not shown: raise --limit, up to 1000, or narrow with --match, -s or -p)\n" +
 	"{{end}}\x90\x02\x02\x12@\n" +
 	"\vStopCommand\x12\x1d.hotbed.v1.StopCommandRequest\x1a\x12.hotbed.v1.Command\x12B\n" +
 	"\fPauseCommand\x12\x1e.hotbed.v1.PauseCommandRequest\x1a\x12.hotbed.v1.Command\x12D\n" +

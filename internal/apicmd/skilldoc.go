@@ -85,6 +85,9 @@ func RenderCommandReference(s *spec.Schema) string {
 					env = "`" + varName + "`"
 				}
 				help := strings.ReplaceAll(strings.TrimSpace(p.Help), "\n", " ")
+				if p.Duration != nil {
+					help = timedHelp(p)
+				}
 				help = strings.ReplaceAll(help, "|", `\|`)
 				fmt.Fprintf(&b, "| %s | %s | %s |\n", name, env, help)
 				if p.FileFlag != "" {
