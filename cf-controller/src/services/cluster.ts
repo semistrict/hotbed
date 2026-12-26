@@ -1526,10 +1526,12 @@ export function createClusterService(
 			}
 			const d = req.diagnostics;
 			if (!d) throw hotbedError(ErrorCode.InvalidArgs, "diagnostics is required");
-			if (!d.commandId.trim()) throw hotbedError(ErrorCode.InvalidArgs, "command ID is required");
+			const commandId = d.commandId.trim();
+			if (!commandId) throw hotbedError(ErrorCode.InvalidArgs, "command ID is required");
 			if (!d.intervention || d.intervention.seq <= 0) {
 				throw hotbedError(ErrorCode.InvalidArgs, "intervention with positive seq is required");
 			}
+			assertWorkerOwnsCommand(ctrl, caller, commandId);
 			await ctrl.commands.saveDiagnostics(caller.nodeId, d, ctrl.now());
 			return create(SaveCommandDiagnosticsResponseSchema);
 		},
@@ -1541,9 +1543,11 @@ export function createClusterService(
 			}
 			const s = req.sample;
 			if (!s) throw hotbedError(ErrorCode.InvalidArgs, "sample is required");
-			if (!s.commandId.trim()) throw hotbedError(ErrorCode.InvalidArgs, "command ID is required");
+			const commandId = s.commandId.trim();
+			if (!commandId) throw hotbedError(ErrorCode.InvalidArgs, "command ID is required");
 			if (s.seq <= 0)
 				throw hotbedError(ErrorCode.InvalidArgs, "sample with positive seq is required");
+			assertWorkerOwnsCommand(ctrl, caller, commandId);
 			await ctrl.commands.saveSample(caller.nodeId, s, ctrl.now());
 			return create(SaveCommandSampleResponseSchema);
 		},
@@ -1555,6 +1559,7 @@ export function createClusterService(
 			}
 			const commandId = req.commandId.trim();
 			if (!commandId) throw hotbedError(ErrorCode.InvalidArgs, "command ID is required");
+			assertWorkerOwnsCommand(ctrl, caller, commandId);
 			let totalBytes = 0;
 			for (const chunk of req.chunks) {
 				if (chunk.offset < 0n || chunk.nextOffset < chunk.offset) {
@@ -2438,4 +2443,21 @@ export function createClusterService(
 			return create(UpgradeSystemResponseSchema, { nodes: results });
 		},
 	};
+}
+
+function assertWorkerOwnsCommand(
+	ctrl: ControllerContext,
+	caller: { nodeId: string; hostname: string },
+	commandId: string,
+): void {
+	const ownerNode = ctrl.store.commands.ownerNode(commandId);
+	if (!ownerNode) {
+		throw hotbedError(ErrorCode.NotFound, `no command ${commandId}`, { retryable: true });
+	}
+	if (ownerNode !== caller.nodeId) {
+		throw hotbedError(
+			ErrorCode.NotAuthorized,
+			`${caller.hostname} does not own command ${commandId}`,
+		);
+	}
 }

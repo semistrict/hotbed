@@ -111,6 +111,63 @@ const ENCODER = new TextEncoder();
 type Selecting = "mark" | "passing" | "noting" | "skipping";
 
 /**
+ * Coalesces contiguous slices with the same receivedAt into one
+ * TimedOutputChunk so a kept log full of short lines never allocates millions
+ * of tiny chunk objects in the controller isolate (#20170).
+ */
+class ChunkCoalescer {
+	readonly out: TimedOutputChunk[] = [];
+	private parts: Uint8Array[] = [];
+	private bytes = 0;
+	private offset = 0;
+	private receivedAt = 0;
+
+	push(offset: number, data: Uint8Array, receivedAt: number): void {
+		if (data.length === 0) return;
+		if (
+			this.parts.length > 0 &&
+			(receivedAt !== this.receivedAt || offset !== this.offset + this.bytes)
+		) {
+			this.flush();
+		}
+		if (this.parts.length === 0) {
+			this.offset = offset;
+			this.receivedAt = receivedAt;
+		}
+		this.parts.push(data);
+		this.bytes += data.length;
+	}
+
+	flush(): TimedOutputChunk[] {
+		if (this.parts.length === 1) {
+			const data = this.parts[0]!;
+			this.out.push({
+				offset: this.offset,
+				nextOffset: this.offset + data.length,
+				receivedAt: this.receivedAt,
+				data,
+			});
+		} else if (this.parts.length > 1) {
+			const merged = new Uint8Array(this.bytes);
+			let pos = 0;
+			for (const p of this.parts) {
+				merged.set(p, pos);
+				pos += p.length;
+			}
+			this.out.push({
+				offset: this.offset,
+				nextOffset: this.offset + merged.length,
+				receivedAt: this.receivedAt,
+				data: merged,
+			});
+		}
+		this.parts = [];
+		this.bytes = 0;
+		return this.out;
+	}
+}
+
+/**
  * Reads one kept command's output out of a kept log's chunks, fed to it in
  * order: what the command wrote, without the marks (kept.Selector).
  */
@@ -142,10 +199,10 @@ export class KeptSelector {
 
 	/** What `chunk` holds of the command's output, at that output's own offsets. */
 	select(chunk: TimedOutputChunk): TimedOutputChunk[] {
-		const out: TimedOutputChunk[] = [];
+		const out = new ChunkCoalescer();
 		if (chunk.nextOffset - chunk.offset !== chunk.data.byteLength) {
 			this.dropped(chunk.data);
-			return out;
+			return out.flush();
 		}
 		let data = chunk.data;
 		while (data.length > 0) {
@@ -155,7 +212,7 @@ export class KeptSelector {
 				const mark = parseMark(start);
 				if (mark === null) {
 					this.pending = start;
-					return out; // all of data, which a whole mark would not be
+					return out.flush(); // all of data, which a whole mark would not be
 				}
 				data = data.subarray(Math.max(0, mark.length - held));
 				this.pending = EMPTY;
@@ -173,43 +230,43 @@ export class KeptSelector {
 			}
 			if (lf >= 0) this.endLine(out);
 		}
-		return out;
+		return out.flush();
 	}
 
 	/** The log's end: the marker of bytes dropped there that may have been the command's. */
 	finish(): TimedOutputChunk[] {
-		const out: TimedOutputChunk[] = [];
+		const out = new ChunkCoalescer();
 		this.settle(out);
 		if (this.command && !this.command.ended) this.passGap(out);
-		return out;
+		return out.flush();
 	}
 
-	private pass(out: TimedOutputChunk[], data: Uint8Array, receivedAt: number): void {
+	private pass(out: ChunkCoalescer, data: Uint8Array, receivedAt: number): void {
 		this.bytes += data.length;
 		this.put(out, data, receivedAt);
 	}
 
-	private put(out: TimedOutputChunk[], data: Uint8Array, receivedAt: number): void {
+	private put(out: ChunkCoalescer, data: Uint8Array, receivedAt: number): void {
 		const offset = this.offset;
 		this.offset += data.length;
-		out.push({ offset, nextOffset: this.offset, receivedAt, data });
+		out.push(offset, data, receivedAt);
 	}
 
-	private settle(out: TimedOutputChunk[]): void {
+	private settle(out: ChunkCoalescer): void {
 		if (this.heldAt === null) return;
 		this.pass(out, NEWLINE, this.heldAt);
 		this.heldAt = null;
 		this.open = false;
 	}
 
-	private passGap(out: TimedOutputChunk[]): void {
+	private passGap(out: ChunkCoalescer): void {
 		if (!this.gap) return;
 		this.put(out, ENCODER.encode(`${this.open ? "\n" : ""}${this.gap}\n`), 0);
 		this.gap = "";
 		this.open = false;
 	}
 
-	private begin(mark: Mark, out: TimedOutputChunk[]): void {
+	private begin(mark: Mark, out: ChunkCoalescer): void {
 		// A line cut short has the log's newline, not the command's.
 		if (mark.n === this.n && mark.kind === MARK_CUT) this.heldAt = null;
 		this.settle(out);
@@ -229,7 +286,7 @@ export class KeptSelector {
 		this.passGap(out);
 	}
 
-	private endLine(out: TimedOutputChunk[]): void {
+	private endLine(out: ChunkCoalescer): void {
 		const was = this.state;
 		this.state = "mark";
 		if (was !== "noting") return;

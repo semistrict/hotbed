@@ -180,6 +180,25 @@ export class CommandStore {
 		return r ? str(r.node_id) : null;
 	}
 
+	/**
+	 * Owning node_id of command id across live commands, history, base builds,
+	 * freshens, and node_state, or null if unknown. Used to authorize worker
+	 * output/sample pushes (#20169).
+	 */
+	ownerNode(id: string): string | null {
+		const live = this.ownerOf(id);
+		if (live) return live;
+		const hist = this.sql.first("SELECT node_id FROM history WHERE id = ?", id);
+		if (hist) return str(hist.node_id);
+		const b = this.baseBuiltBy(id);
+		if (b) return b.nodeId;
+		const bf = this.freshens.get(id);
+		if (bf) return bf.nodeId;
+		const v = this.view(id);
+		if (v) return v.nodeId;
+		return null;
+	}
+
 	/** Recent command IDs belonging to a session (live and finished, newest first). */
 	idsForSession(sessionId: string, limit = 50): string[] {
 		if (!sessionId) return [];

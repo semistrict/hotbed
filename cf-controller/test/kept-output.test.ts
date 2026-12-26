@@ -189,4 +189,24 @@ describe("what hotbed-keep kept, read from its stored log", () => {
 		}
 		await expect(query({ kept: "1", sinceSync: true })).rejects.toThrow(/--since-sync/);
 	});
+
+	it("coalesces many short lines in one chunk into a single TimedOutputChunk (#20170)", () => {
+		const lines = 10_000;
+		const log = `1$ spam\n${"1| x\n".repeat(lines)}1= exited 0\n`;
+		const data = encoder.encode(log);
+		const selector = new KeptSelector(1);
+		const out = selector.select({
+			offset: 0,
+			nextOffset: data.byteLength,
+			receivedAt: 42,
+			data,
+		});
+		const tail = selector.finish();
+		expect(out.length).toBe(1);
+		expect(tail.length).toBe(0);
+		expect(out[0]!.offset).toBe(0);
+		expect(out[0]!.nextOffset).toBe(lines * 2);
+		expect(out[0]!.receivedAt).toBe(42);
+		expect(decoder.decode(out[0]!.data)).toBe("x\n".repeat(lines));
+	});
 });

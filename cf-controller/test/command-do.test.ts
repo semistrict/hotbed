@@ -289,6 +289,77 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		// Workers push live output chunks to CommandDO as output arrives; GetLogLines
 		// and FollowLog serve directly from CommandDO without hitting any worker tunnel.
 		const liveCmdId = "c-live-stream";
+		await worker.cluster.pushEvents({
+			clusterId: joined.clusterId,
+			epoch: "epoch-live-stream",
+			checkpoint: create(CheckpointSchema, {
+				seq: 1n,
+				commands: [
+					create(CommandSchema, {
+						id: liveCmdId,
+						workspaceId: "ws-live-stream",
+						nodeId: "node-cmddo",
+						state: CommandState.RUNNING,
+						argv: "echo live",
+					}),
+				],
+			}),
+		});
+		// Another joined worker cannot forge output or samples for this worker's
+		// command, nor write to an unknown command ID (#20169).
+		const otherNodeId = "node-other-worker";
+		const otherJoin = await makeClients(JOIN_TOKEN, {
+			"X-Hotbed-Node-Id": otherNodeId,
+			"X-Hotbed-Host": "other-worker",
+		}).cluster.join({});
+		const otherWorker = makeClients(otherJoin.workerToken, {
+			"X-Hotbed-Node-Id": otherNodeId,
+			"X-Hotbed-Host": "other-worker",
+		});
+		await expect(
+			otherWorker.cluster.pushCommandOutput({
+				commandId: liveCmdId,
+				chunks: [
+					{
+						offset: 0n,
+						nextOffset: 4n,
+						receivedAt: 1_700_000_000_000n,
+						data: new TextEncoder().encode("fake"),
+					},
+				],
+				eof: false,
+			}),
+		).rejects.toThrow(/does not own command/);
+		await expect(
+			otherWorker.cluster.saveCommandSample({
+				sample: create(CommandSampleSchema, {
+					commandId: liveCmdId,
+					seq: 99,
+					durationSeconds: 1,
+					by: create(StampSchema, { at: nowMs, host: "other-worker" }),
+				}),
+			}),
+		).rejects.toThrow(/does not own command/);
+		await expect(
+			otherWorker.cluster.saveCommandDiagnostics({
+				diagnostics: create(CommandDiagnosticsSchema, {
+					commandId: liveCmdId,
+					intervention: create(CommandInterventionSchema, {
+						seq: 1,
+						kind: InterventionKind.STOP,
+						comment: "forged",
+						by: create(StampSchema, { at: nowMs, host: "other-worker" }),
+					}),
+				}),
+			}),
+		).rejects.toThrow(/does not own command/);
+		await expect(
+			otherWorker.cluster.pushCommandOutput({
+				commandId: "c-unknown-command",
+				chunks: [],
+				eof: false,
+			}),
+		).rejects.toThrow(/no command/);
 		const enc = new TextEncoder();
 		const b1 = enc.encode("hello\nprogress 10%\rprogress 100%\n");
 		const r1 = await worker.cluster.pushCommandOutput({
