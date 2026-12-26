@@ -185,8 +185,10 @@ describe("queryProfile, as internal/profiler.QueryProfile", () => {
 		const totalOut = out.stacks.reduce((acc, s) => acc + s.samples, 0n);
 		expect(totalOut).toBe(40n);
 		expect(out.stacks.map((s) => s.frames.map((id) => out.frames[id]?.name).join(";"))).toEqual([
-			"rustc::main;rustc::codegen;[rare stacks]",
 			"rustc::main;rustc::typeck;[rare stacks]",
+			"rustc::main;rustc::codegen;[rare stacks]",
+			"rustc::main;rustc::codegen;leaf_0",
+			"rustc::main;rustc::codegen;leaf_1",
 		]);
 		expect(out.buckets[0]!.stackSamples.reduce((acc, n) => acc + n, 0n)).toBe(40n);
 
@@ -217,5 +219,49 @@ describe("queryProfile, as internal/profiler.QueryProfile", () => {
 		const out = queryProfile(prof, create(GetProfileRequestSchema, { limit: 2 }));
 		expect(out.stacks.length).toBeLessThanOrEqual(2);
 		expect(out.stacks.reduce((acc, s) => acc + s.samples, 0n)).toBe(3n);
+	});
+
+	it("keeps the names of small programs beside a few that fill the limit (#20249)", () => {
+		const frames = [create(ProfileFrameSchema, { name: "big", frameType: "process" })];
+		const stacks = [];
+		// 400 stacks of 100 samples, each of which has more than a small program.
+		for (let i = 0; i < 400; i++) {
+			frames.push(create(ProfileFrameSchema, { name: `big_${i}`, frameType: "native" }));
+			stacks.push(
+				create(FoldedStackSchema, {
+					frames: [0, frames.length - 1],
+					samples: 100n,
+					leafType: "native",
+					comm: "big",
+				}),
+			);
+		}
+		for (let i = 0; i < 10; i++) {
+			const root = frames.length;
+			frames.push(create(ProfileFrameSchema, { name: `small_${i}`, frameType: "process" }));
+			for (let j = 0; j < 10; j++) {
+				frames.push(create(ProfileFrameSchema, { name: `leaf_${i}_${j}`, frameType: "native" }));
+				stacks.push(
+					create(FoldedStackSchema, {
+						frames: [root, frames.length - 1],
+						samples: 1n,
+						leafType: "native",
+						comm: `small_${i}`,
+					}),
+				);
+			}
+		}
+		const prof = create(CommandProfileSchema, {
+			commandId: "cmd-small",
+			totalSamples: 40_100n,
+			frames,
+			stacks,
+		});
+		const out = queryProfile(prof, create(GetProfileRequestSchema, { limit: 200 }));
+		expect(out.stacks.length).toBeLessThanOrEqual(200);
+		const small = out.stacks.filter((s) => s.comm.startsWith("small_"));
+		expect(small.map((s) => `${out.frames[s.frames[0]!]?.name} ${s.samples}`).sort()).toEqual(
+			Array.from({ length: 10 }, (_, i) => `small_${i} 10`),
+		);
 	});
 });

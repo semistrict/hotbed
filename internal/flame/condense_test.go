@@ -1,6 +1,7 @@
 package flame
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -44,7 +45,7 @@ func TestCondenseCutsRareStacks(t *testing.T) {
 		{Frames: []uint32{1, 10, 20}, Samples: 40, LeafType: "native", Comm: "rustc"},
 		{Frames: []uint32{2, 10}, Samples: 30, LeafType: "native", Comm: "ld"},
 		{Frames: []uint32{1, 10, rareID}, Samples: 5, LeafType: "native", Comm: "rustc"},
-		{Frames: []uint32{rareID}, Samples: 1, LeafType: "native"},
+		{Frames: []uint32{3, 11}, Samples: 1, LeafType: "native", Comm: "sh"},
 	}
 	if diff := cmp.Diff(want, Round(Condense(stacks(), 4, rareID)), protocmp.Transform()); diff != "" {
 		t.Errorf("over the limit (-want +got):\n%s", diff)
@@ -71,6 +72,80 @@ func TestCondenseAddsUpTheSame(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, Round(got), protocmp.Transform()); diff != "" {
 		t.Errorf("(-want +got):\n%s", diff)
+	}
+}
+
+// A few programs with a lot below them fill the limit, but don't cost the
+// small ones beside them their names (#20249), and don't leave it half unused.
+func TestCondenseKeepsSmallProgramsNames(t *testing.T) {
+	var stacks []Weighted
+	rnd := rand.New(rand.NewPCG(3, 4))
+	for range 50_000 {
+		proc := uint32(rnd.IntN(10))
+		ids := []uint32{proc}
+		for range 12 {
+			ids = append(ids, 200+uint32(rnd.IntN(4)))
+		}
+		stacks = append(stacks, weigh("big", 1, ids...))
+	}
+	// 100 programs of 0.02% each, no two of whose samples are alike.
+	const small = 100
+	for proc := range uint32(small) {
+		for i := range uint32(10) {
+			stacks = append(stacks, weigh("small", 1, 20+proc, 1000+i))
+		}
+	}
+	const limit = 1000
+	got := Round(Condense(stacks, limit, rareID+100_000))
+	named := 0
+	for _, st := range got {
+		if st.Comm == "small" {
+			named++
+			if st.Samples != 10 || len(st.Frames) != 2 {
+				t.Errorf("a small program's stack is %v, want its 10 samples in one", st)
+			}
+		}
+	}
+	if named != small {
+		t.Errorf("%d of %d small programs kept their names", named, small)
+	}
+	if len(got) > limit || len(got) < limit/2 {
+		t.Errorf("%d stacks, want most of the %d allowed", len(got), limit)
+	}
+}
+
+// When all stacks weigh the same, as many as fit are kept, not none.
+func TestCondenseFillsItsLimitWithEquals(t *testing.T) {
+	var stacks []Weighted
+	for i := range uint32(1000) {
+		stacks = append(stacks, weigh("java", 1, i%400, 500+i/400, 600+i, 1700+i))
+	}
+	for _, limit := range []int{1, 2, 200, 999, 1000} {
+		if got := Round(Condense(slices.Clone(stacks), limit, rareID+100_000)); len(got) != limit {
+			t.Errorf("%d stacks, want the %d allowed", len(got), limit)
+		}
+	}
+}
+
+// Under a program with more threads than there may be stacks, what they ran is
+// still told apart, only not by thread.
+func TestCondenseOfManyThreads(t *testing.T) {
+	var stacks []Weighted
+	for thread := range 300 {
+		for i := range uint32(3) {
+			stacks = append(stacks, weigh(fmt.Sprintf("t%03d", thread), 1, 1, 10+i, 100+uint32(thread)))
+		}
+	}
+	got := Round(Condense(stacks, 100, rareID+100_000))
+	perCaller := map[uint32]int64{}
+	for _, st := range got {
+		if len(st.Frames) < 2 {
+			t.Fatalf("stack %v is cut at its root", st)
+		}
+		perCaller[st.Frames[1]] += st.Samples
+	}
+	if want := map[uint32]int64{10: 300, 11: 300, 12: 300}; !cmp.Equal(want, perCaller) {
+		t.Errorf("samples by caller %v, want %v", perCaller, want)
 	}
 }
 

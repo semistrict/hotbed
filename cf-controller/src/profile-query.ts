@@ -273,150 +273,150 @@ export function queryProfile(raw: CommandProfile, req: GetProfileRequest): Comma
 	}
 }
 
+/** As condenseNamed in Go's internal/flame/condense.go. */
+const CONDENSE_NAMED = 8;
+
+/** Where stacks that began alike part, or end: after `at` frames. */
+interface Cut {
+	at: number;
+	/** Whether those cut here are kept apart by process. */
+	comms: boolean;
+	/** How many stacks cut here are of each kind; each kind is left one stack. */
+	kinds: Map<string, number>;
+}
+
+/** The stacks from lo to before hi, cut at `from`, alike for one frame more. */
+interface Branch {
+	from: Cut;
+	lo: number;
+	hi: number;
+	samples: number;
+}
+
 /**
- * Mirrors Go's flame.CondenseStacks: folds rare stack tails into the frame
- * `rare` (`[rare stacks]`) so every caller keeps its share of samples and at
- * most ~limit stacks remain.
+ * Mirrors Go's flame.CondenseStacks: cuts rare stacks short where they part
+ * from the common ones, ending them in the frame `rare` (`[rare stacks]`), so
+ * every caller keeps its share of samples and at most `limit` stacks remain.
+ * It follows the branches with most samples for as long as there is room.
+ * origToOut is the index of the stack that each of `stacks` became part of.
  */
 function condenseStacks(
 	stacks: FoldedStack[],
 	limit: number,
 	rare: number,
 ): { stacks: FoldedStack[]; origToOut: number[] } {
-	if (stacks.length === 0) return { stacks: [], origToOut: [] };
 	const cap = Math.max(limit, 1);
-	interface Item {
-		frames: number[];
-		comm: string;
-		leafType: string;
-		samples: bigint;
-		pos: number;
-	}
-	let cur: Item[] = stacks.map((st, i) => ({
-		frames: st.frames,
-		comm: st.comm,
-		leafType: st.leafType,
-		samples: st.samples,
-		pos: i,
-	}));
-	const origToCur = stacks.map((_, i) => i);
-	let total = 0;
-	for (const st of stacks) total += Number(st.samples);
+	const order = stacks.map((_, i) => i);
+	order.sort((a, b) => compareStacks(stacks[a]!, stacks[b]!));
+	const sorted = order.map((i) => stacks[i]!);
 
-	const keyOf = (frames: number[], comm: string, leafType: string) =>
-		`${frames.join(",")}\0${comm}\0${leafType}`;
+	const kindOf = (st: FoldedStack, comms: boolean) => `${st.leafType}\0${comms ? st.comm : ""}`;
+	const kindsOf = (lo: number, hi: number, comms: boolean) => {
+		const kinds = new Map<string, number>();
+		for (let i = lo; i < hi; i++) {
+			const kind = kindOf(sorted[i]!, comms);
+			kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
+		}
+		return kinds;
+	};
+	// Ends of [lo, hi) whose stacks are the same whole, which are one stack.
+	const wholes = (lo: number, hi: number) => {
+		let n = 0;
+		for (let i = lo; i < hi; i++) {
+			if (i === lo || compareStacks(sorted[i - 1]!, sorted[i]!) !== 0) n++;
+		}
+		return n;
+	};
 
-	let least = 0.5;
-	for (;;) {
-		cur.sort((a, b) => {
-			const fc = compareFrames(a.frames, b.frames);
-			if (fc !== 0) return fc;
-			if (a.comm !== b.comm) return a.comm < b.comm ? -1 : 1;
-			return a.leafType < b.leafType ? -1 : a.leafType > b.leafType ? 1 : 0;
-		});
-		const stepMap = new Int32Array(cur.length);
-		const nextCur: Item[] = [];
-		// Iterative worklist (no call-stack recursion) so arbitrarily deep
-		// stacks can never hit V8's Maximum call stack size exceeded (#20268).
-		const work: Array<{ lo: number; hi: number; at: number }> = [{ lo: 0, hi: cur.length, at: 0 }];
-		while (work.length > 0) {
-			const { lo, hi, at } = work.pop()!;
-			let cutIdx: Map<string, number> | undefined;
-			let i = lo;
-			while (i < hi) {
-				const first = cur[i]!;
-				if (first.frames.length === at) {
-					const outIdx = nextCur.length;
-					let samples = first.samples;
-					stepMap[first.pos] = outIdx;
-					let j = i + 1;
-					while (
-						j < hi &&
-						cur[j]!.frames.length === at &&
-						cur[j]!.comm === first.comm &&
-						cur[j]!.leafType === first.leafType
-					) {
-						samples += cur[j]!.samples;
-						stepMap[cur[j]!.pos] = outIdx;
-						j++;
-					}
-					nextCur.push({
-						frames: first.frames,
-						comm: first.comm,
-						leafType: first.leafType,
-						samples,
-						pos: outIdx,
-					});
-					i = j;
-					continue;
-				}
-				const next = first.frames[at]!;
-				let j = i;
-				let samples = 0n;
-				while (j < hi && cur[j]!.frames.length > at && cur[j]!.frames[at] === next) {
-					samples += cur[j]!.samples;
-					j++;
-				}
-				if (Number(samples) >= least && next !== rare) {
-					work.push({ lo: i, hi: j, at: at + 1 });
-					i = j;
-					continue;
-				}
-				if (!cutIdx) cutIdx = new Map();
-				const cutFrames = [...first.frames.slice(0, at), rare];
-				for (let k = i; k < j; k++) {
-					const st = cur[k]!;
-					const comm = at > 0 ? st.comm : "";
-					const key = keyOf(cutFrames, comm, st.leafType);
-					let outIdx = cutIdx.get(key);
-					if (outIdx === undefined) {
-						outIdx = nextCur.length;
-						cutIdx.set(key, outIdx);
-						nextCur.push({
-							frames: cutFrames,
-							comm,
-							leafType: st.leafType,
-							samples: 0n,
-							pos: outIdx,
-						});
-					}
-					nextCur[outIdx]!.samples += st.samples;
-					stepMap[st.pos] = outIdx;
-				}
-				i = j;
+	/** Where each of sorted is cut; undefined for one that is whole. */
+	const cutAt: (Cut | undefined)[] = Array.from({ length: sorted.length });
+	/** The branches that may be followed, the one to follow first last. */
+	const next: Branch[] = [];
+	const before = (a: Branch, b: Branch) =>
+		a.samples > b.samples || (a.samples === b.samples && a.lo < b.lo);
+	const push = (b: Branch) => {
+		let lo = 0;
+		let hi = next.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			if (before(next[mid]!, b)) hi = mid;
+			else lo = mid + 1;
+		}
+		next.splice(lo, 0, b);
+	};
+	const branch = (from: Cut, lo: number, hi: number) => {
+		let i = lo;
+		while (i < hi && sorted[i]!.frames.length === from.at) i++; // they end here
+		while (i < hi) {
+			const b: Branch = { from, lo: i, hi: i, samples: 0 };
+			const frame = sorted[i]!.frames[from.at]!;
+			while (b.hi < hi && sorted[b.hi]!.frames[from.at] === frame) {
+				b.samples += Number(sorted[b.hi]!.samples);
+				cutAt[b.hi++] = from;
 			}
+			i = b.hi;
+			if (frame !== rare && b.samples >= 0.5) push(b);
 		}
-		for (let i = 0; i < origToCur.length; i++) {
-			origToCur[i] = stepMap[origToCur[i]!]!;
-		}
-		cur = nextCur;
-		if (cur.length <= cap || least > total) break;
-		least = Math.max(2 * least, total / (4 * cap));
-	}
+	};
 
-	const entries = cur.map((it, curIdx) => ({
-		curIdx,
-		stack: create(FoldedStackSchema, {
-			frames: it.frames,
-			samples: it.samples,
-			leafType: it.leafType,
-			comm: it.comm,
-		}),
-	}));
-	entries.sort((a, b) => {
-		if (a.stack.samples !== b.stack.samples) return a.stack.samples > b.stack.samples ? -1 : 1;
-		const fc = compareFrames(a.stack.frames, b.stack.frames);
-		if (fc !== 0) return fc;
-		if (a.stack.comm !== b.stack.comm) return a.stack.comm < b.stack.comm ? -1 : 1;
-		return a.stack.leafType < b.stack.leafType ? -1 : a.stack.leafType > b.stack.leafType ? 1 : 0;
+	const root: Cut = { at: 0, comms: false, kinds: kindsOf(0, sorted.length, false) };
+	let count = root.kinds.size;
+	const follow = (b: Branch) => {
+		const at = b.from.at + 1;
+		let ended = b.lo;
+		while (ended < b.hi && sorted[ended]!.frames.length === at) ended++;
+		const gone = kindsOf(b.lo, b.hi, b.from.comms);
+		let freed = 0;
+		for (const [kind, n] of gone) if (b.from.kinds.get(kind) === n) freed++;
+		for (const comms of [true, false]) {
+			const to: Cut = { at, comms, kinds: kindsOf(ended, b.hi, comms) };
+			const more = wholes(b.lo, ended) + to.kinds.size - freed;
+			if (more > 0 && count + more > cap) continue;
+			count += more;
+			for (const [kind, n] of gone) {
+				const left = b.from.kinds.get(kind)! - n;
+				if (left === 0) b.from.kinds.delete(kind);
+				else b.from.kinds.set(kind, left);
+			}
+			for (let i = b.lo; i < ended; i++) cutAt[i] = undefined;
+			branch(to, b.lo, b.hi);
+			return;
+		}
+	};
+	branch(root, 0, sorted.length);
+	const named = Math.min(Math.floor(cap / CONDENSE_NAMED), next.length);
+	for (const b of next.splice(next.length - named, named).reverse()) follow(b);
+	for (let b = next.pop(); b; b = next.pop()) follow(b);
+
+	const out = new Map<string, FoldedStack>();
+	const became = sorted.map((st, i) => {
+		const cut = cutAt[i];
+		const frames = cut ? [...st.frames.slice(0, cut.at), rare] : st.frames;
+		const comm = cut && !cut.comms ? "" : st.comm;
+		const key = `${frames.join(",")}\0${comm}\0${st.leafType}`;
+		let into = out.get(key);
+		if (!into) {
+			into = create(FoldedStackSchema, { frames, samples: 0n, leafType: st.leafType, comm });
+			out.set(key, into);
+		}
+		into.samples += st.samples;
+		return into;
 	});
-	const curToFinal = new Int32Array(cur.length);
-	const outStacks = entries.map((e, i) => {
-		curToFinal[e.curIdx] = i;
-		return e.stack;
-	});
-	const origToOut = origToCur.map((cIdx) => curToFinal[cIdx]!);
-	return { stacks: outStacks, origToOut };
+	const condensed = [...out.values()].sort((a, b) =>
+		a.samples !== b.samples ? (a.samples > b.samples ? -1 : 1) : compareStacks(a, b),
+	);
+	const index = new Map(condensed.map((st, i) => [st, i]));
+	const origToOut: number[] = Array.from({ length: stacks.length });
+	order.forEach((orig, i) => (origToOut[orig] = index.get(became[i]!)!));
+	return { stacks: condensed, origToOut };
+}
+
+/** As Go's flame sorts stacks: by frames, then process, then type of leaf. */
+function compareStacks(a: FoldedStack, b: FoldedStack): number {
+	const fc = compareFrames(a.frames, b.frames);
+	if (fc !== 0) return fc;
+	if (a.comm !== b.comm) return a.comm < b.comm ? -1 : 1;
+	return a.leafType < b.leafType ? -1 : a.leafType > b.leafType ? 1 : 0;
 }
 
 /**

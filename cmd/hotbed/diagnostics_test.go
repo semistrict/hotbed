@@ -320,8 +320,8 @@ func TestProfileOfDeepStacksE2E(t *testing.T) {
 	if live.TotalSamples != 1000 || len(live.Stacks) != 200 {
 		t.Fatalf("live profile has %d samples and %d stacks, want 1000 and 200", live.TotalSamples, len(live.Stacks))
 	}
-	code, folded, _ := c.hotbed("profile", cmd.Id, "--format", "folded")
-	if lines := strings.Split(strings.TrimSpace(folded), "\n"); code != 0 || len(lines) != 200 || strings.Count(lines[0], ";") != 149 {
+	code, folded, _ := c.hotbed("profile", cmd.Id, "--format", "folded", "--limit", "1000")
+	if lines := strings.Split(strings.TrimSpace(folded), "\n"); code != 0 || len(lines) != 1000 || strings.Count(lines[0], ";") != 149 {
 		t.Fatalf("profile --format folded: code=%d, %d lines", code, len(lines))
 	}
 

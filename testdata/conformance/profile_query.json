@@ -1157,15 +1157,16 @@
         "userSamples": 31,
         "frames": [
           {"name": "[rare stacks]", "module": "", "frameType": "unknown", "sourceFile": "", "sourceLine": 0},
+          {"name": "a;b", "module": "libsemi.so", "frameType": "native", "sourceFile": "", "sourceLine": 0},
+          {"name": "mystery", "module": "?", "frameType": "unknown", "sourceFile": "", "sourceLine": 0},
           {"name": "runtime.mallocgc", "module": "app", "frameType": "go", "sourceFile": "", "sourceLine": 0},
-          {"name": "do_sys_open", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0},
-          {"name": "mystery", "module": "?", "frameType": "unknown", "sourceFile": "", "sourceLine": 0}
+          {"name": "do_sys_open", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0}
         ],
         "folded": [
           "[rare stacks] 18 go ",
           "[rare stacks] 11 native ",
           "[rare stacks] 7 kernel ",
-          "[rare stacks] 2 unknown "
+          "a:b;mystery 2 unknown node"
         ],
         "topFunctions": [
           {"frame": "runtime.mallocgc", "selfSamples": 14, "totalSamples": 14, "selfPct": 36.8421052631579, "totalPct": 36.8421052631579}
@@ -1189,16 +1190,17 @@
         "userSamples": 31,
         "frames": [
           {"name": "[rare stacks]", "module": "", "frameType": "unknown", "sourceFile": "", "sourceLine": 0},
+          {"name": "a;b", "module": "libsemi.so", "frameType": "native", "sourceFile": "", "sourceLine": 0},
+          {"name": "mystery", "module": "?", "frameType": "unknown", "sourceFile": "", "sourceLine": 0},
           {"name": "runtime.mallocgc", "module": "app", "frameType": "go", "sourceFile": "", "sourceLine": 0},
           {"name": "do_sys_open", "module": "libc.so.6", "frameType": "native", "sourceFile": "", "sourceLine": 0},
-          {"name": "do_sys_open", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0},
-          {"name": "mystery", "module": "?", "frameType": "unknown", "sourceFile": "", "sourceLine": 0}
+          {"name": "do_sys_open", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0}
         ],
         "folded": [
           "[rare stacks] 18 go ",
           "[rare stacks] 11 native ",
           "[rare stacks] 7 kernel ",
-          "[rare stacks] 2 unknown "
+          "a:b;mystery 2 unknown node"
         ],
         "topFunctions": [
           {"frame": "runtime.mallocgc", "selfSamples": 14, "totalSamples": 14, "selfPct": 36.8421052631579, "totalPct": 36.8421052631579},
@@ -1225,22 +1227,24 @@
           {"name": "[rare stacks]", "module": "", "frameType": "unknown", "sourceFile": "", "sourceLine": 0},
           {"name": "main.handler", "module": "app", "frameType": "go", "sourceFile": "main.go", "sourceLine": 42},
           {"name": "runtime.mallocgc", "module": "app", "frameType": "go", "sourceFile": "", "sourceLine": 0},
+          {"name": "main", "module": "app", "frameType": "go", "sourceFile": "main.go", "sourceLine": 5},
+          {"name": "main", "module": "app", "frameType": "native", "sourceFile": "main.c", "sourceLine": 10},
+          {"name": "tcp_sendmsg_[k]", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0},
+          {"name": "ksys_write", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0},
+          {"name": "a;b", "module": "libsemi.so", "frameType": "native", "sourceFile": "", "sourceLine": 0},
+          {"name": "mystery", "module": "?", "frameType": "unknown", "sourceFile": "", "sourceLine": 0},
           {"name": "do_sys_open", "module": "libc.so.6", "frameType": "native", "sourceFile": "", "sourceLine": 0},
           {"name": "do_sys_open", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0},
-          {"name": "main", "module": "app", "frameType": "go", "sourceFile": "main.go", "sourceLine": 5},
-          {"name": "", "module": "libc.so.6", "frameType": "native", "sourceFile": "", "sourceLine": 0},
-          {"name": "main", "module": "app", "frameType": "native", "sourceFile": "main.c", "sourceLine": 10},
-          {"name": "ksys_write", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0},
-          {"name": "mystery", "module": "?", "frameType": "unknown", "sourceFile": "", "sourceLine": 0}
+          {"name": "", "module": "libc.so.6", "frameType": "native", "sourceFile": "", "sourceLine": 0}
         ],
         "folded": [
           "[rare stacks] 11 native ",
           "main.handler;runtime.mallocgc 7 go alt",
           "main.handler;runtime.mallocgc 7 go go",
           "[rare stacks] 5 kernel ",
-          "[rare stacks] 4 go ",
-          "main.handler;[rare stacks] 2 kernel go",
-          "[rare stacks] 2 unknown "
+          "main;main;main 4 go go",
+          "main.handler;tcp_sendmsg_[k];ksys_write_[k] 2 kernel go",
+          "a:b;mystery 2 unknown node"
         ],
         "topFunctions": [
           {"frame": "runtime.mallocgc", "selfSamples": 14, "totalSamples": 14, "selfPct": 36.8421052631579, "totalPct": 36.8421052631579},
@@ -1357,16 +1361,17 @@
         "userSamples": 24,
         "frames": [
           {"name": "[rare stacks]", "module": "", "frameType": "unknown", "sourceFile": "", "sourceLine": 0},
+          {"name": "a;b", "module": "libsemi.so", "frameType": "native", "sourceFile": "", "sourceLine": 0},
+          {"name": "mystery", "module": "?", "frameType": "unknown", "sourceFile": "", "sourceLine": 0},
           {"name": "runtime.mallocgc", "module": "app", "frameType": "go", "sourceFile": "", "sourceLine": 0},
           {"name": "do_sys_open", "module": "libc.so.6", "frameType": "native", "sourceFile": "", "sourceLine": 0},
-          {"name": "main", "module": "app", "frameType": "go", "sourceFile": "main.go", "sourceLine": 5},
-          {"name": "mystery", "module": "?", "frameType": "unknown", "sourceFile": "", "sourceLine": 0}
+          {"name": "main", "module": "app", "frameType": "go", "sourceFile": "main.go", "sourceLine": 5}
         ],
         "folded": [
           "[rare stacks] 14 go ",
           "[rare stacks] 8 native ",
-          "[rare stacks] 2 kernel ",
-          "[rare stacks] 2 unknown "
+          "a:b;mystery 2 unknown node",
+          "[rare stacks] 2 kernel "
         ],
         "topFunctions": [
           {"frame": "runtime.mallocgc", "selfSamples": 10, "totalSamples": 10, "selfPct": 38.46153846153846, "totalPct": 38.46153846153846},
@@ -1374,8 +1379,8 @@
           {"frame": "main", "selfSamples": 4, "totalSamples": 4, "selfPct": 15.384615384615385, "totalPct": 15.384615384615385}
         ],
         "buckets": [
-          {"t": 6000, "samples": 9, "topFrame": "runtime.mallocgc", "stackIndexes": [0, 2], "stackSamples": [7, 2]},
-          {"t": 11000, "samples": 4, "topFrame": "mystery", "stackIndexes": [1, 3], "stackSamples": [2, 2]},
+          {"t": 6000, "samples": 9, "topFrame": "runtime.mallocgc", "stackIndexes": [0, 3], "stackSamples": [7, 2]},
+          {"t": 11000, "samples": 4, "topFrame": "mystery", "stackIndexes": [1, 2], "stackSamples": [2, 2]},
           {"t": 16000, "samples": 13, "topFrame": "runtime.mallocgc", "stackIndexes": [0, 1], "stackSamples": [7, 6]},
           {"t": 21000, "samples": 0, "topFrame": null, "stackIndexes": [], "stackSamples": []}
         ]

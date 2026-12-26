@@ -8,13 +8,7 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
-func key(ids ...uint32) string {
-	var k []byte
-	for _, id := range ids {
-		k = AppendID(k, id)
-	}
-	return string(k)
-}
+func key(ids ...uint32) string { return Key(ids) }
 
 // Folded stacks come most sampled first, ties by frames then process.
 func TestStacksFolded(t *testing.T) {

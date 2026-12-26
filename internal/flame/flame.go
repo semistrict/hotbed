@@ -81,16 +81,23 @@ func (t *Table) Rebase(from []*pb.ProfileFrame, stacks []*pb.FoldedStack, fns []
 }
 
 // AppendID appends a frame index to a stack's key: the four bytes of each
-// of its frames' indexes, root first, a string a map can be keyed by.
-func AppendID(key []byte, id uint32) []byte { return binary.LittleEndian.AppendUint32(key, id) }
+// of its frames' indexes, root first, a string a map can be keyed by. Keys
+// sort as their indexes do.
+func AppendID(key []byte, id uint32) []byte { return binary.BigEndian.AppendUint32(key, id) }
+
+// Key is the stack of these frame indexes as AppendID makes it.
+func Key(ids []uint32) string {
+	key := make([]byte, 0, 4*len(ids))
+	for _, id := range ids {
+		key = AppendID(key, id)
+	}
+	return string(key)
+}
 
 // IDs are the frame indexes of a key AppendID built.
 func IDs(key string) []uint32 {
-	ids := make([]uint32, len(key)/4)
-	for i := range ids {
-		off := 4 * i
-		ids[i] = uint32(key[off]) | uint32(key[off+1])<<8 | uint32(key[off+2])<<16 | uint32(key[off+3])<<24
-	}
+	ids := make([]uint32, 0, len(key)/4)
+	ForEachID(key, func(id uint32) { ids = append(ids, id) })
 	return ids
 }
 
@@ -98,7 +105,7 @@ func IDs(key string) []uint32 {
 // allocating a temporary []uint32 slice.
 func ForEachID(key string, fn func(uint32)) {
 	for off := 0; off+4 <= len(key); off += 4 {
-		fn(uint32(key[off]) | uint32(key[off+1])<<8 | uint32(key[off+2])<<16 | uint32(key[off+3])<<24)
+		fn(uint32(key[off])<<24 | uint32(key[off+1])<<16 | uint32(key[off+2])<<8 | uint32(key[off+3]))
 	}
 }
 

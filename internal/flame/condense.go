@@ -2,6 +2,7 @@ package flame
 
 import (
 	"cmp"
+	"container/heap"
 	"math"
 	"slices"
 
@@ -23,32 +24,72 @@ type Weighted struct {
 	Samples float64
 }
 
-// Condense returns about limit stacks at most that account for every sample
-// of stacks, which it reorders; ones alike become one. Nearly all stacks of a big build differ, so
-// leaving out the rarest would lose most of its samples. Instead, where the
-// stacks that go on alike have too few samples together, they are cut and end
-// in the frame rare, which keeps every caller's share right.
+// condenseNamed is which part of the limit root frames have the first claim to.
+// cf-controller's profile-query.ts condenses as Condense does and has the same.
+const condenseNamed = 8
+
+// Condense returns limit stacks at most that account for every sample of
+// stacks, which it reorders; ones alike become one. Nearly all stacks of a big
+// build differ, so leaving out the rarest would lose most of its samples.
+// Instead it follows the stacks from their roots, always on along those with
+// most samples together, for as long as limit has room for where they part.
+// Those it does not follow are cut there and end in the frame rare, which
+// keeps every caller's share right. Less than half a sample is not worth
+// following.
 //
-// It cuts nothing worth half a sample while limit allows. Under a limit too
-// small for even one stack, all of them end up in rare, one for each type of
+// An eighth of limit goes to the root frames with most samples before anything
+// is followed further. A node's stacks are rooted at the program they ran in: a
+// few with a lot below them would otherwise leave the others no names.
+//
+// Under a limit too small for even one stack, there is one for each type of
 // leaf.
 func Condense(stacks []Weighted, limit int, rare uint32) []Weighted {
-	limit = max(limit, 1)
-	total := 0.0
-	for _, st := range stacks {
-		total += st.Samples
+	return condense(stacks, limit, rare).condensed()
+}
+
+func condense(stacks []Weighted, limit int, rare uint32) *condenser {
+	c := newCondenser(stacks, max(limit, 1), rare)
+	root := &cut{}
+	root.kinds = c.kindsOf(0, len(c.stacks), false)
+	c.count = len(root.kinds)
+	c.branch(root, 0, len(c.stacks))
+	roots := c.next
+	slices.SortFunc(roots, branch.compare)
+	named := min(max(limit, 1)/condenseNamed, len(roots))
+	c.next = slices.Clone(roots[named:])
+	for _, b := range roots[:named] {
+		c.follow(b)
 	}
-	c := condenser{least: 0.5, rare: string(AppendID(nil, rare))}
-	for {
-		slices.SortFunc(stacks, compareWeighted)
-		c.out = nil
-		c.condense(stacks, 0)
-		stacks = c.out
-		if len(stacks) <= limit || c.least > total {
-			return stacks
-		}
-		c.least = max(2*c.least, total/float64(4*limit))
+	heap.Init(&c.next)
+	for len(c.next) > 0 {
+		c.follow(heap.Pop(&c.next).(branch))
 	}
+	return c
+}
+
+// CondenseStacks is Condense for stacks of whole samples, most sampled first,
+// with the index among them of the one each of stacks became part of.
+func CondenseStacks(stacks []*pb.FoldedStack, limit int, rare uint32) (condensed []*pb.FoldedStack, into []int) {
+	weighted := make([]Weighted, len(stacks))
+	for i, st := range stacks {
+		weighted[i] = Weighted{StackKey{Frames: Key(st.Frames), LeafType: st.LeafType, Comm: st.Comm}, float64(st.Samples)}
+	}
+	whole := Stacks{}
+	became := make(map[StackKey]StackKey, len(stacks))
+	condense(slices.Clone(weighted), limit, rare).each(func(st Weighted, as StackKey) {
+		whole[as] += int64(math.Round(st.Samples))
+		became[st.StackKey] = as
+	})
+	condensed = whole.Folded()
+	at := make(map[StackKey]int, len(condensed))
+	for i, st := range condensed {
+		at[StackKey{Frames: Key(st.Frames), LeafType: st.LeafType, Comm: st.Comm}] = i
+	}
+	into = make([]int, len(stacks))
+	for i, st := range weighted {
+		into[i] = at[became[st.StackKey]]
+	}
+	return condensed, into
 }
 
 func compareWeighted(a, b Weighted) int {
@@ -75,201 +116,184 @@ func Round(stacks []Weighted) []*pb.FoldedStack {
 // frameLen is how many bytes of a key AppendID gives each frame.
 const frameLen = 4
 
+// cut is where stacks that began alike part, or end.
+type cut struct {
+	at int // how many bytes of their frames are alike
+	// comms says that those cut here are kept apart by process. Else each
+	// goes without the name of its own: they are of too many.
+	comms bool
+	// kinds counts the stacks cut here by what is left of them, which is one
+	// stack for each kind.
+	kinds map[int32]int
+}
+
+// branch is the stacks from lo to before hi, which were cut at from and are
+// alike for one frame more.
+type branch struct {
+	from    *cut
+	lo, hi  int
+	samples float64
+}
+
+// compare puts the branch to follow first first.
+func (b branch) compare(o branch) int {
+	return cmp.Or(cmp.Compare(o.samples, b.samples), cmp.Compare(b.lo, o.lo))
+}
+
+type branches []branch
+
+func (s branches) Len() int           { return len(s) }
+func (s branches) Less(i, j int) bool { return s[i].compare(s[j]) < 0 }
+func (s branches) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
+func (s *branches) Push(b any)        { *s = append(*s, b.(branch)) }
+func (s *branches) Pop() any {
+	last := len(*s) - 1
+	b := (*s)[last]
+	*s = (*s)[:last]
+	return b
+}
+
 type condenser struct {
-	least float64
-	rare  string
-	out   []Weighted
+	limit  int
+	rare   string
+	stacks []Weighted // sorted, no two the same
+	// kind and mixed are what is left of each of stacks where it is cut, its
+	// type of leaf, with its process and without.
+	kind, mixed []int32
+
+	count int        // how many stacks there are by now
+	next  branches   // those that may be followed
+	left  []branch   // those that stay cut
+	whole []Weighted // those that ended before they were cut
 }
 
-// condense adds to c.out what becomes of stacks, which are sorted and alike in
-// the first at bytes of their frames. Iterative (no call-stack recursion) so a
-// deeply nested stack can never overflow the goroutine stack (#20268).
-func (c *condenser) condense(stacks []Weighted, at int) {
-	type span struct {
-		stacks []Weighted
-		at     int
-	}
-	work := []span{{stacks: stacks, at: at}}
-	for len(work) > 0 {
-		cur := work[len(work)-1]
-		work = work[:len(work)-1]
-		s, depth := cur.stacks, cur.at
-		var cut map[StackKey]float64
-		for len(s) > 0 {
-			if len(s[0].Frames) == depth {
-				whole := s[0]
-				for s = s[1:]; len(s) > 0 && s[0].StackKey == whole.StackKey; s = s[1:] {
-					whole.Samples += s[0].Samples
-				}
-				c.out = append(c.out, whole)
-				continue
-			}
-			next := s[0].Frames[depth : depth+frameLen]
-			n, samples := 0, 0.0
-			for n < len(s) && s[n].Frames[depth:depth+frameLen] == next {
-				samples += s[n].Samples
-				n++
-			}
-			alike := s[:n]
-			s = s[n:]
-			// Those cut before join those cut now, whatever they add up to.
-			if samples >= c.least && next != c.rare {
-				work = append(work, span{stacks: alike, at: depth + frameLen})
-				continue
-			}
-			if cut == nil {
-				cut = map[StackKey]float64{}
-			}
-			for _, st := range alike {
-				k := StackKey{Frames: st.Frames[:depth] + c.rare, LeafType: st.LeafType}
-				if depth > 0 { // else they are of many processes
-					k.Comm = st.Comm
-				}
-				cut[k] += st.Samples
-			}
+func newCondenser(stacks []Weighted, limit int, rare uint32) *condenser {
+	slices.SortFunc(stacks, compareWeighted)
+	n := 0
+	for _, st := range stacks {
+		if n > 0 && stacks[n-1].StackKey == st.StackKey {
+			stacks[n-1].Samples += st.Samples
+			continue
 		}
-		for k, samples := range cut {
-			c.out = append(c.out, Weighted{StackKey: k, Samples: samples})
+		stacks[n] = st
+		n++
+	}
+	stacks = stacks[:n]
+	c := &condenser{limit: limit, rare: string(AppendID(nil, rare)), stacks: stacks, kind: make([]int32, n), mixed: make([]int32, n)}
+	ids := map[[2]string]int32{}
+	id := func(leafType, comm string) int32 {
+		k := [2]string{leafType, comm}
+		if _, known := ids[k]; !known {
+			ids[k] = int32(len(ids))
 		}
+		return ids[k]
 	}
-}
-
-// CondenseStacks condenses integer-sampled stacks to about limit stacks at
-// most using the same prefix-cutting rule as Condense, keeping every sample
-// and returning (out, origToOut) where out is sorted most-sampled first (ties
-// by frames, comm, leafType) and origToOut[i] is the index in out that
-// received stacks[i]'s samples.
-func CondenseStacks(stacks []*pb.FoldedStack, limit int, rare uint32) ([]*pb.FoldedStack, []int) {
-	if len(stacks) == 0 {
-		return nil, nil
-	}
-	limit = max(limit, 1)
-	type item struct {
-		key     StackKey
-		samples int64
-		pos     int // index in cur before sorting
-	}
-	cur := make([]item, len(stacks))
-	origToCur := make([]int, len(stacks))
-	total := 0.0
 	for i, st := range stacks {
-		var kb []byte
-		for _, id := range st.Frames {
-			kb = AppendID(kb, id)
-		}
-		cur[i] = item{
-			key:     StackKey{Frames: string(kb), LeafType: st.LeafType, Comm: st.Comm},
-			samples: st.Samples,
-			pos:     i,
-		}
-		origToCur[i] = i
-		total += float64(st.Samples)
+		c.kind[i], c.mixed[i] = id(st.LeafType, st.Comm), id(st.LeafType, "")
 	}
-	rareBytes := string(AppendID(nil, rare))
-	least := 0.5
-	for {
-		slices.SortFunc(cur, func(a, b item) int {
-			return cmp.Or(cmp.Compare(a.key.Frames, b.key.Frames), cmp.Compare(a.key.Comm, b.key.Comm), cmp.Compare(a.key.LeafType, b.key.LeafType))
-		})
-		stepMap := make([]int, len(cur))
-		var nextCur []item
-		type span struct {
-			slice []item
-			at    int
+	return c
+}
+
+// kindsOf counts the stacks from lo to before hi by kind.
+func (c *condenser) kindsOf(lo, hi int, comms bool) map[int32]int {
+	of := c.mixed
+	if comms {
+		of = c.kind
+	}
+	kinds := map[int32]int{}
+	for lo < hi {
+		n := lo + 1
+		for n < hi && of[n] == of[lo] {
+			n++
 		}
-		work := []span{{slice: cur, at: 0}}
-		for len(work) > 0 {
-			sp := work[len(work)-1]
-			work = work[:len(work)-1]
-			slice, at := sp.slice, sp.at
-			var cutIdx map[StackKey]int
-			for len(slice) > 0 {
-				if len(slice[0].key.Frames) == at {
-					outIdx := len(nextCur)
-					whole := item{key: slice[0].key, samples: slice[0].samples, pos: outIdx}
-					stepMap[slice[0].pos] = outIdx
-					for slice = slice[1:]; len(slice) > 0 && slice[0].key == whole.key; slice = slice[1:] {
-						whole.samples += slice[0].samples
-						stepMap[slice[0].pos] = outIdx
-					}
-					nextCur = append(nextCur, whole)
-					continue
-				}
-				next := slice[0].key.Frames[at : at+frameLen]
-				n := 0
-				var samples int64
-				for n < len(slice) && slice[n].key.Frames[at:at+frameLen] == next {
-					samples += slice[n].samples
-					n++
-				}
-				alike := slice[:n]
-				slice = slice[n:]
-				if float64(samples) >= least && next != rareBytes {
-					work = append(work, span{slice: alike, at: at + frameLen})
-					continue
-				}
-				if cutIdx == nil {
-					cutIdx = map[StackKey]int{}
-				}
-				for _, st := range alike {
-					k := StackKey{Frames: st.key.Frames[:at] + rareBytes, LeafType: st.key.LeafType}
-					if at > 0 {
-						k.Comm = st.key.Comm
-					}
-					outIdx, ok := cutIdx[k]
-					if !ok {
-						outIdx = len(nextCur)
-						cutIdx[k] = outIdx
-						nextCur = append(nextCur, item{key: k, pos: outIdx})
-					}
-					nextCur[outIdx].samples += st.samples
-					stepMap[st.pos] = outIdx
-				}
+		kinds[of[lo]] += n - lo
+		lo = n
+	}
+	return kinds
+}
+
+// branch adds the branches that the stacks from lo to before hi, cut at from,
+// part into.
+func (c *condenser) branch(from *cut, lo, hi int) {
+	for lo < hi && len(c.stacks[lo].Frames) == from.at { // they end here
+		c.whole = append(c.whole, c.stacks[lo])
+		lo++
+	}
+	for lo < hi {
+		next := c.stacks[lo].Frames[from.at : from.at+frameLen]
+		b := branch{from: from, lo: lo}
+		for lo < hi && c.stacks[lo].Frames[from.at:from.at+frameLen] == next {
+			b.samples += c.stacks[lo].Samples
+			lo++
+		}
+		b.hi = lo
+		if next == c.rare || b.samples < 0.5 {
+			c.left = append(c.left, b)
+			continue
+		}
+		heap.Push(&c.next, b)
+	}
+}
+
+// follow keeps one frame more of b's stacks, if there is room.
+func (c *condenser) follow(b branch) {
+	to := &cut{at: b.from.at + frameLen}
+	ended := b.lo // the ones that end there come first
+	for ended < b.hi && len(c.stacks[ended].Frames) == to.at {
+		ended++
+	}
+	freed := 0
+	gone := c.kindsOf(b.lo, b.hi, b.from.comms)
+	for kind, n := range gone {
+		if b.from.kinds[kind] == n {
+			freed++
+		}
+	}
+	for _, to.comms = range []bool{true, false} {
+		to.kinds = c.kindsOf(ended, b.hi, to.comms)
+		more := ended - b.lo + len(to.kinds) - freed
+		if more > 0 && c.count+more > c.limit {
+			continue
+		}
+		c.count += more
+		for kind, n := range gone {
+			if b.from.kinds[kind] -= n; b.from.kinds[kind] == 0 {
+				delete(b.from.kinds, kind)
 			}
 		}
-		for i, cIdx := range origToCur {
-			origToCur[i] = stepMap[cIdx]
-		}
-		cur = nextCur
-		if len(cur) <= limit || least > total {
-			break
-		}
-		least = max(2*least, total/float64(4*limit))
+		c.branch(to, b.lo, b.hi)
+		return
 	}
+	c.left = append(c.left, b)
+}
 
-	type outEntry struct {
-		curIdx int
-		stack  *pb.FoldedStack
+// each calls fn with each of the stacks, which are no longer in the caller's
+// order, and the one it became part of.
+func (c *condenser) each(fn func(st Weighted, as StackKey)) {
+	for _, st := range c.whole {
+		fn(st, st.StackKey)
 	}
-	entries := make([]outEntry, len(cur))
-	for i, it := range cur {
-		entries[i] = outEntry{
-			curIdx: i,
-			stack: &pb.FoldedStack{
-				Frames:   IDs(it.key.Frames),
-				Samples:  it.samples,
-				LeafType: it.key.LeafType,
-				Comm:     it.key.Comm,
-			},
+	for _, b := range c.left {
+		var as StackKey
+		for i, st := range c.stacks[b.lo:b.hi] {
+			if i == 0 {
+				as.Frames = st.Frames[:b.from.at] + c.rare
+			}
+			as.LeafType = st.LeafType
+			if b.from.comms {
+				as.Comm = st.Comm
+			}
+			fn(st, as)
 		}
 	}
-	slices.SortFunc(entries, func(a, b outEntry) int {
-		return cmp.Or(
-			cmp.Compare(b.stack.Samples, a.stack.Samples),
-			slices.Compare(a.stack.Frames, b.stack.Frames),
-			cmp.Compare(a.stack.Comm, b.stack.Comm),
-			cmp.Compare(a.stack.LeafType, b.stack.LeafType),
-		)
-	})
-	curToFinal := make([]int, len(cur))
-	out := make([]*pb.FoldedStack, len(entries))
-	for i, e := range entries {
-		curToFinal[e.curIdx] = i
-		out[i] = e.stack
+}
+
+func (c *condenser) condensed() []Weighted {
+	stacks := map[StackKey]float64{}
+	c.each(func(st Weighted, as StackKey) { stacks[as] += st.Samples })
+	out := make([]Weighted, 0, len(stacks))
+	for k, samples := range stacks {
+		out = append(out, Weighted{StackKey: k, Samples: samples})
 	}
-	origToOut := make([]int, len(stacks))
-	for i, cIdx := range origToCur {
-		origToOut[i] = curToFinal[cIdx]
-	}
-	return out, origToOut
+	return out
 }
