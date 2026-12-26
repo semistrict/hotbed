@@ -3868,8 +3868,15 @@ export function createWorkspaceService(
 					) {
 						const now = Date.now();
 						if (unreachableSince === 0) unreachableSince = now;
-						const retryDeadline = Math.min(
+						// Allow a short post-deadline reconnect window (within the caller's
+						// answerBy budget) so a brief worker/controller rollover right at the
+						// end of a slice doesn't fail with WORKER_UNREACHABLE.
+						const sliceReconnectCap = Math.max(
 							deadline,
+							Math.min(deadline + 5_000, answerBy - WORKER_RPC_TIMEOUT_MS),
+						);
+						const retryDeadline = Math.min(
+							sliceReconnectCap,
 							unreachableSince + QUERY_OUTPUT_RECONNECT_GRACE_MS,
 						);
 						const left = retryDeadline - now;

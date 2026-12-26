@@ -507,6 +507,96 @@ func TestOutputBoundedRetriesServerDeadlineAndPlainWorkerUnreachable(t *testing.
 	}
 }
 
+// A transient worker/controller disconnect that arrives right as --timeout
+// expires (e.g. a controller deploy or worker upgrade on the final slice)
+// must still be retried within queryOutputFinalGrace to return the final
+// snapshot, while a persistently unreachable worker still fails promptly
+// once queryOutputFinalGrace elapses rather than stalling for peerRideOut.
+func TestOutputWaitRidesOutWorkerDisconnectAtDeadline(t *testing.T) {
+	origSlice, origGrace, origFinal, origRetry := queryOutputSlice, queryOutputSliceGrace, queryOutputFinalGrace, queryOutputRetryDelay
+	queryOutputSlice = time.Second
+	queryOutputSliceGrace = 2 * time.Second
+	queryOutputFinalGrace = 2 * time.Second
+	queryOutputRetryDelay = 20 * time.Millisecond
+	t.Cleanup(func() {
+		queryOutputSlice, queryOutputSliceGrace, queryOutputFinalGrace, queryOutputRetryDelay = origSlice, origGrace, origFinal, origRetry
+	})
+
+	c := newCluster(t)
+	c.cli.rideOut = 10 * time.Second
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "grace-elk")
+	c.workspace("grace-elk", nil)
+
+	var cmd pb.Command
+	c.ok(&cmd, "run", "-s", "grace-elk", "-r", "app", "--detach", "-d", "final-slice disconnect job", "--mem", "256M", "--", "sh", "-c", "echo alpha; echo beta")
+	c.eventually("command finishes", func() bool {
+		got, ok := c.engine().Command(cmd.Id)
+		return ok && got.State == pb.CommandState_COMMAND_STATE_SUCCEEDED
+	})
+
+	detailBytes, err := proto.Marshal(&pb.ErrorInfo{
+		Code:      string(api.CodeWorkerUnreachable),
+		Retryable: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errPayload := fmt.Sprintf(
+		`{"code":"unavailable","message":"vultr-ord-b92f disconnected","details":[{"type":"hotbed.v1.ErrorInfo","value":%q}]}`,
+		base64.RawStdEncoding.EncodeToString(detailBytes),
+	)
+
+	// 1. Transient disconnect arrives after the 1s --timeout has elapsed:
+	// queryOutputBounded must retry once within queryOutputFinalGrace and succeed.
+	var calls atomic.Int32
+	origHandler := *c.handler.Load()
+	var transientHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hotbed.v1.WorkspaceService/QueryOutput" && calls.Add(1) == 1 {
+			time.Sleep(1100 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(errPayload))
+			return
+		}
+		origHandler.ServeHTTP(w, r)
+	})
+	c.handler.Store(&transientHandler)
+
+	var q pb.OutputQuery
+	c.ok(&q, "output", cmd.Id, "--wait", "--timeout", "1")
+	if calls.Load() < 2 {
+		t.Fatalf("expected post-deadline retry after worker disconnect, got %d calls", calls.Load())
+	}
+	if q.State != pb.CommandState_COMMAND_STATE_SUCCEEDED || q.TotalLines != 2 {
+		t.Fatalf("output --wait = %+v, want SUCCEEDED with 2 lines", &q)
+	}
+
+	// 2. Persistent disconnect must fail once queryOutputFinalGrace elapses,
+	// not hang for the full 10s rideOut.
+	queryOutputFinalGrace = 150 * time.Millisecond
+	var persistentHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hotbed.v1.WorkspaceService/QueryOutput" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(errPayload))
+			return
+		}
+		origHandler.ServeHTTP(w, r)
+	})
+	c.handler.Store(&persistentHandler)
+
+	start := time.Now()
+	code, ae := c.fails("output", cmd.Id, "--wait", "--timeout", "1")
+	elapsed := time.Since(start)
+	if code != exitError || ae.Code != api.CodeWorkerUnreachable {
+		t.Fatalf("persistent disconnect: exit %d, %+v; want WORKER_UNREACHABLE", code, ae)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("persistent disconnect took %v, expected bounded failure well before 10s rideOut", elapsed)
+	}
+}
+
 // A run with --max-output 0 streams output well past the 32 KiB default
 // verbatim without inserting truncation banners, and `hotbed logs` resumes
 // from its byte offset if the FollowLog stream fails with a retryable error.

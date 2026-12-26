@@ -324,6 +324,12 @@ var (
 	// network RTT, worker reconnects, and log scanning before the client treats
 	// the HTTP call as wedged, recycles its transport, and retries.
 	queryOutputSliceGrace = 35 * time.Second
+	// queryOutputFinalGrace bounds how long queryOutputBounded rides out a
+	// transient worker/controller disconnect that lands right as --timeout
+	// expires (e.g. a controller deploy or worker upgrade on the final slice),
+	// so the caller gets the final output snapshot instead of WORKER_UNREACHABLE
+	// without stalling for the full peerRideOut if a worker is genuinely dead.
+	queryOutputFinalGrace = 15 * time.Second
 	queryOutputRetryDelay = time.Second
 )
 
@@ -368,7 +374,12 @@ func queryOutputBounded(
 		totalWait = time.Duration(req.TimeoutSeconds) * time.Second
 	}
 	deadline := time.Now().Add(totalWait)
+	finalDeadline := deadline
+	if rideOut > 0 {
+		finalDeadline = deadline.Add(min(rideOut, queryOutputFinalGrace))
+	}
 	var unreachableSince time.Time
+	var finalDeadlineRetry bool
 
 	for {
 		remaining := time.Until(deadline)
@@ -400,16 +411,21 @@ func queryOutputBounded(
 			if time.Now().Before(deadline) {
 				continue
 			}
+			if !finalDeadlineRetry && rideOut > 0 && time.Now().Before(finalDeadline) {
+				finalDeadlineRetry = true
+				continue
+			}
 			return nil, err
 		}
 		ae := api.FromConnect(err)
 		if rideOut > 0 && ae.Retryable && (ae.Code == api.CodeWorkerUnreachable || ae.Code == api.CodeControllerUnreachable) {
+			now := time.Now()
 			if unreachableSince.IsZero() {
-				unreachableSince = time.Now()
+				unreachableSince = now
 			}
-			if time.Since(unreachableSince) < rideOut && time.Now().Before(deadline) {
+			if now.Sub(unreachableSince) < rideOut && now.Before(finalDeadline) {
 				api.ResetClientTransport(hc)
-				delay := min(queryOutputRetryDelay, time.Until(deadline))
+				delay := min(queryOutputRetryDelay, finalDeadline.Sub(now))
 				select {
 				case <-ctx.Done():
 					return nil, ctx.Err()

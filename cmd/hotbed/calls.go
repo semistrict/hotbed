@@ -121,6 +121,7 @@ func (r *callRecord) end(ctx context.Context, code int, err error) {
 	}
 	r.note()
 	if r.file != nil {
+		_ = syscall.Flock(int(r.file.Fd()), syscall.LOCK_UN)
 		r.file.Close() // and so unlocked, to be sent
 	}
 }
@@ -229,6 +230,7 @@ func sendCallFiles(ctx context.Context, cl clients, files []string) error {
 	var over []*os.File // locked until sent, so that no other process sends them too
 	defer func() {
 		for _, f := range over {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 			f.Close()
 		}
 	}()

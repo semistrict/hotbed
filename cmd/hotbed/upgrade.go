@@ -94,6 +94,9 @@ func (f controllerClient) install(ctx context.Context, d deps, explicit bool, ge
 	for {
 		err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
+			// Explicitly unlock before closing: close() alone leaves an flock
+			// held while any concurrently forked child hasn't called execve yet.
+			defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }()
 			break
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
