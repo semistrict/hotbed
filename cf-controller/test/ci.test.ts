@@ -1951,6 +1951,101 @@ describe("CI multi-run fairness & global concurrency", () => {
 		expect(startedParents.get(schedSessId!)).toBe("");
 	});
 
+	it("onSessionPriorityChanged immediately clears CI launch backoff and releases capacityWaiters when lowered", async () => {
+		const run: CIRunRow = {
+			...mkRun("ci-backoff", 1000),
+			requestedSessionId: "ask-sess",
+		};
+		const job = mkJob("ci-backoff", "test", "queued", 1);
+		const runMap = new Map([[run.id, { ...run }]]);
+		const jobMap = new Map([[job.id, { ...job }]]);
+		const deletedWaiters: string[] = [];
+		const pending: Array<Promise<unknown>> = [];
+		let failFirst = true;
+		let attempts = 0;
+
+		const ctrl = {
+			now: () => 10_000,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			capacityWaiters: {
+				priorityOf: () => 20,
+				waitingFor: () => false,
+				delete: (id: string) => {
+					deletedWaiters.push(id);
+				},
+			},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => [...runMap.values()].filter((r) => r.status === "running"),
+					getRun: (id: string) => runMap.get(id)!,
+					tryGetRun: (id: string) => runMap.get(id),
+					updateRun: (id: string, patch: Partial<CIRunRow>) => {
+						Object.assign(runMap.get(id)!, patch);
+					},
+					listJobs: (runId: string) => [...jobMap.values()].filter((j) => j.runId === runId),
+					getJob: (id: string) => jobMap.get(id),
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				commands: { finished: () => undefined },
+				sessions: {
+					touch: () => {},
+					start: (id: string) => ({ id }),
+				},
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async (req: { sessionId: string }) => {
+				attempts++;
+				if (failFirst) {
+					failFirst = false;
+					throw hotbedError(ErrorCode.NodesBusy, "full", { retryable: true });
+				}
+				return { id: `ws-${req.sessionId}`, nodeId: "node-1" };
+			},
+			runCommandInternal: async () => ({ id: "cmd-1" }),
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		// First tick hits NodesBusy and sets retryAfter backoff.
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+		expect(attempts).toBe(1);
+		expect(jobMap.get("ci-backoff/test")?.status).toBe("queued");
+
+		// A plain tickCI at the same timestamp stays backed off.
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+		expect(attempts).toBe(1);
+
+		// Lowering priority clears capacityWaiters AND clears backoff, waking tickCI immediately.
+		runner.onSessionPriorityChanged("ask-sess", 0);
+		while (pending.length > 0) {
+			await Promise.all(pending.splice(0));
+		}
+		expect(deletedWaiters).toContain("ci-backoff/test");
+		expect(attempts).toBe(2);
+		expect(jobMap.get("ci-backoff/test")?.status).toBe("running");
+	});
+
 	it("enforces workflow concurrency groups for both cancel-in-progress=true (PR) and false (main) (board #17256)", async () => {
 		const concYaml = [
 			"name: CI",

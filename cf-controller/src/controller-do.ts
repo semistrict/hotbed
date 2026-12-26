@@ -462,6 +462,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		);
 		this.ciRunner = ciSvc.runner;
 		this.ctrl.onRunsSettledFn = () => this.ciRunner.settleCI();
+		this.ctrl.onSessionPriorityChangedFn = (sessionId, priority) =>
+			this.ciRunner.onSessionPriorityChanged(sessionId, priority);
 		this.boardSvc = createBoardService(this.ctrl, this.ctx.storage);
 		this.ctrl.boardCountsFn = () => this.boardSvc.store.projectBoardCounts(this.ctrl.now());
 		this.ctrl.onSessionsWorkFn = (sessionIds) => {

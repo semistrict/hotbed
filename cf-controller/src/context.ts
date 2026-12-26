@@ -145,6 +145,8 @@ export class ControllerContext {
 	readonly questionBridge?: QuestionBridgeHub;
 	readonly builds: BuildDistributor;
 	onRunsSettledFn?: () => Promise<void>;
+	/** Called when a live session's priority changes so queued CI jobs react immediately (#20245). */
+	onSessionPriorityChangedFn?: (sessionId: string, priority: number) => void;
 	/**
 	 * Keeps the controller alive until p settles, past the request that
 	 * started it: background work a response does not wait for

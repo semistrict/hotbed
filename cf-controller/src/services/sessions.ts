@@ -557,6 +557,7 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				// Runs that wait at the controller go by it at once, workers from
 				// their next heartbeat.
 				ctrl.capacityChanges.wake("*");
+				ctrl.onSessionPriorityChangedFn?.(sess.id, req.priority);
 				return ctrl.store.sessions.get(sess.id);
 			});
 		},

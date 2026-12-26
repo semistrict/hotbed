@@ -630,6 +630,7 @@ export interface CIRunner {
 	tickCI(): Promise<void>;
 	resumeStatusReports(): void;
 	settleCI(): Promise<void>;
+	onSessionPriorityChanged(sessionId: string, priority: number): void;
 	hasActiveWork(): boolean;
 	handleGitHubWebhook(
 		webhookId: string,
@@ -7252,12 +7253,33 @@ export function createCIService(
 		},
 	};
 
+	function onSessionPriorityChanged(sessionId: string, priority: number): void {
+		if (!sessionId) return;
+		let wake = false;
+		for (const run of ctrl.store.ci.activeRuns()) {
+			if (run.requestedSessionId !== sessionId) continue;
+			wake = true;
+			for (const job of ctrl.store.ci.listJobs(run.id)) {
+				if (job.status !== "queued") continue;
+				retryAfter.delete(job.id);
+				retryCount.delete(job.id);
+				if (priority <= 0) {
+					ctrl.capacityWaiters?.delete(job.id);
+				}
+			}
+		}
+		if (wake) {
+			ctrl.waitUntil(tickCI());
+		}
+	}
+
 	return {
 		impl,
 		runner: {
 			tickCI,
 			resumeStatusReports: () => statusReporter.resume(),
 			settleCI,
+			onSessionPriorityChanged,
 			hasActiveWork: () => ctrl.store.ci.hasActiveWork(),
 			handleGitHubWebhook,
 		},
