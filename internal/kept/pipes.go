@@ -67,16 +67,16 @@ func keepAll(shell, script string) string {
 			return script
 		}
 		fix := lossy[0]
-		script = script[:fix.at] + fix.put + script[fix.at:]
+		script = script[:fix.at] + fix.put + script[fix.at:fix.to] + fix.end + script[fix.to:]
 	}
 }
 
 // lossyPipe is one found, and what to put where in its script to keep what its
-// Filter drops. Putting it there adds no line.
+// Filter drops: put at at, and end at to, after it. That adds no line.
 type lossyPipe struct {
 	LossyPipe
-	put string
-	at  uint
+	put, end string
+	at, to   uint
 }
 
 // findLossy finds the lossy pipes of script, those inside others first.
@@ -303,7 +303,7 @@ func (p *pipeFinder) errorsOfCall(call *syntax.CallExpr, out, errs place) places
 		return nil // hotbed-keep has the errors that go where the output does
 	}
 	tool := program(inner(call.Args)[0])
-	if _, filter := filters[tool]; filter || aside[tool] || tool == "read" || tool == "tee" {
+	if _, filter := filters[tool]; filter || aside[tool] || tool == "read" || tool == "tee" || tool == Name {
 		return nil
 	}
 	return places{errs: true}
@@ -317,10 +317,13 @@ func (p *pipeFinder) add(stages []pipeStage, loose []int, at int, tool string) {
 		LossyPipe: LossyPipe{Pipe: strings.TrimSpace(strings.TrimSuffix(p.script[start:end], ";")), Filter: tool},
 		// Before the one program all of it is from, hotbed-keep has its name
 		// and how it ended too; else it keeps what reaches the filter.
-		put: Name + " | ", at: stages[at].stmt.Pos().Offset(),
+		put: Name + " | ", at: stages[at].stmt.Pos().Offset(), to: stages[at].stmt.End().Offset(),
 	}
 	if len(loose) == 1 && p.canPrefix(stages[loose[0]]) {
 		l.put, l.at = Name+" ", callOf(stages[loose[0]].stmt).Args[0].Pos().Offset()
+	} else if strings.Contains(strings.ToUpper(p.script), "PIPESTATUS") {
+		// The script counts the pipe's commands, so there may be no more.
+		l.put, l.end = "{ "+Name+" | ", "; }"
 	}
 	p.found = append(p.found, l)
 }
@@ -387,6 +390,9 @@ func redirected(redirs []*syntax.Redirect, out, errs place) (place, place) {
 // a file.
 func (p *pipeFinder) reader(s *syntax.Stmt) (r *syntax.Stmt, filed bool) {
 	filed = hasStdoutRedirect(s.Redirs)
+	if slices.ContainsFunc(s.Redirs, isInput) {
+		return nil, filed
+	}
 	var inside []*syntax.Stmt
 	switch c := s.Cmd.(type) {
 	case *syntax.Block:
@@ -463,6 +469,15 @@ func (p *pipeFinder) filterOf(s *syntax.Stmt) string {
 		return ""
 	}
 	return tool
+}
+
+// isInput says whether r has a command read something else than the pipe.
+func isInput(r *syntax.Redirect) bool {
+	switch r.Op {
+	case syntax.RdrIn, syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc, syntax.DplIn:
+		return r.N == nil || r.N.Value == "0"
+	}
+	return false
 }
 
 func hasStdoutRedirect(redirs []*syntax.Redirect) bool {

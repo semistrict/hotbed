@@ -58,6 +58,13 @@ func TestLossyPipes(t *testing.T) {
 		{bash("if true; then make 2>&1 | tail -n 20; fi"), "tail", "if true; then hotbed-keep make 2>&1 | tail -n 20; fi"},
 		{bash("source ./env.sh; build 2>&1 | grep x"), "grep", "source ./env.sh; build 2>&1 | hotbed-keep | grep x"},
 		{bash(`eval "$(env.sh)" && ./build 2>&1 | grep x`), "grep", `eval "$(env.sh)" && hotbed-keep ./build 2>&1 | grep x`},
+		// One more command in a pipe would shift those its script counts.
+		{bash("build 2>&1 | grep x; exit ${PIPESTATUS[1]}"), "grep", "hotbed-keep build 2>&1 | grep x; exit ${PIPESTATUS[1]}"},
+		{bash("(make; make test) 2>&1 | grep x |& tail; exit ${PIPESTATUS[1]}"), "grep",
+			"(make; make test) 2>&1 | { hotbed-keep | grep x; } |& tail; exit ${PIPESTATUS[1]}"},
+		{bash("(make; make test) 2>&1 | {\n  grep x || true\n}\nexit ${PIPESTATUS[1]}"), "grep",
+			"(make; make test) 2>&1 | { hotbed-keep | {\n  grep x || true\n}; }\nexit ${PIPESTATUS[1]}"},
+		{[]string{"zsh", "-c", "make 2>&1 | grep x; exit $pipestatus[1]"}, "grep", "make 2>&1 | { hotbed-keep | grep x; }; exit $pipestatus[1]"},
 		// Nor is hotbed-keep found on a PATH of the command's own.
 		{bash("PATH=/usr/bin:/bin make 2>&1 | grep x"), "grep", "PATH=/usr/bin:/bin make 2>&1 | hotbed-keep | grep x"},
 		{bash("shopt 2>&1 | grep glob"), "grep", "shopt 2>&1 | hotbed-keep | grep glob"},
@@ -123,6 +130,7 @@ func TestLossyPipes(t *testing.T) {
 		// A pattern inside quotes, ||, no pipe, no filter.
 		{bash(`echo "a 2>&1 | grep b"`), "", ""},
 		{bash("make 2>&1 || grep -r x ."), "", ""},
+		{bash("make 2>&1 | grep x <<<text"), "", ""},
 		{bash("grep FAIL log.txt 2>&1"), "", ""},
 		{bash("make 2>&1 | wc -l"), "", ""},
 		// What a script does for itself (#17034).
@@ -179,8 +187,9 @@ func TestKeepingIsNotLossy(t *testing.T) {
 			t.Parallel()
 			for _, a := range stages {
 				for _, b := range stages {
-					for _, filter := range filters {
-						script := "f() { make |& tail; }; " + strings.Join([]string{source, a, b, filter}, " ") + "\necho done"
+					for i, filter := range filters {
+						last := []string{"echo done", "echo ${PIPESTATUS[1]}"}[i%2]
+						script := "f() { make |& tail; }; " + strings.Join([]string{source, a, b, filter}, " ") + "\n" + last
 						args := []string{"bash", "-c", script}
 						_, keeping := LossyPipes(args)
 						args[2] = changed(args, keeping)
@@ -190,7 +199,8 @@ func TestKeepingIsNotLossy(t *testing.T) {
 						if again, _ := LossyPipes(args); again != nil {
 							t.Errorf("%q, for %q, is lossy too: %v", args[2], script, again)
 						}
-						if strings.ReplaceAll(strings.ReplaceAll(args[2], Name+" | ", ""), Name+" ", "") != strings.ReplaceAll(script, Name+" ", "") {
+						bare := strings.NewReplacer("{ "+Name+" | ", "", Name+" | ", "", Name+" ", "", "; }", "")
+						if bare.Replace(args[2]) != bare.Replace(script) {
 							t.Errorf("%q changes more of %q than to keep what it drops", args[2], script)
 						}
 					}

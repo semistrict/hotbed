@@ -460,6 +460,7 @@ func TestKeepingWorks(t *testing.T) {
 		"a function":           {"f() { echo why; ls /none; echo FAIL; }; f 2>&1 | grep FAIL", "/none"},
 		"a sourced function":   {"echo 'f() { echo why; echo FAIL; }' >f.sh; . ./f.sh; f 2>&1 | grep FAIL", "why"},
 		"a PATH of its own":    {"PATH=/usr/bin:/bin sh -c 'echo why; echo FAIL' 2>&1 | grep FAIL", "why"},
+		"commands counted":     {"echo >e.sh; . ./e.sh; sh -c 'echo why; exit 3' 2>&1 | grep FAIL | cat; echo ${PIPESTATUS[@]}", "why"},
 		"a filter in a group":  {"set -o pipefail; sh -c 'echo why; echo FAIL' 2>&1 | { grep NONE || echo none; }", "why"},
 		"a quoted name":        {`"sh" -c 'echo why; echo FAIL' 2>&1 | "grep" "FAIL"`, "why"},
 		"a filter run by env":  {"sh -c 'echo why; echo FAIL' 2>&1 | env LC_ALL=C grep FAIL", "why"},
