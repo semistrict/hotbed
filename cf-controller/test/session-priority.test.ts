@@ -50,4 +50,48 @@ describe("session priorities", () => {
 			expect(store.sessions.get("raised-elk")).toMatchObject({ priority: 0, priorityApproval: "" });
 		});
 	});
+
+	it("dynamically inherits a parent session's live priority for child CI sessions without copying (#20245)", async () => {
+		await inController("session-priority-inherit-test", (store) => {
+			store.projects.add(
+				"prio",
+				["github.com/semistrict/prio"],
+				create(StampSchema, { at: 1_000n }),
+			);
+			const thread = { id: "", url: "" };
+			store.sessions.start("asking-elk", "agent", "prio", thread, 1_000);
+			store.sessions.start("ci-run1-test", "ci:CI/test", "prio", thread, 1_100, "", "asking-elk");
+			store.sessions.start("ci-sched-test", "ci:Nightly/test", "prio", thread, 1_200);
+
+			// Parent is at 0 -> child is at 0.
+			expect(store.sessions.priorities()).toEqual(new Map());
+
+			// Raising parent immediately raises the live child session too (not copied).
+			store.sessions.setPriority("asking-elk", 20, "urgent fix");
+			expect(store.sessions.priorities()).toEqual(
+				new Map([
+					["asking-elk", 20],
+					["ci-run1-test", 20],
+				]),
+			);
+
+			// A child started while parent is urgent also inherits 20, then follows parent down.
+			store.sessions.start("ci-run1-lint", "ci:CI/lint", "prio", thread, 1_300, "", "asking-elk");
+			expect(store.sessions.priorities().get("ci-run1-lint")).toBe(20);
+			expect(store.sessions.priorities().has("ci-sched-test")).toBe(false);
+
+			store.sessions.setPriority("asking-elk", 10, "urgent fix");
+			expect(store.sessions.priorities()).toEqual(
+				new Map([
+					["asking-elk", 10],
+					["ci-run1-test", 10],
+					["ci-run1-lint", 10],
+				]),
+			);
+
+			// Ending the asking session drops its elevated priority and its children's.
+			store.sessions.endAndWorkspaces("asking-elk", "done", 2_000);
+			expect(store.sessions.priorities()).toEqual(new Map());
+		});
+	});
 });

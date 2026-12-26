@@ -237,11 +237,12 @@ export class SessionStore {
 		t3codeThread: T3CodeThread,
 		nowMs: number,
 		model = "",
+		parentSessionId = "",
 	): Session {
 		const pid = this.projects.idByName(project);
 		try {
 			this.sql.exec(
-				"INSERT INTO sessions (id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO sessions (id, agent, project_id, t3code_thread_id, t3code_thread_url, model, started_at, last_active_at, parent_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
 				id,
 				agent,
 				pid,
@@ -250,6 +251,7 @@ export class SessionStore {
 				model,
 				nowMs,
 				nowMs,
+				parentSessionId,
 			);
 		} catch (err) {
 			if (this.tryGet(id)) {
@@ -398,14 +400,31 @@ export class SessionStore {
 		}
 	}
 
-	/** The live sessions whose priority is not 0, by ID. */
+	/**
+	 * The live sessions whose effective priority is not 0, by ID. Child sessions
+	 * (e.g. CI job sessions) with priority 0 dynamically inherit their live
+	 * parent session's current priority (#20245).
+	 */
 	priorities(): ReadonlyMap<string, number> {
 		if (this.prioritiesCache === null) {
-			const out = new Map<string, number>();
+			const direct = new Map<string, number>();
+			const children: Array<[string, string]> = [];
 			for (const r of this.sql.exec(
-				"SELECT id, priority FROM sessions INDEXED BY sessions_ended WHERE ended_at IS NULL AND priority != 0",
+				"SELECT id, priority, parent_session_id FROM sessions INDEXED BY sessions_ended WHERE ended_at IS NULL AND (priority != 0 OR parent_session_id != '')",
 			)) {
-				out.set(str(r.id), num(r.priority));
+				const id = str(r.id);
+				const prio = num(r.priority);
+				const parent = str(r.parent_session_id);
+				if (prio !== 0) {
+					direct.set(id, prio);
+				} else if (parent) {
+					children.push([id, parent]);
+				}
+			}
+			const out = new Map(direct);
+			for (const [id, parent] of children) {
+				const p = direct.get(parent) ?? 0;
+				if (p !== 0) out.set(id, p);
 			}
 			this.prioritiesCache = out;
 		}

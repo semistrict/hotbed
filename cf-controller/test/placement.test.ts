@@ -1831,6 +1831,42 @@ describe("CI memory waits", () => {
 		}
 		expect(dispatch(queue, "small", 360001, 2, [big]).chosen).toBe(big);
 	});
+	it("orders waiting CI jobs by their asking session's live priority (#20245)", () => {
+		const priorities = new Map<string, number>([["urgent-sess", 20]]);
+		const queue = new CIMemoryQueue((id) => priorities.get(id) ?? 0);
+		const dispatchWithSession = (
+			jobId: string,
+			now: number,
+			gb: number,
+			sessionId: string,
+			nodes = [big],
+		) =>
+			chooseCandidate(
+				nodes,
+				create(PlacementSchema, { memoryEstimateBytes: BigInt(gb) << 30n }),
+				[],
+				false,
+				{ ciWait: { queue, jobId, now, sessionId } },
+			);
+
+		// A normal job has been waiting >5m on big; an urgent job still goes ahead of it.
+		for (const now of [0, 120000, 240000, 310000]) {
+			expect(dispatchWithSession("normal-old", now, 10, "plain-sess").allBusy).toBe(true);
+		}
+		expect(dispatchWithSession("urgent-small", 310001, 2, "urgent-sess").chosen).toBe(big);
+
+		// An urgent job waiting for 10 GiB immediately reserves big against a normal 2 GiB job
+		// (without waiting 5 minutes) and against scheduled CI (sessionId = "").
+		expect(dispatchWithSession("urgent-big", 320000, 10, "urgent-sess").allBusy).toBe(true);
+		expect(dispatchWithSession("normal-small", 320001, 2, "plain-sess").allBusy).toBe(true);
+		expect(dispatchWithSession("sched-small", 320002, 2, "").allBusy).toBe(true);
+
+		// Lowering the asking session's priority takes effect immediately (not copied).
+		priorities.set("urgent-sess", 0);
+		expect(dispatchWithSession("normal-small", 320003, 2, "plain-sess").allBusy).toBe(true); // still blocked by normal-old (>5m)
+		queue.forget("normal-old");
+		expect(dispatchWithSession("normal-small", 320004, 2, "plain-sess").chosen).toBe(big);
+	});
 });
 
 describe("deterministic setup-step base failures (#19034)", () => {

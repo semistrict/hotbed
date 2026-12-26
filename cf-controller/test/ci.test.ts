@@ -533,6 +533,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 			status: "running",
 			conclusion: "",
 			sessionId: "ci-test1",
+			requestedSessionId: "",
 			keepOnFail: 1,
 			keepWorkspace: 0,
 			extraEnvJson: "{}",
@@ -1661,6 +1662,7 @@ function mkRun(id: string, createdAt: number): CIRunRow {
 		status: "running",
 		conclusion: "",
 		sessionId: id,
+		requestedSessionId: "",
 		keepOnFail: 1,
 		keepWorkspace: 0,
 		extraEnvJson: "{}",
@@ -1823,6 +1825,130 @@ describe("CI multi-run fairness & global concurrency", () => {
 		expect(h.jobMap.get("ci-old-1/a4")?.status).toBe("running");
 		expect(h.launched[0]).toContain("ci-new");
 		expect(h.launched[1]).toContain("ci-old-1");
+	});
+
+	it("dispatches a higher-priority session's CI run ahead of older runs and propagates parent session (#20245)", async () => {
+		const normalRun: CIRunRow = {
+			...mkRun("ci-normal", 1000),
+			requestedSessionId: "plain-sess",
+		};
+		const schedRun: CIRunRow = {
+			...mkRun("ci-sched", 1500),
+			event: "schedule",
+			requestedSessionId: "",
+		};
+		const urgentRun: CIRunRow = {
+			...mkRun("ci-urgent", 2000),
+			requestedSessionId: "urgent-sess",
+		};
+		const runMap = new Map([normalRun, schedRun, urgentRun].map((r) => [r.id, { ...r }]));
+		const jobs: CIJobRow[] = [
+			mkJob("ci-normal", "test", "queued", 1),
+			mkJob("ci-sched", "test", "queued", 2),
+			mkJob("ci-urgent", "test", "queued", 3),
+		];
+		const jobMap = new Map(jobs.map((j) => [j.id, { ...j }]));
+		const priorities = new Map<string, number>([["urgent-sess", 20]]);
+		const startedParents = new Map<string, string>();
+		const ciWaitSessions: Array<{ jobId: string; sessionId: string | undefined }> = [];
+		const pending: Array<Promise<unknown>> = [];
+
+		const ctrl = {
+			now: () => 10_000,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			capacityWaiters: {
+				priorityOf: (id: string) => priorities.get(id) ?? 0,
+				waitingFor: () => false,
+				delete: () => {},
+			},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => [...runMap.values()].filter((r) => r.status === "running"),
+					getRun: (id: string) => runMap.get(id)!,
+					updateRun: (id: string, patch: Partial<CIRunRow>) => {
+						Object.assign(runMap.get(id)!, patch);
+					},
+					listJobs: (runId: string) => [...jobMap.values()].filter((j) => j.runId === runId),
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				commands: { finished: () => undefined },
+				sessions: {
+					touch: () => {},
+					start: (
+						id: string,
+						_agent: string,
+						_project: string,
+						_t: unknown,
+						_now: number,
+						_model = "",
+						parentSessionId = "",
+					) => {
+						startedParents.set(id, parentSessionId);
+						return { id };
+					},
+				},
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async (
+				req: { sessionId: string },
+				opts?: {
+					ciWait?: { jobId: string; sessionId?: string };
+					lazySession?: { ensure: () => unknown };
+				},
+			) => {
+				opts?.lazySession?.ensure();
+				if (opts?.ciWait) {
+					ciWaitSessions.push({ jobId: opts.ciWait.jobId, sessionId: opts.ciWait.sessionId });
+				}
+				return { id: `ws-${req.sessionId}`, nodeId: "node-1" };
+			},
+			runCommandInternal: async () => ({ id: `cmd-${ciWaitSessions.length}` }),
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		// Urgent run is dispatched first despite being newest; normal and scheduled follow
+		// only after the urgent job's launch clears (pendingPriorityByArch blocks lower
+		// priorities on the same arch during the tick).
+		expect(ciWaitSessions[0]).toEqual({ jobId: "ci-urgent/test", sessionId: "urgent-sess" });
+		const urgentSessId = [...startedParents.keys()].find((k) => k.includes("ci-urgent"));
+		expect(urgentSessId).toBeDefined();
+		expect(startedParents.get(urgentSessId!)).toBe("urgent-sess");
+
+		// On the next tick once urgent is running, normal and scheduled runs dispatch
+		// with their own asking sessions (empty for scheduled).
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+		expect(
+			ciWaitSessions.some((e) => e.jobId === "ci-normal/test" && e.sessionId === "plain-sess"),
+		).toBe(true);
+		expect(ciWaitSessions.some((e) => e.jobId === "ci-sched/test" && e.sessionId === "")).toBe(
+			true,
+		);
+		const schedSessId = [...startedParents.keys()].find((k) => k.includes("ci-sched"));
+		expect(startedParents.get(schedSessId!)).toBe("");
 	});
 
 	it("enforces workflow concurrency groups for both cancel-in-progress=true (PR) and false (main) (board #17256)", async () => {
@@ -2148,6 +2274,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				status: "running",
 				conclusion: "",
 				sessionId: "sess-if",
+				requestedSessionId: "",
 				keepWorkspace: 0,
 				keepOnFail: 0,
 				extraEnvJson: "{}",
@@ -2353,6 +2480,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				status: "running",
 				conclusion: "",
 				sessionId: "sess-dyn",
+				requestedSessionId: "",
 				keepWorkspace: 0,
 				keepOnFail: 0,
 				extraEnvJson: "{}",
@@ -2576,6 +2704,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				status: "running",
 				conclusion: "",
 				sessionId: "sess-oom",
+				requestedSessionId: "",
 				keepWorkspace: 0,
 				keepOnFail: 0,
 				extraEnvJson: "{}",
@@ -2762,6 +2891,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			status: "running",
 			conclusion: "",
 			sessionId: "ci-mat-iso",
+			requestedSessionId: "",
 			keepOnFail: 1,
 			keepWorkspace: 0,
 			extraEnvJson: "{}",
@@ -2911,6 +3041,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				status: "running",
 				conclusion: "",
 				sessionId: "sess-stale",
+				requestedSessionId: "",
 				keepWorkspace: 0,
 				keepOnFail: 0,
 				extraEnvJson: "{}",
@@ -3067,6 +3198,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			status: "running",
 			conclusion: "",
 			sessionId: "sess-tok-normal",
+			requestedSessionId: "",
 			keepWorkspace: 0,
 			keepOnFail: 0,
 			extraEnvJson: JSON.stringify({ GITHUB_PR_IS_FORK: "false" }),
@@ -3233,6 +3365,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			status: "running",
 			conclusion: "",
 			sessionId: "ci-17444",
+			requestedSessionId: "",
 			keepOnFail: 1,
 			keepWorkspace: 0,
 			extraEnvJson: "{}",
@@ -4079,6 +4212,7 @@ jobs:
 			status: "running",
 			conclusion: "",
 			sessionId: "sess-mp",
+			requestedSessionId: "",
 			keepOnFail: 0,
 			keepWorkspace: 0,
 			extraEnvJson: "{}",

@@ -1301,12 +1301,16 @@ function pickFromFit(
 // impossible placements. Expire abandoned attempts even if cancellation
 // bypasses normal retry cleanup.
 export class CIMemoryQueue {
-	private waits = new Map<string, { node: string; since: number; last: number; bytes: bigint }>();
+	private waits = new Map<
+		string,
+		{ node: string; since: number; last: number; bytes: bigint; sessionId: string }
+	>();
+	constructor(private readonly priorityOf: (sessionId: string) => number = () => 0) {}
 	forget(id: string) {
 		this.waits.delete(id);
 	}
 
-	select(id: string, now: number, fit: Candidate[], p?: Placement) {
+	select(id: string, now: number, fit: Candidate[], p?: Placement, sessionId = "") {
 		for (const [key, w] of this.waits) {
 			// Longer than the controller's two-minute maximum retry backoff.
 			if (now - w.last > 3 * 60_000) this.forget(key);
@@ -1332,13 +1336,27 @@ export class CIMemoryQueue {
 				bytes: candidateMemoryNeed(target, p),
 				since: prev?.since ?? now,
 				last: now,
+				sessionId,
 			});
 		} else this.forget(id);
 
-		const owners = new Map<string, { id: string; bytes: bigint }>();
+		// Order waiting CI jobs by their asking session's live priority (#20245):
+		// a higher-priority waiting job reserves its node immediately against
+		// lower-priority jobs; equal-priority jobs keep the 5-minute FIFO
+		// starvation guard; lower-priority jobs never block higher-priority ones.
+		const myPriority = this.priorityOf(sessionId);
+		const owners = new Map<
+			string,
+			{ id: string; bytes: bigint; priority: number; since: number }
+		>();
 		for (const [key, w] of this.waits) {
-			if (now - w.since >= 5 * 60_000 && !owners.has(w.node))
-				owners.set(w.node, { id: key, bytes: w.bytes });
+			const wPriority = this.priorityOf(w.sessionId);
+			if (wPriority < myPriority) continue;
+			if (wPriority === myPriority && now - w.since < 5 * 60_000) continue;
+			const cur = owners.get(w.node);
+			if (!cur || wPriority > cur.priority || (wPriority === cur.priority && w.since < cur.since)) {
+				owners.set(w.node, { id: key, bytes: w.bytes, priority: wPriority, since: w.since });
+			}
 		}
 		const reasons: string[] = [];
 		const available = fit.filter((c) => {
@@ -1346,7 +1364,11 @@ export class CIMemoryQueue {
 			if (!owner || owner.id === id) return true;
 			const need = candidateMemoryNeed(c, p);
 			if (need > 0n && candidateMemoryRoom(c) >= owner.bytes + need) return true;
-			reasons.push(c.host + ": reserving memory for waiting CI job " + owner.id);
+			reasons.push(
+				owner.priority > myPriority
+					? `${c.host}: reserving memory for waiting CI job ${owner.id} (priority ${owner.priority})`
+					: `${c.host}: reserving memory for waiting CI job ${owner.id}`,
+			);
 			return false;
 		});
 		return { available, reasons };
@@ -1358,6 +1380,8 @@ export interface CIPlacementWait {
 	now: number;
 	/** True for cron-triggered background workflows (`event === "schedule"`). */
 	scheduled?: boolean;
+	/** Asking session whose live priority this CI job inherits ("" for scheduled/webhook CI). */
+	sessionId?: string;
 }
 
 /**
@@ -1490,7 +1514,7 @@ export function chooseCandidate(
 	}
 	const ci = opts?.ciWait;
 	const { available: queuedAvailable, reasons: queueReasons } = ci
-		? ci.queue.select(ci.jobId, ci.now, allFit, p)
+		? ci.queue.select(ci.jobId, ci.now, allFit, p, ci.sessionId ?? "")
 		: { available: allFit, reasons: [] };
 	if (!queuedAvailable.length)
 		return {

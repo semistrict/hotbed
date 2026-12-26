@@ -218,6 +218,9 @@ export const sessions = sqliteTable(
 		// approving it (SetSessionPriority).
 		priority: integer("priority").notNull().default(0),
 		priorityApproval: text("priority_approval").notNull().default(""),
+		// Optional asking session whose live priority this child session (e.g. a CI
+		// run/job session) inherits dynamically (#20245).
+		parentSessionId: text("parent_session_id").notNull().default(""),
 	},
 	(t) => [
 		index("sessions_project").on(t.projectId, t.endedAt),
@@ -1102,6 +1105,9 @@ export const ciRuns = sqliteTable(
 		status: text("status").notNull(),
 		conclusion: text("conclusion").notNull().default(""),
 		sessionId: text("session_id").notNull().default(""),
+		// The caller's session that started this CI run (empty for scheduled or
+		// webhook runs), whose live priority the run's jobs inherit (#20245).
+		requestedSessionId: text("requested_session_id").notNull().default(""),
 		keepOnFail: integer("keep_on_fail").notNull().default(1),
 		keepWorkspace: integer("keep_workspace").notNull().default(0),
 		extraEnvJson: text("extra_env_json").notNull().default("{}"),

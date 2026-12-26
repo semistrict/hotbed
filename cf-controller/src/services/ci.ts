@@ -965,7 +965,11 @@ export function createCIService(
 			return null;
 		}
 	}
-	const memoryQueue = new CIMemoryQueue();
+	const sessionPriority = (sessionId: string): number =>
+		sessionId ? (ctrl.capacityWaiters?.priorityOf(sessionId) ?? 0) : 0;
+	const runPriority = (run: Pick<CIRunRow, "event" | "requestedSessionId">): number =>
+		run.event === "schedule" ? 0 : sessionPriority(run.requestedSessionId);
+	const memoryQueue = new CIMemoryQueue(sessionPriority);
 	const retryCount = new Map<string, number>(); // jobId -> consecutive retryable launch failures
 	const lostCount = new Map<string, number>(); // jobId -> launches whose workspace was released under them
 	// Resolved GitHub App installation tokens cached by webhookId (never caches in-flight Promises).
@@ -980,6 +984,7 @@ export function createCIService(
 		retryAfter.delete(jobId);
 		retryCount.delete(jobId);
 		memoryQueue.forget(jobId);
+		ctrl.capacityWaiters?.delete(jobId);
 	}
 
 	/** Forgets job's launch retries and relaunch budget once it completes, skips, or reruns. */
@@ -1531,15 +1536,36 @@ export function createCIService(
 		}
 	}
 
-	function createRunSession(runId: string, project: string, wfName: string): string {
+	function createRunSession(
+		runId: string,
+		project: string,
+		wfName: string,
+		parentSessionId = "",
+	): string {
 		const sessName = `${runId}`.slice(0, 32);
 		try {
-			ctrl.store.sessions.start(sessName, `ci:${wfName}`, project, { id: "", url: "" }, ctrl.now());
+			ctrl.store.sessions.start(
+				sessName,
+				`ci:${wfName}`,
+				project,
+				{ id: "", url: "" },
+				ctrl.now(),
+				"",
+				parentSessionId,
+			);
 			return sessName;
 		} catch (err) {
 			if (codeOf(err) === ErrorCode.Conflict) {
 				const alt = `${sessName}-${randomHex(2)}`;
-				ctrl.store.sessions.start(alt, `ci:${wfName}`, project, { id: "", url: "" }, ctrl.now());
+				ctrl.store.sessions.start(
+					alt,
+					`ci:${wfName}`,
+					project,
+					{ id: "", url: "" },
+					ctrl.now(),
+					"",
+					parentSessionId,
+				);
 				return alt;
 			}
 			// If project isn't registered in projects table yet, allow session-less metadata runs.
@@ -1559,6 +1585,8 @@ export function createCIService(
 			run.project,
 			{ id: "", url: "" },
 			ctrl.now(),
+			"",
+			run.event === "schedule" ? "" : run.requestedSessionId,
 		);
 	}
 
@@ -2219,6 +2247,7 @@ export function createCIService(
 						jobId: job.id,
 						now: ctrl.now(),
 						scheduled: run.event === "schedule",
+						sessionId: run.event === "schedule" ? "" : run.requestedSessionId,
 					},
 					lazySession: {
 						project: run.project,
@@ -3563,6 +3592,7 @@ export function createCIService(
 		runs: CIRunRow[];
 		launched: Set<string>;
 		pendingPRArches?: Set<string>;
+		pendingPriorityByArch?: Map<string, number>;
 		scheduledRunning: number;
 	}
 
@@ -3684,6 +3714,22 @@ export function createCIService(
 			if (tick?.pendingPRArches?.size && deferToPRs(run, tick.nowMs)) {
 				const arch = jobArch(job);
 				if (!arch || tick.pendingPRArches.has("") || tick.pendingPRArches.has(arch)) continue;
+			}
+			// A higher-priority session's CI job keeps its place on a contested arch
+			// through retry backoff and asynchronous placement (#20245).
+			const myPriority = runPriority(run);
+			if (tick?.pendingPriorityByArch) {
+				const arch = jobArch(job);
+				if (myPriority > 0) {
+					const prev = tick.pendingPriorityByArch.get(arch) ?? -Infinity;
+					if (myPriority > prev) tick.pendingPriorityByArch.set(arch, myPriority);
+				}
+				const blockedBy = Math.max(
+					tick.pendingPriorityByArch.get(arch) ?? -Infinity,
+					tick.pendingPriorityByArch.get("") ?? -Infinity,
+					arch === "" ? Math.max(...tick.pendingPriorityByArch.values(), -Infinity) : -Infinity,
+				);
+				if (blockedBy > myPriority) continue;
 			}
 			// Always yield scheduled background CI when an interactive human/agent
 			// session is actively waiting for capacity on a matching architecture (#19101).
@@ -3899,11 +3945,14 @@ export function createCIService(
 						runs: dispatchable,
 						launched: new Set(),
 						pendingPRArches: prioritizePRs ? new Set() : undefined,
+						pendingPriorityByArch: new Map(),
 						scheduledRunning,
 					};
 					let scheduledLaunched = 0;
 					for (let round = 0; round < MAX_LAUNCHES_PER_TICK; round++) {
 						dispatchable.sort((a, b) => {
+							const pDiff = runPriority(b) - runPriority(a);
+							if (pDiff !== 0) return pDiff;
 							if (prioritizePRs) {
 								const priority = Number(deferToPRs(a, nowMs)) - Number(deferToPRs(b, nowMs));
 								if (priority) return priority;
@@ -4437,6 +4486,7 @@ export function createCIService(
 		githubRepo?: string;
 		githubPrNumber?: number;
 		githubDeliveryId?: string;
+		requestedSessionId?: string;
 	}): Promise<CIRunRow> {
 		const { plan } = opts;
 		const filterKey = opts.jobFilter.trim();
@@ -4502,7 +4552,8 @@ export function createCIService(
 			});
 		}
 
-		const sessionId = createRunSession(runId, opts.project, plan.name);
+		const requestedSessionId = event === "schedule" ? "" : (opts.requestedSessionId?.trim() ?? "");
+		const sessionId = createRunSession(runId, opts.project, plan.name, requestedSessionId);
 
 		const runRow: CIRunRow = {
 			id: runId,
@@ -4521,6 +4572,7 @@ export function createCIService(
 			status: "running",
 			conclusion: "",
 			sessionId,
+			requestedSessionId,
 			keepOnFail: opts.keepOnFail ? 1 : 0,
 			keepWorkspace: opts.keepWorkspace ? 1 : 0,
 			extraEnvJson: JSON.stringify(opts.extraEnv),
@@ -5874,6 +5926,7 @@ export function createCIService(
 				treeSha: req.treeSha,
 				dirty: req.dirty,
 				localGitBundle: req.localGitBundle.byteLength > 0 ? req.localGitBundle : undefined,
+				requestedSessionId: req.sessionId.trim(),
 			});
 
 			const counts = ctrl.store.ci.listRunJobCounts([run.id]).get(run.id);
@@ -6645,6 +6698,7 @@ export function createCIService(
 				treeSha: req.treeSha,
 				dirty: req.dirty,
 				localGitBundle: req.localGitBundle.byteLength > 0 ? req.localGitBundle : undefined,
+				requestedSessionId: req.sessionId.trim(),
 			});
 			ctrl.store.ci.updateWorkflow(wf.id, {
 				lastRunId: run.id,

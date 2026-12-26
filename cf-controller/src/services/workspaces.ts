@@ -1596,6 +1596,26 @@ export function createWorkspaceService(
 					// Keep its place briefly so a human/agent retrying
 					// `hotbed run --detach` can claim the next freed slot (#19101).
 					turn?.retry(waitFor(15_000));
+					// A CI job started by an elevated-priority session also holds room in
+					// capacityWaiters so lower-priority interactive runs and worker queues
+					// yield to it across its retry backoff (#20245). Scheduled CI has no
+					// asking session and stays out.
+					if (ciWait) {
+						if (ciWait.sessionId && ctrl.capacityWaiters.priorityOf(ciWait.sessionId) > 0) {
+							ctrl.capacityWaiters.set(
+								ciWait.jobId,
+								{
+									session: ciWait.sessionId,
+									arch: req.placement?.arch ?? "",
+									hosts: claimed.fullHosts ?? [],
+									untilMs: ctrl.now() + 3 * 60_000,
+								},
+								ciWait.jobId,
+							);
+						} else {
+							ctrl.capacityWaiters.delete(ciWait.jobId);
+						}
+					}
 					const notQueuedMsg =
 						reasons.length > 0
 							? `all eligible nodes are currently full (not queued):\n  ${reasons.join("\n  ")}`
@@ -1649,11 +1669,13 @@ export function createWorkspaceService(
 			}
 			if (claimed.err) {
 				turn?.done(getSession()?.id ?? "");
+				if (ciWait) ctrl.capacityWaiters.delete(ciWait.jobId);
 				if (lastErr) throw lastErr;
 				throw claimed.err;
 			}
 			const activeSess = ensureSession();
 			turn?.done(activeSess.id);
+			if (ciWait) ctrl.capacityWaiters.delete(ciWait.jobId);
 			const node = claimed.node!;
 			if (claimed.migrate) {
 				const mig = claimed.migrate;
@@ -2221,7 +2243,8 @@ export function createWorkspaceService(
 				const pendingByNode = ctrl.pendingNodeResources?.(eligibleNvs, ctrl.now());
 				// Its priority as it is now: it may have changed while the run waited.
 				const { capacityWaiters } = ctrl;
-				const priority = capacityWaiters.priorityOf(cur?.id ?? "");
+				const prioritySessionId = cur?.id || ciWait?.sessionId || "";
+				const priority = capacityWaiters.priorityOf(prioritySessionId);
 				const cs = buildCandidates(
 					eligibleNvs,
 					p.name,
@@ -2248,7 +2271,7 @@ export function createWorkspaceService(
 					(cmd) => capacityWaiters.priorityOf(cmd.sessionId) < priority,
 				);
 				for (const c of cs) {
-					c.keptFor = capacityWaiters.keptFor(c.host, cur?.id ?? "");
+					c.keptFor = capacityWaiters.keptFor(c.host, prioritySessionId);
 				}
 				const {
 					chosen,
