@@ -914,6 +914,7 @@ export class SessionStore {
 				  AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.session_id = s.id)
 				  AND NOT EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = s.id)
 				  AND NOT EXISTS (SELECT 1 FROM history h WHERE h.session_id = s.id)
+				  AND NOT EXISTS (SELECT 1 FROM session_calls sc WHERE sc.session_id = s.id)
 				LIMIT ?
 			 )`,
 			nowMs - CAPACITY_WAIT_SESSION_PRUNE_AFTER_MS,

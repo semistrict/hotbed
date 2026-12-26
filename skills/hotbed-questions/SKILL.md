@@ -38,7 +38,7 @@ hotbed question ack 12           # you read it and acted on it: it is handled
   other options, why and how to undo it in `body`. It is answered with its implemented options and
   handled at once, by your session: never in the outbox, waking no one. The user reopens and
   answers it to overturn it, which reaches the outbox as any answer does.
-- **Keep the title short.** `question` is one sentence; the setting, findings and stakes go in
+- **Keep the title and header short.** `question` is one sentence; `header` is a short label of at most **12 characters** (e.g. `"Store"`, `"RAM cap"`, `"Auth"`); the setting, findings and stakes go in
   `body`. Title, body, labels and descriptions are markdown; `preview` is shown as it is.
 - **One list per project, every session's.** `question ls` lists your project's questions, newest
   first (`--sort oldest|updated|rank`, `--state open|answered|dismissed|handled|deleted|all`,

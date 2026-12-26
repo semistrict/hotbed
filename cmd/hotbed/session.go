@@ -51,6 +51,30 @@ func (c *sessionStartCmd) Exec(ctx context.Context, d deps) (any, error) {
 // start starts the session, or takes up the one a concurrent start bound
 // here first, and binds it.
 func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error) {
+	if c.Resume && c.Name == "" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "say which session to resume").WithSuggestion("hotbed session start NAME --resume")
+	}
+	tid := strings.TrimSpace(c.T3CodeThreadID)
+	t3Bin := d.env("T3CODE_CLI_PATH")
+	var (
+		t3Link    string
+		t3Warning string
+		t3Done    chan struct{}
+	)
+	if tid != "" && t3Bin != "" {
+		// Overlap the T3 Code CLI lookup (~200ms subprocess startup) with local
+		// git inspection, repo fingerprinting, and the bound-session liveness RPC.
+		t3Ctx, t3Cancel := context.WithCancel(ctx)
+		t3Done = make(chan struct{})
+		defer func() {
+			t3Cancel()
+			<-t3Done
+		}()
+		go func() {
+			defer close(t3Done)
+			t3Link, t3Warning = fetchT3CodeThreadURL(t3Ctx, t3Bin, tid)
+		}()
+	}
 	cl, err := c.clients(d.http)
 	if err != nil {
 		return nil, err
@@ -64,9 +88,6 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 	m, err := loadSessionMap(path)
 	if err != nil {
 		return nil, err
-	}
-	if c.Resume && c.Name == "" {
-		return nil, api.Errorf(api.CodeInvalidArgs, "say which session to resume").WithSuggestion("hotbed session start NAME --resume")
 	}
 	place, binds := d.startPlace(ctx)
 	// prevBound is whatever was bound here before StartSession; replaced is the
@@ -97,7 +118,12 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 			}
 		}
 	}
-	tid := strings.TrimSpace(c.T3CodeThreadID)
+	if t3Done != nil {
+		<-t3Done
+		if t3Warning != "" {
+			fmt.Fprint(d.stderr, t3Warning)
+		}
+	}
 	sess, err := cl.sessions.StartSession(ctx, &pb.StartSessionRequest{
 		Id:              reqID,
 		Agent:           c.Agent,
@@ -107,7 +133,7 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 		RepoFiles:       repoFiles,
 		Resume:          reqResume,
 		T3CodeThreadId:  tid,
-		T3CodeThreadUrl: d.t3codeThreadURL(ctx, tid),
+		T3CodeThreadUrl: t3Link,
 		OmitMemories:    c.OmitMemories,
 		OmitSkills:      c.OmitSkills,
 	})

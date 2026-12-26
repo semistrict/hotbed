@@ -161,3 +161,18 @@ func TestSessionStartTakesOnlyHTTPSThreadLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionStartResumeWithoutNameDoesNotInvokeT3CodeCLI(t *testing.T) {
+	t.Parallel()
+	c := newControllerOnly(t)
+	c.setenv("T3CODE_CLI_PATH", fakeT3(t, "https://app.t3.codes/threads/env-1/down-thread"))
+	c.setenv("T3CODE_THREAD_ID", "down-thread")
+
+	code, _, stderr := c.hotbed("session", "start", "--resume")
+	if code == 0 {
+		t.Fatal("expected session start --resume without name to fail")
+	}
+	if strings.Contains(stderr, "the cockpit will not link") {
+		t.Errorf("unexpected T3 warning on early arg error: %q", stderr)
+	}
+}

@@ -10,6 +10,7 @@ import {
 	StampSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { KEEP_HISTORY_MS } from "../src/store/commands.ts";
+import { str } from "../src/sql-values.ts";
 
 const NOW = 1_700_000_000_000;
 const ANY = { project: "", session: "", command: "", outcome: CallOutcome.UNSPECIFIED, sinceMs: 0 };
@@ -139,5 +140,139 @@ describe("the calls sessions made of hotbed", () => {
 			store.calls.prune(NOW + 5000 + KEEP_HISTORY_MS);
 			expect(store.calls.list(ANY, 10).calls.map((c) => c.id)).toEqual(["new"]);
 		});
+	});
+
+	it("streams list without temp B-tree sorting, preserves same-ms id order, and skips unused joins in summarize", async () => {
+		const ns = (env as unknown as ControllerEnv).CONTROLLER;
+		const res = await runInDurableObject(
+			ns.get(ns.idFromName("calls-plan-and-ties")),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				for (const p of ["app", "lib"]) {
+					store.projects.add(p, [], create(StampSchema, { at: BigInt(NOW) }));
+				}
+				store.sessions.start("app-1", "agent", "app", { id: "", url: "" }, NOW);
+				store.sessions.start("lib-1", "agent", "lib", { id: "", url: "" }, NOW);
+
+				const planOf = (sql: string, ...args: unknown[]) =>
+					store.kernel
+						.rows(`EXPLAIN QUERY PLAN ${sql}`, ...args)
+						.map((r) => str(r.detail))
+						.join(" | ");
+
+				const plans = {
+					listAll: planOf(
+						`SELECT c.doc, p.name AS project FROM session_calls c INDEXED BY session_calls_started
+						 JOIN sessions s ON s.id = c.session_id JOIN projects p ON p.id = s.project_id
+						 WHERE c.started_at >= ? ORDER BY c.started_at DESC LIMIT ?`,
+						NOW,
+						10,
+					),
+					listSession: planOf(
+						`SELECT c.doc, p.name AS project FROM session_calls c INDEXED BY session_calls_session
+						 JOIN sessions s ON s.id = c.session_id JOIN projects p ON p.id = s.project_id
+						 WHERE c.started_at >= ? AND c.session_id = ? ORDER BY c.started_at DESC LIMIT ?`,
+						NOW,
+						"app-1",
+						10,
+					),
+					countAll: planOf(
+						`SELECT COUNT(*) AS n FROM session_calls c INDEXED BY session_calls_started WHERE c.started_at >= ?`,
+						NOW,
+					),
+					summarizeCommand: planOf(
+						`SELECT c.command AS key, c.session_id, c.outcome, (c.ended_at - c.started_at) / 1000.0 AS seconds
+						 FROM session_calls c INDEXED BY session_calls_started WHERE c.started_at >= ?`,
+						NOW,
+					),
+				};
+
+				// Seed 150 calls across timestamps plus 4 calls sharing the exact same boundary ms
+				// inserted in non-alphabetical ID order to test boundary tie-breaking.
+				const batch = [];
+				for (let i = 0; i < 150; i++) {
+					batch.push(
+						call(`old-${String(i).padStart(3, "0")}`, i % 2 === 0 ? "app-1" : "lib-1", "ps", i, 1),
+					);
+				}
+				batch.push(
+					call("tie-d", "app-1", "run", 200, 1),
+					call("tie-b", "app-1", "run", 200, 1),
+					call("tie-a", "app-1", "run", 200, 1),
+					call("tie-c", "app-1", "run", 200, 1),
+					call("newest", "app-1", "run", 201, 1),
+				);
+				store.calls.add(batch);
+
+				// Measure rowsRead for listing top 3 (must not scan all 155 docs in the window).
+				let listDocReads = 0;
+				const origExec = state.storage.sql.exec.bind(state.storage.sql);
+				state.storage.sql.exec = ((query: string, ...args: unknown[]) => {
+					const cur = origExec(query, ...args);
+					if (query.includes("SELECT c.doc")) {
+						let counted = false;
+						const countOnce = () => {
+							if (!counted) {
+								counted = true;
+								listDocReads += cur.rowsRead;
+							}
+						};
+						return new Proxy(cur, {
+							get(target, prop, receiver) {
+								if (prop === Symbol.iterator) {
+									return function* () {
+										try {
+											for (const row of target) yield row;
+										} finally {
+											countOnce();
+										}
+									};
+								}
+								return Reflect.get(target, prop, receiver);
+							},
+						});
+					}
+					return cur;
+				}) as typeof state.storage.sql.exec;
+				let top3;
+				try {
+					top3 = store.calls.list(ANY, 3);
+				} finally {
+					state.storage.sql.exec = origExec;
+				}
+				const projTop3 = store.calls.list({ ...ANY, project: "app" }, 3);
+				const summaryCmd = store.calls.summarize(ANY, CallGrouping.COMMAND);
+				return {
+					plans,
+					listDocReads,
+					top3Ids: top3.calls.map((c) => c.id),
+					top3More: top3.more,
+					projTop3Ids: projTop3.calls.map((c) => c.id),
+					projTop3Projects: projTop3.calls.map((c) => c.project),
+					projTop3More: projTop3.more,
+					summaryGroups: summaryCmd.groups.map((g) => [g.key, g.calls]),
+				};
+			},
+		);
+
+		expect(res.plans.listAll).toContain("session_calls_started");
+		expect(res.plans.listAll).not.toContain("TEMP B-TREE");
+		expect(res.plans.listSession).toContain("session_calls_session");
+		expect(res.plans.listSession).not.toContain("TEMP B-TREE");
+		expect(res.plans.countAll).toContain("COVERING INDEX session_calls_started");
+		expect(res.plans.countAll).not.toContain("sessions");
+		expect(res.plans.summarizeCommand).toContain("session_calls_started");
+		expect(res.plans.summarizeCommand).not.toContain("sessions");
+		// Top 3 = newest (201) + tie-a, tie-b (200), reading only O(limit + ties) rows.
+		expect(res.top3Ids).toEqual(["newest", "tie-a", "tie-b"]);
+		expect(res.top3More).toBe(152);
+		expect(res.listDocReads).toBeLessThan(40);
+		expect(res.projTop3Ids).toEqual(["newest", "tie-a", "tie-b"]);
+		expect(res.projTop3Projects).toEqual(["app", "app", "app"]);
+		expect(res.projTop3More).toBe(77);
+		expect(res.summaryGroups).toEqual([
+			["ps", 150],
+			["run", 5],
+		]);
 	});
 });

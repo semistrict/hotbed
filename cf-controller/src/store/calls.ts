@@ -38,10 +38,10 @@ const GROUP_KEY: Record<Exclude<CallGrouping, CallGrouping.UNSPECIFIED>, string>
 	[CallGrouping.ERROR]: "c.error_code",
 };
 
-const FROM = `FROM session_calls c JOIN sessions s ON s.id = c.session_id
-	JOIN projects p ON p.id = s.project_id`;
-
-function where(f: CallFilter): { sql: string; args: unknown[] } {
+function buildCallQuery(
+	f: CallFilter,
+	opts: { needSession: boolean; needProject: boolean; indexHint?: string },
+): { from: string; where: string; args: unknown[] } {
 	const clauses = ["c.started_at >= ?"];
 	const args: unknown[] = [f.sinceMs];
 	const only = (column: string, value: unknown) => {
@@ -49,11 +49,28 @@ function where(f: CallFilter): { sql: string; args: unknown[] } {
 		clauses.push(`${column} = ?`);
 		args.push(value);
 	};
-	only("p.name", f.project);
 	only("c.session_id", f.session);
 	only("c.command", f.command);
 	only("c.outcome", f.outcome);
-	return { sql: `WHERE ${clauses.join(" AND ")}`, args };
+
+	const joinSession = opts.needSession || opts.needProject || f.project !== "";
+	const parts = [`FROM session_calls c${opts.indexHint ?? ""}`];
+	if (joinSession) {
+		parts.push("JOIN sessions s ON s.id = c.session_id");
+	}
+	if (opts.needProject) {
+		parts.push("JOIN projects p ON p.id = s.project_id");
+		only("p.name", f.project);
+	} else if (f.project) {
+		clauses.push("s.project_id = (SELECT id FROM projects WHERE name = ?)");
+		args.push(f.project);
+	}
+	return { from: parts.join(" "), where: `WHERE ${clauses.join(" AND ")}`, args };
+}
+
+function compareCallsNewestFirst(a: SessionCall, b: SessionCall): number {
+	if (a.startedAt !== b.startedAt) return a.startedAt > b.startedAt ? -1 : 1;
+	return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 /** Calls counted so far, and how long each that ended took. */
@@ -121,20 +138,64 @@ export class CallStore {
 
 	/** The newest `limit` calls, and how many older ones match. */
 	list(filter: CallFilter, limit: number): { calls: SessionCall[]; more: number } {
-		const w = where(filter);
+		if (limit <= 0) return { calls: [], more: 0 };
+		// Stream directly off session_calls_session or session_calls_started in
+		// started_at DESC order so SQLite never builds a TEMP B-TREE over the full
+		// window; tie-break same-millisecond rows by id ASC in JS.
+		const indexHint = filter.session
+			? " INDEXED BY session_calls_session"
+			: " INDEXED BY session_calls_started";
+		const q = buildCallQuery(filter, {
+			needSession: true,
+			needProject: filter.project === "",
+			indexHint,
+		});
+		const projectCol = filter.project === "" ? "p.name AS project" : "? AS project";
+		const selectArgs = filter.project === "" ? q.args : [filter.project, ...q.args];
 		const calls: SessionCall[] = [];
+		const seen = new Set<string>();
 		for (const r of this.sql.exec(
-			`SELECT c.doc, p.name AS project ${FROM} ${w.sql} ORDER BY c.started_at DESC, c.id LIMIT ?`,
-			...w.args,
+			`SELECT c.doc, ${projectCol} ${q.from} ${q.where} ORDER BY c.started_at DESC LIMIT ?`,
+			...selectArgs,
 			limit,
 		)) {
 			const c = unmarshal(SessionCallSchema, str(r.doc));
 			c.project = str(r.project);
 			calls.push(c);
+			seen.add(c.id);
 		}
-		if (calls.length < limit) return { calls, more: 0 };
-		const total = this.sql.exec(`SELECT COUNT(*) AS n ${FROM} ${w.sql}`, ...w.args).one().n;
-		return { calls, more: num(total) - calls.length };
+		if (calls.length < limit) {
+			calls.sort(compareCallsNewestFirst);
+			return { calls, more: 0 };
+		}
+		// Include any extra rows sharing the boundary started_at millisecond so
+		// (started_at DESC, id ASC) tie-breaking stays exact without sorting all rows.
+		const boundaryMs = calls[calls.length - 1]!.startedAt;
+		const tieWhere = `${q.where} AND c.started_at = ?`;
+		for (const r of this.sql.exec(
+			`SELECT c.doc, ${projectCol} ${q.from} ${tieWhere}`,
+			...selectArgs,
+			boundaryMs,
+		)) {
+			const c = unmarshal(SessionCallSchema, str(r.doc));
+			if (seen.has(c.id)) continue;
+			c.project = str(r.project);
+			calls.push(c);
+			seen.add(c.id);
+		}
+		calls.sort(compareCallsNewestFirst);
+		if (calls.length > limit) {
+			calls.length = limit;
+		}
+		const countQ = buildCallQuery(filter, {
+			needSession: false,
+			needProject: false,
+			indexHint,
+		});
+		const total = this.sql
+			.exec(`SELECT COUNT(*) AS n ${countQ.from} ${countQ.where}`, ...countQ.args)
+			.one().n;
+		return { calls, more: Math.max(0, num(total) - calls.length) };
 	}
 
 	/** Counts calls by what they have in common, the most first. */
@@ -142,14 +203,19 @@ export class CallStore {
 		filter: CallFilter,
 		by: Exclude<CallGrouping, CallGrouping.UNSPECIFIED>,
 	): SummarizeCallsResponse {
-		const w = where(filter);
+		const needProject = by === CallGrouping.PROJECT;
+		const needSession = by === CallGrouping.MODEL;
+		const indexHint = filter.session
+			? " INDEXED BY session_calls_session"
+			: " INDEXED BY session_calls_started";
+		const q = buildCallQuery(filter, { needSession, needProject, indexHint });
 		const groups = new Map<string, Tally>();
 		const total = new Tally();
 		// A row at a time, and never its doc: there may be a month of them.
 		for (const r of this.sql.exec(
 			`SELECT ${GROUP_KEY[by]} AS key, c.session_id, c.outcome,
-			   (c.ended_at - c.started_at) / 1000.0 AS seconds ${FROM} ${w.sql}`,
-			...w.args,
+			   (c.ended_at - c.started_at) / 1000.0 AS seconds ${q.from} ${q.where}`,
+			...q.args,
 		)) {
 			const key = str(r.key);
 			let group = groups.get(key);

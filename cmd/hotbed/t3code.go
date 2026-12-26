@@ -16,25 +16,31 @@ import (
 // one. A session needs no link, so one T3 Code cannot give is a warning,
 // not a failure.
 func (d deps) t3codeThreadURL(ctx context.Context, threadID string) string {
-	bin := d.env("T3CODE_CLI_PATH")
+	link, warning := fetchT3CodeThreadURL(ctx, d.env("T3CODE_CLI_PATH"), threadID)
+	if warning != "" {
+		fmt.Fprint(d.stderr, warning)
+	}
+	return link
+}
+
+func fetchT3CodeThreadURL(ctx context.Context, bin, threadID string) (string, string) {
 	if threadID == "" || bin == "" {
-		return ""
+		return "", ""
 	}
 	st, err := (&t3bridge.CLIClient{Binary: bin}).ThreadStatus(ctx, threadID)
 	switch {
 	case err != nil:
-		fmt.Fprintf(d.stderr, "hotbed: the cockpit will not link to T3 Code thread %s: %v\n", threadID, err)
+		return "", fmt.Sprintf("hotbed: the cockpit will not link to T3 Code thread %s: %v\n", threadID, err)
 	case !st.Exists:
-		fmt.Fprintf(d.stderr, "hotbed: the cockpit will not link to T3 Code thread %s: the T3 Code server here (%s) has no such thread\n", threadID, bin)
+		return "", fmt.Sprintf("hotbed: the cockpit will not link to T3 Code thread %s: the T3 Code server here (%s) has no such thread\n", threadID, bin)
 	case st.Link == "":
-		fmt.Fprintf(d.stderr, "hotbed: the cockpit will not link to T3 Code thread %s: %s thread show gave no link\n", threadID, bin)
+		return "", fmt.Sprintf("hotbed: the cockpit will not link to T3 Code thread %s: %s thread show gave no link\n", threadID, bin)
 	case !isHTTPS(st.Link):
 		// The controller takes only an https link (the cockpit puts it in an
 		// href); sending another would fail the session's start.
-		fmt.Fprintf(d.stderr, "hotbed: the cockpit will not link to T3 Code thread %s: its link %q is not an https URL\n", threadID, st.Link)
-		return ""
+		return "", fmt.Sprintf("hotbed: the cockpit will not link to T3 Code thread %s: its link %q is not an https URL\n", threadID, st.Link)
 	}
-	return st.Link
+	return st.Link, ""
 }
 
 // checkT3Project fails unless dir is a project of this machine's T3 Code,

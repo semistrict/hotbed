@@ -56,10 +56,11 @@ function checkPrompt(p?: Prompt): HotbedError | null {
 			`question "${p.question}" needs a header, a short label for it`,
 		).withSuggestion(`"header": "Auth method"`);
 	}
-	if (Array.from(p.header).length > MAX_HEADER) {
+	const headerLen = Array.from(p.header).length;
+	if (headerLen > MAX_HEADER) {
 		return hotbedError(
 			ErrorCode.InvalidArgs,
-			`header "${p.header}" is longer than ${MAX_HEADER} characters`,
+			`header "${p.header}" is longer than ${MAX_HEADER} characters (got ${headerLen})`,
 		);
 	}
 	if (p.options.length < MIN_OPTIONS || p.options.length > MAX_OPTIONS) {
