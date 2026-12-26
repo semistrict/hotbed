@@ -281,12 +281,20 @@ describe("late-binding capacity and 2-host racing", () => {
 		const res = chooseCandidate([small, busy], p, [], true, { waitForCapacity: true });
 		expect(res.busyHosts?.toSorted()).toEqual(["busy", "small"]);
 		expect(res.fullHosts).toEqual(["busy"]);
-		// Nor one that would take it only by itself, which a run that may wait
-		// for either of two nodes is never placed on.
+		// When no eligible node holds the estimate under 95%, an idle node can
+		// take it solo even when two or more nodes are eligible (#20247), and
+		// when both are busy both appear in fullHosts so the waiter claims
+		// whichever empties first.
 		const twin = vmNode({ host: "twin", ram: 16n * GiB, free: 16n * GiB });
-		const either = chooseCandidate([small, twin], p, [], true, { waitForCapacity: true });
-		expect(either.allBusy).toBe(true);
-		expect(either.fullHosts).toEqual([]);
+		const eitherIdle = chooseCandidate([small, twin], p, [], true, { waitForCapacity: true });
+		expect(eitherIdle.chosen?.host).toBe("small");
+		const smallBusy = vmNode({ host: "small", ram: 16n * GiB, free: 12n * GiB, running: 1 });
+		const twinBusy = vmNode({ host: "twin", ram: 16n * GiB, free: 12n * GiB, running: 1 });
+		const eitherBusy = chooseCandidate([smallBusy, twinBusy], p, [], true, {
+			waitForCapacity: true,
+		});
+		expect(eitherBusy.allBusy).toBe(true);
+		expect(eitherBusy.fullHosts?.toSorted()).toEqual(["small", "twin"]);
 		// Work that ends gives a node no disk.
 		const noDisk = vmNode({ host: "no-disk", diskRoom: 1n, admission: holding });
 		const full = vmNode({ host: "full", admission: holding });

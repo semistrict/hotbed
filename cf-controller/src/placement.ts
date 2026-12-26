@@ -237,6 +237,10 @@ function candidateMemoryShort(c: Candidate, p: Placement | undefined, fit: Candi
 	const need = candidateMemoryNeed(c, p);
 	const room = candidateMemoryRoom(c);
 	if (need <= 0n || need <= room) return false;
+	// Only an estimate that genuinely exceeds this node's FULL_RAM_FRAC ceiling
+	// may run solo past the ceiling when idle; a node that could fit the run
+	// under FULL_RAM_FRAC but lacks free memory right now is simply short.
+	if (c.ram <= 0n || Number(need) <= Number(c.ram) * FULL_RAM_FRAC) return true;
 	const hasActiveWork = (c.running ?? 0) > 0 || c.queued > 0 || c.parked > 0;
 	if (hasActiveWork) return true;
 	return anotherWorkerFits(c, p, fit);
@@ -258,16 +262,11 @@ function anotherWorkerFits(c: Candidate, p: Placement | undefined, fit: Candidat
 
 /**
  * Whether the node fits the run once enough of the work there ends: it is large
- * enough, and lacks neither disk nor a working cladefsd, which that does not
- * give it. mayRunAlone says whether an idle node takes it past the ceiling when
- * no other is larger.
+ * enough (or can run an oversized estimate solo once idle because no other fit
+ * node holds it under FULL_RAM_FRAC), and lacks neither disk nor a working
+ * cladefsd, which waiting for work to end does not give it.
  */
-function candidateCouldFit(
-	c: Candidate,
-	p: Placement | undefined,
-	fit: Candidate[],
-	mayRunAlone: boolean,
-): boolean {
+function candidateCouldFit(c: Candidate, p: Placement | undefined, fit: Candidate[]): boolean {
 	return (
 		!candidateDiskShort(c, p) &&
 		!candidateHoldsOn(c, "disk-free") &&
@@ -275,7 +274,7 @@ function candidateCouldFit(
 		!candidateHoldsOn(c, "cladefsd") &&
 		(c.ram <= 0n ||
 			Number(candidateMemoryNeed(c, p)) <= Number(c.ram) * FULL_RAM_FRAC ||
-			(mayRunAlone && !anotherWorkerFits(c, p, fit)))
+			!anotherWorkerFits(c, p, fit))
 	);
 }
 
@@ -334,21 +333,15 @@ function candidateMemoryNeed(c: Candidate, p?: Placement): bigint {
 	return 0n;
 }
 
-export function candidateHasCapacity(c: Candidate, p?: Placement): boolean {
-	return c.tunnelConnected && !c.mineBusy && !c.keptFor && candidateHasRoom(c, p);
+export function candidateHasCapacity(c: Candidate, p?: Placement, fit: Candidate[] = []): boolean {
+	return c.tunnelConnected && !c.mineBusy && !c.keptFor && candidateHasRoom(c, p, fit);
 }
 
 /** Whether the node itself has room for the run now, whoever may take it. */
-function candidateHasRoom(c: Candidate, p?: Placement): boolean {
+function candidateHasRoom(c: Candidate, p?: Placement, fit: Candidate[] = []): boolean {
 	if (candidateHolds(c, p)) return false;
 	if (c.parked > 0) return false;
-	if (c.ram > 0n) {
-		if (c.free <= 0n) return false;
-		const used = c.view.hb?.usage?.memoryUsedBytes ?? 0n;
-		if (Number(used) >= Number(c.ram) * FULL_RAM_FRAC) return false;
-	}
-	const need = candidateMemoryNeed(c, p);
-	if (need > 0n && need > candidateMemoryRoom(c)) return false;
+	if (candidateMemoryShort(c, p, fit)) return false;
 	if (candidateDiskShort(c, p)) return false;
 	return true;
 }
@@ -1167,17 +1160,13 @@ function everyNodeBusy(
 	ranked: Candidate[],
 	p: Placement | undefined,
 	fit: Candidate[],
-	mayRunAlone: boolean,
 ): ChooseResult {
 	return {
 		allBusy: true,
 		busyHosts: ranked.map((c) => c.host),
 		busyReasons: ranked.map((c) => `${c.host}: ${candidateBusyReason(c, p, fit)}`),
 		fullHosts: ranked
-			.filter(
-				(c) =>
-					!c.mineBusy && !candidateHasRoom(c, p) && candidateCouldFit(c, p, ranked, mayRunAlone),
-			)
+			.filter((c) => !c.mineBusy && !candidateHasRoom(c, p, fit) && candidateCouldFit(c, p, ranked))
 			.map((c) => c.host),
 		why: "",
 	};
@@ -1203,7 +1192,7 @@ function pickFromFit(
 	maxCpus = 0,
 ): ChooseResult {
 	const ranked = rankCandidates(fit, p, archPref, maxCpus);
-	let withCap = ranked.filter((c) => candidateHasCapacity(c, p));
+	let withCap = ranked.filter((c) => candidateHasCapacity(c, p, fit));
 	if (!pinned && waitForCapacity && withCap.length > 0) {
 		const healthy = withCap.filter(healthyForPlacement);
 		if (healthy.length > 0) {
@@ -1249,7 +1238,7 @@ function pickFromFit(
 		}
 		return { chosen: primary, runnerUp, raceImmediate, why };
 	}
-	if (!pinned && waitForCapacity) return everyNodeBusy(ranked, p, fit, false);
+	if (!pinned && waitForCapacity) return everyNodeBusy(ranked, p, fit);
 	// Even on a single fit node (pinned) or a detached run (!waitForCapacity),
 	// a run whose new workspace a node lacks room for for long (its disk, its
 	// memory/swap, or its cladefs daemon's host memory, bucket or answers) does
@@ -1259,7 +1248,7 @@ function pickFromFit(
 	// room is kept for another run: that node's own queue knows nothing of runs
 	// waiting at the controller, and would give it the room.
 	const forkable = ranked.filter((c) => !c.keptFor && !candidateLacksRoomToFork(c, p, fit));
-	if (forkable.length === 0) return everyNodeBusy(ranked, p, fit, true);
+	if (forkable.length === 0) return everyNodeBusy(ranked, p, fit);
 	return { chosen: forkable[0], why };
 }
 
@@ -1289,7 +1278,7 @@ export class CIMemoryQueue {
 				!c.mine &&
 				c.ram > 0n &&
 				candidateMemoryNeed(c, p) > 0n &&
-				candidateCouldFit(c, p, fit, true),
+				candidateCouldFit(c, p, fit),
 		);
 		const target =
 			targets.find((c) => c.view.node.id === prev?.node) ??
