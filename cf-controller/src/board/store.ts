@@ -2907,35 +2907,73 @@ export class BoardStore {
 
 	listTasks(opts: TaskFilterOpts, nowMs: number): { tasks: BoardThreadSummary[]; cursor: bigint } {
 		const limit = Math.min(Math.max(opts.limit || 50, 1), 500);
-		const where: string[] = ["r.re IS NULL", "r.has_task = 1", "r.deleted = 0"];
-		const vals: unknown[] = [];
+		const baseWhere: string[] = ["r.re IS NULL", "r.has_task = 1", "r.deleted = 0"];
+		const baseVals: unknown[] = [];
 
 		if (opts.projectId !== null) {
-			where.push("r.project_id = ?");
-			vals.push(opts.projectId);
+			baseWhere.push("r.project_id = ?");
+			baseVals.push(opts.projectId);
 		}
 		if (opts.after > 0) {
-			where.push("r.id > ?");
-			vals.push(opts.after);
+			baseWhere.push("r.id > ?");
+			baseVals.push(opts.after);
 		}
 
 		const wantedStates: Set<BoardTaskState> | null = opts.includeAll
 			? null
 			: new Set(opts.states.length > 0 ? opts.states : OPEN_TASK_STATES);
 
-		// SQL pre-filter on task_state (note: lapsed 'claimed' tasks behave as 'ready').
-		let hasTaskStateFilter = false;
+		type TaskStateBranch = {
+			state: string;
+			literalClaimed?: boolean;
+			leaseClause?: string;
+			leaseVal?: number;
+			useLeaseIndex?: boolean;
+		};
+
+		// Express each wanted effective state (including lapsed vs. active
+		// 'claimed' leases via task_lease_until) as disjoint single-state SQL
+		// branches. Splitting multi-state queries per state lets every branch
+		// stream in index order without a temp B-tree sort over every open task's
+		// doc blob, and hydrates only the final <= limit rows.
+		let branches: TaskStateBranch[] | null = null;
 		if (wantedStates !== null) {
-			const sqlStates = new Set<string>();
+			branches = [];
+			const wantsReady = wantedStates.has(BoardTaskState.READY);
+			const wantsClaimed = wantedStates.has(BoardTaskState.CLAIMED);
+			const seenStates = new Set<BoardTaskState>();
 			for (const st of wantedStates) {
+				if (seenStates.has(st)) continue;
+				seenStates.add(st);
 				const name = taskStateName(st);
-				if (name) sqlStates.add(name);
-				if (st === BoardTaskState.READY) sqlStates.add("claimed");
+				if (!name) continue;
+				if (st === BoardTaskState.READY) {
+					branches.push({ state: "ready" });
+					if (!wantsClaimed) {
+						branches.push({
+							state: "claimed",
+							literalClaimed: true,
+							leaseClause: "r.task_lease_until IS NOT NULL AND r.task_lease_until <= ?",
+							leaseVal: nowMs,
+							useLeaseIndex: true,
+						});
+					}
+				} else if (st === BoardTaskState.CLAIMED) {
+					if (wantsReady) {
+						branches.push({ state: "claimed" });
+					} else {
+						branches.push({
+							state: "claimed",
+							leaseClause: "(r.task_lease_until IS NULL OR r.task_lease_until > ?)",
+							leaseVal: nowMs,
+						});
+					}
+				} else {
+					branches.push({ state: name });
+				}
 			}
-			if (sqlStates.size > 0) {
-				hasTaskStateFilter = true;
-				where.push(`r.task_state IN (${[...sqlStates].map(() => "?").join(",")})`);
-				vals.push(...sqlStates);
+			if (branches.length === 0) {
+				return { tasks: [], cursor: BigInt(this.latestEventCursor()) };
 			}
 		}
 
@@ -2944,19 +2982,19 @@ export class BoardStore {
 			const parts: string[] = [];
 			if (by.actors.length > 0) {
 				parts.push(`r.by_actor IN (${by.actors.map(() => "?").join(",")})`);
-				vals.push(...by.actors);
+				baseVals.push(...by.actors);
 			}
 			if (by.principals.length > 0) {
 				parts.push(`r.by_principal IN (${by.principals.map(() => "?").join(",")})`);
-				vals.push(...by.principals);
+				baseVals.push(...by.principals);
 			}
-			where.push(parts.length > 0 ? `(${parts.join(" OR ")})` : "1 = 0");
+			baseWhere.push(parts.length > 0 ? `(${parts.join(" OR ")})` : "1 = 0");
 		}
 		if (opts.owner.trim()) {
 			const ownerRes = this.resolveByTarget(opts.owner);
 			const owners = new Set([opts.owner.trim(), ...ownerRes.actors, ...ownerRes.principals]);
-			where.push(`r.task_owner IN (${[...owners].map(() => "?").join(",")})`);
-			vals.push(...owners);
+			baseWhere.push(`r.task_owner IN (${[...owners].map(() => "?").join(",")})`);
+			baseVals.push(...owners);
 		}
 		if (opts.forActor.trim()) {
 			const f = opts.forActor.trim();
@@ -2964,64 +3002,72 @@ export class BoardStore {
 			const candidates = new Set([f, ...res.actors]);
 			// Also match suffix +profile without LIKE pattern length limits or wildcard escapes.
 			const suffix = `+${f.toLowerCase()}`;
-			where.push(
+			baseWhere.push(
 				`(r.task_for IN (${[...candidates].map(() => "?").join(",")}) OR substr(lower(r.task_for), -length(?)) = ?)`,
 			);
-			vals.push(...candidates, suffix, suffix);
+			baseVals.push(...candidates, suffix, suffix);
 		}
 		if (opts.needs > 0) {
-			where.push(
+			baseWhere.push(
 				"EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = r.id AND t.term = ? AND t.value = ?)",
 			);
-			vals.push(NEEDS_TERM, String(opts.needs));
+			baseVals.push(NEEDS_TERM, String(opts.needs));
 		}
 		for (const lf of opts.labels) {
 			if (lf.values.length === 0) {
-				where.push("EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = r.id AND t.term = ?)");
-				vals.push(lf.key);
+				baseWhere.push(
+					"EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = r.id AND t.term = ?)",
+				);
+				baseVals.push(lf.key);
 			} else {
-				where.push(
+				baseWhere.push(
 					`EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = r.id AND t.term = ? AND t.value IN (${lf.values.map(() => "?").join(",")}))`,
 				);
-				vals.push(lf.key, ...lf.values);
+				baseVals.push(lf.key, ...lf.values);
 			}
 		}
 
 		const orderSql = opts.latest
 			? "ORDER BY r.last_activity_at DESC, r.id DESC"
 			: "ORDER BY r.id ASC";
-		// Without ANALYZE stats, SQLite prefers `board_messages_re (re=?)` for
-		// `ORDER BY r.id ASC` over an IN-list seek on `task_state`, which scans
-		// every root thread across all projects (including thousands of completed
-		// tasks) before finding open ones. Pin the state-leading task index when
-		// no narrower secondary filter (author, needs, labels) is present.
-		const useTasksStateIndex =
-			!opts.latest &&
-			hasTaskStateFilter &&
-			!opts.by.trim() &&
-			opts.needs === 0 &&
-			opts.labels.length === 0;
-		const indexHint = !useTasksStateIndex
-			? ""
-			: opts.projectId === null
+		const hasNarrowFilter = opts.by.trim() !== "" || opts.needs > 0 || opts.labels.length > 0;
+		const branchIndexHint = (branch: TaskStateBranch): string => {
+			if (hasNarrowFilter) return "";
+			if (branch.useLeaseIndex) return " INDEXED BY board_messages_task_lease";
+			if (opts.latest) {
+				return opts.projectId === null
+					? " INDEXED BY board_messages_tasks_activity"
+					: " INDEXED BY board_messages_project_tasks_activity";
+			}
+			return opts.projectId === null
 				? " INDEXED BY board_messages_tasks_state_id"
 				: " INDEXED BY board_messages_tasks";
+		};
+		const applyBranchFilter = (
+			branch: TaskStateBranch,
+		): { where: string[]; vals: unknown[]; indexHint: string } => {
+			const where = [...baseWhere];
+			const vals = [...baseVals];
+			if (branch.literalClaimed) {
+				where.push("r.task_state = 'claimed'");
+			} else {
+				where.push("r.task_state = ?");
+				vals.push(branch.state);
+			}
+			if (branch.leaseClause) {
+				where.push(branch.leaseClause);
+				vals.push(branch.leaseVal);
+			}
+			return { where, vals, indexHint: branchIndexHint(branch) };
+		};
+
 		const kept: BoardThreadSummary[] = [];
 		let lastId = 0;
-		for (const r of this.sql.exec(
-			`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
-			 FROM board_messages r${indexHint}
-			 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
-			 WHERE ${where.join(" AND ")}
-			 ${orderSql}
-			 LIMIT ?`,
-			...vals,
-			Math.min(limit * 4, 2000),
-		)) {
+		const pushRow = (r: Record<string, SqlStorageValue>): void => {
 			const msg = this.unmarshalMsg(str(r.doc));
-			if (!msg.task) continue;
+			if (!msg.task) return;
 			const eff = effectiveState(msg.task, nowMs);
-			if (wantedStates !== null && !wantedStates.has(eff)) continue;
+			if (wantedStates !== null && !wantedStates.has(eff)) return;
 			// Present lapsed claims with effective state READY in list view
 			if (eff !== msg.task.state) {
 				msg.task.state = eff;
@@ -3036,7 +3082,73 @@ export class BoardStore {
 					last: r.last_doc ? this.unmarshalMsg(str(r.last_doc)) : undefined,
 				}),
 			);
-			if (kept.length >= limit) break;
+		};
+
+		if (branches === null || branches.length === 1) {
+			const q =
+				branches === null
+					? { where: baseWhere, vals: baseVals, indexHint: "" }
+					: applyBranchFilter(branches[0]!);
+			for (const r of this.sql.exec(
+				`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
+				 FROM board_messages r${q.indexHint}
+				 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+				 WHERE ${q.where.join(" AND ")}
+				 ${orderSql}
+				 LIMIT ?`,
+				...q.vals,
+				limit,
+			)) {
+				pushRow(r);
+				if (kept.length >= limit) break;
+			}
+		} else {
+			const candidates: Array<{ id: number; lastActivityAt: number }> = [];
+			const selectCols = opts.latest ? "r.id, r.last_activity_at" : "r.id";
+			for (const branch of branches) {
+				const q = applyBranchFilter(branch);
+				for (const r of this.sql.exec(
+					`SELECT ${selectCols}
+					 FROM board_messages r${q.indexHint}
+					 WHERE ${q.where.join(" AND ")}
+					 ${orderSql}
+					 LIMIT ?`,
+					...q.vals,
+					limit,
+				)) {
+					candidates.push({
+						id: num(r.id),
+						lastActivityAt: opts.latest ? num(r.last_activity_at) : 0,
+					});
+				}
+			}
+			if (candidates.length > 0) {
+				if (opts.latest) {
+					candidates.sort((a, b) => b.lastActivityAt - a.lastActivityAt || b.id - a.id);
+				} else {
+					candidates.sort((a, b) => a.id - b.id);
+				}
+				const pickedIds = candidates.slice(0, limit).map((c) => c.id);
+				const hydrated = new Map<number, Record<string, SqlStorageValue>>();
+				// Batch IN-list hydration at 90 IDs (<= 100 DO SQLite bind param limit).
+				for (let i = 0; i < pickedIds.length; i += 90) {
+					const batch = pickedIds.slice(i, i + 90);
+					const ph = batch.map(() => "?").join(",");
+					for (const r of this.sql.exec(
+						`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
+						 FROM board_messages r
+						 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+						 WHERE r.id IN (${ph})`,
+						...batch,
+					)) {
+						hydrated.set(num(r.id), r);
+					}
+				}
+				for (const id of pickedIds) {
+					const r = hydrated.get(id);
+					if (r) pushRow(r);
+				}
+			}
 		}
 		if (opts.latest) kept.reverse();
 		const cursor =
@@ -3108,28 +3220,23 @@ export class BoardStore {
 	}): { task: BoardMessage; claim: BoardTaskClaim; project: string } | null {
 		return this.tx(() => {
 			this.upsertActor(opts.identity.actor, opts.nowMs);
-			const where: string[] = [
-				"r.re IS NULL",
-				"r.has_task = 1",
-				"r.deleted = 0",
-				"r.task_state IN ('ready', 'claimed')",
-			];
-			const vals: unknown[] = [];
+			const baseWhere: string[] = ["r.re IS NULL", "r.has_task = 1", "r.deleted = 0"];
+			const baseVals: unknown[] = [];
 			if (opts.projectId !== null) {
-				where.push("r.project_id = ?");
-				vals.push(opts.projectId);
+				baseWhere.push("r.project_id = ?");
+				baseVals.push(opts.projectId);
 			}
 			for (const lf of opts.labels) {
 				if (lf.values.length === 0) {
-					where.push(
+					baseWhere.push(
 						"EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = r.id AND t.term = ?)",
 					);
-					vals.push(lf.key);
+					baseVals.push(lf.key);
 				} else {
-					where.push(
+					baseWhere.push(
 						`EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = r.id AND t.term = ? AND t.value IN (${lf.values.map(() => "?").join(",")}))`,
 					);
-					vals.push(lf.key, ...lf.values);
+					baseVals.push(lf.key, ...lf.values);
 				}
 			}
 
@@ -3138,39 +3245,107 @@ export class BoardStore {
 					? new Set([opts.identity.author.principal, ...opts.fromOwners])
 					: null;
 
-			const indexHint =
+			const readyIndexHint =
 				opts.labels.length > 0
 					? ""
 					: opts.projectId === null
 						? " INDEXED BY board_messages_tasks_state_id"
 						: " INDEXED BY board_messages_tasks";
-			let mine: { id: number; projectId: number; msg: BoardMessage } | null = null;
-			let pool: { id: number; projectId: number; msg: BoardMessage } | null = null;
-			for (const r of this.sql.exec(
-				`SELECT r.id, r.project_id, r.doc FROM board_messages r${indexHint}
-				 WHERE ${where.join(" AND ")}
-				 ORDER BY r.id ASC
-				 LIMIT 500`,
-				...vals,
-			)) {
-				const msg = this.unmarshalMsg(str(r.doc));
-				if (!msg.task) continue;
-				if (effectiveState(msg.task, opts.nowMs) !== BoardTaskState.READY) continue;
-				const candidate = { id: num(r.id), projectId: num(r.project_id), msg };
-				if (msg.task.forActor === opts.identity.actor.id) {
-					mine = candidate;
-					break;
+			const lapsedIndexHint = opts.labels.length > 0 ? "" : " INDEXED BY board_messages_task_lease";
+
+			// Find the smallest matching ready or lapsed-claimed task ID without
+			// temp B-tree sorting or reading any doc blobs until the single winner
+			// is chosen.
+			const findOldestId = (
+				extraWhere: string[],
+				extraVals: unknown[],
+				ownerFilter: Set<string> | null,
+			): number | null => {
+				const pickFrom = (
+					sqlWhere: string[],
+					sqlVals: unknown[],
+					indexHint: string,
+					upperId: number | null,
+				): number | null => {
+					const where = [...sqlWhere];
+					const vals = [...sqlVals];
+					if (upperId !== null) {
+						where.push("r.id < ?");
+						vals.push(upperId);
+					}
+					if (ownerFilter !== null) {
+						for (const r of this.sql.exec(
+							`SELECT r.id, r.task_owner FROM board_messages r${indexHint}
+							 WHERE ${where.join(" AND ")}
+							 ORDER BY r.id ASC`,
+							...vals,
+						)) {
+							if (ownerFilter.has(str(r.task_owner))) return num(r.id);
+						}
+						return null;
+					}
+					const row = this.first(
+						`SELECT r.id FROM board_messages r${indexHint}
+						 WHERE ${where.join(" AND ")}
+						 ORDER BY r.id ASC
+						 LIMIT 1`,
+						...vals,
+					);
+					return row ? num(row.id) : null;
+				};
+
+				const readyId = pickFrom(
+					[...baseWhere, "r.task_state = 'ready'", ...extraWhere],
+					[...baseVals, ...extraVals],
+					readyIndexHint,
+					null,
+				);
+				const lapsedId = pickFrom(
+					[
+						...baseWhere,
+						"r.task_state = 'claimed'",
+						"r.task_lease_until IS NOT NULL",
+						"r.task_lease_until <= ?",
+						...extraWhere,
+					],
+					[...baseVals, opts.nowMs, ...extraVals],
+					lapsedIndexHint,
+					readyId,
+				);
+				if (lapsedId !== null && (readyId === null || lapsedId < readyId)) {
+					return lapsedId;
 				}
-				if (
-					!msg.task.forActor &&
-					pool === null &&
-					(allowedOwners === null || allowedOwners.has(msg.task.owner))
-				) {
-					pool = candidate;
+				return readyId;
+			};
+
+			let winnerId = findOldestId(["r.task_for = ?"], [opts.identity.actor.id], null);
+			if (winnerId === null) {
+				const poolWhere = ["(r.task_for IS NULL OR r.task_for = '')"];
+				const poolVals: unknown[] = [];
+				let jsOwnerFilter: Set<string> | null = null;
+				if (allowedOwners !== null) {
+					const owners = [...allowedOwners];
+					if (owners.length <= 80 && baseVals.length + owners.length <= 90) {
+						poolWhere.push(`r.task_owner IN (${owners.map(() => "?").join(",")})`);
+						poolVals.push(...owners);
+					} else {
+						jsOwnerFilter = allowedOwners;
+					}
 				}
+				winnerId = findOldestId(poolWhere, poolVals, jsOwnerFilter);
 			}
-			const chosen = mine ?? pool;
-			if (!chosen) return null;
+			if (winnerId === null) return null;
+
+			const row = this.first(
+				"SELECT id, project_id, doc FROM board_messages WHERE id = ?",
+				winnerId,
+			);
+			if (!row) return null;
+			const msg = this.unmarshalMsg(str(row.doc));
+			if (!msg.task || effectiveState(msg.task, opts.nowMs) !== BoardTaskState.READY) {
+				return null;
+			}
+			const chosen = { id: num(row.id), projectId: num(row.project_id), msg };
 			const claim = this.applyClaim(chosen, opts.identity, opts.leaseSeconds, opts.nowMs);
 			return { task: chosen.msg, claim, project: chosen.msg.project };
 		});

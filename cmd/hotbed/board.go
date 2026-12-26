@@ -1596,8 +1596,8 @@ type boardTaskCompleteCmd struct {
 	controllerClient
 	boardActorFlags
 	ID     int64    `arg:"" help:"Task ID to complete."`
-	Result []string `arg:"" optional:"" help:"Optional completion summary."`
-	Note   string   `help:"Optional completion summary (alias for positional result)."`
+	Result []string `arg:"" optional:"" help:"Optional completion summary (<= 1000 chars; put long details in a reply)."`
+	Note   string   `help:"Optional completion summary (<= 1000 chars; alias for positional result)."`
 }
 
 func (c *boardTaskCompleteCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -1626,7 +1626,7 @@ type boardTaskFailCmd struct {
 	controllerClient
 	boardActorFlags
 	ID     int64    `arg:"" help:"Task ID to fail."`
-	Reason []string `arg:"" optional:"" help:"Why the task failed."`
+	Reason []string `arg:"" optional:"" help:"Why the task failed (<= 1000 chars; put long details in a reply)."`
 }
 
 func (c *boardTaskFailCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -1651,7 +1651,7 @@ type boardTaskBlockCmd struct {
 	controllerClient
 	boardActorFlags
 	ID     int64    `arg:"" help:"Task ID to hold."`
-	Reason []string `arg:"" optional:"" help:"Why the task is blocked."`
+	Reason []string `arg:"" optional:"" help:"Why the task is blocked (<= 1000 chars; put long details in a reply)."`
 	Kind   string   `help:"Optional hold category (e.g. needs-review, waiting-vendor)."`
 }
 

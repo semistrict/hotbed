@@ -9,6 +9,7 @@ import {
 	BoardActorSchema,
 	BoardAuthorSchema,
 	BoardLabelFilterSchema,
+	BoardTaskState,
 	CladefsCellSchema,
 	CloudNodeSchema,
 	CloudNodeState,
@@ -40,6 +41,7 @@ import {
 	WorkspaceCaptureSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { str } from "../src/sql-values.ts";
+import { reviewRequestReminder, reviewStartReminder } from "../src/reminders.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import { KEEP_RUNS } from "../src/store/schedules.ts";
 
@@ -258,15 +260,22 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 400`,
 				),
 				boardTasksReadyAll: planOf(
-					`SELECT r.id, r.project_id, r.doc FROM board_messages r INDEXED BY board_messages_tasks_state_id
-					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.task_state IN ('ready', 'claimed')
-					 ORDER BY r.id ASC LIMIT 500`,
+					`SELECT r.id FROM board_messages r INDEXED BY board_messages_tasks_state_id
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.task_state = 'ready'
+					 ORDER BY r.id ASC LIMIT 50`,
 				),
 				boardTasksReadyProject: planOf(
-					`SELECT r.id, r.project_id, r.doc FROM board_messages r INDEXED BY board_messages_tasks
-					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.project_id = ? AND r.task_state IN ('ready', 'claimed')
-					 ORDER BY r.id ASC LIMIT 500`,
+					`SELECT r.id FROM board_messages r INDEXED BY board_messages_tasks
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.project_id = ? AND r.task_state = 'ready'
+					 ORDER BY r.id ASC LIMIT 50`,
 					1,
+				),
+				boardTasksLapsedLease: planOf(
+					`SELECT r.id FROM board_messages r INDEXED BY board_messages_task_lease
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.project_id = ? AND r.task_state = 'claimed' AND r.task_lease_until IS NOT NULL AND r.task_lease_until <= ?
+					 ORDER BY r.id ASC LIMIT 50`,
+					1,
+					1000,
 				),
 			};
 		});
@@ -320,7 +329,10 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.boardTasksAllLatest).toContain("board_messages_roots_activity");
 		expect(plans.boardTasksAllLatest).not.toContain("TEMP B-TREE");
 		expect(plans.boardTasksReadyAll).toContain("board_messages_tasks_state_id");
+		expect(plans.boardTasksReadyAll).not.toContain("TEMP B-TREE");
 		expect(plans.boardTasksReadyProject).toContain("board_messages_tasks");
+		expect(plans.boardTasksReadyProject).not.toContain("TEMP B-TREE");
+		expect(plans.boardTasksLapsedLease).toContain("board_messages_task_lease");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {
@@ -2882,5 +2894,319 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 
 		expect(res.cladefsSecondNodeWrites).toBe(0);
 		expect(res.cladefsRetireReads).toBe(0);
+	});
+
+	it("BoardStore.listTasks and claimNextReadyTask stream per-state indexes without scanning large open backlogs", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("board-task-scaling-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const board = new BoardStore(state.storage, store.projects);
+				const now = 1_760_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(now), session: "init", host: "test" });
+				store.projects.add("backlog", [], stamp);
+				const projectId = store.projects.idByName("backlog");
+
+				const owner = {
+					isAdmin: true,
+					author: create(BoardAuthorSchema, {
+						actor: "user:alice+sess-owner",
+						principal: "user:alice",
+						profile: "sess-owner",
+						sessionId: "sess-owner",
+					}),
+					actor: create(BoardActorSchema, {
+						id: "user:alice+sess-owner",
+						kind: BoardActorKind.AGENT,
+						handle: "alice/sess-owner",
+						name: "sess-owner",
+						viaName: "alice",
+						sessionId: "sess-owner",
+						verified: true,
+					}),
+				};
+				const worker = {
+					isAdmin: false,
+					author: create(BoardAuthorSchema, {
+						actor: "user:alice+sess-worker",
+						principal: "user:alice",
+						profile: "sess-worker",
+						sessionId: "sess-worker",
+					}),
+					actor: create(BoardActorSchema, {
+						id: "user:alice+sess-worker",
+						kind: BoardActorKind.AGENT,
+						handle: "alice/sess-worker",
+						name: "sess-worker",
+						viaName: "alice",
+						sessionId: "sess-worker",
+						verified: true,
+					}),
+				};
+
+				const readyIds: number[] = [];
+				for (let i = 0; i < 160; i++) {
+					const created = board.createTask({
+						project: "backlog",
+						re: 0,
+						text: `ready task #${i} ${"x".repeat(200)}`,
+						labels: {},
+						attachmentIds: [],
+						idempotencyKey: "",
+						needs: [],
+						forActor: "",
+						claim: false,
+						leaseSeconds: 0,
+						identity: owner,
+						nowMs: now + i * 10,
+					});
+					readyIds.push(Number(created.task.id));
+				}
+
+				// One waiting task depending on the first ready task, one blocked task,
+				// one active claimed task, and one lapsed claimed task assigned to worker.
+				const waiting = board.createTask({
+					project: "backlog",
+					re: 0,
+					text: "waiting task",
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					needs: [readyIds[0]!],
+					forActor: "",
+					claim: false,
+					leaseSeconds: 0,
+					identity: owner,
+					nowMs: now + 5_000,
+				});
+				const blocked = board.createTask({
+					project: "backlog",
+					re: 0,
+					text: "blocked task",
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					needs: [],
+					forActor: "",
+					claim: false,
+					leaseSeconds: 0,
+					identity: owner,
+					nowMs: now + 5_010,
+				});
+				board.blockTask({
+					id: Number(blocked.task.id),
+					kind: "hold",
+					reason: "waiting on review",
+					epoch: 0,
+					identity: owner,
+					nowMs: now + 5_020,
+				});
+				const activeClaim = board.createTask({
+					project: "backlog",
+					re: 0,
+					text: "active claimed task",
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					needs: [],
+					forActor: "",
+					claim: true,
+					leaseSeconds: 600,
+					identity: owner,
+					nowMs: now + 5_030,
+				});
+				const lapsedForWorker = board.createTask({
+					project: "backlog",
+					re: 0,
+					text: "lapsed claimed task for worker",
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					needs: [],
+					forActor: worker.actor.id,
+					claim: true,
+					leaseSeconds: 30,
+					identity: worker,
+					nowMs: now + 5_040,
+				});
+				// Reply to the earliest ready task so its last_activity_at jumps to the very end.
+				board.postMessage({
+					project: "backlog",
+					re: readyIds[0]!,
+					text: "fresh reply on oldest task",
+					labels: {},
+					attachmentIds: [],
+					idempotencyKey: "",
+					afterId: 0,
+					identity: owner,
+					nowMs: now + 60_000,
+				});
+
+				// Advance past lapsedForWorker's 30s lease (now + 5_040 + 30_000 = now + 35_040)
+				// while keeping activeClaim's 600s lease active.
+				const checkNow = now + 70_000;
+
+				const measureReads = <T>(fn: () => T): { value: T; reads: number } => {
+					let reads = 0;
+					const origExec = state.storage.sql.exec.bind(state.storage.sql);
+					const wrapped = ((query: string, ...args: unknown[]) => {
+						const cur = origExec(query, ...args);
+						let counted = false;
+						const countOnce = () => {
+							if (!counted) {
+								counted = true;
+								reads += cur.rowsRead;
+							}
+						};
+						return new Proxy(cur, {
+							get(target, prop, receiver) {
+								if (prop === Symbol.iterator) {
+									return function* () {
+										try {
+											for (const row of target) {
+												yield row;
+											}
+										} finally {
+											countOnce();
+										}
+									};
+								}
+								if (prop === "toArray" || prop === "one" || prop === "raw") {
+									return (...callArgs: unknown[]) => {
+										const out = (
+											Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown
+										).apply(target, callArgs);
+										countOnce();
+										return out;
+									};
+								}
+								return Reflect.get(target, prop, receiver);
+							},
+						});
+					}) as typeof state.storage.sql.exec;
+					state.storage.sql.exec = wrapped;
+					try {
+						return { value: fn(), reads };
+					} finally {
+						state.storage.sql.exec = origExec;
+					}
+				};
+
+				const baseOpts = {
+					projectId,
+					includeAll: false,
+					labels: [],
+					by: "",
+					owner: "",
+					forActor: "",
+					needs: 0,
+					after: 0,
+				};
+
+				// 1. Default open list (4 states) with limit=10 must stay O(limit), not scan all 164 open rows.
+				const open10 = measureReads(() =>
+					board.listTasks({ ...baseOpts, states: [], limit: 10, latest: false }, checkNow),
+				);
+				// 2. Latest open list (limit=5) must put the freshly-replied oldest task last (most recent).
+				const latest5 = measureReads(() =>
+					board.listTasks({ ...baseOpts, states: [], limit: 5, latest: true }, checkNow),
+				);
+				// 3. --state ready includes lapsedForWorker (presented as READY) and excludes activeClaim.
+				const readyOnly = measureReads(() =>
+					board.listTasks(
+						{ ...baseOpts, states: [BoardTaskState.READY], limit: 200, latest: false },
+						checkNow,
+					),
+				);
+				// 4. --state claimed includes activeClaim and excludes lapsedForWorker.
+				const claimedOnly = measureReads(() =>
+					board.listTasks(
+						{ ...baseOpts, states: [BoardTaskState.CLAIMED], limit: 50, latest: false },
+						checkNow,
+					),
+				);
+				// 5. Batch hydration >90 IDs stays under Cloudflare DO's 100-param limit and keeps order.
+				const open120 = board.listTasks(
+					{ ...baseOpts, states: [], limit: 120, latest: false },
+					checkNow,
+				);
+				// 6. claimNextReadyTask prefers lapsed task assigned to worker over older pool tasks.
+				const claimedMine = board.claimNextReadyTask({
+					projectId,
+					labels: [],
+					fromOwners: [],
+					leaseSeconds: 600,
+					identity: worker,
+					nowMs: checkNow,
+				});
+				// 7. Next claimNextReadyTask picks oldest pool task without scanning/unmarshaling all 160 docs.
+				const claimedPool = measureReads(() =>
+					board.claimNextReadyTask({
+						projectId,
+						labels: [],
+						fromOwners: [],
+						leaseSeconds: 600,
+						identity: worker,
+						nowMs: checkNow,
+					}),
+				);
+
+				return {
+					readyIds,
+					waitingId: Number(waiting.task.id),
+					blockedId: Number(blocked.task.id),
+					activeClaimId: Number(activeClaim.task.id),
+					lapsedId: Number(lapsedForWorker.task.id),
+					open10Ids: open10.value.tasks.map((t) => Number(t.message!.id)),
+					open10Cursor: Number(open10.value.cursor),
+					open10Reads: open10.reads,
+					open10FirstLastReply: open10.value.tasks[0]?.last?.text ?? "",
+					latest5Ids: latest5.value.tasks.map((t) => Number(t.message!.id)),
+					latest5Reads: latest5.reads,
+					readyOnlyIds: readyOnly.value.tasks.map((t) => Number(t.message!.id)),
+					readyOnlyLapsedState: readyOnly.value.tasks.find(
+						(t) => Number(t.message!.id) === Number(lapsedForWorker.task.id),
+					)?.message?.task?.state,
+					claimedOnlyIds: claimedOnly.value.tasks.map((t) => Number(t.message!.id)),
+					open120Count: open120.tasks.length,
+					open120Sorted: open120.tasks.every(
+						(t, i) => i === 0 || Number(t.message!.id) > Number(open120.tasks[i - 1]!.message!.id),
+					),
+					claimedMineId: claimedMine ? Number(claimedMine.task.id) : 0,
+					claimedPoolId: claimedPool.value ? Number(claimedPool.value.task.id) : 0,
+				};
+			},
+		);
+
+		expect(res.open10Ids).toEqual(res.readyIds.slice(0, 10));
+		expect(res.open10Cursor).toBe(res.readyIds[9]);
+		expect(res.open10FirstLastReply).toBe("fresh reply on oldest task");
+		// Per-state index streams read ~10 ready + 1 waiting + 1 blocked + 2 claimed + 10 hydrated + 10 last_doc << 164*2.
+		expect(res.open10Reads).toBeLessThan(80);
+		expect(res.latest5Reads).toBeLessThan(80);
+		expect(res.latest5Ids).toEqual([
+			res.waitingId,
+			res.blockedId,
+			res.activeClaimId,
+			res.lapsedId,
+			res.readyIds[0],
+		]);
+		expect(res.readyOnlyIds).toContain(res.lapsedId);
+		expect(res.readyOnlyIds).not.toContain(res.activeClaimId);
+		expect(res.readyOnlyLapsedState).toBe(BoardTaskState.READY);
+		expect(res.claimedOnlyIds).toEqual([res.activeClaimId]);
+		expect(res.open120Count).toBe(120);
+		expect(res.open120Sorted).toBe(true);
+		expect(res.claimedMineId).toBe(res.lapsedId);
+		expect(res.claimedPoolId).toBe(res.readyIds[0]);
+
+		// Review reminders explicitly name short_summary's 60-char cap and nested locations shape.
+		const sampleReview = create(ReviewSchema, { id: 42, base: "aaa", head: "bbb" });
+		const reqRem = reviewRequestReminder(sampleReview);
+		const startRem = reviewStartReminder(sampleReview);
+		expect(reqRem).toContain("short_summary` <= 60 chars");
+		expect(reqRem).toContain("locations: [{path, start_line, end_line, excerpt}]");
+		expect(startRem).toContain("short_summary` <= 60 chars");
+		expect(startRem).toContain("locations: [{path, start_line, end_line, excerpt}]");
 	});
 });
