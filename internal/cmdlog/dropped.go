@@ -64,10 +64,17 @@ func parseDropped(b []byte) (Dropped, bool) {
 	return Dropped{From: from, To: to}, true
 }
 
+// KeptPath is the kept log of the run whose log is at path: what hotbed-keep
+// kept of the commands inside it (internal/kept). It is a log of its own,
+// with records of what it dropped and when each chunk came.
+func KeptPath(path string) string { return path + keptSuffix }
+
+const keptSuffix = ".kept"
+
 // Sidecars are the suffixes of the records a log at path keeps beside it,
 // at path+suffix: what it dropped, when each chunk came, its terminal's
-// width, its run's filter.
-var Sidecars = []string{".dropped", ".ts", ".tty", ".filter"}
+// width, its run's filter, and its kept log with that one's own.
+var Sidecars = []string{".dropped", ".ts", ".tty", ".filter", keptSuffix, keptSuffix + ".dropped", keptSuffix + ".ts"}
 
 // Remove removes the log at path and its sidecar records (Sidecars).
 func Remove(path string) error {

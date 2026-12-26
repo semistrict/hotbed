@@ -1,0 +1,384 @@
+package kept
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/semistrict/hotbed/internal/cmdlog"
+	"github.com/semistrict/hotbed/internal/cmdprogress"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+)
+
+func TestMain(m *testing.M) {
+	ExitIfInvoked()
+	if filepath.Base(os.Args[0]) == interrupted {
+		// Like perf record or tcpdump, it ends as it is interrupted, though
+		// its script started it ignoring that, in the background.
+		got := make(chan os.Signal, 1)
+		signal.Notify(got, os.Interrupt)
+		fmt.Println("up")
+		<-got
+		fmt.Println("interrupted")
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// interrupted is a program on a testRun's PATH that runs until it is.
+const interrupted = "until-interrupted"
+
+// A testRun is a run hotbed-keep keeps output for: its worker's side, and a
+// PATH with hotbed-keep on it.
+type testRun struct {
+	log      *Log
+	endpoint string
+	env      []string
+	// before, when set, sees each request first, and says whether it goes on.
+	before atomic.Pointer[func(http.ResponseWriter, *http.Request) bool]
+
+	mu    sync.Mutex
+	ended map[int32]*pb.KeptCommand
+}
+
+func newTestRun(t *testing.T) *testRun {
+	t.Helper()
+	exe, err := os.Executable()
+	must(t, err)
+	bin := t.TempDir()
+	must(t, Install(bin, exe))
+	must(t, os.Symlink(exe, filepath.Join(bin, interrupted)))
+	r := &testRun{log: newTestLog(t, cmdlog.Limit{Head: 16 << 20, Tail: 16 << 20}), ended: map[int32]*pb.KeptCommand{}}
+	h := &Handler{Log: r.log,
+		Started: func(n int32, command string) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.ended[n] = &pb.KeptCommand{Number: n, Command: command}
+		},
+		Ended: func(n int32, code *int32, lost string) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.ended[n].ExitCode, r.ended[n].Lost = code, lost
+		}}
+	srv := httptest.NewServer(http.StripPrefix("/run"+Path, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if before := r.before.Load(); before != nil && !(*before)(w, req) {
+			return
+		}
+		h.ServeHTTP(w, req)
+	})))
+	t.Cleanup(srv.Close)
+	r.endpoint = srv.URL + "/run"
+	r.env = append(os.Environ(),
+		cmdprogress.EnvVar+"="+r.endpoint,
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return r
+}
+
+// bash runs script as hotbed does, with no terminal, and returns what it
+// wrote and its exit status.
+func (r *testRun) bash(t *testing.T, script string) (stdout, stderr string, exit int) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+	var out, errs bytes.Buffer
+	cmd.Env, cmd.Stdout, cmd.Stderr = r.env, &out, &errs
+	cmd.Dir, cmd.SysProcAttr = t.TempDir(), &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+		t.Fatal(err)
+	}
+	return out.String(), errs.String(), cmd.ProcessState.ExitCode()
+}
+
+// kept is what command n wrote, as it was kept.
+func (r *testRun) kept(t *testing.T, n int32) string {
+	t.Helper()
+	out, _ := read(t, r.log.path, n, 4096)
+	return out
+}
+
+// Put before a command, or in its pipe, hotbed-keep changes nothing a script
+// can see, and keeps all the command wrote.
+func TestScriptRunsAsWritten(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		script string // with KEEP where hotbed-keep goes: with it and without
+		kept   string
+		code   int32 // of the kept command; -1 for a pipe
+	}{
+		{"filter", `KEEP sh -c 'echo one; echo two' | grep two`, "one\ntwo\n", 0},
+		{"failure", `KEEP sh -c 'echo gone; exit 7' | grep nothing; echo "${PIPESTATUS[*]}"`, "gone\n", 7},
+		{"errors in order", `KEEP sh -c 'for i in 1 2 3; do echo out $i; echo err $i >&2; done' 2>&1 | tail -1`, "out 1\nerr 1\nout 2\nerr 2\nout 3\nerr 3\n", 0},
+		{"errors apart", `KEEP sh -c 'echo out; echo err >&2' | cat`, "out\n", 0},
+		{"errors alone", `KEEP sh -c 'echo out; echo err >&2' 2>&1 >/dev/null | cat`, "out\n", 0},
+		{"no newline at the end", `KEEP printf 'a\nb' | cat`, "a\nb", 0},
+		{"nothing written", `KEEP true | cat`, "", 0},
+		{"stdin", `echo in | KEEP cat | cat`, "in\n", 0},
+		{"arguments", `KEEP printf '%s|' 'a b' '' '*' '$x' | cat`, "a b||*|$x|", 0},
+		{"after --", `KEEP2 echo x | cat`, "x\n", 0},
+		{"variable", `X=1 KEEP sh -c 'echo $X' | cat`, "1\n", 0},
+		{"substitution", `x=$(KEEP echo hi); echo "[$x]"`, "hi\n", 0},
+		{"no pipe", `KEEP echo x`, "x\n", 0},
+		{"killed", `KEEP sh -c 'echo x; kill -9 $$' | cat; echo "${PIPESTATUS[*]}"`, "x\n", 137},
+		{"head", `set -o pipefail; KEEP sh -c 'echo 1; sleep 0.3; echo 2; sleep 0.3; echo 3; echo never > ran' | head -1; echo $?; cat ran`, "1\n2\n", 141},
+		{"no #! line", `echo 'echo as a script $1' > s; chmod +x s; KEEP ./s x | cat`, "as a script x\n", 0},
+		{"not executable", `touch s; KEEP ./s 2>/dev/null; echo $?`, "hotbed-keep: ./s: permission denied\n", 126},
+		{"not found", `KEEP no-such-program 2>/dev/null; echo $?`, "", 127},
+		{"function, piped", `f() { echo a; echo b >&2; }; f 2>&1 INTO | grep a`, "a\nb\n", -1},
+		{"loop, piped", `for i in 1 2 3; do echo $i; done INTO | tail -1`, "1\n2\n3\n", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			with := newTestRun(t)
+			out, errs, exit := with.bash(t, strings.NewReplacer("KEEP2", Name+" --", "KEEP", Name, "INTO", "| "+Name).Replace(tc.script))
+			wantOut, wantErrs, wantExit := with.bash(t, strings.NewReplacer("KEEP2 ", "", "KEEP ", "", "INTO", "").Replace(tc.script))
+			if out != wantOut || errs != wantErrs || exit != wantExit {
+				t.Errorf("with %s: %q, %q, exit %d\nwithout: %q, %q, exit %d", Name, out, errs, exit, wantOut, wantErrs, wantExit)
+			}
+			if got := with.kept(t, 1); tc.kept != "" && got != tc.kept {
+				t.Errorf("kept %q, want %q", got, tc.kept)
+			}
+			c := with.ended[1]
+			switch {
+			case c == nil:
+				t.Error("nothing was kept")
+			case tc.code < 0 && c.ExitCode != nil:
+				t.Errorf("a pipe ended with an exit status, %d", c.GetExitCode())
+			case tc.code >= 0 && (c.ExitCode == nil || c.GetExitCode() != tc.code):
+				t.Errorf("kept command ended with %v, want %d", c.ExitCode, tc.code)
+			}
+		})
+	}
+}
+
+// Three commands of one run, each through a filter of its own: what the
+// middle one's filter dropped as it failed is still there (board 20007).
+func TestEachFilterOfARunLosesNothing(t *testing.T) {
+	t.Parallel()
+	r := newTestRun(t)
+	out, _, _ := r.bash(t, `
+hotbed-keep sh -c 'echo building; echo built ok' 2>&1 | grep ok
+hotbed-keep sh -c 'echo round 1 FAILED; echo "panic: the rare one" >&2; exit 1' 2>&1 | grep -E 'round|host:'
+hotbed-keep sh -c 'echo "# header"; echo 90% spin' 2>&1 | grep -v '^#' | head -90`)
+	if want := "built ok\nround 1 FAILED\n90% spin\n"; out != want {
+		t.Errorf("the run shows %q, want %q", out, want)
+	}
+	for n, want := range map[int32]string{1: "building\nbuilt ok\n", 2: "round 1 FAILED\npanic: the rare one\n", 3: "# header\n90% spin\n"} {
+		if got := r.kept(t, n); got != want {
+			t.Errorf("command %d kept %q, want %q", n, got, want)
+		}
+	}
+	if c := r.ended[2]; c.GetExitCode() != 1 || !strings.HasPrefix(c.GetCommand(), "sh -c") {
+		t.Errorf("the one that failed is recorded as %v", c)
+	}
+}
+
+// A signal sent to hotbed-keep reaches the command, whose last words are
+// kept.
+func TestSignalReachesTheCommand(t *testing.T) {
+	t.Parallel()
+	r := newTestRun(t)
+	out, _, _ := r.bash(t, `
+hotbed-keep sh -c 'trap "echo stopping; exit 3" TERM; echo up > up; while :; do sleep 0.05; done' > out &
+while [ ! -s up ]; do sleep 0.05; done
+kill -TERM $!; wait $!; echo $?; cat out`)
+	if out != "3\nstopping\n" || r.kept(t, 1) != "stopping\n" {
+		t.Errorf("the script shows %q, and %q was kept", out, r.kept(t, 1))
+	}
+}
+
+// An interrupt meant for the command, sent to hotbed-keep in its stead,
+// reaches it, also where its script has it start out ignoring one.
+func TestInterruptReachesTheCommand(t *testing.T) {
+	t.Parallel()
+	for name, script := range map[string]string{
+		"in the foreground": `bash -c 'echo $$ > pid; exec hotbed-keep until-interrupted' > out & while [ ! -s out ]; do sleep 0.05; done; kill -INT $(cat pid); wait $!; echo $?; cat out`,
+		"in the background": `hotbed-keep until-interrupted > out & while [ ! -s out ]; do sleep 0.05; done; kill -INT $!; wait $!; echo $?; cat out`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newTestRun(t)
+			if name == "in the foreground" {
+				script = "set -m; " + script // jobs of its own do not ignore interrupts
+			}
+			out, errs, _ := r.bash(t, script)
+			if out != "0\nup\ninterrupted\n" {
+				t.Errorf("the script shows %q (%q), want the command interrupted", out, errs)
+			}
+		})
+	}
+}
+
+// A signal to all of a run's processes, as hotbed stop sends, reaches a
+// command once, as it does without hotbed-keep: many a program takes a second
+// for an order to drop everything.
+func TestSignalToAllReachesTheCommandOnce(t *testing.T) {
+	t.Parallel()
+	r := newTestRun(t)
+	const script = `trap : TERM
+KEEP bash -c 'n=0; trap "n=\$((n+1))" TERM; echo up > up; while [ ! -e done ]; do sleep 0.05; done; echo $n' > out &
+while [ ! -s up ]; do sleep 0.05; done
+kill -TERM 0; sleep 0.5; touch done; while [ ! -s out ]; do sleep 0.05; done; cat out`
+	for _, keep := range []string{"", Name} {
+		if out, errs, _ := r.bash(t, strings.Replace(script, "KEEP", keep, 1)); out != "1\n" {
+			t.Errorf("with %q the command got %q signals (%q), want 1", keep, out, errs)
+		}
+	}
+}
+
+// What the worker refuses is missing from what is kept, and the run's record
+// says so, out of any filter's reach: the command runs on as if nothing were.
+func TestRefusedOutputIsSaid(t *testing.T) {
+	t.Parallel()
+	r := newTestRun(t)
+	refuse := func(w http.ResponseWriter, req *http.Request) bool {
+		if req.URL.Query().Has("offset") {
+			http.Error(w, "no room", http.StatusBadRequest)
+			return false
+		}
+		return true
+	}
+	r.before.Store(&refuse)
+	out, _, exit := r.bash(t, `set -o pipefail; hotbed-keep sh -c 'echo OK; echo why' 2>&1 | grep '^OK'`)
+	if out != "OK\n" || exit != 0 {
+		t.Errorf("the script shows %q, exit %d, want it as written", out, exit)
+	}
+	if c := r.ended[1]; c.ExitCode == nil || c.GetExitCode() != 0 || !strings.Contains(c.GetLost(), "no room") {
+		t.Errorf("the record says %v, want that its output was lost, and why", c)
+	}
+	if got := r.kept(t, 1); !strings.Contains(got, "[hotbed: the rest of its output was not kept: 400 Bad Request: no room]") {
+		t.Errorf("kept %q, want it to say that the rest is missing", got)
+	}
+}
+
+// A worker that takes nothing for too long is given up, by a command that has
+// ended and by one with more to say than waits for it.
+func TestWorkerThatTakesNothingIsGivenUp(t *testing.T) {
+	t.Parallel()
+	for name, size := range map[string]int{"a few bytes": 10, "more than waits": buffered + 1<<20} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newTestRun(t)
+			full := func(w http.ResponseWriter, req *http.Request) bool {
+				if req.URL.Query().Has("offset") {
+					http.Error(w, "no space left on device", http.StatusServiceUnavailable)
+					return false
+				}
+				return true
+			}
+			r.before.Store(&full)
+			rec, err := record(r.endpoint, "make", time.Minute, 200*time.Millisecond, func(string, ...any) {})
+			must(t, err)
+			for range size / 1000 {
+				_, _ = rec.Write([]byte(strings.Repeat("x", 999) + "\n"))
+			}
+			_, _ = rec.Write([]byte("the end\n"))
+			exit := 1
+			if err := rec.finish(&exit); err == nil || !strings.Contains(err.Error(), "no space left on device") {
+				t.Errorf("finish = %v, want why the output was not kept", err)
+			}
+			if c := r.ended[1]; c.GetExitCode() != 1 || !strings.Contains(c.GetLost(), "did not take it for 200ms") {
+				t.Errorf("the record says %v, want how it ended and that its output was lost", c)
+			}
+		})
+	}
+}
+
+// While the worker is away the output waits, and then the command does:
+// none is given up, nor kept twice where only an answer was lost.
+func TestWorkerAwayLosesNothing(t *testing.T) {
+	t.Parallel()
+	r := newTestRun(t)
+	var requests atomic.Int32
+	flaky := func(w http.ResponseWriter, req *http.Request) bool {
+		switch requests.Add(1) % 3 {
+		case 0: // away
+			http.Error(w, "worker restarting", http.StatusServiceUnavailable)
+			return false
+		case 1: // it takes the request, and its answer is lost
+			rec := httptest.NewRecorder()
+			(&Handler{Log: r.log}).ServeHTTP(rec, req)
+			panic(http.ErrAbortHandler)
+		}
+		return true
+	}
+	r.before.Store(&flaky)
+	const script = `for i in $(seq 200000); do echo "line $i of the output of a command"; done`
+	out, errs, exit := r.bash(t, `hotbed-keep bash -c '`+script+`' | tail -1`)
+	if out != "line 200000 of the output of a command\n" || errs != "" || exit != 0 {
+		t.Errorf("the script shows %q, %q, exit %d", out, errs, exit)
+	}
+	want, err := exec.Command("bash", "-c", script).Output()
+	must(t, err)
+	if got := r.kept(t, 1); got != string(want) {
+		t.Errorf("kept %d bytes, want the %d it wrote", len(got), len(want))
+	}
+}
+
+// Output shows up as it is written: a command that hangs has kept what it
+// said, the line it hangs in too.
+func TestKeptAsItIsWritten(t *testing.T) {
+	t.Parallel()
+	r := newTestRun(t)
+	cmd := exec.CommandContext(t.Context(), "bash", "-c", `hotbed-keep sh -c 'echo first; printf "waiting for the lock"; read x' | grep nothing`)
+	cmd.Env = r.env
+	hold, err := cmd.StdinPipe()
+	must(t, err)
+	must(t, cmd.Start())
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(r.log.path); err == nil && r.kept(t, 1) == "first\nwaiting for the lock" {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("20 s on, it kept %q", contents(t, r.log))
+		}
+	}
+	must(t, hold.Close())
+	_ = cmd.Wait()
+}
+
+// Nothing runs unkept: a command whose output has nowhere to go does not
+// start, and says why.
+func TestNothingRunsUnkept(t *testing.T) {
+	t.Parallel()
+	r := newTestRun(t)
+	out, errs, exit := r.bash(t, `unset HOTBED_PROGRESS_URL; hotbed-keep touch ran; code=$?; ls; exit $code`)
+	if out != "" || exit != exitCannot || !strings.Contains(errs, cmdprogress.EnvVar+" is not set") {
+		t.Errorf("outside a run: %q, %q, exit %d", out, errs, exit)
+	}
+	must(t, r.log.Close()) // the run has ended
+	out, errs, exit = r.bash(t, `hotbed-keep touch ran; code=$?; ls; exit $code`)
+	if out != "" || exit != exitCannot || !strings.Contains(errs, "the run has ended") {
+		t.Errorf("after its run: %q, %q, exit %d", out, errs, exit)
+	}
+	if _, errs, exit = r.bash(t, `hotbed-keep --grep x ls`); exit != exitCannot || !strings.Contains(errs, "unknown flag --grep") {
+		t.Errorf("a flag it does not have: %q, exit %d", errs, exit)
+	}
+	if out, _, exit = r.bash(t, `hotbed-keep --help`); exit != 0 || !strings.HasPrefix(out, "Usage: hotbed-keep") {
+		t.Errorf("--help: %q, exit %d", out, exit)
+	}
+}
+
+func TestInstallReplaces(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "bin")
+	for _, exe := range []string{"/old/hotbed", "/new/hotbed"} {
+		must(t, Install(dir, exe))
+		if got, err := os.Readlink(filepath.Join(dir, Name)); err != nil || got != exe {
+			t.Errorf("%s links to %q, %v, want %s", Name, got, err, exe)
+		}
+	}
+	if ents, err := os.ReadDir(dir); err != nil || len(ents) != 1 {
+		t.Errorf("left in %s: %v, %v", dir, ents, err)
+	}
+}

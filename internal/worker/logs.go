@@ -76,25 +76,35 @@ func (e *Engine) pruneLogsTo(keep time.Duration, budget int64) {
 	}
 	for _, ent := range ents {
 		name := ent.Name()
-		if e.leftover(name, names, ent) {
+		if e.leftover(name, names, known, ent) {
 			if err := os.Remove(filepath.Join(e.logsDir(), name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				slog.Error("delete a log's leftover", "name", name, "err", err)
 			}
 			continue
 		}
 		id, ok := strings.CutSuffix(name, ".log")
+		if !ok {
+			// A run that wrote nothing itself has only what it kept.
+			id, ok = strings.CutSuffix(name, cmdlog.KeptPath(".log"))
+			ok = ok && !names[id+".log"]
+		}
 		if !ok || known[id] {
 			continue
 		}
-		info, err := ent.Info()
-		if err != nil {
-			continue // gone meanwhile
+		l := logFile{path: filepath.Join(e.logsDir(), id+".log")}
+		for _, path := range []string{l.path, cmdlog.KeptPath(l.path)} {
+			info, err := os.Stat(path)
+			if err != nil {
+				continue // not there, or gone meanwhile
+			}
+			// A compacted log's punched holes take nothing; count kept bytes
+			// rather than Stat_t.Blocks so budgeting is accurate on compressed
+			// filesystems and before ZFS TXG commits (board 7650).
+			l.disk += cmdlog.KeptBytes(path, info.Size())
+			if info.ModTime().After(l.written) {
+				l.written = info.ModTime()
+			}
 		}
-		path := filepath.Join(e.logsDir(), ent.Name())
-		// A compacted log's punched holes take nothing; count kept bytes
-		// rather than Stat_t.Blocks so budgeting is accurate on compressed
-		// filesystems and before ZFS TXG commits (board 7650).
-		l := logFile{path: path, written: info.ModTime(), disk: cmdlog.KeptBytes(path, info.Size())}
 		logs = append(logs, l)
 		total += l.disk
 	}
@@ -113,23 +123,25 @@ func (e *Engine) pruneLogsTo(keep time.Duration, budget int64) {
 }
 
 // leftover says whether the logs dir's entry name, of those in names, is
-// left by what did not finish, an hour on: a log's sidecar record whose log
-// is gone, a record half written, or a check of the filesystem. A sidecar
-// gets the hour too because it may be written before its log's first byte:
-// a VM command's log begins as its guest streams, after its terminal's
-// width and its filter are recorded.
-func (e *Engine) leftover(name string, names map[string]bool, ent os.DirEntry) bool {
+// left by what did not finish, an hour on: a sidecar record whose log, of a
+// command not in known, is gone, a record half written, or a check of the
+// filesystem. A sidecar gets the hour too because it may be written before
+// its log's first byte: a VM command's log begins as its guest streams, after
+// its terminal's width and its filter are recorded. What a run kept is a log
+// too: the run may write nothing itself, its filters letting nothing through.
+func (e *Engine) leftover(name string, names, known map[string]bool, ent os.DirEntry) bool {
 	sidecar := false
 	for _, suffix := range cmdlog.Sidecars {
 		if log, ok := strings.CutSuffix(name, ".log"+suffix); ok {
-			if names[log+".log"] {
+			if known[log] || names[log+".log"] || names[log+cmdlog.KeptPath(".log")] {
 				return false
 			}
 			sidecar = true
 			break
 		}
 	}
-	if !sidecar && !strings.Contains(name, ".log.dropped.") && !strings.HasPrefix(name, ".punch-check.") {
+	halfWritten := strings.Contains(name, ".log.dropped.") || strings.Contains(name, cmdlog.KeptPath(".log")+".dropped.")
+	if !sidecar && !halfWritten && !strings.HasPrefix(name, ".punch-check.") {
 		return false
 	}
 	info, err := ent.Info()

@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -613,11 +615,43 @@ func TestEnsureProfilePath(t *testing.T) {
 	if !strings.Contains(string(got), "/work/.hotbed/bin") || !strings.Contains(string(got), "/work/.hotbed/cargo/bin") {
 		t.Fatalf("profile.d script = %q, want /work/.hotbed/bin and /work/.hotbed/cargo/bin", string(got))
 	}
+	// A login shell finds hotbed-keep, after all that a workspace installed.
+	path, err := exec.Command("sh", "-c", `PATH=/usr/bin; . "$1"; . "$1"; echo "$PATH"`, "sh", dst).Output()
+	if want := "/work/.hotbed/bin:/work/.hotbed/cargo/bin:/work/.hotbed/go/bin:/usr/lib/ccache:/usr/bin:/run/hotbed/bin\n"; err != nil || string(path) != want {
+		t.Fatalf("PATH after the script, read twice = %q (%v), want %q", path, err, want)
+	}
 	// Idempotent second call leaves the file unchanged.
 	ensureProfilePath(nil, dst)
 	got2, err := os.ReadFile(dst)
 	if err != nil || string(got2) != string(got) {
 		t.Fatalf("second ensureProfilePath changed file: err=%v", err)
+	}
+}
+
+// A workspace's commands find hotbed-keep in the guest, and it is this
+// binary: where the guest's root has it, or, when it was never moved there,
+// where it runs from.
+func TestInstallKeep(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestd := filepath.Join(t.TempDir(), "hotbed-guestd")
+	if err := os.WriteFile(guestd, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "run", "hotbed", "bin")
+	for _, tc := range []struct{ exe, want string }{
+		{filepath.Join(t.TempDir(), "none"), self},
+		{guestd, guestd}, // over the one before, as when a guest boots again
+	} {
+		installKeep(slog.New(slog.DiscardHandler), dir, tc.exe)
+		if got, err := os.Readlink(filepath.Join(dir, "hotbed-keep")); err != nil || got != tc.want {
+			t.Errorf("with this binary at %s, hotbed-keep is %q (%v), want %s", tc.exe, got, err, tc.want)
+		}
+		if ents, err := os.ReadDir(dir); err != nil || len(ents) != 1 {
+			t.Errorf("%s holds %v (%v), want hotbed-keep alone", dir, ents, err)
+		}
 	}
 }
 

@@ -21,7 +21,11 @@ func (u *Units) StartShell(ctx context.Context, s unit.Spec, sio unit.ShellIO) (
 	if s.RootDir == "" {
 		return nil, errors.New("root directory is required")
 	}
-	rewrite := rewriter(s.RootDir, s.Binds, s.ReadOnlyBinds)
+	programs, err := programBinds(s)
+	if err != nil {
+		return nil, err
+	}
+	rewrite := rewriter(s.RootDir, s.Binds, s.ReadOnlyBinds, programs)
 
 	argv := s.Argv
 	if len(argv) == 0 {
@@ -61,7 +65,6 @@ func (u *Units) StartShell(ctx context.Context, s unit.Spec, sio unit.ShellIO) (
 
 	var ptmx, pts *os.File
 	var stdin io.Reader // nil on a terminal, which is its input
-	var err error
 	if sio.PTY {
 		ptmx, pts, _, err = pty.Open()
 		if err != nil {

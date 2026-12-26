@@ -545,7 +545,7 @@ func TestByHandFollowTerminalChunkPreservesPauseAndStop(t *testing.T) {
 			defer cancel()
 
 			var stdout, stderr bytes.Buffer
-			code, err := follow(ctx, wk, tc.cmdID, &stdout, &stderr)
+			_, code, err := follow(ctx, wk, tc.cmdID, &stdout, &stderr)
 			if err != nil {
 				t.Fatalf("follow err = %v, want nil", err)
 			}
@@ -590,7 +590,7 @@ func TestByHandFollowTerminalChunkPreservesPauseAndStop(t *testing.T) {
 		defer cancel()
 
 		var stdout, stderr bytes.Buffer
-		_, err := follow(ctx, wk, "cmd-stop", &stdout, &stderr)
+		_, _, err := follow(ctx, wk, "cmd-stop", &stdout, &stderr)
 		apiErr := api.FromConnect(err)
 		if apiErr == nil || apiErr.Code != api.CodeCommandStopped {
 			t.Fatalf("follow err = %v, want %s", err, api.CodeCommandStopped)

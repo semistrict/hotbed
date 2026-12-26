@@ -442,3 +442,102 @@ describe("output filter conformance, as internal/worker.appliedFilter", () => {
 		}
 	});
 });
+
+describe("what hotbed-keep kept of the commands inside a run", () => {
+	it("is asked only of a worker that keeps it, and read here once that worker has pruned it", async () => {
+		const owner = makeTransport(OWNER_TOKEN, { "X-Hotbed-Host": "macbook" });
+		const clusterClient = createClient(ClusterService, owner);
+		const sessions = createClient(SessionService, owner);
+		const workspaces = createClient(WorkspaceService, owner);
+		const project = `kept-${Date.now()}`;
+		await clusterClient.addProject({ name: project, repos: [] });
+		const worker = await fakeWorker(`worker-kept-${Date.now()}`, project, ["output-filter"]);
+		try {
+			const sess = await sessions.startSession({ project, agent: "keeper" });
+			const ws = await workspaces.createWorkspace({
+				sessionId: sess.id,
+				placement: { runtime: "vm", arch: "amd64" },
+			});
+			const filter = { grep: ["lets nothing through"] };
+			const run = await workspaces.runCommand({ workspaceId: ws.id, args: ["true"], filter });
+
+			// An old worker would ignore it, and answer with the run's own output.
+			await expect(workspaces.queryOutput({ id: run.id, kept: "2" })).rejects.toThrow(
+				/does not support --kept/,
+			);
+			expect(worker.queries).toHaveLength(0);
+			worker.capabilities = ["output-filter", "output-keep"];
+			await worker.heartbeat();
+			await workspaces.queryOutput({ id: run.id, kept: "2" });
+			expect(worker.queries.at(-1)?.kept).toBe("2");
+
+			// It ends, its worker pushes both logs, and in time prunes its own.
+			const kept = {
+				count: 2,
+				failed: 1,
+				bytes: 40n,
+				commands: [{ number: 2, command: "./bench.sh", exitCode: 4 }],
+			};
+			const nowMs = BigInt(Date.now());
+			const ended = {
+				id: run.id,
+				workspaceId: ws.id,
+				nodeId: worker.nodeId,
+				state: CommandState.FAILED,
+				exitCode: 4,
+				endedAt: nowMs,
+				filter,
+				kept,
+			};
+			await worker.cluster.pushEvents({
+				clusterId: worker.clusterId,
+				epoch: "epoch-kept",
+				checkpoint: { seq: 1n, commands: [ended] },
+				events: [
+					{
+						seq: 1n,
+						at: nowMs,
+						change: {
+							case: "command",
+							value: { what: "finished", command: ended, finished: ended },
+						},
+					},
+				],
+			});
+			const push = (text: string, isKept: boolean) => {
+				const data = new TextEncoder().encode(text);
+				return worker.cluster.pushCommandOutput({
+					commandId: run.id,
+					kept: isKept,
+					chunks: [{ offset: 0n, nextOffset: BigInt(data.length), receivedAt: nowMs, data }],
+					eof: true,
+				});
+			};
+			await push("round 1\n", false);
+			await push(
+				"1$ make\n1| cc\n1= exited 0\n2$ ./bench.sh\n2| round 1\n2| lost it\n2= exited 4\n",
+				true,
+			);
+			worker.forgetQueryOutput = true;
+
+			const own = await workspaces.queryOutput({ id: run.id });
+			expect(own.lines).toEqual([]);
+			expect(own.kept?.commands[0]?.command).toBe("./bench.sh");
+			const bench = await workspaces.queryOutput({ id: run.id, kept: "2" });
+			expect(bench.lines.map((l) => l.text)).toEqual(["round 1", "lost it"]);
+			expect(bench.keptCommand?.exitCode).toBe(4);
+			// The run's filter is of its own output alone.
+			expect(bench.runFilter).toBeUndefined();
+			const all = await workspaces.queryOutput({ id: run.id, kept: "all" });
+			expect(all.lines).toHaveLength(7);
+			expect(all.runFilter).toBeUndefined();
+			await expect(workspaces.queryOutput({ id: run.id, kept: "3" })).rejects.toThrow(
+				/kept the output of 2 commands: there is no number 3/,
+			);
+			const record = await workspaces.getCommand({ id: run.id });
+			expect(record.kept?.failed).toBe(1);
+		} finally {
+			worker.ws?.close(1000, "test done");
+		}
+	});
+});

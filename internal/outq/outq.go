@@ -645,13 +645,13 @@ func (q *Query) finishGrep(lines []*pb.OutputLine, total, final, matches, all in
 // LineAt is the first line of src written at or after byte offset, or 0
 // when src has not reached it yet; and how many lines src has.
 func LineAt(src Source, offset int64, raw bool) (line, total int64, err error) {
-	return LineAtCols(src, offset, raw, 0)
+	return LineAtCols(untimed(src), offset, raw, 0)
 }
 
 // LineAtCols is LineAt with settled auto-wrap at cols (0 disables wrapping).
-func LineAtCols(src Source, offset int64, raw bool, cols int) (line, total int64, err error) {
+func LineAtCols(src TimedSource, offset int64, raw bool, cols int) (line, total int64, err error) {
 	q := Query{SinceOffset: offset, Raw: raw, Cols: cols}
-	total, _, err = q.lines(untimed(src), func(_ int64, _ string, _ int64, since int64) { line = since })
+	total, _, err = q.lines(src, func(_ int64, _ string, _ int64, since int64) { line = since })
 	return line, total, err
 }
 

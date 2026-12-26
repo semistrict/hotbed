@@ -188,6 +188,9 @@ func formatOutputQueryWithTimestamps(res *pb.OutputQuery, now time.Time) string 
 	if note := apicmd.OutputFilterNote(res.Filter, res.RunFilter); note != "" {
 		fmt.Fprintf(&b, "\n[%s]", note)
 	}
+	if note := apicmd.KeptNote(res); note != "" {
+		fmt.Fprintf(&b, "\n[%s]", note)
+	}
 	if res.Omitted != "" {
 		fmt.Fprintf(&b, "\n[%s]", res.Omitted)
 	}

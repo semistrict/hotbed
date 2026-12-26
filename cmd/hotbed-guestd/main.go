@@ -19,10 +19,12 @@ import (
 
 	"github.com/semistrict/hotbed/internal/ci"
 	"github.com/semistrict/hotbed/internal/guestd"
+	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/profiler"
 )
 
 func main() {
+	kept.ExitIfInvoked()
 	if len(os.Args) > 1 && os.Args[1] == ci.ExecSubcommand {
 		os.Exit(ci.RunExecMain(os.Args[2:]))
 	}

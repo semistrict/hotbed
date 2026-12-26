@@ -24,6 +24,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/bench"
 	"github.com/semistrict/hotbed/internal/guestd"
+	"github.com/semistrict/hotbed/internal/kept"
 )
 
 type pid1Mount struct {
@@ -725,6 +726,7 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 	prepareGuestTmpDirs(log, "/", true)
 	ensureBootRuntimeDirs(log, "/etc/passwd", "/run")
 	ensureProfilePath(log, "/etc/profile.d/hotbed-path.sh")
+	installKeep(log, kept.BinDir, guestdInGuest)
 	if hostname, err := os.Hostname(); err == nil {
 		ensureHostsEntry(log, "/etc/hosts", hostname)
 	}
@@ -924,7 +926,31 @@ case ":$PATH:" in
   *:/work/.hotbed/bin:*) ;;
   *) export PATH="/work/.hotbed/bin:/work/.hotbed/cargo/bin:/work/.hotbed/go/bin:/usr/lib/ccache:$PATH" ;;
 esac
+case ":$PATH:" in
+  *:` + kept.BinDir + `:*) ;;
+  *) export PATH="$PATH:` + kept.BinDir + `" ;;
+esac
 `
+
+// guestdInGuest is this binary once the workspace's root is the guest's
+// (pivotToWorkspaceRoot).
+const guestdInGuest = "/run/hotbed-tools/hotbed-guestd"
+
+// installKeep puts hotbed-keep, which this binary is by that name, in dir,
+// on the PATH of the workspace's commands: a link to exe, or where there is
+// none to the file this runs from.
+func installKeep(log *slog.Logger, dir, exe string) {
+	if _, err := os.Stat(exe); err != nil {
+		// Not pivoted: it runs from the root the commands see.
+		if exe, err = os.Executable(); err != nil {
+			log.Error("find this binary to install hotbed-keep", "err", err)
+			return
+		}
+	}
+	if err := kept.Install(dir, exe); err != nil {
+		log.Error("a run here cannot keep output", "err", err)
+	}
+}
 
 // ensureProfilePath writes /etc/profile.d/hotbed-path.sh at VM boot so login
 // shells (bash -lc, sh -lc), which reset PATH in /etc/profile, keep Hotbed's

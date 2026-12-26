@@ -258,7 +258,7 @@ func TestCacheRegistrationFollowsCommandLifetime(t *testing.T) {
 		}
 	}
 	check(404)
-	s.RegisterCache(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.Mount(tok, "cache", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/ac/obj" {
 			t.Errorf("path %q", r.URL.Path)
 		}

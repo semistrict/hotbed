@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/apicmd"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/outq"
@@ -32,6 +34,11 @@ const (
 	// endTailLines is how many of its last lines a run prints as it ends or
 	// is detached, when its output did not all print as it ran.
 	endTailLines = 40
+	// failedTailLines is how many of its last lines a run prints, whatever
+	// filters its output, of what failed: itself, or a command inside it that
+	// hotbed-keep kept, for at most the maxFailedTails newest.
+	failedTailLines = 20
+	maxFailedTails  = 3
 	// exitDetached is how hotbed run exits when it left the command running,
 	// detached, after --wait.
 	exitDetached = 125
@@ -144,10 +151,11 @@ func (c *runCmd) estimate(ctx context.Context, d deps, project, repo string, arg
 // attachFor is attach, waiting at most wait from the command's start (0
 // for until it ends): time queued is the node's, not the command's. A
 // command that outlasts it is left running, detached, and detached says so.
-func attachFor(ctx context.Context, wk workerClients, id, session string, interactive bool, wait time.Duration, w, stderr io.Writer) (code int, detached bool, err error) {
+// c is the command as it ended or paused; nil when it did not see it do so.
+func attachFor(ctx context.Context, wk workerClients, id, session string, interactive bool, wait time.Duration, w, stderr io.Writer) (c *pb.Command, code int, detached bool, err error) {
 	if wait <= 0 {
-		code, err = attach(ctx, wk, id, session, interactive, w, stderr)
-		return code, false, err
+		c, code, err = attach(ctx, wk, id, session, interactive, w, stderr)
+		return c, code, false, err
 	}
 	fctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -170,30 +178,30 @@ func attachFor(ctx context.Context, wk workerClients, id, session string, intera
 			cancel()
 		}
 	}()
-	code, err = follow(fctx, wk, id, w, stderr)
+	c, code, err = follow(fctx, wk, id, w, stderr)
 	switch {
 	case ctx.Err() != nil:
-		return handleAttachCancel(ctx, wk, id, session, interactive, stderr), false, nil
+		return nil, handleAttachCancel(ctx, wk, id, session, interactive, stderr), false, nil
 	case !waited.Load():
-		return code, false, err
+		return c, code, false, err
 	}
 	dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer dcancel()
 	if _, derr := wk.calls.DetachCommand(dctx, &pb.DetachCommandRequest{Id: id, SessionId: session}); derr != nil {
 		if api.CodeOf(derr) != api.CodeConflict {
-			return 0, false, derr
+			return nil, 0, false, derr
 		}
 		// It ended, or paused, as the wait ran out: say how, without
 		// following it again (which would print its output again, and
 		// resume it, paused).
 		c, err := wk.command(dctx, id)
 		if err != nil {
-			return 0, false, err
+			return nil, 0, false, err
 		}
 		code, err = followStatus(id, c, stderr)
-		return code, false, err
+		return c, code, false, err
 	}
-	return 0, true, nil
+	return nil, 0, true, nil
 }
 
 // outputBudget passes the first limit bytes of a command's output through
@@ -282,8 +290,10 @@ func keptNote(q *pb.OutputQuery) string {
 
 // printFiltered prints command id's output as its run's filter shows it,
 // what the filter matched (or that it matched none), and how to read the
-// rest: the run's output having been held back as it ran.
-func printFiltered(ctx context.Context, wk workerClients, id string, w io.Writer) error {
+// rest: the run's output having been held back as it ran. Of one that failed
+// it prints the last lines too, unless the filter showed them: why it failed
+// is not always what the filter looks for.
+func printFiltered(ctx context.Context, wk workerClients, id string, failed bool, w io.Writer) error {
 	q, err := wk.calls.QueryOutput(ctx, &pb.QueryOutputRequest{Id: id})
 	if err != nil {
 		return err
@@ -300,9 +310,72 @@ func printFiltered(ctx context.Context, wk workerClients, id string, w io.Writer
 	if q.Omitted != "" {
 		fmt.Fprintf(&b, "[hotbed: %s]\n", q.Omitted)
 	}
+	if failed {
+		tail, err := wk.calls.QueryOutput(ctx, &pb.QueryOutputRequest{Id: id, Unfiltered: true, Tail: failedTailLines})
+		if err != nil {
+			return err
+		}
+		shown := map[int64]bool{}
+		for _, l := range q.Lines {
+			shown[l.Number] = true
+		}
+		if slices.ContainsFunc(tail.Lines, func(l *pb.OutputLine) bool { return !shown[l.Number] }) {
+			fmt.Fprintf(&b, "[hotbed: it failed; its last %s, unfiltered:]\n", count(len(tail.Lines), "line"))
+			for _, l := range tail.Lines {
+				fmt.Fprintln(&b, l.Text)
+			}
+		}
+	}
 	fmt.Fprintf(&b, "[hotbed: %s: hotbed output %s --unfiltered reads them, or --grep PATTERN filters them differently]\n", keptNote(q), id)
 	_, err = w.Write(b.Bytes())
 	return err
+}
+
+// printKept says, as command c's run ends, what hotbed-keep kept of the
+// commands inside it: the last lines of those that failed, never ended, or are
+// not kept whole, which the script's own filters may not have shown, and how to
+// read it all. It is no part of the run's output, so it goes to stderr.
+func printKept(ctx context.Context, wk workerClients, c *pb.Command, stderr io.Writer) {
+	k := c.GetKept()
+	if k.GetCount() == 0 || api.Live(c.State) {
+		return
+	}
+	failed := k.Commands
+	if over := len(failed) - maxFailedTails; over > 0 {
+		failed = failed[over:]
+	}
+	for _, kc := range failed {
+		how := apicmd.KeptHow(kc, false)
+		if kc.GetExitCode() != 0 {
+			how = "failed, " + how
+		}
+		read := fmt.Sprintf("hotbed output %s --kept %d", c.Id, kc.Number)
+		q, err := wk.calls.QueryOutput(ctx, &pb.QueryOutputRequest{Id: c.Id, Kept: strconv.Itoa(int(kc.Number)), Tail: failedTailLines})
+		if err != nil {
+			fmt.Fprintf(stderr, "[hotbed: inside it, command %d (%s): %s; %s reads its output (%v)]\n", kc.Number, kc.Command, how, read, api.FromConnect(err))
+			continue
+		}
+		var b bytes.Buffer
+		fmt.Fprintf(&b, "[hotbed: inside it, command %d (%s): %s; its last %d of %s:]\n", kc.Number, kc.Command, how, len(q.Lines), count(int(q.TotalLines), "line"))
+		for _, l := range q.Lines {
+			fmt.Fprintln(&b, l.Text)
+		}
+		fmt.Fprintf(&b, "[hotbed: all of it: %s]\n", read)
+		_, _ = stderr.Write(b.Bytes())
+	}
+	what := "all"
+	if k.Incomplete > 0 || slices.ContainsFunc(k.Commands, apicmd.KeptUnended) {
+		what = "what it got of all" // the last words of one that did not end may be missing
+	}
+	fmt.Fprintf(stderr, "[hotbed: kept %s that %s inside it wrote: hotbed output %s --kept N, or --kept all]\n", what, count(int(k.Count), "command"), c.Id)
+}
+
+// count is n of what, in words: 1 line, 2 lines.
+func count(n int, what string) string {
+	if n != 1 {
+		what += "s"
+	}
+	return fmt.Sprintf("%d %s", n, what)
 }
 
 // detachedHelp is what a run says when it left its command running.

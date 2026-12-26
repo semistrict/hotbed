@@ -193,6 +193,7 @@ func (e *Engine) deleteWorkspace(w *workspace) {
 }
 
 func (e *Engine) deleteCommand(c *command) {
+	c.closeKept()
 	c.stopProgressTimerLocked()
 	c.progressDirty = false
 	if e.progress != nil && c.rec.GetProgressToken() != "" {

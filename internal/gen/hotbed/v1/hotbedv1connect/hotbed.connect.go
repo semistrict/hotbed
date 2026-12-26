@@ -317,6 +317,12 @@ const (
 	// WorkspaceServiceAbortWorkspaceMigrationProcedure is the procedure name of the WorkspaceService's
 	// AbortWorkspaceMigration RPC.
 	WorkspaceServiceAbortWorkspaceMigrationProcedure = "/hotbed.v1.WorkspaceService/AbortWorkspaceMigration"
+	// WorkspaceServiceReadKeptLogProcedure is the procedure name of the WorkspaceService's ReadKeptLog
+	// RPC.
+	WorkspaceServiceReadKeptLogProcedure = "/hotbed.v1.WorkspaceService/ReadKeptLog"
+	// WorkspaceServiceWriteKeptLogProcedure is the procedure name of the WorkspaceService's
+	// WriteKeptLog RPC.
+	WorkspaceServiceWriteKeptLogProcedure = "/hotbed.v1.WorkspaceService/WriteKeptLog"
 	// WorkspaceServiceImportOSBaseImageProcedure is the procedure name of the WorkspaceService's
 	// ImportOSBaseImage RPC.
 	WorkspaceServiceImportOSBaseImageProcedure = "/hotbed.v1.WorkspaceService/ImportOSBaseImage"
@@ -3214,6 +3220,20 @@ var (
 			Procedure:  WorkspaceServiceAbortWorkspaceMigrationProcedure,
 		}
 	})
+	workspaceServiceReadKeptLogSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("ReadKeptLog"),
+			Procedure:  WorkspaceServiceReadKeptLogProcedure,
+		}
+	})
+	workspaceServiceWriteKeptLogSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("WriteKeptLog"),
+			Procedure:  WorkspaceServiceWriteKeptLogProcedure,
+		}
+	})
 	workspaceServiceImportOSBaseImageSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -3378,6 +3398,11 @@ type WorkspaceServiceClient interface {
 	ImportWorkspaceMigration(context.Context, *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error)
 	FinalizeWorkspaceMigration(context.Context, *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error)
 	AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error)
+	// ReadKeptLog reads part of the kept log of a command whose workspace is
+	// being moved from this worker, for WriteKeptLog on the one it moves to:
+	// most of it before the workspace is frozen, and what it got since after.
+	ReadKeptLog(context.Context, *v1.ReadKeptLogRequest) (*v1.ReadKeptLogResponse, error)
+	WriteKeptLog(context.Context, *v1.WriteKeptLogRequest) (*v1.WriteKeptLogResponse, error)
 	// ImportOSBaseImage pulls image_ref for arch on a Linux worker, formats a
 	// sparse XFS disk image, imports it via IMPORT_FILESYSTEM_RAW, versions and
 	// syncs it to the shared bucket, and returns the resulting CladefsCell.
@@ -3680,6 +3705,11 @@ type WorkspaceServiceHandler interface {
 	ImportWorkspaceMigration(context.Context, *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error)
 	FinalizeWorkspaceMigration(context.Context, *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error)
 	AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error)
+	// ReadKeptLog reads part of the kept log of a command whose workspace is
+	// being moved from this worker, for WriteKeptLog on the one it moves to:
+	// most of it before the workspace is frozen, and what it got since after.
+	ReadKeptLog(context.Context, *v1.ReadKeptLogRequest) (*v1.ReadKeptLogResponse, error)
+	WriteKeptLog(context.Context, *v1.WriteKeptLogRequest) (*v1.WriteKeptLogResponse, error)
 	// ImportOSBaseImage pulls image_ref for arch on a Linux worker, formats a
 	// sparse XFS disk image, imports it via IMPORT_FILESYSTEM_RAW, versions and
 	// syncs it to the shared bucket, and returns the resulting CladefsCell.
@@ -3737,6 +3767,8 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceImportWorkspaceMigrationSpec(), Handler: adapter.importWorkspaceMigration},
 		connect.Method{Spec: workspaceServiceFinalizeWorkspaceMigrationSpec(), Handler: adapter.finalizeWorkspaceMigration},
 		connect.Method{Spec: workspaceServiceAbortWorkspaceMigrationSpec(), Handler: adapter.abortWorkspaceMigration},
+		connect.Method{Spec: workspaceServiceReadKeptLogSpec(), Handler: adapter.readKeptLog},
+		connect.Method{Spec: workspaceServiceWriteKeptLogSpec(), Handler: adapter.writeKeptLog},
 		connect.Method{Spec: workspaceServiceImportOSBaseImageSpec(), Handler: adapter.importOSBaseImage},
 	)
 }
@@ -4016,6 +4048,14 @@ func (UnimplementedWorkspaceServiceHandler) FinalizeWorkspaceMigration(context.C
 
 func (UnimplementedWorkspaceServiceHandler) AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.AbortWorkspaceMigration is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) ReadKeptLog(context.Context, *v1.ReadKeptLogRequest) (*v1.ReadKeptLogResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.ReadKeptLog is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) WriteKeptLog(context.Context, *v1.WriteKeptLogRequest) (*v1.WriteKeptLogResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.WriteKeptLog is not implemented")
 }
 
 func (UnimplementedWorkspaceServiceHandler) ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error) {
@@ -4381,6 +4421,22 @@ func (c *workspaceServiceClient) FinalizeWorkspaceMigration(ctx context.Context,
 func (c *workspaceServiceClient) AbortWorkspaceMigration(ctx context.Context, req *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error) {
 	var res v1.AbortWorkspaceMigrationResponse
 	if err := c.client.CallUnary(ctx, workspaceServiceAbortWorkspaceMigrationSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) ReadKeptLog(ctx context.Context, req *v1.ReadKeptLogRequest) (*v1.ReadKeptLogResponse, error) {
+	var res v1.ReadKeptLogResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceReadKeptLogSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) WriteKeptLog(ctx context.Context, req *v1.WriteKeptLogRequest) (*v1.WriteKeptLogResponse, error) {
+	var res v1.WriteKeptLogResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceWriteKeptLogSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -4906,6 +4962,30 @@ func (h workspaceServiceHandler) abortWorkspaceMigration(ctx context.Context, _ 
 		return err
 	}
 	res, err := h.svc.AbortWorkspaceMigration(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) readKeptLog(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ReadKeptLogRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ReadKeptLog(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) writeKeptLog(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.WriteKeptLogRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.WriteKeptLog(ctx, &req)
 	if err != nil {
 		return err
 	}

@@ -2,7 +2,6 @@ import { create } from "@bufbuild/protobuf";
 import {
 	AbortWorkspaceMigrationRequestSchema,
 	AbortWorkspaceMigrationResponseSchema,
-	CommandState,
 	DaemonLogLevel,
 	DrainNodeResponseSchema,
 	FinalizeWorkspaceMigrationRequestSchema,
@@ -17,8 +16,12 @@ import {
 	MigratedWorkspaceSchema,
 	PrepareWorkspaceMigrationRequestSchema,
 	PrepareWorkspaceMigrationResponseSchema,
+	ReadKeptLogRequestSchema,
+	ReadKeptLogResponseSchema,
 	WorkspaceSchema,
 	WorkspaceState,
+	WriteKeptLogRequestSchema,
+	WriteKeptLogResponseSchema,
 	type Command,
 	type DrainNodeResponse,
 	type MigratedWorkspace,
@@ -28,6 +31,7 @@ import { WORKER_RPC_TIMEOUT_MS, type ControllerContext } from "../context.ts";
 import { codeOf, ErrorCode, fromUnknownError, hotbedError } from "../errors.ts";
 import { chooseMigrationTarget, nodeTemplateFingerprint, type NodeRow } from "../placement.ts";
 import type { MetaStore } from "../store/meta.ts";
+import { isCommandLive } from "../wakeups.ts";
 
 const MIGRATION_PREPARE_TIMEOUT_MS = 5 * 60_000;
 const MIGRATION_FREEZE_TIMEOUT_MS = 2 * 60_000;
@@ -209,16 +213,13 @@ export async function migrateWorkspace(
 		// target (or every remaining node) is already incompatible (e.g. different
 		// CPU fingerprint, architecture, OS, offline, or draining).
 		const targetArg = (opts.targetNode ?? "").trim();
+		const sourceCaps = sourceView.hb.resources?.capabilities ?? [];
 		const requiredCapabilities = capabilitiesCommandsNeed(
 			sourceView.commands.filter((c) => c.workspaceId === workspaceId),
+			sourceCaps,
 		);
 		const hasRunningCmd = sourceView.commands.some(
-			(c) =>
-				c.workspaceId === workspaceId &&
-				(c.state === CommandState.RUNNING ||
-					c.state === CommandState.PAUSED ||
-					c.state === CommandState.QUEUED ||
-					c.state === CommandState.PARKED),
+			(c) => c.workspaceId === workspaceId && isCommandLive(c.state),
 		);
 		if (
 			opts.coldOnly &&
@@ -230,7 +231,6 @@ export async function migrateWorkspace(
 				{ retryable: true },
 			);
 		}
-		const sourceCaps = sourceView.hb.resources?.capabilities ?? [];
 		const liveWanted = hasRunningCmd && (wsProto?.runtime || "vm") === "vm";
 		const sourceSupports = liveWanted
 			? sourceCaps.includes("live-migrate")
@@ -370,6 +370,22 @@ export async function migrateWorkspace(
 
 		const targetId = targetView.node.id;
 		const targetHost = targetView.node.hostname || targetId;
+		const keptLogs = new KeptLogCopies(
+			ctrl,
+			{ id: sourceId, host: sourceHost },
+			{ id: targetId, host: targetHost },
+			opts.signal,
+		);
+		try {
+			await keptLogs.copyAhead(
+				(ctrl.readonlyViews().find((v) => v.node.id === sourceId)?.commands ?? [])
+					.filter((c) => c.workspaceId === workspaceId && isCommandLive(c.state) && c.kept)
+					.map((c) => c.id),
+			);
+		} catch (err) {
+			await abortSource(false);
+			throw err;
+		}
 		const endCutover = ctrl.beginMigrationCutover(workspaceId);
 		let frozen = false;
 		let pauseMillis = 0n;
@@ -413,6 +429,7 @@ export async function migrateWorkspace(
 			const targetCaps = ctrl.store.fleet.tryGetActive(targetId)?.hb?.resources?.capabilities ?? [];
 			for (const cap of capabilitiesCommandsNeed(
 				freezeRes.payload.commands.flatMap((mc) => (mc.command ? [mc.command] : [])),
+				sourceCaps,
 			)) {
 				if (!targetCaps.includes(cap)) {
 					throw hotbedError(
@@ -423,6 +440,11 @@ export async function migrateWorkspace(
 								"wait for the worker to auto-upgrade to the controller's build (hotbed nodes), or name another --target-node",
 						},
 					);
+				}
+			}
+			for (const mc of freezeRes.payload.commands) {
+				if (mc.command && mc.keptLogSize > 0n) {
+					await keptLogs.finish(mc.command.id, mc.keptLogSize);
 				}
 			}
 			const targetToken = ctrl.store.cladefs.nextFencingToken();
@@ -600,12 +622,100 @@ export async function drainNode(
 }
 
 /**
- * The worker capabilities beyond live-migrate that commands need of the
- * node they move to: "output-filter" for one run with a filter, which an
- * older worker would drop, showing all of its output.
+ * The worker capabilities beyond live-migrate that `commands` need of the
+ * node they move to, from one with `sourceCaps`: "output-filter" for one run
+ * with a filter, which an older worker would drop, showing all of its output;
+ * "output-keep" for any that runs, or is to run, where hotbed-keep is: its
+ * script may yet use it, which an older worker would refuse, and what the log
+ * has already an older worker would drop.
  */
-export function capabilitiesCommandsNeed(commands: Command[]): string[] {
-	return commands.some((c) => c.filter !== undefined) ? ["output-filter"] : [];
+export function capabilitiesCommandsNeed(
+	commands: Command[],
+	sourceCaps: readonly string[],
+): string[] {
+	const live = commands.filter((c) => isCommandLive(c.state));
+	const need: string[] = [];
+	if (live.some((c) => c.filter !== undefined)) need.push("output-filter");
+	if (live.length > 0 && sourceCaps.includes("output-keep")) need.push("output-keep");
+	return need;
+}
+
+/** How much of a kept log may be left to copy once its run is paused. */
+const KEPT_LOG_LEFT_BYTES = 1n << 20n;
+/** How often a log that grows as fast as it is copied is gone after before then. */
+const KEPT_LOG_PASSES = 5;
+
+/**
+ * Copies the kept logs (KeptOutput) of the commands of a workspace that moves
+ * from `source` to `target`: only the worker has all of one, so what is not
+ * copied is lost. Most of each goes ahead, before the workspace is frozen, as
+ * its disk and memory do, and what it got since after.
+ */
+export class KeptLogCopies {
+	/** How much of each command's log `target` has. */
+	private readonly copied = new Map<string, bigint>();
+
+	constructor(
+		private readonly ctrl: ControllerContext,
+		private readonly source: { id: string; host: string },
+		private readonly target: { id: string; host: string },
+		private readonly signal: AbortSignal | undefined,
+	) {}
+
+	/** Copies what `commandIds`' logs have, until little is left of them. */
+	async copyAhead(commandIds: string[]): Promise<void> {
+		for (const id of commandIds) {
+			for (let pass = 0; pass < KEPT_LOG_PASSES; pass++) {
+				if ((await this.copy(id)) <= KEPT_LOG_LEFT_BYTES) break;
+			}
+		}
+	}
+
+	/** Copies the rest of a frozen command's log, which is `size` bytes. */
+	async finish(commandId: string, size: bigint): Promise<void> {
+		await this.copy(commandId);
+		const copied = this.copied.get(commandId) ?? 0n;
+		if (copied !== size) {
+			throw hotbedError(
+				ErrorCode.Internal,
+				`copied ${copied} of the ${size} bytes command ${commandId} kept of its output to ${this.target.host}: migration aborted`,
+				{ retryable: true },
+			);
+		}
+	}
+
+	/** Copies a log up to the size it had at first, and says how much it grew since. */
+	private async copy(commandId: string): Promise<bigint> {
+		let end: bigint | undefined;
+		for (;;) {
+			const offset = this.copied.get(commandId) ?? 0n;
+			const part = await this.ctrl.tunnel.callUnary(
+				this.source.id,
+				this.source.host,
+				"/hotbed.v1.WorkspaceService/ReadKeptLog",
+				ReadKeptLogRequestSchema,
+				create(ReadKeptLogRequestSchema, { commandId, offset }),
+				ReadKeptLogResponseSchema,
+				WORKER_RPC_TIMEOUT_MS,
+				this.signal,
+			);
+			end ??= part.size;
+			const last = part.chunks.at(-1);
+			if (!last) return part.size - offset;
+			await this.ctrl.tunnel.callUnary(
+				this.target.id,
+				this.target.host,
+				"/hotbed.v1.WorkspaceService/WriteKeptLog",
+				WriteKeptLogRequestSchema,
+				create(WriteKeptLogRequestSchema, { commandId, chunks: part.chunks }),
+				WriteKeptLogResponseSchema,
+				WORKER_RPC_TIMEOUT_MS,
+				this.signal,
+			);
+			this.copied.set(commandId, last.nextOffset);
+			if (last.nextOffset >= end) return part.size - last.nextOffset;
+		}
+	}
 }
 
 /**

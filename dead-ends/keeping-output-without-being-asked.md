@@ -1,0 +1,13 @@
+# Keeping what a run's own pipes drop, without the script asking
+
+**Tried:** 2026-12-26, board 20007 (a run of three commands, each piped through its own `grep`, lost the only log of a rare failure), weighed while designing `hotbed-keep`; not built.
+**Idea:** Save everything a command inside a run wrote although its script pipes it through `grep` or `head`, with nothing for the agent to write. Three ways: (1) put programs named `grep`, `rg`, `head` and `tail` first on `PATH`, which save their input before they run the real ones; (2) define shell functions of those names through `BASH_ENV`; (3) refuse, or rewrite, every run whose script pipes into a filter.
+**Result:** (1) and (2) see only the pipe, not which command wrote into it or how that ended, so what is saved cannot be named or tied to a failure. They catch every `grep` a build runs inside itself (configure scripts, `make` recipes: thousands), so the kept log fills with noise and each costs a round trip. They miss `/usr/bin/grep`, `awk`, `sed`, `python -c`, and (2) every shell but bash. They also stand between a program and the real tool, which must then be matched in flags, buffering, SIGPIPE and exit status. (3) Of 1,012 ended runs looked at, 235 piped into such a filter: 197 of them only stdout (`ls | head`, `git log | grep`), where nothing of worth is lost, and 27 with stderr too (`2>&1 |`), nearly all of them builds, tests and benchmarks. Refusing all of them would stop one run in four for the sake of one in forty.
+**Why it's dead:** Which command's output matters is known to whoever writes the script, and saying it costs one word: `hotbed-keep` before the command. It runs that command, so it knows its number, its name and its exit status, and leaves the script's own pipes and tools alone.
+**Reopen if:** Agents who know of `hotbed-keep` still lose output in ways the check of `2>&1 | filter` does not see, and a way to tell the outermost commands of a script from those a build runs is at hand (the shell's own trace, say).
+
+## Marking kept output inside the run's own log
+
+**Idea:** Write what `hotbed-keep` keeps into the run's own log between marker lines, rather than to a log beside it.
+**Result:** What the filters dropped would show again to everyone who follows the run, which is what the filters were for. Hiding it again needs every reader of a log (the CLI's follow, `outq`, `getLogLines`, CI's archived steps, the cockpit's terminal) to know the markers, and a program that prints one could hide output. The run's log limit would be spent on it too.
+**Why it's dead:** The run's output is what its script made it. The kept log is a second log with a limit of its own, and each of its lines starts with its command's number, so no output can pass for a mark.

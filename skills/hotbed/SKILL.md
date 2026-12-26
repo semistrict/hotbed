@@ -35,8 +35,9 @@ hotbed run -- go vet ./...                       # quick work: placed on a node,
                                                  # (125 if still running after 2 min: left running, detached; see run)
 hotbed run --detach -d "cargo nextest suite" --mem 8G -- cargo nextest run  # long work: describe it, say what it needs, and report live progress via $HOTBED_PROGRESS_URL
 hotbed poll                                      # what happened since the last poll: commands ended, answers, reviews (up to 2 min)
-hotbed run --grep 'FAIL|panicked|test result' --tail 40 -- cargo test   # want a summary back? give hotbed the filter: never pipe through rg/head inside the command
-hotbed output CMD --grep 'FAIL|panicked' -C 3    # read its output, kept whole: --unfiltered for all of a filtered run's
+hotbed run --grep 'FAIL|panicked|test result' --tail 40 -- cargo test   # want a summary back? give hotbed the filter
+hotbed run -- bash -c 'hotbed-keep make 2>&1 | tail -3; hotbed-keep ./bench.sh 2>&1 | grep round'   # several commands, a filter each? hotbed-keep before each keeps all it wrote
+hotbed output CMD --grep 'FAIL|panicked' -C 3    # read its output, kept whole: --unfiltered for all of a filtered run's, --kept 2 for all its second hotbed-keep kept
 hotbed session end                               # ends session and reminds you to save any lessons learned
 ```
 
@@ -246,11 +247,30 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   Flags: `--grep RE` (RE2, repeatable: any of them), `--exclude RE` (repeatable, as `grep -v`:
   never shown, as matches or context), `-i`, `--context N` (`-C`), and `--head N` or `--tail N`
   (`-n`; with `--grep`, the first or last N matches). A filter that missed costs a re-read, never a
-  rerun: `hotbed output CMD --unfiltered`, or `hotbed output CMD --grep OTHER`.
-  **Never** write `hotbed run -- bash -c 'cmd 2>&1 | rg FAIL | head -30'`: what the pipe drops is
-  gone, and a pattern that misses (the tool's format differs) leaves an empty, "successful" run to
-  repeat. `hotbed run` warns when it sees a command piping its output through `grep`, `rg`, `head`
-  or `tail` like this. Scheduled commands take the same flags (`hotbed schedule add … --grep …`).
+  rerun: `hotbed output CMD --unfiltered`, or `hotbed output CMD --grep OTHER`. When the run failed
+  and its filter did not show its last lines, they print too. Scheduled commands take the same
+  flags (`hotbed schedule add … --grep …`).
+- **A filter for each command of a run: put `hotbed-keep` before the command.** It is on `PATH` in
+  every workspace, and changes nothing the script sees: the command's output and exit status are
+  its own, and pipe on as before.
+
+  ```sh
+  hotbed run -- bash -c '
+    set -o pipefail
+    hotbed-keep make 2>&1 | tail -3
+    hotbed-keep perf record -a -- ./bench.sh 2>&1 | grep -E "round|host:"
+    ./report.sh 2>&1 | hotbed-keep | head -5      # or in the pipe, before the first filter'
+  ```
+
+  **All** each command wrote is kept, whatever its pipe let through, numbered in the order they
+  started: `hotbed output CMD --kept 2` reads the second one's (with `--grep`, `--tail`, `--until`
+  as any output), `--kept all` everything, each line marked with its command's number. When a kept
+  command fails, the run says so as it ends and prints its last 20 lines on stderr. If its output
+  could not all be kept, since its worker took none of it for 5 minutes, the run says `not whole`.
+  **Never** write `cmd 2>&1 | grep FAIL` without it: what the pipe drops is gone, and with it why
+  a rare failure failed. `hotbed run` warns when it sees a command piping its output through `grep`,
+  `rg`, `head` or `tail`. `hotbed-keep` runs a program, not shell syntax: `hotbed-keep sh -c 'a && b'`,
+  and `X=1 hotbed-keep cmd`, not `hotbed-keep X=1 cmd`.
 - `--detach` is for **long** work and dev servers: it prints the command (with its ID) as an
   envelope and returns at once. It requires `--description` (`-d`, a short single-line description
   of what it does, displayed in `ps`, `poll`, and the cockpit and used to generate the command's
@@ -376,6 +396,8 @@ says what it left out and how to get it; it ends with the command's state and th
   (`[filter: … (the run's; --unfiltered for all)]`); `--unfiltered` (or `--raw`, as written) reads
   all of it, and any of
   `--grep`, `--exclude`, `-C`, `--head`, `--tail` filters it your way instead of the run's.
+- `--kept N` / `--kept all`: what `hotbed-keep` kept of the commands inside the run, whole, instead
+  of the run's own output; the footer of a run that kept any names those that failed.
 - `--grep PATTERN -C 3` (RE2, repeatable: any of them; `-i` to ignore case): the matching lines with
   context; `--exclude PATTERN` (repeatable) drops lines; `--head N` / `--tail N` take the first or
   last N matches.

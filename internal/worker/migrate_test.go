@@ -71,24 +71,31 @@ func newMigrationEngines(t *testing.T) (srcEng, dstEng *Engine, srcVMB *VMBacken
 	return srcEng, dstEng, srcVMB, capi
 }
 
+// idleWorkspace makes scratch workspace id on eng, and waits until it is ready:
+// on a busy machine creating it answers before then.
+func idleWorkspace(t *testing.T, eng *Engine, id string) {
+	t.Helper()
+	if _, err := eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{
+		Id: id, SessionId: "s-mig", Agent: "agent-1", Project: &pb.HostedProject{Name: "scratch"},
+	}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	eventuallyTrue(t, "workspace "+id+" to be idle", func() bool {
+		ws, err := eng.Workspace(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ws.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
+	})
+}
+
 func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	srcEng, dstEng, srcVMB, capi := newMigrationEngines(t)
 
 	// 1. Create a scratch workspace on source (idle, no live VM yet).
-	ws, err := srcEng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
-		Id:        "ws-mig-1",
-		SessionId: "s-mig",
-		Agent:     "agent-1",
-		Project:   &pb.HostedProject{Name: "scratch"},
-	})
-	if err != nil {
-		t.Fatalf("CreateWorkspace: %v", err)
-	}
-	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
-		t.Fatalf("state = %v, want IDLE", ws.State)
-	}
+	idleWorkspace(t, srcEng, "ws-mig-1")
 
 	// 1b. While a live command is running in a VM on a VMM without live-migration
 	// support, PrepareWorkspaceMigration must refuse (no silent fallback that kills live state).
@@ -294,14 +301,7 @@ func TestPrepareWorkspaceMigrationWaitsForRetiringVM(t *testing.T) {
 	}
 	t.Cleanup(func() { eng.Close() })
 
-	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
-		Id:        "ws-retire",
-		SessionId: "s-retire",
-		Agent:     "agent-1",
-		Project:   &pb.HostedProject{Name: "scratch"},
-	}); err != nil {
-		t.Fatalf("CreateWorkspace: %v", err)
-	}
+	idleWorkspace(t, eng, "ws-retire")
 
 	// Simulate an in-flight retireOneVM holding w.vm exclusively.
 	eng.mu.Lock()
@@ -419,18 +419,7 @@ func TestMigrationRejectsConcurrentExecSyncAndOpenShell(t *testing.T) {
 	}
 	t.Cleanup(func() { eng.Close() })
 
-	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
-		Id:        "ws-mig-guard",
-		SessionId: "s-guard",
-		Agent:     "agent-1",
-		Project:   &pb.HostedProject{Name: "scratch"},
-	})
-	if err != nil {
-		t.Fatalf("CreateWorkspace: %v", err)
-	}
-	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
-		t.Fatalf("CreateWorkspace state = %v (%s), want IDLE", ws.State, ws.Reason)
-	}
+	idleWorkspace(t, eng, "ws-mig-guard")
 
 	// 1. PrepareWorkspaceMigration must reject while Sync is active on the workspace.
 	eng.mu.Lock()
@@ -518,18 +507,7 @@ func TestReapStaleMigrationsAbortsOrphanedPrepare(t *testing.T) {
 	}
 	t.Cleanup(func() { eng.Close() })
 
-	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
-		Id:        "ws-stale-mig",
-		SessionId: "s-stale",
-		Agent:     "agent-1",
-		Project:   &pb.HostedProject{Name: "scratch"},
-	})
-	if err != nil {
-		t.Fatalf("CreateWorkspace: %v", err)
-	}
-	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
-		t.Fatalf("CreateWorkspace state = %v (%s), want IDLE", ws.State, ws.Reason)
-	}
+	idleWorkspace(t, eng, "ws-stale-mig")
 
 	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
 		WorkspaceId:  "ws-stale-mig",

@@ -28,6 +28,7 @@ import (
 	"github.com/semistrict/hotbed/internal/cmdprogress"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitauth"
+	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/profiler"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/settle"
@@ -77,7 +78,9 @@ func cacheEnv() []string {
 	}
 }
 
-var cachePath = []string{WorkPath + "/.hotbed/bin", WorkPath + "/.hotbed/cargo/bin", WorkPath + "/.hotbed/go/bin", "/usr/lib/ccache"}
+// cachePath is what every command and shell of a workspace has first on its
+// PATH: the programs its steps installed, and hotbed-keep.
+var cachePath = []string{WorkPath + "/.hotbed/bin", WorkPath + "/.hotbed/cargo/bin", WorkPath + "/.hotbed/go/bin", "/usr/lib/ccache", kept.BinDir}
 
 // Exec queues a command in a workspace; it starts once the node admits it.
 func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Command, error) {
@@ -2170,8 +2173,8 @@ func (e *Engine) unitSpec(c *command) (unit.Spec, error) {
 }
 
 // inRootfs makes spec run chrooted in volPath: its home there, the scratch
-// disk at its own path, the worker's containers.conf defaults, and the worker's
-// git credentials bound read-only.
+// disk at its own path, the worker's containers.conf defaults, the worker's
+// git credentials and hotbed-keep bound read-only.
 func (e *Engine) inRootfs(spec *unit.Spec, volPath string) {
 	spec.Env, spec.PathPrefix = e.workspaceEnv(spec.Env, spec.PathPrefix)
 	spec.RootDir = volPath
@@ -2183,6 +2186,11 @@ func (e *Engine) inRootfs(spec *unit.Spec, volPath string) {
 	}
 	if e.gitAuth != nil {
 		spec.ReadOnlyBinds = append(spec.ReadOnlyBinds, unit.Bind{Source: e.gitAuth.Dir(), Target: gitauth.ChrootDir})
+	}
+	if exe, err := os.Executable(); err != nil {
+		slog.Error("bind "+kept.Name+": find this worker's binary", "err", err)
+	} else {
+		spec.ReadOnlyBinds = append(spec.ReadOnlyBinds, unit.Bind{Source: exe, Target: kept.BinDir + "/" + kept.Name})
 	}
 }
 
@@ -2757,6 +2765,7 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 			c.pendingThaw = nil
 		}
 	}
+	c.closeKept()
 	defer e.forgetLaunchLocked(cmd.Id)
 	if cmd.StartedAt != nil && isFocusEligible(c) {
 		e.lastFocusSession = cmd.SessionId
@@ -2935,7 +2944,7 @@ func (e *Engine) finishedCommand(c *command, seconds float64, failure string) *p
 		SessionId: cmd.SessionId, Reason: cmd.Reason, Bench: cmd.Bench, Runtime: e.commandRuntime(c),
 		Samples: cmd.Samples, Estimate: clone(cmd.Estimate), Placement: clone(cmd.Placement),
 		Description: cmd.Description, Progress: clone(cmd.Progress), Filter: clone(cmd.Filter),
-		Ssh: cmd.Ssh, Input: cmd.Input,
+		Ssh: cmd.Ssh, Input: cmd.Input, Kept: clone(cmd.Kept),
 	}
 	if len(cmd.Interventions) > 0 {
 		f.Interventions = make([]*pb.CommandIntervention, len(cmd.Interventions))

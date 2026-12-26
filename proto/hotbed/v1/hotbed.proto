@@ -622,7 +622,7 @@ service WorkspaceService {
       help: "Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw."
       read_only: true
       waits: true
-      format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with filterNote .}}\n[{{.}}]{{end}}{{with .omitted}}\n[{{.}}]{{end}}{{with .warning}}\n[{{.}}]{{end}}"
+      format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with filterNote .}}\n[{{.}}]{{end}}{{with keptNote .}}\n[{{.}}]{{end}}{{with .omitted}}\n[{{.}}]{{end}}{{with .warning}}\n[{{.}}]{{end}}"
     };
   }
   // DetachCommand lets an attached command run on with no one following
@@ -695,6 +695,11 @@ service WorkspaceService {
   rpc ImportWorkspaceMigration(ImportWorkspaceMigrationRequest) returns (ImportWorkspaceMigrationResponse);
   rpc FinalizeWorkspaceMigration(FinalizeWorkspaceMigrationRequest) returns (FinalizeWorkspaceMigrationResponse);
   rpc AbortWorkspaceMigration(AbortWorkspaceMigrationRequest) returns (AbortWorkspaceMigrationResponse);
+  // ReadKeptLog reads part of the kept log of a command whose workspace is
+  // being moved from this worker, for WriteKeptLog on the one it moves to:
+  // most of it before the workspace is frozen, and what it got since after.
+  rpc ReadKeptLog(ReadKeptLogRequest) returns (ReadKeptLogResponse);
+  rpc WriteKeptLog(WriteKeptLogRequest) returns (WriteKeptLogResponse);
   // ImportOSBaseImage pulls image_ref for arch on a Linux worker, formats a
   // sparse XFS disk image, imports it via IMPORT_FILESYSTEM_RAW, versions and
   // syncs it to the shared bucket, and returns the resulting CladefsCell.
@@ -2483,6 +2488,8 @@ message PushCommandOutputRequest {
   // True once the command has finished and all output bytes up to the final
   // chunk have been sent.
   bool eof = 3;
+  // The chunks are of its kept log (KeptOutput), not of its own output.
+  bool kept = 4;
 }
 
 message PushCommandOutputResponse {
@@ -2495,6 +2502,36 @@ message CommandEvent {
   // queued, admitted, parked, thawed, paused, resumed, exited, cancelled
   string what = 2;
   string detail = 3;
+}
+
+// What hotbed-keep kept of the commands inside a run: all that each wrote,
+// however little of it the run's own script let through its pipes. It is
+// kept beside the run's output, to a limit of its own, and read with
+// QueryOutputRequest.kept.
+message KeptOutput {
+  // How many commands it kept, or began to: they are numbered from 1.
+  int32 count = 1;
+  // How many of them failed.
+  int32 failed = 2;
+  // The size of the kept log.
+  int64 bytes = 3;
+  // The newest of those that failed, have not ended, or are not kept whole.
+  repeated KeptCommand commands = 4;
+  // How many of them it could not keep all of (KeptCommand.lost).
+  int32 incomplete = 5;
+}
+
+// One command that hotbed-keep kept the output of.
+message KeptCommand {
+  int32 number = 1;
+  // As its run gave it, on one line, cut short when long; "(a pipe)" for
+  // output piped to hotbed-keep.
+  string command = 2;
+  // Its exit status, once it exited; never set for a pipe.
+  optional int32 exit_code = 3;
+  // Why the rest of what it wrote is not kept, its worker having refused it
+  // or been out of reach for minutes; empty when it is all there.
+  string lost = 4;
 }
 
 // Live status and completion progress reported by a running command via its
@@ -2598,6 +2635,8 @@ message Command {
   // it: the commands it ran, the first 16 KiB of them. What is typed on a
   // terminal is not kept.
   string input = 42;
+  // What hotbed-keep kept of the commands inside it, if any.
+  KeptOutput kept = 43;
 }
 
 // A command that ended, as history keeps it.
@@ -2656,6 +2695,8 @@ message FinishedCommand {
   bool ssh = 32;
   // What was piped into it, as Command.input.
   string input = 33;
+  // What hotbed-keep kept of the commands inside it, as Command.kept.
+  KeptOutput kept = 34;
 }
 
 message RunCommandRequest {
@@ -2833,6 +2874,11 @@ message QueryOutputRequest {
   // Not by the run's own filter (hotbed run --grep and the like): all of
   // its output, or filtered by grep, exclude, head or tail as given.
   bool unfiltered = 18;
+  // Read, instead of the run's own output, what hotbed-keep kept of the
+  // commands inside it: one's by its number (1 for the first), or "all",
+  // each line marked with its command's number (N$ starts one, N| is a line
+  // it wrote, N= is how it ended). The run's own filter does not apply.
+  string kept = 19;
 }
 
 // A line of a command's output.
@@ -2884,6 +2930,11 @@ message OutputQuery {
   // Live warning observed while the command runs (for example, a guest kernel
   // hung-task report on a VM console). Empty when none.
   string warning = 15;
+  // What hotbed-keep kept of the commands inside the run, if any.
+  KeptOutput kept = 16;
+  // The kept command whose output this answer reads, when it was asked for
+  // one by its number.
+  KeptCommand kept_command = 17;
 }
 
 message DetachCommandRequest {
@@ -4493,6 +4544,10 @@ message MigratedCommand {
   // Per-command progress endpoint token so HOTBED_PROGRESS_URL keeps working
   // after live migration to another worker.
   string progress_token = 16;
+  // The size of its kept log (Command.kept), which the controller copies to
+  // the target first (ReadKeptLog): unlike its output, which its VM holds and
+  // streams again, the log is the worker's alone.
+  int64 kept_log_size = 17;
 }
 
 // Full workspace + live/queued commands + optional live VM state moved between workers.
@@ -4544,6 +4599,27 @@ message FreezeWorkspaceMigrationResponse {
   MigrationPayload payload = 1;
   int64 freeze_millis = 2;
 }
+
+message ReadKeptLogRequest {
+  string command_id = 1;
+  // The byte of the log to read from.
+  int64 offset = 2;
+}
+
+message ReadKeptLogResponse {
+  // What the log has from offset on, as much as fits: none at its end.
+  repeated CommandOutputChunk chunks = 1;
+  // The log's size now.
+  int64 size = 2;
+}
+
+message WriteKeptLogRequest {
+  string command_id = 1;
+  // They go on from where the log here ends; from byte 0, they start it anew.
+  repeated CommandOutputChunk chunks = 2;
+}
+
+message WriteKeptLogResponse {}
 
 message ImportWorkspaceMigrationRequest {
   MigrationPayload payload = 1;

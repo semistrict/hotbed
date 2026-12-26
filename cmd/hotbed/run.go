@@ -18,6 +18,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/outq"
 	"github.com/semistrict/hotbed/internal/worker"
 	"golang.org/x/sys/unix"
@@ -101,18 +102,14 @@ func (f filterFlags) args() []string {
 	return parts
 }
 
-// warnEmbeddedFilter says, when the command pipes its own output through
-// grep, rg, head or tail inside a shell script, to give hotbed the filter
-// instead: what such a pipe drops is gone, and one that misses leaves an
-// empty output and a rerun. The command still runs as written.
-func warnEmbeddedFilter(stderr io.Writer, args []string) {
-	tools := outq.EmbeddedFilters(args)
-	if len(tools) == 0 {
-		return
+// warnLossyPipes says which pipes of the script a command runs drop output
+// for good, its errors with it, and how each keeps all of it instead. The
+// command still runs as written.
+func warnLossyPipes(stderr io.Writer, args []string) {
+	for _, l := range kept.LossyPipes(args) {
+		fmt.Fprintf(stderr, "hotbed: warning: what %s drops here, errors too, is gone for good: %s\n"+
+			"hotbed: to keep all of it, to read with hotbed output ID --kept N: %s\n", l.Filter, l.Pipe, l.Kept)
 	}
-	fmt.Fprintf(stderr, "hotbed: warning: the command pipes its output through %s inside its script: what that drops is gone for good, and a pattern that misses leaves nothing to read but a rerun. "+
-		"Run the command bare and give hotbed the filter: hotbed run --grep PATTERN [--exclude PATTERN] [--tail N] -- CMD (all of its output is kept: hotbed output ID --unfiltered)\n",
-		strings.Join(slices.Compact(tools), ", "))
 }
 
 // The time limits of an attached hotbed run, unless it says otherwise: the
@@ -415,7 +412,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		return 0, false, api.Errorf(api.CodeInvalidArgs, "--max-output bounds unfiltered output as it prints: a filtered run prints what its filter shows as it ends").
 			WithSuggestion("drop --max-output, or the filter")
 	}
-	warnEmbeddedFilter(d.stderr, req.Args)
+	warnLossyPipes(d.stderr, req.Args)
 	if c.ResumeCapture != "" {
 		if c.NoCapture || c.Bench || c.Fresh || c.FromSnapshot != "" {
 			return 0, false, api.Errorf(api.CodeInvalidArgs, "--resume-capture cannot be combined with --no-capture, --bench, --fresh, or --from-snapshot")
@@ -696,7 +693,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		fmt.Fprintf(d.stderr, "hotbed: %s's output is filtered (%s): what the filter shows prints as it ends, pauses or detaches; all of it is kept (hotbed output %s --unfiltered)\n",
 			cmd.Id, outq.DescribeFilter(req.Filter), cmd.Id)
 	}
-	code, detached, err := attachFor(ctx, w, cmd.Id, session, d.interactive(), wait, sink, d.stderr)
+	ended, code, detached, err := attachFor(ctx, w, cmd.Id, session, d.interactive(), wait, sink, d.stderr)
 	if ctx.Err() != nil {
 		return code, true, nil
 	}
@@ -705,7 +702,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		defer cancel()
 		switch {
 		case req.Filter != nil:
-			if terr := printFiltered(tctx, w, cmd.Id, d.stdout); terr != nil {
+			if terr := printFiltered(tctx, w, cmd.Id, ended.GetState() == pb.CommandState_COMMAND_STATE_FAILED, d.stdout); terr != nil {
 				fmt.Fprintf(d.stderr, "hotbed: could not read %s's filtered output: %v; hotbed output %s reads it\n", cmd.Id, api.FromConnect(terr), cmd.Id)
 			}
 		case out.held > 0:
@@ -713,6 +710,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 				fmt.Fprintf(d.stderr, "hotbed: could not read %s's last lines: %v; hotbed output %s reads them\n", cmd.Id, api.FromConnect(terr), cmd.Id)
 			}
 		}
+		printKept(tctx, w, ended, d.stderr)
 	}
 	if detached {
 		fmt.Fprintln(d.stderr, detachedHelp(cmd.Id, wait))
@@ -1037,12 +1035,12 @@ func (c *runCmd) discard(ctx context.Context, d deps, ws *pb.Workspace) {
 // interactive Ctrl-C (SIGINT on a terminal) stops the remote command; SIGTERM,
 // SIGHUP, non-TTY SIGINT, or a vanished client leaves the job running on the
 // node and prints how to re-attach or stop it.
-func attach(ctx context.Context, wk workerClients, id, session string, interactive bool, w, stderr io.Writer) (int, error) {
-	code, err := follow(ctx, wk, id, w, stderr)
+func attach(ctx context.Context, wk workerClients, id, session string, interactive bool, w, stderr io.Writer) (c *pb.Command, code int, err error) {
+	c, code, err = follow(ctx, wk, id, w, stderr)
 	if ctx.Err() != nil {
-		return handleAttachCancel(ctx, wk, id, session, interactive, stderr), nil
+		return nil, handleAttachCancel(ctx, wk, id, session, interactive, stderr), nil
 	}
-	return code, err
+	return c, code, err
 }
 
 // handleAttachCancel decides whether a cancelled attach stops the remote

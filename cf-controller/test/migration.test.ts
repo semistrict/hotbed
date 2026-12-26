@@ -39,6 +39,8 @@ import {
 	PrepareWorkspaceMigrationResponseSchema,
 	PushEventsRequestSchema,
 	QueryOutputRequestSchema,
+	ReadKeptLogRequestSchema,
+	ReadKeptLogResponseSchema,
 	RelayCloudRequestRequestSchema,
 	RelayCloudRequestResponseSchema,
 	ResourcesSchema,
@@ -50,7 +52,10 @@ import {
 	WorkspaceSchema,
 	WorkspaceService,
 	WorkspaceState,
+	WriteKeptLogRequestSchema,
+	WriteKeptLogResponseSchema,
 	CommandChangeSchema,
+	type CommandOutputChunk,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import {
 	buildCandidates,
@@ -62,6 +67,7 @@ import {
 import {
 	capabilitiesCommandsNeed,
 	hasPendingMigrations,
+	KeptLogCopies,
 	PENDING_MIGRATIONS_META_KEY,
 	RECONCILE_RPC_TIMEOUT_MS,
 	RECONCILE_STEP_BUDGET_MS,
@@ -270,14 +276,38 @@ describe("migration placement rules", () => {
 	});
 
 	it("says a command run with an output filter needs output-filter of the node it moves to", () => {
-		expect(capabilitiesCommandsNeed([])).toEqual([]);
-		expect(capabilitiesCommandsNeed([create(CommandSchema, { id: "plain" })])).toEqual([]);
-		expect(
-			capabilitiesCommandsNeed([
-				create(CommandSchema, { id: "plain" }),
-				create(CommandSchema, { id: "sifted", filter: { grep: ["FAIL"] } }),
-			]),
-		).toEqual(["output-filter"]);
+		const plain = create(CommandSchema, { id: "plain", state: CommandState.RUNNING });
+		const sifted = create(CommandSchema, {
+			id: "sifted",
+			state: CommandState.QUEUED,
+			filter: { grep: ["FAIL"] },
+		});
+		expect(capabilitiesCommandsNeed([], [])).toEqual([]);
+		expect(capabilitiesCommandsNeed([plain], [])).toEqual([]);
+		expect(capabilitiesCommandsNeed([plain, sifted], [])).toEqual(["output-filter"]);
+	});
+
+	it("says a command that is to run on needs hotbed-keep of the node it moves to, once it has it", () => {
+		const caps = ["live-migrate", "output-filter", "output-keep"];
+		// Whether it has used hotbed-keep or not: its script may yet.
+		for (const state of [
+			CommandState.RUNNING,
+			CommandState.PAUSED,
+			CommandState.QUEUED,
+			CommandState.PARKED,
+		]) {
+			const live = create(CommandSchema, { id: "live", state });
+			expect(capabilitiesCommandsNeed([live], caps)).toEqual(["output-keep"]);
+			expect(capabilitiesCommandsNeed([live], ["live-migrate"])).toEqual([]);
+		}
+		// One that ended has its output with the controller.
+		const ended = create(CommandSchema, {
+			id: "ended",
+			state: CommandState.FAILED,
+			filter: { grep: ["FAIL"] },
+			kept: { count: 1 },
+		});
+		expect(capabilitiesCommandsNeed([ended], caps)).toEqual([]);
 	});
 
 	it("moves a workspace whose commands have output filters only to a worker that keeps them", () => {
@@ -525,6 +555,74 @@ describe("migration placement rules", () => {
 	});
 });
 
+describe("copying what a run kept to the worker it moves to", () => {
+	/** A controller with a source whose log grows by `grows` bytes a read, and a target that takes it. */
+	function copying(size: number, grows: number, part = 1 << 20) {
+		const log = { size, copied: 0, reads: 0 };
+		const callUnary = async (
+			node: string,
+			_host: string,
+			procedure: string,
+			_req: unknown,
+			req: { commandId: string; offset?: bigint; chunks?: CommandOutputChunk[] },
+		) => {
+			expect(req.commandId).toBe("c1");
+			if (procedure.endsWith("/ReadKeptLog")) {
+				expect(node).toBe("src");
+				log.reads++;
+				const offset = Number(req.offset);
+				const end = Math.min(offset + part, log.size);
+				const res = create(ReadKeptLogResponseSchema, {
+					size: BigInt(log.size),
+					chunks:
+						end > offset
+							? [{ offset: BigInt(offset), nextOffset: BigInt(end), data: new Uint8Array(1) }]
+							: [],
+				});
+				log.size += grows;
+				return res;
+			}
+			expect([node, procedure]).toEqual(["dst", "/hotbed.v1.WorkspaceService/WriteKeptLog"]);
+			for (const c of req.chunks!) {
+				expect(Number(c.offset)).toBe(log.copied);
+				log.copied = Number(c.nextOffset);
+			}
+			return create(WriteKeptLogResponseSchema);
+		};
+		const copies = new KeptLogCopies(
+			{ tunnel: { callUnary } } as never,
+			{ id: "src", host: "src" },
+			{ id: "dst", host: "dst" },
+			undefined,
+		);
+		return { log, copies };
+	}
+
+	it("copies most of it ahead, and what it got since once the run is paused", async () => {
+		const { log, copies } = copying(9 << 20, 100 << 10);
+		await copies.copyAhead(["c1"]);
+		expect(log.size - log.copied).toBeLessThanOrEqual(1 << 20);
+		const [reads, size] = [log.reads, log.size];
+		await expect(copies.finish("c1", BigInt(size))).resolves.toBeUndefined();
+		expect(log.copied).toBeGreaterThanOrEqual(size);
+		expect(log.reads - reads).toBe(1);
+	});
+
+	it("does not go after a log that grows as fast as it is copied for ever", async () => {
+		const { log, copies } = copying(4 << 20, 2 << 20);
+		await copies.copyAhead(["c1"]);
+		expect(log.reads).toBeLessThan(200);
+	});
+
+	it("refuses to go on without all of it", async () => {
+		const { copies } = copying(3 << 20, 0);
+		await expect(copies.finish("c1", 4n << 20n)).rejects.toThrow(
+			/copied 3145728 of the 4194304 bytes command c1 kept/,
+		);
+		await expect(copying(0, 0).copies.finish("c1", 5n)).rejects.toThrow(/copied 0 of the 5 bytes/);
+	});
+});
+
 describe("live migration, draining, rollback, cutover proxy, and stale-event immunity", () => {
 	it("migrates a live workspace with running command, rides out cutover for proxy & QueryOutput, ignores stale source events, and supports drain/uncordon", async () => {
 		const clients = ownerClients();
@@ -543,6 +641,11 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		let holdImportResolve: (() => void) | null = null;
 		let importStartedResolve: (() => void) | null = null;
 		const proxyHits: string[] = [];
+		// What hotbed-keep kept of the run: only its worker has it.
+		const keptLog = new TextEncoder().encode("1$ make test\n1| FAIL a\n1= exited 2\n");
+		const keptAhead = 13; // of it, before the run was paused
+		let keptCopy = new Uint8Array(0);
+		let keptAtImport = "";
 
 		const srcWorker = await joinAndConnectWorker(srcHost, {
 			onFrame(msg, send) {
@@ -594,6 +697,7 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 								sessionId: session.id,
 								argv: req.args.join(" "),
 								state: CommandState.RUNNING,
+								kept: { count: 1 },
 							}),
 						);
 						break;
@@ -601,6 +705,7 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 					case "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration": {
 						const req = fromBinary(PrepareWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
 						tokens.prepare = req.fencingToken;
+						tokens.freeze = undefined;
 						reply(
 							PrepareWorkspaceMigrationResponseSchema,
 							create(PrepareWorkspaceMigrationResponseSchema, {
@@ -629,8 +734,44 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 										runtime: "vm",
 										state: WorkspaceState.ACTIVE,
 									}),
+									commands: [
+										{
+											command: {
+												id: cmdId.value,
+												workspaceId: req.workspaceId,
+												sessionId: session.id,
+												state: CommandState.RUNNING,
+												kept: { count: 1, failed: 1 },
+											},
+											keptLogSize: BigInt(keptLog.length),
+										},
+									],
 								}),
 								freezeMillis: 42n,
+							}),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/ReadKeptLog": {
+						const req = fromBinary(ReadKeptLogRequestSchema, decodeBase64(msg.body));
+						const offset = Number(req.offset);
+						const size = tokens.freeze ? keptLog.length : keptAhead;
+						const nextOffset = Math.min(offset + 10, size);
+						reply(
+							ReadKeptLogResponseSchema,
+							create(ReadKeptLogResponseSchema, {
+								size: BigInt(size),
+								chunks:
+									nextOffset > offset
+										? [
+												{
+													offset: req.offset,
+													nextOffset: BigInt(nextOffset),
+													receivedAt: 1n,
+													data: keptLog.slice(offset, nextOffset),
+												},
+											]
+										: [],
 							}),
 						);
 						break;
@@ -699,9 +840,22 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 					send({ type: "rpc_end", id: msg.id });
 				};
 				switch (msg.procedure) {
+					case "/hotbed.v1.WorkspaceService/WriteKeptLog": {
+						const req = fromBinary(WriteKeptLogRequestSchema, decodeBase64(msg.body));
+						expect(req.commandId).toBe(cmdId.value);
+						for (const c of req.chunks) {
+							// From the start, it is another copy.
+							const had = c.offset === 0n ? new Uint8Array(0) : keptCopy;
+							expect(Number(c.offset)).toBe(had.length);
+							keptCopy = new Uint8Array([...had, ...c.data]);
+						}
+						reply(WriteKeptLogResponseSchema, create(WriteKeptLogResponseSchema));
+						break;
+					}
 					case "/hotbed.v1.WorkspaceService/ImportWorkspaceMigration": {
 						const req = fromBinary(ImportWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
 						tokens.import = req.fencingToken;
+						keptAtImport = new TextDecoder().decode(keptCopy);
 						if (failImportOnce) {
 							failImportOnce = false;
 							send({
@@ -796,6 +950,9 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		expect(aborted).toEqual([created.id]);
 		expect(tokens.abort!).toBeGreaterThan(tokens.import!);
 		expect(finalized).toEqual([]);
+		const keptWhole = new TextDecoder().decode(keptLog);
+		expect(keptAtImport).toBe(keptWhole);
+		keptAtImport = "";
 
 		// 2. Successful live migration while a /proxy request arrives mid-cutover.
 		let releaseImport!: () => void;
@@ -825,6 +982,7 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		expect(migrated.commandsMoved).toBe(1);
 		expect(tokens.import!).toBeGreaterThan(tokens.freeze!);
 		expect(finalized).toEqual([created.id]);
+		expect(keptAtImport).toBe(keptWhole);
 
 		const proxyRes = await proxyPromise;
 		expect(proxyRes.status).toBe(200);

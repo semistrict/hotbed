@@ -1,0 +1,287 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"slices"
+
+	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cmdlog"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/kept"
+)
+
+// A run's script can pipe each of its commands through a filter of its own,
+// and what a filter drops never reaches the run's log. hotbed-keep, put
+// before a command there, sends all of it here instead, to the run's kept
+// log (internal/kept), beside its own.
+
+// CapOutputKeep is the capability of a worker whose workspaces have
+// hotbed-keep and whose queries read what it kept: one without it would
+// ignore a query's kept and answer with the run's own output.
+const CapOutputKeep = "output-keep"
+
+// maxKeptNamed is how many kept commands a run's record names, of those that
+// failed, have not ended, or are not kept whole: all of them are in the kept
+// log.
+const maxKeptNamed = 20
+
+// registerKept has c's endpoint take what hotbed-keep sends. Call with e.mu
+// held.
+func (e *Engine) registerKept(c *command) {
+	if !api.Live(c.cmd().State) {
+		return
+	}
+	path, err := e.logPath(c.cmd().Id)
+	if err != nil {
+		return // no id a log could have
+	}
+	if c.kept == nil {
+		c.kept = kept.NewLog(cmdlog.KeptPath(path), e.cfg.LogLimit, c.cmd().GetKept().GetCount())
+	}
+	e.progress.Mount(c.rec.ProgressToken, "kept", e.guardTransfer(&kept.Handler{
+		Log:     c.kept,
+		Started: func(n int32, command string) { e.keptStarted(c, n, command) },
+		Ended:   func(n int32, code *int32, lost string) { e.keptEnded(c, n, code, lost) },
+		Admit:   func() (func(), error) { return e.admitKept(c) },
+	}))
+}
+
+// keptStarted records on c that hotbed-keep keeps command, its nth.
+func (e *Engine) keptStarted(c *command, n int32, command string) {
+	e.updateKept(c, func(k *pb.KeptOutput) {
+		k.Count = max(k.Count, n)
+		k.Commands = append(k.Commands, &pb.KeptCommand{Number: n, Command: command})
+		if over := len(k.Commands) - maxKeptNamed; over > 0 {
+			k.Commands = slices.Delete(k.Commands, 0, over)
+		}
+	})
+}
+
+// keptEnded records on c that its nth kept command ended, with code (nil for
+// a pipe), and why the rest of what it wrote is not kept (lost, "" when all of
+// it is). One that is kept whole and did not fail need not be named any more.
+func (e *Engine) keptEnded(c *command, n int32, code *int32, lost string) {
+	e.updateKept(c, func(k *pb.KeptOutput) {
+		i := slices.IndexFunc(k.Commands, func(kc *pb.KeptCommand) bool { return kc.Number == n })
+		if i >= 0 && (k.Commands[i].ExitCode != nil || k.Commands[i].Lost != "") {
+			return // told of it before, by a worker that did not live to say it was
+		}
+		failed := code != nil && *code != 0
+		if failed {
+			k.Failed++
+		}
+		if lost != "" {
+			k.Incomplete++
+		}
+		switch {
+		case i < 0:
+		case failed || lost != "":
+			k.Commands[i].ExitCode, k.Commands[i].Lost = code, lost
+		default:
+			k.Commands = slices.Delete(k.Commands, i, i+1)
+		}
+	})
+}
+
+// updateKept changes c's record of what it kept, and saves it: hotbed-keep is
+// told only then, so a worker that dies gives no number out twice, nor forgets
+// a failure. The controller is told of many such changes at a time.
+func (e *Engine) updateKept(c *command, update func(*pb.KeptOutput)) {
+	size := c.kept.Size()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cmd := c.cmd()
+	if e.commands[cmd.Id] != c || !api.Live(cmd.State) {
+		return
+	}
+	k := clone(cmd.Kept)
+	if k == nil {
+		k = &pb.KeptOutput{}
+	}
+	k.Bytes = max(k.Bytes, size)
+	update(k)
+	cmd.Kept = k
+	if e.saveProgressLocked(c) {
+		return
+	}
+	if err := e.db.keepCommand(cmd.Id, c.rec); err != nil {
+		slog.Error("save what a command kept", "command", cmd.Id, "err", err)
+		e.dirtyGen++
+	}
+}
+
+// closeKept ends c's kept log with c: what still runs of it is told so. Call
+// with e.mu held.
+func (c *command) closeKept() {
+	if c.kept == nil {
+		return
+	}
+	if k := c.cmd().Kept; k != nil {
+		k.Bytes = max(k.Bytes, c.kept.Size())
+	}
+	if err := c.kept.Close(); err != nil {
+		slog.Error("close kept log", "command", c.cmd().Id, "err", err)
+	}
+}
+
+// admitKept lets a request of c's hotbed-keep in, returning what to call once
+// it is done with, or refuses it for now: it will come again, to the worker
+// that has the run then. What was let in is recorded before it is answered,
+// so a run that moves, or a worker that stops, waits for those (waitKept).
+func (e *Engine) admitKept(c *command) (done func(), err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	w := e.workspaces[c.cmd().WorkspaceId]
+	switch {
+	case e.closing:
+		return nil, errWorkerStopping
+	case e.commands[c.cmd().Id] != c, w != nil && w.migrationFrozen:
+		return nil, errors.New("the run is moving to another worker")
+	}
+	c.keeping++
+	return func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if c.keeping--; c.keeping == 0 {
+			e.notify()
+		}
+	}, nil
+}
+
+// waitKept waits for the requests let in (admitKept) of the commands in
+// workspace wsID, "" for all. Call with e.mu held, which it lets go of
+// meanwhile, once no more are let in.
+func (e *Engine) waitKept(ctx context.Context, wsID string) error {
+	for {
+		under := false
+		for _, c := range e.commands {
+			under = under || c.keeping > 0 && (wsID == "" || c.cmd().WorkspaceId == wsID)
+		}
+		if !under {
+			return nil
+		}
+		updated := e.updated
+		e.mu.Unlock()
+		select {
+		case <-updated:
+		case <-ctx.Done():
+		}
+		e.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+}
+
+const (
+	// keptPart bounds what of a kept log one ReadKeptLog carries, and
+	// keptPartChunks in how many chunks: well within what a tunnel takes.
+	keptPart       = 4 << 20
+	keptPartChunks = 1 << 14
+)
+
+// ReadKeptLog reads part of the kept log of a command that is moving from
+// this worker with its workspace. Frozen, the log is complete.
+func (e *Engine) ReadKeptLog(req *pb.ReadKeptLogRequest) (*pb.ReadKeptLogResponse, error) {
+	path, err := e.logPath(req.CommandId)
+	if err != nil {
+		return nil, err
+	}
+	path = cmdlog.KeptPath(path)
+	e.mu.Lock()
+	c := e.commands[req.CommandId]
+	if c == nil {
+		e.mu.Unlock()
+		return nil, notFound("command", req.CommandId)
+	}
+	w := e.workspaces[c.cmd().WorkspaceId]
+	if w == nil || !w.migrating {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeConflict, "command %s is not moving to another worker", req.CommandId)
+	}
+	w.migratingSince = e.now() // the move goes on (reapStaleMigrations)
+	complete := w.migrationFrozen && !w.migrationOp
+	e.mu.Unlock()
+
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return &pb.ReadKeptLogResponse{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	idx, err := cmdlog.ReadTimestampsFrom(path, req.Offset)
+	if err != nil {
+		return nil, err
+	}
+	chunks, _, err := cmdlog.ReadChunks(f, path, req.Offset, make([]byte, keptPart), keptPartChunks, idx, complete)
+	if err != nil {
+		return nil, err
+	}
+	return &pb.ReadKeptLogResponse{Chunks: chunks, Size: st.Size()}, nil
+}
+
+// WriteKeptLog adds to the copy here of the kept log of a command that is
+// moving to this worker, before it is imported with its workspace.
+func (e *Engine) WriteKeptLog(req *pb.WriteKeptLogRequest) (*pb.WriteKeptLogResponse, error) {
+	path, err := e.logPath(req.CommandId)
+	if err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	_, here := e.commands[req.CommandId]
+	e.mu.Unlock()
+	if here {
+		return nil, api.Errorf(api.CodeConflict, "command %s is on this worker already", req.CommandId)
+	}
+	if err := cmdlog.AppendChunks(cmdlog.KeptPath(path), req.Chunks); err != nil {
+		return nil, fmt.Errorf("copy command %s's kept log: %w", req.CommandId, err)
+	}
+	return &pb.WriteKeptLogResponse{}, nil
+}
+
+// keptLogSize is the size of the kept log beside the log at path, 0 for none.
+func keptLogSize(path string) (int64, error) {
+	st, err := os.Stat(cmdlog.KeptPath(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return st.Size(), nil
+}
+
+// keptQuery is which of a run's kept commands req asks for.
+func keptQuery(req *pb.QueryOutputRequest) (n int32, err error) {
+	n, ok := kept.ParseWhich(req.Kept)
+	switch {
+	case !ok:
+		return 0, api.Errorf(api.CodeInvalidArgs, "--kept %q: want \"all\", or a kept command's number, from 1", req.Kept)
+	case req.SinceSync:
+		return 0, api.Errorf(api.CodeInvalidArgs, "--since-sync is of the run's own output, not of what it kept").
+			WithSuggestion("read on from a line of it with --after")
+	}
+	return n, nil
+}
+
+// errNotKept is what a query of what a run did not keep says: nothing at all
+// (kept 0), or no command of that number.
+func errNotKept(id string, n, count int32) error {
+	if count > 0 && n > 0 {
+		return api.Errorf(api.CodeNotFound, "command %s kept the output of %d commands: there is no number %d", id, count, n).
+			WithSuggestion(fmt.Sprintf("see which: hotbed output %s --kept all --grep '^[0-9]+[$=]'", id))
+	}
+	return api.Errorf(api.CodeNotFound, "command %s kept no output of the commands inside it", id).
+		WithSuggestion(fmt.Sprintf("read its own output: hotbed output %s; to keep all of a command that a pipe filters, put hotbed-keep before it in the script", id))
+}

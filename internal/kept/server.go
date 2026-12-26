@@ -1,0 +1,151 @@
+package kept
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+// hotbed-keep speaks to its run's worker over the run's private endpoint
+// (cmdprogress.EnvVar), under Path:
+//
+//	POST /kept?id=ID           the command, as a shell line -> {"number": N}
+//	POST /kept/N?offset=OFF    what it wrote from its byte OFF on
+//	POST /kept/N/end?exit=CODE how it ended; no exit for a pipe, and
+//	                           lost=WHY when the rest of it could not be sent
+//
+// Each may be sent again when its answer was lost. A VM's hotbed-keep is as
+// old as its boot, so the worker must go on answering these.
+const Path = "/kept"
+
+// maxPiece bounds the output one request carries.
+const maxPiece = 1 << 20
+
+type started struct {
+	Number int32 `json:"number"`
+}
+
+// Handler answers a run's hotbed-keep, at Path, keeping what it sends in Log.
+type Handler struct {
+	Log *Log
+	// Started and Ended are told, once each and before hotbed-keep is, of a
+	// command kept, and how it ended: with no code for a pipe, and with why
+	// some of what it wrote is not kept, empty when all of it is.
+	Started func(n int32, command string)
+	Ended   func(n int32, code *int32, lost string)
+	// Admit, when set, is asked before a request touches the log, once all of
+	// it has come. It refuses it for now, or returns what to call once the
+	// request is done with.
+	Admit func() (done func(), err error)
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed; use POST", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPiece))
+	if err != nil {
+		status := http.StatusServiceUnavailable // cut short: to be sent again
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	if h.Admit != nil {
+		done, err := h.Admit()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		defer done()
+	}
+	if strings.Trim(r.URL.Path, "/") == "" {
+		h.start(w, r, string(body))
+		return
+	}
+	number, rest, _ := strings.Cut(strings.Trim(r.URL.Path, "/"), "/")
+	n, err := strconv.ParseInt(number, 10, 32)
+	if err != nil || rest != "" && rest != "end" {
+		http.Error(w, "no such kept command", http.StatusBadRequest)
+		return
+	}
+	if rest == "end" {
+		h.end(w, r, int32(n))
+		return
+	}
+	off, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+	if err != nil || off < 0 {
+		http.Error(w, "offset: want the byte of the output the body starts at", http.StatusBadRequest)
+		return
+	}
+	if err := h.Log.Append(int32(n), off, body); err != nil {
+		refuse(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) start(w http.ResponseWriter, r *http.Request, command string) {
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		http.Error(w, "id: want one of the caller's own", http.StatusBadRequest)
+		return
+	}
+	n, again, err := h.Log.Start(id, command)
+	if err != nil {
+		refuse(w, err)
+		return
+	}
+	if !again && h.Started != nil {
+		h.Started(n, Label(command))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(started{Number: n})
+}
+
+func (h *Handler) end(w http.ResponseWriter, r *http.Request, n int32) {
+	var code *int32
+	if exit := r.URL.Query().Get("exit"); exit != "" {
+		v, err := strconv.ParseInt(exit, 10, 32)
+		if err != nil {
+			http.Error(w, "exit: want an exit status", http.StatusBadRequest)
+			return
+		}
+		c := int32(v)
+		code = &c
+	}
+	lost := Label(r.URL.Query().Get("lost"))
+	again, err := h.Log.End(n, code, lost)
+	if err != nil && (lost == "" || refusal(err) != http.StatusServiceUnavailable) {
+		refuse(w, err)
+		return
+	}
+	// A log that cannot be written may be why the rest was lost: the run's
+	// record is then what says so.
+	if !again && h.Ended != nil {
+		h.Ended(n, code, lost)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// refuse says why the log did not take what it was sent.
+func refuse(w http.ResponseWriter, err error) { http.Error(w, err.Error(), refusal(err)) }
+
+// refusal is the status of a request the log did not take for err: the run
+// has ended, it was never this log's, or (to be sent again) it could not be
+// written.
+func refusal(err error) int {
+	switch _, wrong := errors.AsType[*wrongError](err); {
+	case errors.Is(err, ErrClosed):
+		return http.StatusConflict
+	case wrong:
+		return http.StatusBadRequest
+	}
+	return http.StatusServiceUnavailable
+}

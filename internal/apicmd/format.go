@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/outq"
 )
@@ -192,7 +193,16 @@ var formatFuncs = template.FuncMap{
 	// the run's (OutputFilterNote); empty when neither.
 	"filterNote": func(v any) string {
 		m, _ := v.(map[string]any)
-		return OutputFilterNote(filterOf(m["filter"]), filterOf(m["runFilter"]))
+		return OutputFilterNote(jsonMessage[pb.OutputFilter](m["filter"]), jsonMessage[pb.OutputFilter](m["runFilter"]))
+	},
+	// keptNote is an OutputQuery's note of what hotbed-keep kept of the
+	// commands inside its run (KeptNote); empty when nothing.
+	"keptNote": func(v any) string {
+		q := jsonMessage[pb.OutputQuery](v)
+		if q == nil {
+			return ""
+		}
+		return KeptNote(q)
 	},
 	// placementReq summarizes what a PlacementDecision asked for (e.g.
 	// "--node ubu1 --mem-low 4.0 GiB"), "any node" when unconstrained, or ""
@@ -297,9 +307,12 @@ var formatFuncs = template.FuncMap{
 	"callStats":    formatCallStats,
 }
 
-// filterOf is an OutputFilter as protojson rendered it into a template's
-// data; nil for none.
-func filterOf(v any) *pb.OutputFilter {
+// jsonMessage reads v, a response's JSON as a template has it, as the message
+// it is of; nil for none.
+func jsonMessage[M any, P interface {
+	*M
+	proto.Message
+}](v any) P {
 	if v == nil {
 		return nil
 	}
@@ -307,11 +320,65 @@ func filterOf(v any) *pb.OutputFilter {
 	if err != nil {
 		return nil
 	}
-	var f pb.OutputFilter
-	if protojson.Unmarshal(b, &f) != nil {
+	m := P(new(M))
+	if protojson.Unmarshal(b, m) != nil {
 		return nil
 	}
-	return &f
+	return m
+}
+
+// KeptUnended says whether c is not known to have ended.
+func KeptUnended(c *pb.KeptCommand) bool { return c.ExitCode == nil && c.Lost == "" }
+
+// KeptHow says how c, a kept command that its run's record names, ended, and
+// what is not kept of it: "exit 1", "running" (of a live run), "did not end",
+// or "exit 0, not all kept (why)".
+func KeptHow(c *pb.KeptCommand, live bool) string {
+	var how []string
+	switch {
+	case c.ExitCode != nil:
+		how = append(how, fmt.Sprintf("exit %d", *c.ExitCode))
+	case !KeptUnended(c):
+	case live:
+		how = append(how, "running")
+	default:
+		how = append(how, "did not end")
+	}
+	if c.Lost != "" {
+		how = append(how, "not all kept ("+c.Lost+")")
+	}
+	return strings.Join(how, ", ")
+}
+
+// KeptNote says what hotbed-keep kept of the commands inside a run: of the
+// one q reads which it is, or else how many there are, naming those that
+// failed, have not ended, or are not kept whole; empty when it kept nothing.
+func KeptNote(q *pb.OutputQuery) string {
+	if c := q.KeptCommand; c != nil {
+		s := fmt.Sprintf("kept command %d", c.Number)
+		if !KeptUnended(c) {
+			s += ", " + KeptHow(c, false)
+		}
+		return s + ": " + c.Command
+	}
+	k := q.Kept
+	if k.GetCount() == 0 {
+		return ""
+	}
+	s := "kept the output of 1 command inside it"
+	if k.Count > 1 {
+		s = fmt.Sprintf("kept the output of %d commands inside it", k.Count)
+	}
+	if k.Failed > 0 {
+		s += fmt.Sprintf(", %d failed", k.Failed)
+	}
+	if k.Incomplete > 0 {
+		s += fmt.Sprintf(", %d not whole", k.Incomplete)
+	}
+	for _, c := range k.Commands {
+		s += fmt.Sprintf("; %d, %s: %s", c.Number, KeptHow(c, api.Live(q.State)), Short(80, c.Command))
+	}
+	return s + " (--kept N reads one, --kept all reads all)"
 }
 
 // OutputFilterNote says which filter an answer of a command's output

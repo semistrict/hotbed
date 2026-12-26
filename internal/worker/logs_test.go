@@ -62,6 +62,7 @@ func TestPruneLogs(t *testing.T) {
 	}
 	writeLogAt(t, e, "kept", 10, now.Add(-8*24*time.Hour))
 	e.commands["kept"] = e.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "kept", State: running}})
+	e.commands["silent"] = e.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "silent", State: running}})
 	for name, at := range map[string]time.Time{
 		"gone.log.dropped":       now.Add(-2 * time.Hour), // its log is gone
 		"gone.log.filter":        now.Add(-2 * time.Hour), // every sidecar alike
@@ -69,6 +70,9 @@ func TestPruneLogs(t *testing.T) {
 		"early.log.tty":          now,
 		"newest.log.dropped.123": now,                     // being written
 		"oldest.log.dropped.456": now.Add(-2 * time.Hour), // left half written
+		"gone.log.kept.dropped":  now.Add(-2 * time.Hour),
+		"silent.log.filter":      now.Add(-2 * time.Hour), // it runs, and wrote nothing yet
+		"old.log.kept.dropped.7": now.Add(-2 * time.Hour), // left half written
 		".punch-check.789":       now.Add(-2 * time.Hour),
 	} {
 		path := filepath.Join(e.logsDir(), name)
@@ -89,7 +93,7 @@ func TestPruneLogs(t *testing.T) {
 	}
 
 	e.pruneLogsTo(7*24*time.Hour, 2<<20+1<<19)
-	want := []string{"compacted.log", "compacted.log.dropped", "early.log.filter", "early.log.tty", "kept.log", "newest.log", "newest.log.dropped.123", "older.log"}
+	want := []string{"compacted.log", "compacted.log.dropped", "early.log.filter", "early.log.tty", "kept.log", "newest.log", "newest.log.dropped.123", "older.log", "silent.log.filter"}
 	if got := logsLeft(t, e); !slices.Equal(got, want) {
 		t.Errorf("logs left %q, want %q", got, want)
 	}
@@ -133,5 +137,68 @@ func TestPruneLogsCountsCompactedLogByKeptBytes(t *testing.T) {
 	want = []string{"recent.log"}
 	if got := logsLeft(t, e); !slices.Equal(got, want) {
 		t.Fatalf("past kept budget: logs left %q, want %q", got, want)
+	}
+}
+
+// A run's kept log takes room in the budget as its own log does, and lives
+// and goes with it: as long as either was written to.
+func TestPruneLogsCountsWhatARunKept(t *testing.T) {
+	t.Parallel()
+	e, _ := outputEngine(t, cmdlog.Limit{})
+	now := time.Now()
+	keep := func(id string, size int, at time.Time) {
+		path := cmdlog.KeptPath(mustLogPath(t, e, id))
+		if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLogAt(t, e, "big", 10, now.Add(-3*time.Hour))
+	keep("big", 2<<20, now.Add(-3*time.Hour))
+	writeLogAt(t, e, "quiet", 10, now.Add(-8*24*time.Hour)) // its own output long ago,
+	keep("quiet", 10, now.Add(-time.Hour))                  // but not what it kept
+	writeLogAt(t, e, "recent", 1<<20, now)
+
+	e.pruneLogsTo(7*24*time.Hour, 4<<20)
+	want := []string{"big.log", "big.log.kept", "quiet.log", "quiet.log.kept", "recent.log"}
+	if got := logsLeft(t, e); !slices.Equal(got, want) {
+		t.Fatalf("within the budget: logs left %q, want %q", got, want)
+	}
+	e.pruneLogsTo(7*24*time.Hour, 2<<20)
+	want = []string{"quiet.log", "quiet.log.kept", "recent.log"}
+	if got := logsLeft(t, e); !slices.Equal(got, want) {
+		t.Fatalf("past the budget: logs left %q, want %q", got, want)
+	}
+}
+
+// A run whose filters let nothing through has no log but what it kept, which
+// is then all there is of it: it stays while the run does, however long the
+// commands inside it are silent, and after it as any log does.
+func TestPruneLogsKeepsWhatASilentRunKept(t *testing.T) {
+	t.Parallel()
+	e, _ := outputEngine(t, cmdlog.Limit{})
+	now := time.Now()
+	e.commands["runs"] = e.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "runs", State: running}})
+	for id, at := range map[string]time.Time{
+		"runs":  now.Add(-8 * 24 * time.Hour),
+		"ended": now.Add(-2 * time.Hour),
+		"old":   now.Add(-8 * 24 * time.Hour),
+	} {
+		path := cmdlog.KeptPath(mustLogPath(t, e, id))
+		for _, p := range []string{path, path + ".ts"} {
+			if err := os.WriteFile(p, []byte("1$ make\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(p, at, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	e.pruneLogsTo(7*24*time.Hour, 1<<20)
+	want := []string{"ended.log.kept", "ended.log.kept.ts", "runs.log.kept", "runs.log.kept.ts"}
+	if got := logsLeft(t, e); !slices.Equal(got, want) {
+		t.Fatalf("logs left %q, want %q", got, want)
 	}
 }

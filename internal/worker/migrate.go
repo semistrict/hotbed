@@ -356,6 +356,8 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 	defer w.vm.Unlock()
 
 	e.mu.Lock()
+	// So the records below have all that hotbed-keep was told is kept.
+	_ = e.waitKept(ctx, wsID)
 	if ctx.Err() != nil || !w.migrating || !w.migrationFrozen {
 		e.mu.Unlock()
 		return nil, cmp.Or(ctx.Err(), error(api.Errorf(api.CodeConflict, "the migration of workspace %s was aborted as it waited for a sync or file transfer", wsID)))
@@ -445,6 +447,16 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 		return nil, fmt.Errorf("promote and sync disk cell for workspace %s: %w", wsID, err)
 	}
 
+	for _, mc := range cmds {
+		path, err := e.logPath(mc.Command.Id)
+		if err != nil {
+			return nil, err
+		}
+		if mc.KeptLogSize, err = keptLogSize(path); err != nil {
+			return nil, fmt.Errorf("size of command %s's kept log: %w", mc.Command.Id, err)
+		}
+	}
+
 	payload := &pb.MigrationPayload{
 		Workspace:         wsSnap,
 		Commands:          cmds,
@@ -522,6 +534,17 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 			if err := cmdlog.WriteTTYCols(lp, settle.ScreenCols); err != nil {
 				return nil, fmt.Errorf("record migrated command %s's terminal width: %w", cmd.Id, err)
 			}
+		}
+	}
+	for _, mc := range payload.GetCommands() {
+		lp, err := e.logPath(mc.GetCommand().GetId())
+		if err != nil {
+			return nil, err
+		}
+		if size, err := keptLogSize(lp); err != nil {
+			return nil, err
+		} else if size != mc.GetKeptLogSize() {
+			return nil, api.Errorf(api.CodeConflict, "migrated command %s's kept log is %d bytes, and %d of it were copied here (WriteKeptLog)", mc.GetCommand().GetId(), mc.GetKeptLogSize(), size)
 		}
 	}
 

@@ -1525,7 +1525,7 @@ export interface MigrationTargetOptions {
 	/**
 	 * Capabilities the workspace's commands need of the node they move to,
 	 * beyond live-migrate: "output-filter" for a command run with a filter,
-	 * which an older worker would drop.
+	 * which an older worker would drop (capabilitiesCommandsNeed).
 	 */
 	requiredCapabilities?: string[];
 }

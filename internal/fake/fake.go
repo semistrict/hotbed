@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
@@ -392,7 +393,11 @@ func (u *Units) Start(_ context.Context, s unit.Spec) error {
 	if _, dup := u.units[s.Name]; dup {
 		return fmt.Errorf("unit %s exists", s.Name)
 	}
-	rewrite := rewriter(s.RootDir, s.Binds, s.ReadOnlyBinds)
+	programs, err := programBinds(s)
+	if err != nil {
+		return err
+	}
+	rewrite := rewriter(s.RootDir, s.Binds, s.ReadOnlyBinds, programs)
 	args := make([]string, len(s.Argv))
 	for i, a := range s.Argv {
 		args[i] = rewrite(a)
@@ -497,6 +502,28 @@ func rewriter(rootDir string, groups ...[]unit.Bind) func(string) string {
 	// /tmp on Linux test runners) is never re-matched by another bind.
 	slices.SortFunc(binds, func(a, b unit.Bind) int { return len(b.Target) - len(a.Target) })
 	return func(x string) string { return rewriteBinds(binds, x) }
+}
+
+// programBinds are the directories of s's PATH that hold files bound into
+// them: found there by name, as no rewritten path finds them, for each is a
+// link in a directory of the rootfs's own.
+func programBinds(s unit.Spec) ([]unit.Bind, error) {
+	var dirs []unit.Bind
+	for _, b := range s.ReadOnlyBinds {
+		dir := filepath.Dir(b.Target)
+		if st, err := os.Stat(b.Source); err != nil || !st.Mode().IsRegular() || !slices.Contains(s.PathPrefix, dir) {
+			continue
+		}
+		onHost := filepath.Join(s.RootDir, dir)
+		if err := os.MkdirAll(onHost, 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.Symlink(b.Source, filepath.Join(onHost, filepath.Base(b.Target))); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+		dirs = append(dirs, unit.Bind{Source: onHost, Target: dir})
+	}
+	return dirs, nil
 }
 
 // Exec runs c on the host, as the test's user, with its paths (argv,

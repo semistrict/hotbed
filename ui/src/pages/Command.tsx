@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { clients, CommandState, type Command, type CommandEvent, type CommandLimits, type FinishedCommand, type OutputFilter, type OutputQuery, type Snapshot } from "../api";
+import { clients, CommandState, type Command, type CommandEvent, type CommandLimits, type FinishedCommand, type KeptOutput, type OutputFilter, type OutputQuery, type Snapshot } from "../api";
 import { SessionLink } from "../components/SessionLink";
 import { Meter } from "../components/charts/Bars";
 import { SpeedBars } from "../components/charts/SpeedBars";
@@ -350,7 +350,7 @@ function CommandView({
             <Empty>Hotbed keeps when a shell ran and how it ended, not what it printed.</Empty>
           </Card>
         ) : (
-          <LogCard id={id} live={running} tty={Boolean(live?.tty)} filter={live?.filter ?? done?.filter} />
+          <LogCard id={id} live={running} tty={Boolean(live?.tty)} filter={live?.filter ?? done?.filter} kept={live?.kept ?? done?.kept} />
         )}
         {live && (
           <div className="space-y-4">
@@ -473,18 +473,52 @@ function readTimestampsPref(): boolean {
   }
 }
 
-type LogCardView = "filtered" | "lines" | "terminal";
+type LogCardView = "filtered" | "lines" | "terminal" | "kept";
 
-/** How often a live command's Filtered view reads what its filter shows. */
-const FILTERED_POLL_MS = 5000;
+/** How often a live command's Filtered or Kept view reads its answer. */
+const QUERIED_POLL_MS = 5000;
+
+/** How many of a run's kept commands the Kept view offers one by one; All has every one. */
+const MAX_KEPT_CHOICES = 100;
+
+/** What the Kept view can show: each command hotbed-keep kept, those that failed, have not ended or are not kept whole first, and all. */
+export function keptChoices(kept: KeptOutput): { value: string; label: string }[] {
+  const named = kept.commands.toReversed().map((c) => ({
+    value: String(c.number),
+    label: [c.number, c.exitCode !== undefined ? `exit ${c.exitCode}` : c.lost ? null : "not ended", c.lost ? "not all kept" : null, c.command]
+      .filter((s) => s !== null)
+      .join(" · "),
+  }));
+  const seen = new Set(named.map((c) => c.value));
+  const rest = Array.from({ length: Math.min(kept.count, MAX_KEPT_CHOICES) }, (_, i) => String(i + 1))
+    .filter((n) => !seen.has(n))
+    .map((n) => ({ value: n, label: n }));
+  return [...named, { value: "all", label: "All of them" }, ...rest];
+}
+
+/**
+ * What the Kept view reads of run `id`: its kept command `which`. One command's
+ * output never stands in for another's while that is read: nothing on it says
+ * whose it is.
+ */
+export function keptOutputQuery(id: string, which: string, { shown, live }: { shown: boolean; live: boolean }) {
+  return queryOptions({
+    queryKey: ["output-kept", id, which],
+    queryFn: () => clients.workspaces.queryOutput({ id, kept: which }),
+    enabled: shown,
+    refetchInterval: (q) => (q.state.status === "error" || !live || !shown ? false : QUERIED_POLL_MS),
+  });
+}
 
 /**
  * A command's output: for one run with a filter, by default, what its
  * filter shows (the answer hotbed output gives); its lines as its terminal
- * shows them (settled, searchable, unfiltered); or, by default for one run
- * in a terminal, the terminal itself, replaying what it wrote as written.
+ * shows them (settled, searchable, unfiltered); by default for one run
+ * in a terminal, the terminal itself, replaying what it wrote as written; or
+ * what hotbed-keep kept of the commands inside it, whatever its own pipes
+ * let through.
  */
-export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; tty: boolean; filter?: OutputFilter }) {
+export function LogCard({ id, live, tty, filter, kept }: { id: string; live: boolean; tty: boolean; filter?: OutputFilter; kept?: KeptOutput }) {
   const filtered = hasOutputFilter(filter);
   const [view, setView] = useState<LogCardView>(filtered ? "filtered" : tty ? "terminal" : "lines");
   const log = useQuery({
@@ -499,21 +533,27 @@ export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; 
     enabled: filtered && view === "filtered",
     // Each read filters the whole output on its worker: less often than
     // the lines, which read only its tail.
-    refetchInterval: (q) => (q.state.status === "error" || !live || view !== "filtered" ? false : FILTERED_POLL_MS),
-    placeholderData: keepPreviousData,
+    refetchInterval: (q) => (q.state.status === "error" || !live || view !== "filtered" ? false : QUERIED_POLL_MS),
   });
+  const hasKept = kept !== undefined && kept.count > 0;
+  const choices = useMemo(() => (hasKept ? keptChoices(kept) : []), [hasKept, kept]);
+  const [chosen, setChosen] = useState<string | null>(null);
+  const which = chosen ?? choices[0]?.value ?? "all";
+  const keptOutput = useQuery(keptOutputQuery(id, which, { shown: hasKept && view === "kept", live }));
   // Polling stops as the command ends: read once more, so what it wrote
   // after the last poll shows.
   const wasLive = useRef(live);
   const { refetch: refetchLines } = log;
   const { refetch: refetchFiltered } = filteredOutput;
+  const { refetch: refetchKept } = keptOutput;
   useEffect(() => {
     if (wasLive.current && !live) {
       if (view === "filtered") void refetchFiltered();
       else if (view === "lines") void refetchLines();
+      else if (view === "kept") void refetchKept();
     }
     wasLive.current = live;
-  }, [live, view, refetchLines, refetchFiltered]);
+  }, [live, view, refetchLines, refetchFiltered, refetchKept]);
   const [query, setQuery] = useState("");
   const [showTimestamps, setShowTimestamps] = useState<boolean>(readTimestampsPref);
   const toggleTimestamps = (checked: boolean) => {
@@ -539,7 +579,9 @@ export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; 
       title="Output"
       sub={
         view === "filtered"
-          ? filteredSub(filteredOutput.data, filteredOutput.isLoading, filteredOutput.isError, live)
+          ? answerSub(filteredOutput.data, filteredOutput.isLoading, filteredOutput.isError, live)
+          : view === "kept"
+            ? answerSub(keptOutput.data, keptOutput.isLoading, keptOutput.isError, live)
           : view === "terminal"
             ? live
               ? "Live"
@@ -567,8 +609,27 @@ export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; 
               <TabsTrigger value="terminal" className="px-2 font-mono text-[11px]" title="What it wrote, as written: colors and redraws included">
                 Terminal
               </TabsTrigger>
+              {hasKept && (
+                <TabsTrigger value="kept" className="px-2 font-mono text-[11px]" title="All that the commands inside it wrote, as hotbed-keep kept it, whatever its own pipes let through">
+                  Kept
+                </TabsTrigger>
+              )}
             </TabsList>
           </Tabs>
+          {view === "kept" && (
+            <Select items={choices} value={which} onValueChange={(v) => v && setChosen(v)}>
+              <SelectTrigger size="sm" aria-label="Kept command" className="max-w-full bg-background/40 font-mono text-[11px] sm:max-w-80">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent className="font-mono text-[11px]">
+                {choices.map((c) => (
+                  <SelectItem key={c.value} value={c.value} className="text-[11px]">
+                    {c.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
           {view === "lines" && (
             <>
               <Label className="flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background/40 px-2 font-mono text-[11px] font-normal text-muted-foreground select-none hover:text-foreground">
@@ -593,6 +654,8 @@ export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; 
     >
       {view === "filtered" && filtered ? (
         <FilteredOutput filter={filter} answer={filteredOutput.data} error={filteredOutput.isError ? String(filteredOutput.error) : null} live={live} />
+      ) : view === "kept" ? (
+        <AnsweredOutput answer={keptOutput.data} error={keptOutput.isError ? String(keptOutput.error) : null} live={live} />
       ) : view === "terminal" ? (
         <TerminalView id={id} live={live} />
       ) : log.isLoading ? (
@@ -610,20 +673,15 @@ export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; 
   );
 }
 
-/** The Output card's subtitle in the Filtered view: what the filter matched of how much. */
-function filteredSub(q: OutputQuery | undefined, loading: boolean, error: boolean, live: boolean): string {
+/** The Output card's subtitle in the Filtered and Kept views: how much the answer shows of how much. */
+function answerSub(q: OutputQuery | undefined, loading: boolean, error: boolean, live: boolean): string {
   if (!q) return loading ? "Loading" : error ? "Unavailable" : "";
   const of = `${q.totalLines} lines`;
   const shown = q.matches !== undefined ? `${q.matches} of ${of} match` : `${q.lines.length} of ${of} shown`;
   return [shown, live ? "Live" : "Captured"].join(" · ");
 }
 
-/**
- * A command's output as its run's filter shows it, numbered by where each
- * line sits in the whole output, matches marked; the filter it ran with
- * above, and what the answer left out (or that the filter matched none)
- * below.
- */
+/** A command's output as its run's filter shows it, the filter it ran with above. */
 export function FilteredOutput({ filter, answer, error, live }: { filter: OutputFilter; answer: OutputQuery | undefined; error: string | null; live: boolean }) {
   return (
     <div className="space-y-2">
@@ -631,23 +689,31 @@ export function FilteredOutput({ filter, answer, error, live }: { filter: Output
         filter <code className="rounded-sm bg-muted px-1 py-0.5 text-foreground">{describeOutputFilter(filter)}</code>
         <span className="text-faint"> · all of its output is kept: All lines shows it unfiltered</span>
       </div>
-      {error ? (
-        <div className={`${logBox} text-critical`}>Cannot read its filtered output: {error}</div>
-      ) : !answer ? (
-        <div className={`${logBox} text-faint`}>loading output…</div>
-      ) : answer.lines.length === 0 ? (
-        <div className={`${logBox} text-faint`}>{answer.omitted || (live ? "Nothing matches yet." : "No output captured.")}</div>
-      ) : (
-        <div className={logBox}>
-          {answer.lines.map((l) => (
-            <div key={String(l.number)} className={`flex gap-3 whitespace-pre ${tone(l.text)} ${l.match ? "font-semibold" : ""}`}>
-              <span className="num inline-flex min-w-[4ch] shrink-0 items-center justify-end text-[10.5px] text-faint/80 select-none">{String(l.number)}</span>
-              <span>{l.text || " "}</span>
-            </div>
-          ))}
-          {answer.omitted && <div className="mt-2 text-faint">[{answer.omitted}]</div>}
+      <AnsweredOutput answer={answer} error={error} live={live} />
+    </div>
+  );
+}
+
+/**
+ * The lines hotbed output answers with, each numbered by where it sits in
+ * the whole output, matches marked, and what the answer left out (or that a
+ * filter matched none) below.
+ */
+export function AnsweredOutput({ answer, error, live }: { answer: OutputQuery | undefined; error: string | null; live: boolean }) {
+  if (error) return <div className={`${logBox} text-critical`}>Cannot read this output: {error}</div>;
+  if (!answer) return <div className={`${logBox} text-faint`}>loading output…</div>;
+  if (answer.lines.length === 0) {
+    return <div className={`${logBox} text-faint`}>{answer.omitted || (live ? "Nothing yet." : "No output captured.")}</div>;
+  }
+  return (
+    <div className={logBox}>
+      {answer.lines.map((l) => (
+        <div key={String(l.number)} className={`flex gap-3 whitespace-pre ${tone(l.text)} ${l.match ? "font-semibold" : ""}`}>
+          <span className="num inline-flex min-w-[4ch] shrink-0 items-center justify-end text-[10.5px] text-faint/80 select-none">{String(l.number)}</span>
+          <span>{l.text || " "}</span>
         </div>
-      )}
+      ))}
+      {answer.omitted && <div className="mt-2 text-faint">[{answer.omitted}]</div>}
     </div>
   );
 }

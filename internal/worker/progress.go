@@ -58,24 +58,34 @@ func (e *Engine) UpdateCommandProgress(cmdID string, upd cmdprogress.Update) (*p
 	next := cmdprogress.Apply(cmd.Progress, upd, now.UnixMilli())
 	cmd.Progress = next
 
+	e.saveProgressLocked(c)
+	return clone(next), nil
+}
+
+// saveProgressLocked saves what c's own processes said of it over its
+// endpoint, now or, when it saved some just before, soon. It says which.
+// Call with e.mu held.
+func (e *Engine) saveProgressLocked(c *command) bool {
+	now := e.now()
 	if c.lastProgressSave.IsZero() || now.Sub(c.lastProgressSave) >= progressSaveMinInterval {
 		c.stopProgressTimerLocked()
 		c.progressDirty = false
 		c.lastProgressSave = now
 		e.saveCommand(c, change{what: "progress"})
-	} else {
-		c.progressDirty = true
-		if c.progressFlushTimer == nil {
-			delay := progressSaveMinInterval - now.Sub(c.lastProgressSave)
-			if delay <= 0 {
-				delay = time.Millisecond
-			}
-			c.progressFlushTimer = time.AfterFunc(delay, func() {
-				e.flushCommandProgress(cmdID)
-			})
-		}
+		return true
 	}
-	return clone(next), nil
+	c.progressDirty = true
+	if c.progressFlushTimer == nil {
+		delay := progressSaveMinInterval - now.Sub(c.lastProgressSave)
+		if delay <= 0 {
+			delay = time.Millisecond
+		}
+		id := c.cmd().Id
+		c.progressFlushTimer = time.AfterFunc(delay, func() {
+			e.flushCommandProgress(id)
+		})
+	}
+	return false
 }
 
 func (e *Engine) flushCommandProgress(cmdID string) {
@@ -137,14 +147,17 @@ func (e *Engine) registerProgress(c *command) {
 	e.progress.Register(tok, c.cmd().Id)
 	if repo := ciCacheRepo(c); repo != "" && e.ciCache != nil && api.Live(c.cmd().State) {
 		c.cacheSession = e.ciCache.Handler(c.rec.Project, repo)
-		e.progress.RegisterCache(tok, e.guardCacheTransfer(c.cacheSession))
+		e.progress.Mount(tok, "cache", e.guardTransfer(c.cacheSession))
 	}
+	e.registerKept(c)
 }
 
 // A guest command survives worker re-exec, but its in-flight Bazel HTTP
-// transfers do not (#18492). Serialize admission with tryBeginRestart, and
-// release the engine lock before doing any network or disk I/O.
-func (e *Engine) guardCacheTransfer(next http.Handler) http.Handler {
+// transfers do not (#18492), nor would the answer to output hotbed-keep sent
+// (which it would then send twice). Serialize admission with
+// tryBeginRestart, and release the engine lock before doing any network or
+// disk I/O.
+func (e *Engine) guardTransfer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
 		if e.restarting {
@@ -153,11 +166,11 @@ func (e *Engine) guardCacheTransfer(next http.Handler) http.Handler {
 			http.Error(w, "worker restarting", http.StatusServiceUnavailable)
 			return
 		}
-		e.cacheTransfers++
+		e.transfers++
 		e.mu.Unlock()
 		defer func() {
 			e.mu.Lock()
-			e.cacheTransfers--
+			e.transfers--
 			e.mu.Unlock()
 		}()
 		next.ServeHTTP(w, r)

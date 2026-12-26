@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 import { filterTableRows, Table, TableBody, TableCell, TableFilterBar, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -214,12 +214,21 @@ export function WorkspacePage() {
   );
 }
 
+/** A file's content. Another file's never stands in for it while it is read: it would show under this one's name. */
+export function fileQuery(workspaceId: string, path: string | undefined) {
+  return queryOptions({
+    queryKey: ["file", workspaceId, path],
+    queryFn: () => clients.workspaces.getFile({ workspaceId, path: path ?? "" }),
+    enabled: !!path,
+  });
+}
+
 function FileBrowser({ workspaceId, selected }: { workspaceId: string; selected?: string }) {
   const navigate = useNavigate();
   const files = useQuery({ queryKey: ["files", workspaceId], queryFn: async () => (await clients.workspaces.listFiles({ workspaceId })).files });
   const firstChanged = files.data?.find((f) => f.kind === "file" && f.change)?.path;
   const path = selected ?? firstChanged ?? files.data?.find((f) => f.kind === "file")?.path;
-  const content = useQuery({ queryKey: ["file", workspaceId, path], queryFn: () => clients.workspaces.getFile({ workspaceId, path: path ?? "" }), enabled: !!path, placeholderData: keepPreviousData });
+  const content = useQuery(fileQuery(workspaceId, path));
 
   if (files.isError) return <Empty>Cannot list files: {String(files.error)}</Empty>;
   if (!files.data) return <div className="font-mono text-[11px] text-faint">listing…</div>;

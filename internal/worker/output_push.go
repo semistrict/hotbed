@@ -37,7 +37,7 @@ type outputStream struct {
 type outputPusher struct {
 	eng         *Engine
 	cluster     hotbedv1connect.ClusterServiceClient
-	streams     map[string]*outputStream
+	streams     map[string]*outputStream // by outputTarget.stream
 	buf         []byte
 	now         func() time.Time
 	unsupported bool
@@ -74,7 +74,7 @@ func (p *outputPusher) clearBackoff() {
 func (p *outputPusher) hasActiveWork() bool {
 	targets := p.eng.outputTargets()
 	for _, t := range targets {
-		st := p.streams[t.id]
+		st := p.streams[t.stream()]
 		if !t.ended || st == nil || !st.eofSent {
 			return true
 		}
@@ -94,11 +94,11 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 	}
 	active := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
-		active[t.id] = struct{}{}
+		active[t.stream()] = struct{}{}
 	}
-	for id := range p.streams {
-		if _, ok := active[id]; !ok {
-			delete(p.streams, id)
+	for stream := range p.streams {
+		if _, ok := active[stream]; !ok {
+			delete(p.streams, stream)
 		}
 	}
 
@@ -113,10 +113,10 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 	hasActive := false
 	now := p.nowTime()
 	for _, t := range targets {
-		st := p.streams[t.id]
+		st := p.streams[t.stream()]
 		if st == nil {
 			st = &outputStream{}
-			p.streams[t.id] = st
+			p.streams[t.stream()] = st
 		}
 		if st.eofSent {
 			continue
@@ -179,8 +179,6 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 	return more, firstErr
 }
 
-var errOutputPushChunkLimit = errors.New("output push chunk limit")
-
 func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outputStream) (pushed, more bool, err error) {
 	var chunks []*pb.CommandOutputChunk
 	var fileSize int64
@@ -209,61 +207,16 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 			if info, serr := f.Stat(); serr == nil {
 				fileSize = info.Size()
 			}
-			data, next, dropped, rerr := cmdlog.ReadChunk(f, t.logPath, offset, p.buf)
-			if rerr != nil {
-				return false, false, rerr
-			}
-			if len(data) > 0 {
-				if !dropped {
-					if st.tsIdx == nil {
-						if idx, terr := cmdlog.ReadTimestampsFrom(t.logPath, offset); terr == nil {
-							st.tsIdx = idx
-						} else {
-							st.tsIdx = &cmdlog.TimestampIndex{}
-						}
-					} else if next > st.tsIdx.MaxOffset() {
-						_ = st.tsIdx.Refresh(t.logPath)
-					}
-					if !t.ended {
-						// Every recorder writes a byte before its timestamp
-						// (TimestampWriter, the host's RecordIfGrown poller):
-						// bytes past the index wait for theirs, as CommandDO
-						// keeps a chunk's timestamp for good. Once it ended,
-						// its output was read to the end and stamped
-						// (finishOutput), so what is left goes as it is.
-						covered := max(0, st.tsIdx.MaxOffset()-offset)
-						data = data[:min(int64(len(data)), covered)]
-						next = offset + int64(len(data))
-					}
-					hitLimit := false
-					_ = st.tsIdx.SplitChunks(offset, data, func(chunkOff int64, chunk []byte, ts int64) error {
-						if len(chunks) >= outputPushMaxChunks {
-							hitLimit = true
-							return errOutputPushChunkLimit
-						}
-						cp := append([]byte(nil), chunk...)
-						chunks = append(chunks, &pb.CommandOutputChunk{
-							Offset:     chunkOff,
-							NextOffset: chunkOff + int64(len(chunk)),
-							ReceivedAt: ts,
-							Data:       cp,
-						})
-						return nil
-					})
-					if hitLimit {
-						// Keep prefix that fits within chunk count limit; next pass reads the rest.
-						next = chunks[len(chunks)-1].NextOffset
-					}
-				} else {
-					cp := append([]byte(nil), data...)
-					chunks = append(chunks, &pb.CommandOutputChunk{
-						Offset:     offset,
-						NextOffset: next,
-						ReceivedAt: 0,
-						Data:       cp,
-					})
+			if st.tsIdx == nil {
+				if st.tsIdx, err = cmdlog.ReadTimestampsFrom(t.logPath, offset); err != nil {
+					st.tsIdx = &cmdlog.TimestampIndex{}
 				}
-				offset = next
+			}
+			// Once it ended, its output was read to the end and stamped
+			// (finishOutput), so what is left goes as it is.
+			chunks, offset, err = cmdlog.ReadChunks(f, t.logPath, offset, p.buf, outputPushMaxChunks, st.tsIdx, t.ended)
+			if err != nil {
+				return false, false, err
 			}
 		}
 	}
@@ -278,6 +231,7 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 	defer cancel()
 	resp, err := p.cluster.PushCommandOutput(rpcCtx, &pb.PushCommandOutputRequest{
 		CommandId: t.id,
+		Kept:      t.kept,
 		Chunks:    chunks,
 		Eof:       sendEOF,
 	})

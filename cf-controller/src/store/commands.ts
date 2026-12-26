@@ -36,8 +36,9 @@ export const SNAPSHOT_HISTORY_TEXT_MAX_BYTES = 512;
 
 /**
  * Slims a FinishedCommand for GetSnapshot and CommandStore's 24h in-memory
- * snapshot cache: drops heavy `placement.candidates` and truncates scripts, in
- * `argv` or piped in as `input`, to 512 UTF-8 bytes. Full untruncated records
+ * snapshot cache: drops heavy `placement.candidates` and the names of kept
+ * commands, and truncates scripts, in `argv` or piped in as `input`, to 512
+ * UTF-8 bytes. Full untruncated records
  * stay in SQLite and are returned by `finished()` / `GetCommand`.
  */
 export function slimFinishedCommandForSnapshot(f: FinishedCommand): FinishedCommand {
@@ -45,6 +46,7 @@ export function slimFinishedCommandForSnapshot(f: FinishedCommand): FinishedComm
 	if (copy.placement && copy.placement.candidates.length > 0) {
 		copy.placement.candidates = [];
 	}
+	if (copy.kept) copy.kept.commands = [];
 	copy.argv = truncateUtf8(copy.argv, SNAPSHOT_HISTORY_TEXT_MAX_BYTES);
 	copy.input = truncateUtf8(copy.input, SNAPSHOT_HISTORY_TEXT_MAX_BYTES);
 	return copy;
@@ -122,6 +124,7 @@ export function historyOfCommand(c: Command, failure: string): FinishedCommand {
 		filter: c.filter,
 		ssh: c.ssh,
 		input: c.input,
+		kept: c.kept,
 	});
 }
 

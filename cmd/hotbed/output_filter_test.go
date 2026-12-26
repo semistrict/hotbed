@@ -39,6 +39,7 @@ func TestRunFilterShowsWhatItMatchesAndKeepsAll(t *testing.T) {
 	id := runID(t, stderr)
 	wantOut := "FAIL a\nthread x panicked, here\n" +
 		"[hotbed: filter --grep 'FAIL' --grep 'panicked, here' · 2 of its 4 lines matched]\n" +
+		"[hotbed: it failed; its last 4 lines, unfiltered:]\nok 1\nFAIL a\nthread x panicked, here\nok 2\n" +
 		"[hotbed: all 4 lines are kept: hotbed output " + id + " --unfiltered reads them, or --grep PATTERN filters them differently]\n"
 	if out != wantOut {
 		t.Errorf("stdout\n%s\nwant\n%s", out, wantOut)
@@ -132,9 +133,10 @@ func TestDetachedRunKeepsItsFilter(t *testing.T) {
 	}
 }
 
-// hotbed run warns of a filter piped inside the command, and runs the
-// command as written all the same.
-func TestRunWarnsOfAFilterInsideTheCommand(t *testing.T) {
+// hotbed run warns of a pipe that loses a command's output, showing the same
+// pipe keeping it, and runs the command as written all the same. The pipe it
+// shows is one that works, and that it no longer warns of.
+func TestRunWarnsOfALossyPipe(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t)
 	c.addRepo(upstream(t))
@@ -145,13 +147,19 @@ func TestRunWarnsOfAFilterInsideTheCommand(t *testing.T) {
 	if code != exitOK || out != "3\n" {
 		t.Fatalf("exit %d, stdout %q (stderr %q), want the command run as written", code, out, stderr)
 	}
-	if !strings.Contains(stderr, "hotbed: warning: the command pipes its output through grep, head inside its script") ||
-		!strings.Contains(stderr, "hotbed run --grep PATTERN") {
-		t.Errorf("stderr %q, want a warning naming grep and head and the flags to use instead", stderr)
+	const fixed = "hotbed-keep seq 1 5 2>&1 | grep 3 | head -1"
+	if !strings.Contains(stderr, "hotbed: warning: what grep drops here, errors too, is gone for good: seq 1 5 2>&1 | grep 3 | head -1\n") ||
+		!strings.Contains(stderr, "--kept N: "+fixed+"\n") {
+		t.Errorf("stderr %q, want a warning with the pipe that keeps its output", stderr)
 	}
-	_, _, stderr = c.hotbed("run", "-s", "pipe-owl", "-r", "app", "--", "sh", "-c", "echo 'a | grep b'")
-	if strings.Contains(stderr, "warning") {
-		t.Errorf("a pipe inside quotes warned: %q", stderr)
+	code, out, stderr = c.hotbed("run", "-s", "pipe-owl", "-r", "app", "--", "sh", "-c", fixed)
+	if code != exitOK || out != "3\n" || strings.Contains(stderr, "gone for good") {
+		t.Errorf("the pipe it shows: exit %d, stdout %q, stderr %q; want the same output, and no such warning", code, out, stderr)
+	}
+	var q pb.OutputQuery
+	c.ok(&q, "output", runID(t, stderr), "--kept", "1")
+	if q.TotalLines != 5 {
+		t.Errorf("the pipe it shows kept %v, want all 5 lines", &q)
 	}
 }
 

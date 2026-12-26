@@ -2,7 +2,6 @@ package outq
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 
@@ -127,43 +126,6 @@ func TestDescribeFilterIsTheFlagsThatGiveIt(t *testing.T) {
 	}
 	if got := DescribeFilter(nil); got != "" {
 		t.Errorf("nil filter: %q", got)
-	}
-}
-
-func TestEmbeddedFiltersFindsPipesToFilteringPrograms(t *testing.T) {
-	for _, tc := range []struct {
-		args []string
-		want []string
-	}{
-		{[]string{"bash", "-c", `bazel test //... 2>&1 | rg "FAIL|Summary" | head -30`}, []string{"rg", "head"}},
-		{[]string{"sh", "-c", "make |& grep -i error"}, []string{"grep"}},
-		{[]string{"/bin/bash", "-lc", "cargo test 2>&1 | /usr/bin/tail -n 50"}, []string{"tail"}},
-		{[]string{"bash", "-o", "pipefail", "-c", "go test ./... | grep FAIL"}, []string{"grep"}},
-		{[]string{"bash", "-c", "cd x && (make 2>&1 | egrep warn)"}, []string{"egrep"}},
-		{[]string{"bash", "-c", "a | b | c | head"}, []string{"head"}},
-		{[]string{"bash", "-c", "LC_ALL=C make | rg x"}, []string{"rg"}},
-		// No pipe to a filter: a pattern inside quotes, ||, a pipe to tee.
-		{[]string{"bash", "-c", `echo "a | grep b"`}, nil},
-		{[]string{"bash", "-c", "make || grep -r x ."}, nil},
-		{[]string{"bash", "-c", "make 2>&1 | tee build.log"}, nil},
-		{[]string{"bash", "-c", "grep FAIL log.txt"}, nil},
-		// Internal script logic (variable capture, conditions, quiet checks,
-		// process substitution, file redirects) must not trigger false positives (#17034).
-		{[]string{"bash", "-c", `VAR=$(ls -t | head -n 1); echo "$VAR"`}, nil},
-		{[]string{"bash", "-c", `if ! cat foo | grep -q "PyRuntime"; then echo missing; fi`}, nil},
-		{[]string{"bash", "-c", `cmd | grep -iq pattern && echo ok`}, nil},
-		{[]string{"bash", "-c", `diff <(sort a | grep x) <(sort b | head -5)`}, nil},
-		{[]string{"bash", "-c", `make 2>&1 | grep WARN > warns.log`}, nil},
-		// Still warns on top-level output pipes inside an if body.
-		{[]string{"bash", "-c", `if true; then make 2>&1 | tail -n 20; fi`}, []string{"tail"}},
-		// Not a shell script.
-		{[]string{"cargo", "test", "|", "grep", "x"}, nil},
-		{[]string{"bash", "script.sh"}, nil},
-		{[]string{"bash", "-c", "unterminated 'quote | grep x"}, nil},
-	} {
-		if got := EmbeddedFilters(tc.args); !slices.Equal(got, tc.want) {
-			t.Errorf("EmbeddedFilters(%q) = %q, want %q", tc.args, got, tc.want)
-		}
 	}
 }
 

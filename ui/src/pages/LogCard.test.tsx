@@ -1,11 +1,12 @@
 import { create } from "@bufbuild/protobuf";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { hhmmssms } from "../lib/format";
-import { OutputFilterSchema, OutputLineSchema, OutputQuerySchema, type OutputFilter } from "../api";
-import { FilteredOutput, LogCard, LogView } from "./Command";
+import { KeptOutputSchema, OutputFilterSchema, OutputLineSchema, OutputQuerySchema, type KeptOutput, type OutputFilter } from "../api";
+import { FilteredOutput, keptChoices, keptOutputQuery, LogCard, LogView } from "./Command";
 import { ciLogQueryKey, keepPreviousForSameJob } from "./CIRun";
+import { fileQuery } from "./Workspace";
 
 describe("Command output timestamps", () => {
   it("renders a Timestamps checkbox in the Output header when viewing lines", () => {
@@ -94,6 +95,84 @@ describe("Command output filters", () => {
     expect(html).toContain("Live");
     expect(html).not.toContain("Loading");
     expect(qc.getQueryState(["log", "c-tty"])?.fetchStatus).not.toBe("fetching");
+  });
+});
+
+describe("What hotbed-keep kept of the commands inside a run", () => {
+  const render = (kept?: KeptOutput) => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <LogCard id="c-test" live={false} tty={false} kept={kept} />
+      </QueryClientProvider>,
+    );
+  };
+
+  it("has a Kept view only for a run that kept some, and never opens on it", () => {
+    expect(render()).not.toContain(">Kept<");
+    expect(render(create(KeptOutputSchema, {}))).not.toContain(">Kept<");
+    const html = render(create(KeptOutputSchema, { count: 3 }));
+    expect(html).toMatch(/<button[^>]*aria-selected="false"[^>]*>Kept<\/button>/);
+    expect(html).toMatch(/<button[^>]*aria-selected="true"[^>]*>Lines<\/button>/);
+  });
+
+  it("offers the newest that failed first, by name, then all of them, then the rest by number", () => {
+    const kept = create(KeptOutputSchema, {
+      count: 4,
+      failed: 1,
+      commands: [
+        { number: 2, command: "./bench.sh", exitCode: 4 },
+        { number: 4, command: "make" },
+      ],
+    });
+    expect(keptChoices(kept)).toEqual([
+      { value: "4", label: "4 · not ended · make" },
+      { value: "2", label: "2 · exit 4 · ./bench.sh" },
+      { value: "all", label: "All of them" },
+      { value: "1", label: "1" },
+      { value: "3", label: "3" },
+    ]);
+    // Nor does one whose output is not all there look whole, ended or not.
+    const lossy = create(KeptOutputSchema, {
+      count: 3,
+      incomplete: 3,
+      commands: [
+        { number: 1, command: "a", exitCode: 0, lost: "the worker did not take it" },
+        { number: 2, command: "b", exitCode: 1, lost: "the worker did not take it" },
+        { number: 3, command: "(a pipe)", lost: "the worker did not take it" },
+      ],
+    });
+    expect(keptChoices(lossy).map((c) => c.label)).toEqual([
+      "3 · not all kept · (a pipe)",
+      "2 · exit 1 · not all kept · b",
+      "1 · exit 0 · not all kept · a",
+      "All of them",
+    ]);
+    // A run that keeps commands in a loop does not make a list nobody can use.
+    expect(keptChoices(create(KeptOutputSchema, { count: 5000 }))).toHaveLength(101);
+  });
+});
+
+describe("Reading something else than what is shown", () => {
+  // Neither says on itself which one it is.
+  it("shows nothing of the kept command, or the file, from before while the other is read", () => {
+    type Read = { queryKey: readonly unknown[] };
+    const kept = (id: string, which: string): Read => keptOutputQuery(id, which, { shown: false, live: false });
+    const cases: { first: Read; others: Read[] }[] = [
+      { first: kept("c-a", "1"), others: [kept("c-a", "2"), kept("c-a", "all"), kept("c-b", "1")] },
+      { first: fileQuery("ws-a", "a.go"), others: [fileQuery("ws-a", "b.go"), fileQuery("ws-b", "a.go")] },
+    ];
+    for (const { first, others } of cases) {
+      for (const other of others) {
+        const qc = new QueryClient();
+        const options = (q: Read) => qc.defaultQueryOptions({ ...q, enabled: false });
+        qc.setQueryData(first.queryKey, { text: "the first" });
+        const observer = new QueryObserver(qc, options(first));
+        expect(observer.getCurrentResult().data).toEqual({ text: "the first" });
+        observer.setOptions(options(other));
+        expect(observer.getCurrentResult().data).toBeUndefined();
+      }
+    }
   });
 });
 

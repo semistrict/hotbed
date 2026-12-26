@@ -26,13 +26,15 @@ var followRideOut = 10 * time.Minute
 // (followLog), and returns its exit status: a shell's 128 plus the signal for
 // one a signal killed, and exitPaused, saying so on stderr, for one paused.
 // One someone stopped or paused by hand says who, what they wrote, and how
-// to read the diagnostics taken of it.
-func follow(ctx context.Context, wk workerClients, id string, w, stderr io.Writer) (int, error) {
-	c, err := followLog(ctx, wk, id, w, stderr)
+// to read the diagnostics taken of it. c is the command as it ended; nil
+// when it did not see it end.
+func follow(ctx context.Context, wk workerClients, id string, w, stderr io.Writer) (c *pb.Command, code int, err error) {
+	c, err = followLog(ctx, wk, id, w, stderr)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
-	return followStatus(id, c, stderr)
+	code, err = followStatus(id, c, stderr)
+	return c, code, err
 }
 
 func followTimed(ctx context.Context, wk workerClients, id string, w, stderr io.Writer) (int, error) {
@@ -552,7 +554,7 @@ func (c *logsCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		if c.Timestamps {
 			code, err = followTimed(ctx, w, c.Command, d.stdout, d.stderr)
 		} else {
-			code, err = follow(ctx, w, c.Command, d.stdout, d.stderr)
+			_, code, err = follow(ctx, w, c.Command, d.stdout, d.stderr)
 		}
 		if ctx.Err() != nil {
 			return signalExitCode(cancelSignal(ctx)), true, nil

@@ -100,8 +100,8 @@ type Server struct {
 	handler      Handler
 
 	mu     sync.RWMutex
-	tokens map[string]string // token -> commandID
-	caches map[string]http.Handler
+	tokens map[string]string                  // token -> commandID
+	mounts map[string]map[string]http.Handler // token -> the first segment of a path under it -> what serves it
 
 	closeOnce sync.Once
 }
@@ -192,7 +192,7 @@ func Start(cfg Config) (*Server, error) {
 		tcpLn:        tcpLn,
 		handler:      cfg.Handler,
 		tokens:       make(map[string]string),
-		caches:       make(map[string]http.Handler),
+		mounts:       make(map[string]map[string]http.Handler),
 	}
 	s.srv = &http.Server{
 		Handler:           s,
@@ -250,14 +250,20 @@ func (s *Server) Register(token, cmdID string) {
 	s.mu.Unlock()
 }
 
-// RegisterCache attaches a worker-selected handler to a live command. The
-// VM uses the same private vsock bridge and lifetime as progress reporting.
-func (s *Server) RegisterCache(token string, cache http.Handler) {
+// Mount has h serve the paths under a registered command's own, at name:
+// <its URL>/<name>/..., which h sees without what comes before the last /.
+// The VM uses the same private vsock bridge and lifetime as progress
+// reporting.
+func (s *Server) Mount(token, name string, h http.Handler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.tokens[token]; ok {
-		s.caches[token] = cache
+	if _, ok := s.tokens[token]; !ok {
+		return
 	}
+	if s.mounts[token] == nil {
+		s.mounts[token] = map[string]http.Handler{}
+	}
+	s.mounts[token][name] = h
 }
 
 // Unregister removes a per-command URL token.
@@ -267,7 +273,7 @@ func (s *Server) Unregister(token string) {
 	}
 	s.mu.Lock()
 	delete(s.tokens, token)
-	delete(s.caches, token)
+	delete(s.mounts, token)
 	s.mu.Unlock()
 }
 
@@ -343,22 +349,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, pathPrefix), "/")
-	if tok, _, ok := strings.Cut(token, "/cache/"); ok {
+	if tok, rest, ok := strings.Cut(token, "/"); ok {
+		name, _, _ := strings.Cut(rest, "/")
 		s.mu.RLock()
-		cache := s.caches[tok]
+		h := s.mounts[tok][name]
 		s.mu.RUnlock()
-		if cache == nil {
-			http.NotFound(w, r)
+		if h == nil {
+			writeJSON(w, http.StatusNotFound, responseJSON{OK: false, Error: "invalid progress path"})
 			return
 		}
-		// Large cache transfers can exceed the small progress JSON deadline.
+		// Large transfers can exceed the small progress JSON deadline.
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Now().Add(2 * time.Minute))
 		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
-		http.StripPrefix(pathPrefix+tok+"/cache", cache).ServeHTTP(w, r)
+		http.StripPrefix(pathPrefix+tok+"/"+name, h).ServeHTTP(w, r)
 		return
 	}
-	if token == "" || strings.Contains(token, "/") {
+	if token == "" {
 		writeJSON(w, http.StatusNotFound, responseJSON{OK: false, Error: "invalid progress path"})
 		return
 	}

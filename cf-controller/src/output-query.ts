@@ -2,6 +2,7 @@ import { clone, create } from "@bufbuild/protobuf";
 import {
 	CommandProgressSchema,
 	CommandState,
+	KeptOutputSchema,
 	OutputFilterSchema,
 	OutputLineSchema,
 	OutputQuerySchema,
@@ -12,6 +13,7 @@ import {
 	type QueryOutputRequest,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { ErrorCode, hotbedError } from "./errors.ts";
+import { checkKept, KEPT_ALL, keptNumber, keptPages, KeptSelector } from "./kept-output.ts";
 import { ChunkLineScanner, forEachChunkLine, type TimedOutputChunk } from "./settle.ts";
 
 const DEFAULT_MAX = 200;
@@ -672,6 +674,7 @@ class StoredOutputQueryState {
 			progress: finished?.progress ? clone(CommandProgressSchema, finished.progress) : undefined,
 			filter: this.filter,
 			runFilter: this.runFilter,
+			kept: finished?.kept ? clone(KeptOutputSchema, finished.kept) : undefined,
 		});
 	}
 }
@@ -715,4 +718,27 @@ export async function queryStoredOutputPages(
 	}
 	scanner.flush();
 	return state.finish(finished);
+}
+
+/**
+ * Answers a query of what `finished` kept of the commands inside it
+ * (QueryOutputRequest.kept) from its stored kept log, `pages`.
+ */
+export async function queryStoredKept(
+	req: QueryOutputRequest,
+	pages: AsyncIterable<readonly TimedOutputChunk[]>,
+	finished: FinishedCommand,
+): Promise<OutputQuery> {
+	const n = keptNumber(req);
+	checkKept(req.id, n, finished.kept);
+	const opts = { applyRunFilter: false };
+	if (n === KEPT_ALL) return queryStoredOutputPages(req, pages, finished, opts);
+	const selector = new KeptSelector(n);
+	const out = await queryStoredOutputPages(req, keptPages(pages, selector), finished, opts);
+	out.keptCommand = selector.command;
+	out.totalBytes = BigInt(selector.bytes);
+	if (!selector.command) {
+		out.omitted = `what its command ${n} wrote was dropped: a kept log over its limit loses its middle`;
+	}
+	return out;
 }

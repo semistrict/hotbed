@@ -75,6 +75,7 @@ import {
 import type { ReadonlyNodeView } from "../placement.ts";
 import { isSupportedPlatform } from "../builds.ts";
 import { isOrgAdminCaller, sha256Hex } from "../auth.ts";
+import { keptLogId } from "../command-do.ts";
 import { getCaller } from "../connect-adapter.ts";
 import { formatOrgToken } from "../orgs.ts";
 import { checkCloudHostname, linkCloudNode } from "./cloud.ts";
@@ -1571,12 +1572,12 @@ export function createClusterService(
 				);
 			}
 			const { ackedOffset } = await ctrl.commands.appendOutputChunks(
-				commandId,
+				req.kept ? keptLogId(commandId) : commandId,
 				req.chunks,
 				req.eof,
 				ctrl.now(),
 			);
-			if (req.eof && ctrl.onRunsSettledFn) {
+			if (req.eof && !req.kept && ctrl.onRunsSettledFn) {
 				// Wake CI settlement immediately when a finished command's final output
 				// chunks + EOF land in CommandDO so archived logs and steps are never
 				// captured before EOF (board 16078).

@@ -13,6 +13,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/outq"
 	"github.com/semistrict/hotbed/internal/settle"
 )
@@ -134,9 +135,18 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 		return nil, err
 	}
 	defer done()
-	run, err := e.runFilter(req.Id, path)
-	if err != nil {
-		return nil, err
+	read := outputRead{path: path, raw: req.Raw}
+	var run *pb.OutputFilter
+	if req.Kept != "" {
+		if read.kept, err = keptQuery(req); err != nil {
+			return nil, err
+		}
+		read.path = cmdlog.KeptPath(path)
+	} else {
+		if run, err = e.runFilter(req.Id, path); err != nil {
+			return nil, err
+		}
+		read.cols = e.logTTYCols(req.Id, path)
 	}
 	if outq.FilterEmpty(run) {
 		run = nil
@@ -146,14 +156,13 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 	if err != nil {
 		return nil, err
 	}
-	cols := e.logTTYCols(req.Id, path)
-	q.Cols = cols
+	q.Cols = read.cols
 	after := req.After
 	if req.SinceSync {
 		q.SinceOffset = e.syncedAt(req.Id)
 		if until != nil {
 			// Waiting for a line since the sync: lines before it are past.
-			line, total, err := outq.LineAtCols(fileSource(path), q.SinceOffset, req.Raw, cols)
+			line, total, err := outq.LineAtCols(fileSource(path), q.SinceOffset, req.Raw, read.cols)
 			if err != nil {
 				return nil, err
 			}
@@ -166,7 +175,7 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 	}
 	var waited string
 	if until != nil || req.Wait {
-		if waited, err = e.waitOutput(ctx, req.Id, path, until, after, req.Raw, cols, timeout); err != nil {
+		if waited, err = e.waitOutput(ctx, req.Id, read, until, after, timeout); err != nil {
 			return nil, err
 		}
 	}
@@ -174,7 +183,12 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 		// What it waited for, marked, with what came around it.
 		q.Grep = until
 	}
-	ans, err := outq.RunTimed(timedFileSource(path), q)
+	src := fileSource(read.path)
+	sel := read.selector()
+	if sel != nil {
+		src = sel.Source(logSource(read.path))
+	}
+	ans, err := outq.RunTimed(src, q)
 	if err != nil {
 		return nil, api.Errorf(api.CodeInvalidArgs, "%v", err)
 	}
@@ -196,17 +210,21 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 	// Read on after the lines that can no longer change: a row still being
 	// drawn may yet end as the line waited for.
 	out.NextLine = ans.Final
-	if st, err := os.Stat(path); err == nil {
+	if st, err := os.Stat(read.path); err == nil {
 		out.TotalBytes = st.Size()
 	}
-	if d, err := cmdlog.ReadDropped(path); err == nil {
+	if d, err := cmdlog.ReadDropped(read.path); err == nil {
 		out.DroppedBytes = d.Bytes()
+	}
+	if sel != nil {
+		out.KeptCommand, out.TotalBytes = sel.Command(), sel.Bytes()
 	}
 	e.mu.Lock()
 	if c, ok := e.commands[req.Id]; ok {
 		cmd := c.cmd()
 		out.State, out.ExitCode = cmd.State, cmd.ExitCode
 		out.Progress = clone(cmd.Progress)
+		out.Kept = clone(cmd.Kept)
 		if cmd.State == running && strings.HasPrefix(cmd.Reason, "warning: ") {
 			out.Warning = cmd.Reason
 		}
@@ -217,6 +235,12 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 		out.NextLine = ans.Total // forgotten: long ended
 	}
 	e.mu.Unlock()
+	if req.Kept != "" && out.TotalBytes == 0 && out.KeptCommand == nil && waited == "" {
+		if read.kept == kept.All || read.kept > out.Kept.GetCount() {
+			return nil, errNotKept(req.Id, read.kept, out.Kept.GetCount())
+		}
+		out.Omitted = fmt.Sprintf("what its command %d wrote was dropped: a kept log over its limit loses its middle", read.kept)
+	}
 	return out, nil
 }
 
@@ -302,10 +326,27 @@ func (e *Engine) goingOrMigrating(id string) (going, migrating bool, state pb.Co
 	return api.Live(state) && state != paused, false, state, changed
 }
 
-// waitOutput waits, at most timeout, until a line of command id's output
-// (at path) past after matches until (when given), or the command ends or
-// pauses, and says which.
-func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.Regexp, after int64, raw bool, cols int, timeout time.Duration) (string, error) {
+// outputRead is what a query reads: the log at path, raw or settled at cols
+// columns, and of a kept log one command's part, kept (0 for all of the log).
+type outputRead struct {
+	path string
+	raw  bool
+	cols int
+	kept int32
+}
+
+// selector picks out of the log the part to read: nil for all of it.
+func (r outputRead) selector() *kept.Selector {
+	if r.kept == kept.All {
+		return nil
+	}
+	return kept.NewSelector(r.kept)
+}
+
+// waitOutput waits, at most timeout, until a line past after of what read
+// says to read of command id's output matches until (when given), or the
+// command ends or pauses, and says which.
+func (e *Engine) waitOutput(ctx context.Context, id string, read outputRead, until *regexp.Regexp, after int64, timeout time.Duration) (string, error) {
 	// A command not yet started has no log: it reads as empty until it does.
 	var f *os.File
 	defer func() {
@@ -314,11 +355,16 @@ func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.
 		}
 	}()
 	var w *outq.Watcher
+	sel := read.selector()
+	watch := func(b []byte, _ int64) error {
+		w.Write(b)
+		return nil
+	}
 	var buf []byte
 	var pollTimer *time.Timer
 	var pollCh <-chan time.Time
 	if until != nil {
-		w = outq.NewWatcherCols(until, after, raw, cols)
+		w = outq.NewWatcherCols(until, after, read.raw, read.cols)
 		buf = make([]byte, 256<<10)
 		pollTimer = time.NewTimer(outputPoll)
 		defer pollTimer.Stop()
@@ -333,21 +379,30 @@ func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.
 		}
 		if f == nil {
 			var err error
-			if f, err = os.Open(path); errors.Is(err, fs.ErrNotExist) {
+			if f, err = os.Open(read.path); errors.Is(err, fs.ErrNotExist) {
 				return false, nil
 			} else if err != nil {
 				return false, err
 			}
 		}
 		for {
-			data, next, _, err := cmdlog.ReadChunk(f, path, off, buf)
+			data, next, dropped, err := cmdlog.ReadChunk(f, read.path, off, buf)
 			if err != nil {
 				return false, err
 			}
-			if len(data) == 0 {
+			switch {
+			case len(data) == 0:
+				if sel != nil {
+					_ = sel.Settle(watch)
+				}
 				return w.Match() > 0, nil
+			case sel == nil:
+				_ = watch(data, 0)
+			case dropped:
+				sel.Dropped(data)
+			default:
+				_ = sel.Write(data, 0, watch)
 			}
-			w.Write(data)
 			off = next
 		}
 	}
@@ -389,10 +444,10 @@ func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.
 	}
 }
 
-// timedFileSource reads the log at path from its start with per-chunk received
+// logSource reads the log at path from its start with per-chunk received
 // timestamps from <path>.ts; dropped-byte markers carry timestamp 0.
-func timedFileSource(path string) outq.TimedSource {
-	return func(fn func(off int64, chunk []byte, ts int64) error) error {
+func logSource(path string) kept.LogSource {
+	return func(fn func(off int64, chunk []byte, ts int64, dropped bool) error) error {
 		f, err := os.Open(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil // not started: no output yet
@@ -413,10 +468,12 @@ func timedFileSource(path string) outq.TimedSource {
 				return nil
 			}
 			if dropped {
-				if err := fn(off, data, 0); err != nil {
+				if err := fn(off, data, 0, true); err != nil {
 					return err
 				}
-			} else if err := tsIdx.SplitChunks(off, data, fn); err != nil {
+			} else if err := tsIdx.SplitChunks(off, data, func(off int64, chunk []byte, ts int64) error {
+				return fn(off, chunk, ts, false)
+			}); err != nil {
 				return err
 			}
 			tsIdx.TrimBefore(next)
@@ -427,31 +484,10 @@ func timedFileSource(path string) outq.TimedSource {
 
 // fileSource reads the log at path from its start, as cmdlog.ReadChunk shows
 // it: dropped bytes as their marker.
-func fileSource(path string) outq.Source {
-	return func(fn func(off int64, chunk []byte) error) error {
-		f, err := os.Open(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil // not started: no output yet
-		}
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		buf := make([]byte, 256<<10)
-		var off int64
-		for {
-			data, next, _, err := cmdlog.ReadChunk(f, path, off, buf)
-			if err != nil {
-				return err
-			}
-			if len(data) == 0 {
-				return nil
-			}
-			if err := fn(off, data); err != nil {
-				return err
-			}
-			off = next
-		}
+func fileSource(path string) outq.TimedSource {
+	src := logSource(path)
+	return func(fn func(off int64, chunk []byte, ts int64) error) error {
+		return src(func(off int64, chunk []byte, ts int64, _ bool) error { return fn(off, chunk, ts) })
 	}
 }
 

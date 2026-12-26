@@ -453,6 +453,7 @@ Read, search, or wait on a command's output (live or finished), settled or raw, 
 | `-t`, `--timestamps` |  | Prefix each line with the local time it was received (HH:MM:SS.mmm) in plain-text output. JSON output always includes received_at. |
 | `--exclude` |  | Not lines matching one of these RE2 regular expressions, as grep -v: never shown, as matches or as context. Repeatable. |
 | `--unfiltered` |  | Not by the run's own filter (hotbed run --grep and the like): all of its output, or filtered by grep, exclude, head or tail as given. |
+| `--kept` |  | Read, instead of the run's own output, what hotbed-keep kept of the commands inside it: one's by its number (1 for the first), or "all", each line marked with its command's number (N$ starts one, N\| is a line it wrote, N= is how it ended). The run's own filter does not apply. |
 
 ## `detach`
 

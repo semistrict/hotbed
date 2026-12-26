@@ -229,6 +229,16 @@ func (k pendingKind[T]) remove(d *db, m T) error {
 	return d.q.DeleteRecord(context.Background(), workerdb.DeleteRecordParams{Kind: k.kind, ID: k.id(m)})
 }
 
+// keepCommand saves a command's record alone, for this worker's next life:
+// the controller learns what is new in it from the command's next event.
+func (d *db) keepCommand(id string, rec *pb.CommandRecord) error {
+	doc, err := protojson.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return d.q.UpsertRecord(context.Background(), workerdb.UpsertRecordParams{Kind: "command", ID: id, Doc: string(doc)})
+}
+
 // commitCommand writes a command record (or deletes it when rec is nil),
 // files what out holds for its own delivery, and appends the event, all in
 // one transaction.

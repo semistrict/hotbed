@@ -17,6 +17,7 @@ import (
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/ci"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/unit"
 )
 
@@ -39,9 +40,11 @@ const bundlesInSandbox = "/run/hotbed/sync"
 // whether or not the apply did.
 const syncApplyArg = "__sync-apply"
 
-// Main runs the worker stage args (os.Args[1:]) name and exits. It returns
-// only when they name none.
+// Main runs the worker stage args (os.Args[1:]) name, or the program the
+// binary was run as (hotbed-keep), and exits. It returns only when there is
+// none.
 func Main(args []string) {
+	kept.ExitIfInvoked()
 	if len(args) == 0 {
 		return
 	}

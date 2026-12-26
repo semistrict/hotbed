@@ -180,7 +180,7 @@ func (c *stepAddCmd) try(ctx context.Context, d deps, session, repo, root string
 		}
 		fmt.Fprintf(d.stderr, "hotbed: trying step %s in %s, run %d of 2 (%s)\n", step.Name, ws.Id, try, id)
 		// The step's output goes to stderr: stdout is the envelope.
-		code, err := attach(ctx, w, id, session, d.interactive(), d.stderr, d.stderr)
+		_, code, err := attach(ctx, w, id, session, d.interactive(), d.stderr, d.stderr)
 		if err != nil {
 			return err
 		}

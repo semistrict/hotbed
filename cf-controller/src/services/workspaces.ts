@@ -35,6 +35,7 @@ import {
 	LogChunkSchema,
 	QueryOutputRequestSchema,
 	OutputQuerySchema,
+	KeptOutputSchema,
 	OutputFilterSchema,
 	DetachCommandRequestSchema,
 	SendInputRequestSchema,
@@ -95,6 +96,7 @@ import {
 	type Workspace,
 	type HostedProject,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
+import { keptLogId } from "../command-do.ts";
 import { getCaller } from "../connect-adapter.ts";
 import { canonicalizeSharedBase, hostedProject } from "../project-scope.ts";
 import {
@@ -123,7 +125,13 @@ import {
 	type ReadonlyNodeView,
 } from "../placement.ts";
 import { isCommandLive } from "../wakeups.ts";
-import { appliedFilter, isFilterEmpty, queryStoredOutputPages } from "../output-query.ts";
+import { checkKept, keptNumber } from "../kept-output.ts";
+import {
+	appliedFilter,
+	isFilterEmpty,
+	queryStoredKept,
+	queryStoredOutputPages,
+} from "../output-query.ts";
 import { queryProfile } from "../profile-query.ts";
 import {
 	sessionEndedError,
@@ -296,6 +304,7 @@ function commandOfHistory(f: FinishedCommand): Command {
 		filter: f.filter ? clone(OutputFilterSchema, f.filter) : undefined,
 		ssh: f.ssh,
 		input: f.input,
+		kept: f.kept ? clone(KeptOutputSchema, f.kept) : undefined,
 	});
 }
 
@@ -311,6 +320,12 @@ function matchesCommand(c: Command, match: string): boolean {
  * query's exclude and repeated grep (internal/worker/output_query.go).
  */
 const OUTPUT_FILTER_CAPABILITY = "output-filter";
+
+/**
+ * The capability of a worker whose workspaces have hotbed-keep and that
+ * answers a query of what it kept (internal/worker/kept.go).
+ */
+const OUTPUT_KEEP_CAPABILITY = "output-keep";
 
 /** How often a call refused because its workspace is moving is sent, each after a move of it ended. */
 const MAX_MOVE_SENDS = 4;
@@ -3676,6 +3691,7 @@ export function createWorkspaceService(
 					// Its worker has forgotten it, ended: history has how.
 					const f = ctrl.store.commands.finished(req.id);
 					if (f) {
+						if (!out.kept && f.kept) out.kept = clone(KeptOutputSchema, f.kept);
 						if (out.state === CommandState.UNSPECIFIED) {
 							out.state = f.state;
 							out.exitCode = f.exitCode;
@@ -3691,14 +3707,16 @@ export function createWorkspaceService(
 				if (codeOf(err) !== ErrorCode.NotFound) return null;
 				const f = ctrl.store.commands.finished(req.id);
 				if (!f) return null;
-				const runFilter = isFilterEmpty(f.filter)
-					? undefined
-					: clone(OutputFilterSchema, f.filter!);
-				const note = f.ssh
-					? "its output is not kept: it ran in hotbed shell"
-					: f.reason
-						? `no log on worker: ${f.reason}`
-						: "no log on worker (command ended without output or its log was pruned)";
+				// The run's filter is of its own output, not of what it kept.
+				const runFilter =
+					req.kept || isFilterEmpty(f.filter) ? undefined : clone(OutputFilterSchema, f.filter!);
+				const note = req.kept
+					? "its kept log is gone: its worker pruned it before all of it was stored here"
+					: f.ssh
+						? "its output is not kept: it ran in hotbed shell"
+						: f.reason
+							? `no log on worker: ${f.reason}`
+							: "no log on worker (command ended without output or its log was pruned)";
 				return create(OutputQuerySchema, {
 					commandId: req.id,
 					state: f.state,
@@ -3711,6 +3729,7 @@ export function createWorkspaceService(
 					progress: f.progress ? clone(CommandProgressSchema, f.progress) : undefined,
 					filter: appliedFilter(req, runFilter),
 					runFilter,
+					kept: f.kept ? clone(KeptOutputSchema, f.kept) : undefined,
 				});
 			};
 			// Serve finished commands from CommandDO when their worker is offline,
@@ -3728,14 +3747,16 @@ export function createWorkspaceService(
 				}
 				const f = ctrl.store.commands.finished(req.id);
 				if (!f) return null;
-				const status = await ctrl.commands.outputStatus(req.id);
+				if (req.kept) checkKept(req.id, keptNumber(req), f.kept);
+				const logId = req.kept ? keptLogId(req.id) : req.id;
+				const status = await ctrl.commands.outputStatus(logId);
 				if (status.hasOutput && status.eof) {
 					const OUTPUT_STREAM_PAGE_BYTES = 2 * 1024 * 1024;
 					async function* iterStoredPages() {
 						let cursor = 0;
 						for (;;) {
 							const page = await ctrl.commands.readOutputChunks(
-								req.id,
+								logId,
 								cursor,
 								OUTPUT_STREAM_PAGE_BYTES,
 							);
@@ -3751,7 +3772,8 @@ export function createWorkspaceService(
 							if (!page.hasMore || page.eof || cursor <= prevCursor) break;
 						}
 					}
-					return queryStoredOutputPages(req, iterStoredPages(), f);
+					const query = req.kept ? queryStoredKept : queryStoredOutputPages;
+					return query(req, iterStoredPages(), f);
 				}
 				return finishedWithoutLog(err);
 			};
@@ -3769,6 +3791,7 @@ export function createWorkspaceService(
 						"--exclude or more than one --grep",
 					);
 				}
+				if (req.kept) requireCapability(r.node, host, OUTPUT_KEEP_CAPABILITY, "--kept");
 				return { route: r, nodeId: r.node, host };
 			};
 			let target: ReturnType<typeof resolveCommandTarget>;
@@ -4274,6 +4297,20 @@ export function createWorkspaceService(
 			throw hotbedError(
 				ErrorCode.NotAuthorized,
 				"WorkspaceService.FreezeWorkspaceMigration is an internal controller-to-worker RPC",
+			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
+		},
+
+		readKeptLog() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.ReadKeptLog is an internal controller-to-worker RPC",
+			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
+		},
+
+		writeKeptLog() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.WriteKeptLog is an internal controller-to-worker RPC",
 			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
 		},
 

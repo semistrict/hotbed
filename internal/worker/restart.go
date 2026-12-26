@@ -34,19 +34,19 @@ import (
 
 // restartHold is the work in flight a restart would cut short now.
 type restartHold struct {
-	cacheTransfers int
-	bases          int // bases being built or finalized that do not outlive the worker
-	freshens       int // background freshens not yet building a base that outlives it
-	forks          int // workspaces forking, not waiting for a base
-	commands       int // commands being started
-	shells         int // interactive shells and pending SSH tickets
-	captures       int // workspaces being captured or checked for auto-capture
-	snapshots      int // workspaces being snapshotted
-	retiring       int // workspaces stopping/flushing idle VMs (e.g. before auto-capture)
-	migrations     int // workspaces migrating or waiting for retirement to migrate
-	releases       int // workspaces currently tearing down in ReleaseWorkspace
-	syncs          int // workspaces checking out a sync, which a restart leaves unknown
-	system         int // system upgrades or cladefsd secret syncs under way
+	transfers  int // requests commands make of the worker under way
+	bases      int // bases being built or finalized that do not outlive the worker
+	freshens   int // background freshens not yet building a base that outlives it
+	forks      int // workspaces forking, not waiting for a base
+	commands   int // commands being started
+	shells     int // interactive shells and pending SSH tickets
+	captures   int // workspaces being captured or checked for auto-capture
+	snapshots  int // workspaces being snapshotted
+	retiring   int // workspaces stopping/flushing idle VMs (e.g. before auto-capture)
+	migrations int // workspaces migrating or waiting for retirement to migrate
+	releases   int // workspaces currently tearing down in ReleaseWorkspace
+	syncs      int // workspaces checking out a sync, which a restart leaves unknown
+	system     int // system upgrades or cladefsd secret syncs under way
 }
 
 func (h restartHold) none() bool {
@@ -54,7 +54,7 @@ func (h restartHold) none() bool {
 }
 
 func (h restartHold) attrs() []any {
-	return []any{"cacheTransfers", h.cacheTransfers, "bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
+	return []any{"transfers", h.transfers, "bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
 		"captures", h.captures, "snapshots", h.snapshots, "retiring", h.retiring, "migrations", h.migrations, "releases", h.releases, "syncs", h.syncs, "system", h.system}
 }
 
@@ -67,7 +67,7 @@ func (e *Engine) restartHold() restartHold {
 
 // restartHoldLocked is the work a restart would cut short now. Call with e.mu held.
 func (e *Engine) restartHoldLocked() restartHold {
-	h := restartHold{cacheTransfers: e.cacheTransfers}
+	h := restartHold{transfers: e.transfers}
 	for _, c := range e.commands {
 		if c.admitting || (e.runsOnNativeHost(c) && api.Live(c.cmd().State)) {
 			h.commands++

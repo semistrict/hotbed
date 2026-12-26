@@ -86,6 +86,15 @@ export function commandDoName(clusterId: string, commandId: string): string {
 	return `cmd:${clusterId}:${commandId}`;
 }
 
+/**
+ * The ID that command `commandId`'s kept log (KeptOutput) is stored under: a
+ * log like the command's own, in a Durable Object of its own, so neither
+ * takes the other's room.
+ */
+export function keptLogId(commandId: string): string {
+	return `${commandId}:kept`;
+}
+
 function createSchema(sql: SqlStorage): void {
 	sql.exec(`
 		CREATE TABLE IF NOT EXISTS command_meta (

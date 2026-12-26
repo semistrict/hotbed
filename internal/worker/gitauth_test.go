@@ -509,20 +509,27 @@ func TestWorkerChrootSpecBindsGitAuthForAllCommandsAndNotHostCreds(t *testing.T)
 	if !ok {
 		t.Fatalf("missing unit spec for %s", cmd.Id)
 	}
-	// Only the worker's git-auth directory and containers.conf defaults are
-	// bound read-only: root of the sandbox may not rewrite helpers the worker
-	// runs on the host (board 8145).
+	// Only the worker's git-auth directory, containers.conf defaults and
+	// hotbed-keep (its own binary) are bound read-only: root of the sandbox may
+	// not rewrite helpers the worker runs on the host (board 8145).
 	if !slices.ContainsFunc(spec.ReadOnlyBinds, func(b unit.Bind) bool { return b.Target == "/run/hotbed/git-auth" }) {
 		t.Errorf("chroot command spec read-only binds = %+v, want /run/hotbed/git-auth", spec.ReadOnlyBinds)
 	}
 	if !slices.ContainsFunc(spec.ReadOnlyBinds, func(b unit.Bind) bool { return b.Target == "/etc/containers/containers.conf.d/50-hotbed.conf" }) {
 		t.Errorf("chroot command spec read-only binds = %+v, want /etc/containers/containers.conf.d/50-hotbed.conf", spec.ReadOnlyBinds)
 	}
-	if len(spec.ReadOnlyBinds) != 2 {
-		t.Errorf("chroot command spec read-only binds = %+v, want only git-auth and containers.conf", spec.ReadOnlyBinds)
+	const keep = "/run/hotbed/bin/hotbed-keep"
+	if !slices.ContainsFunc(spec.ReadOnlyBinds, func(b unit.Bind) bool { return b.Target == keep }) {
+		t.Errorf("chroot command spec read-only binds = %+v, want %s", spec.ReadOnlyBinds, keep)
+	}
+	if len(spec.ReadOnlyBinds) != 3 {
+		t.Errorf("chroot command spec read-only binds = %+v, want only git-auth, containers.conf and hotbed-keep", spec.ReadOnlyBinds)
+	}
+	if !slices.Contains(spec.PathPrefix, "/run/hotbed/bin") {
+		t.Errorf("chroot command spec PathPrefix = %v, want hotbed-keep's dir on it", spec.PathPrefix)
 	}
 	for _, b := range spec.Binds {
-		if b.Target == "/run/hotbed/git-auth" || b.Target == "/etc/containers/containers.conf.d/50-hotbed.conf" {
+		if b.Target == "/run/hotbed/git-auth" || b.Target == "/etc/containers/containers.conf.d/50-hotbed.conf" || b.Target == keep {
 			t.Errorf("chroot command spec binds %s read-write: %+v", b.Target, spec.Binds)
 		}
 	}

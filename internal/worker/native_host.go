@@ -15,8 +15,10 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cmdlog"
+	"github.com/semistrict/hotbed/internal/cmdprogress"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/unit"
 )
@@ -480,6 +482,18 @@ func nativeHostRelPath(absPath string) (string, error) {
 	return strings.TrimPrefix(absPath, prefix), nil
 }
 
+// nativeKeepDir is where a native host command finds hotbed-keep: a dir of
+// its own, as what else is in it would go on the command's PATH too.
+func (e *Engine) nativeKeepDir() string { return filepath.Join(e.cfg.Dir, "keep-bin") }
+
+func (e *Engine) installNativeKeep() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return kept.Install(e.nativeKeepDir(), exe)
+}
+
 func (e *Engine) nativeSpec(c *command) (nativeHostSpec, error) {
 	cmd := c.cmd()
 	logPath, err := e.logPath(cmd.Id)
@@ -498,12 +512,16 @@ func (e *Engine) nativeSpec(c *command) (nativeHostSpec, error) {
 	envMap["TMPDIR"] = tmpDir
 	envMap["HOTBED_WORKSPACE"] = cmd.WorkspaceId
 	envMap["HOTBED_COMMAND"] = cmd.Id
+	if u := e.progressURL(c); u != "" {
+		envMap[cmdprogress.EnvVar] = u
+	}
 	delete(envMap, "HOTBED_BENCH")
 	for _, kv := range c.launchEnv() {
 		if eq := strings.IndexByte(kv, '='); eq > 0 {
 			envMap[kv[:eq]] = kv[eq+1:]
 		}
 	}
+	envMap["PATH"] += string(os.PathListSeparator) + e.nativeKeepDir()
 	return nativeHostSpec{
 		Argv:    cmd.Args,
 		Dir:     dir,

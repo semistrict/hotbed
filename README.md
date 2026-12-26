@@ -26,6 +26,9 @@ hotbed session start                   # start/bind a session and list relevant 
 hotbed run -- go test ./...            # sync local edits, place on a node, stream output
 hotbed run --detach -- cargo test      # detach long work and wait with `hotbed poll`
 hotbed output CMD --grep FAIL -C 3     # inspect or search full command output
+hotbed run -- bash -c 'hotbed-keep make 2>&1 | tail -3; hotbed-keep ./bench.sh 2>&1 | grep round'
+                                       # a filter for each command, all of each one's output kept
+hotbed output CMD --kept 2             # all the second one wrote
 hotbed session end                     # end the session and release its workspaces
 ```
 

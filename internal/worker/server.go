@@ -769,6 +769,20 @@ func (s *Service) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWo
 	return s.E.FreezeWorkspaceMigration(ctx, req)
 }
 
+func (s *Service) ReadKeptLog(ctx context.Context, req *pb.ReadKeptLogRequest) (*pb.ReadKeptLogResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces on this worker")
+	}
+	return s.E.ReadKeptLog(req)
+}
+
+func (s *Service) WriteKeptLog(ctx context.Context, req *pb.WriteKeptLogRequest) (*pb.WriteKeptLogResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces to this worker")
+	}
+	return s.E.WriteKeptLog(req)
+}
+
 func (s *Service) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWorkspaceMigrationRequest) (*pb.ImportWorkspaceMigrationResponse, error) {
 	if !s.isController(ctx) {
 		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces on this worker")

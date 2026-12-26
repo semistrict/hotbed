@@ -30,6 +30,7 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/inspect"
+	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/profiler"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
@@ -271,7 +272,7 @@ type Engine struct {
 	cfAuth         *cfauth.Server
 	progress       *cmdprogress.Server
 	ciCache        *cicache.Store
-	cacheTransfers int // active worker-served CI requests, under mu
+	transfers      int // requests commands make of the worker (CI cache, kept output) under way, under mu
 	containersConf string
 	// repoSteps is the steps each repo carries, by commit, and what this
 	// node last read of each project's setup (repo_steps.go).
@@ -651,6 +652,10 @@ type command struct {
 	progressDirty      bool
 	progressFlushTimer *time.Timer
 	cacheSession       *cicache.Session
+	// kept takes what hotbed-keep keeps of the commands inside it, and
+	// keeping is how many of its requests are being handled (admitKept).
+	kept    *kept.Log
+	keeping int
 	// admitting is set while admit() is creating tmpDir and starting the unit
 	// outside e.mu; admitDone closes once admit finishes (including cleanup if
 	// Stop cancelled it mid-admit). admitStopErr records a Units.Stop failure
@@ -840,7 +845,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	if b := e.cladefs(); b != nil {
 		e.resources.Runtimes = b.Runtimes()
-		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume", "base-image", CapOutputFilter}
+		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume", "base-image", CapOutputFilter, CapOutputKeep}
 		if cfg.VM != nil {
 			e.resources.Capabilities = append(e.resources.Capabilities, "cold-migrate")
 			if cfg.VM.SupportsLiveMigration() {
@@ -850,13 +855,18 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		}
 	} else if cfg.Runtime != nil {
 		e.resources.Runtimes = []string{cfg.Runtime.Kind()}
-		e.resources.Capabilities = []string{"http-proxy", CapOutputFilter}
+		e.resources.Capabilities = []string{"http-proxy", CapOutputFilter, CapOutputKeep}
 	} else {
 		e.resources.Runtimes = []string{runtime.KindCladefs}
-		e.resources.Capabilities = []string{"http-proxy", CapOutputFilter}
+		e.resources.Capabilities = []string{"http-proxy", CapOutputFilter, CapOutputKeep}
 	}
 	if !cfg.DisableNativeHost && (cfg.EnableNativeHost || goruntime.GOOS == "darwin") {
 		e.native = newNativeHostExecutor()
+		if err := e.installNativeKeep(); err != nil {
+			bgCancel(nil)
+			d.close()
+			return nil, err
+		}
 		if !slices.Contains(e.resources.Runtimes, runtime.KindHost) {
 			e.resources.Runtimes = append(e.resources.Runtimes, runtime.KindHost)
 		}
@@ -1092,12 +1102,21 @@ func (e *Engine) Close() error {
 	e.mu.Lock()
 	e.closing = true
 	e.bgCancel(errWorkerStopping)
+	_ = e.waitKept(context.Background(), "")
 	var outs []*output
+	var keptLogs []*kept.Log
 	for _, c := range e.commands {
 		c.stopProgressTimerLocked()
+		if c.progressDirty && api.Live(c.cmd().State) {
+			// Said just before: the next worker is to know it too.
+			e.saveCommand(c, change{what: "progress"})
+		}
 		c.progressDirty = false
 		if c.out != nil {
 			outs = append(outs, c.out)
+		}
+		if c.kept != nil {
+			keptLogs = append(keptLogs, c.kept)
 		}
 	}
 	e.mu.Unlock()
@@ -1115,6 +1134,9 @@ func (e *Engine) Close() error {
 	}
 	for _, o := range outs {
 		o.stopTimestampWatch()
+	}
+	for _, l := range keptLogs {
+		_ = l.Close() // the next worker goes on with it
 	}
 	e.stopAllShells(shellWorkerGone)
 	e.bg.Wait()
@@ -1201,14 +1223,25 @@ func (e *Engine) Kicked() <-chan struct{} { return e.kick }
 // output pusher wakes immediately.
 func (e *Engine) OutputKicked() <-chan struct{} { return e.outputKick }
 
+// outputTarget is a log to push to the controller: a command's output, or
+// its kept log.
 type outputTarget struct {
 	id      string
+	kept    bool
 	logPath string
 	ended   bool
 }
 
-// outputTargets returns every command currently tracked in memory (live and
-// recently ended) along with its log file path and whether it has ended.
+// stream names the target among all a worker pushes.
+func (t outputTarget) stream() string {
+	if t.kept {
+		return cmdlog.KeptPath(t.id)
+	}
+	return t.id
+}
+
+// outputTargets returns the log of every command currently tracked in memory
+// (live and recently ended), and the kept log of each that has one.
 func (e *Engine) outputTargets() []outputTarget {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1220,11 +1253,16 @@ func (e *Engine) outputTargets() []outputTarget {
 		if c.cmd().Ssh { // its output is not kept
 			continue
 		}
-		out = append(out, outputTarget{
+		t := outputTarget{
 			id:      id,
 			logPath: filepath.Join(e.logsDir(), id+".log"),
 			ended:   !api.Live(c.cmd().State),
-		})
+		}
+		out = append(out, t)
+		if c.cmd().Kept != nil {
+			t.kept, t.logPath = true, cmdlog.KeptPath(t.logPath)
+			out = append(out, t)
+		}
 	}
 	return out
 }
