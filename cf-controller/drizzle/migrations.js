@@ -73,6 +73,7 @@ import m0070 from "./0070_fair_gressill.sql";
 import m0071 from "./0071_mean_clint_barton.sql";
 import m0072 from "./0072_bright_madame_hydra.sql";
 import m0073 from "./0073_fancy_tarot.sql";
+import m0074 from "./0074_cynical_charles_xavier.sql";
 
 export default {
 	journal,
@@ -151,5 +152,6 @@ export default {
 		m0071,
 		m0072,
 		m0073,
+		m0074,
 	},
 };

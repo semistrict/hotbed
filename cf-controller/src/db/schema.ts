@@ -472,6 +472,12 @@ export const reviews = sqliteTable(
 		// A session's reviews in a state: the done ones it still has findings to
 		// resolve in, which session start and poll remind it of.
 		index("reviews_requester").on(t.requestedBy, t.state),
+		// ReviewStore.list() streams newest-first (requested_at DESC, id DESC)
+		// without scanning historical docs or building a temp B-tree sort.
+		index("reviews_requested_at").on(t.requestedAt, t.id),
+		index("reviews_project_requested_at").on(t.projectId, t.requestedAt, t.id),
+		index("reviews_state_requested_at").on(t.state, t.requestedAt, t.id),
+		index("reviews_project_state_requested_at").on(t.projectId, t.state, t.requestedAt, t.id),
 	],
 );
 

@@ -78,7 +78,13 @@ export function useReviewsViewModel(opts: ReviewsViewModelOptions = {}) {
   const open = useQuery({
     queryKey: ["reviews", project, "open"],
     queryFn: async () =>
-      (await clients.reviews.listReviews({ scope: projectScope(project), states: REVIEWS_TAB_STATES.open })).reviews,
+      (
+        await clients.reviews.listReviews({
+          scope: projectScope(project),
+          states: REVIEWS_TAB_STATES.open,
+          limit: 500,
+        })
+      ).reviews,
     refetchInterval: (q) => (hasActiveReviews(q.state.data) ? 2500 : 10_000),
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === project ? prev : undefined),
   });
@@ -86,7 +92,13 @@ export function useReviewsViewModel(opts: ReviewsViewModelOptions = {}) {
   const rest = useQuery({
     queryKey: ["reviews", project, tab],
     queryFn: async () =>
-      (await clients.reviews.listReviews({ scope: projectScope(project), states: REVIEWS_TAB_STATES[tab] })).reviews,
+      (
+        await clients.reviews.listReviews({
+          scope: projectScope(project),
+          states: REVIEWS_TAB_STATES[tab],
+          limit: 200,
+        })
+      ).reviews,
     enabled: tab !== "open",
     refetchInterval: 15_000,
     placeholderData: keepPreviousData,

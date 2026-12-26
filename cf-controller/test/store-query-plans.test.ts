@@ -302,6 +302,29 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 50`,
 					1,
 				),
+				reviewsListAll: planOf(
+					`SELECT r.id FROM reviews r INDEXED BY reviews_requested_at
+					 ORDER BY r.requested_at DESC, r.id DESC LIMIT 50`,
+				),
+				reviewsListByProject: planOf(
+					`SELECT r.id FROM reviews r INDEXED BY reviews_project_requested_at
+					 WHERE r.project_id = ?
+					 ORDER BY r.requested_at DESC, r.id DESC LIMIT 50`,
+					1,
+				),
+				reviewsListByState: planOf(
+					`SELECT r.id, r.requested_at FROM reviews r INDEXED BY reviews_state_requested_at
+					 WHERE r.state = ?
+					 ORDER BY r.requested_at DESC, r.id DESC LIMIT 50`,
+					"REVIEW_STATE_CLOSED",
+				),
+				reviewsListByProjectState: planOf(
+					`SELECT r.id, r.requested_at FROM reviews r INDEXED BY reviews_project_state_requested_at
+					 WHERE r.project_id = ? AND r.state = ?
+					 ORDER BY r.requested_at DESC, r.id DESC LIMIT 50`,
+					1,
+					"REVIEW_STATE_CLOSED",
+				),
 			};
 		});
 
@@ -364,6 +387,16 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.boardTasksAllProjectId).not.toContain("TEMP B-TREE");
 		expect(plans.boardTasksAllProjectLatest).toContain("board_messages_project_all_tasks_activity");
 		expect(plans.boardTasksAllProjectLatest).not.toContain("TEMP B-TREE");
+		expect(plans.reviewsListAll).toContain("COVERING INDEX reviews_requested_at");
+		expect(plans.reviewsListAll).not.toContain("TEMP B-TREE");
+		expect(plans.reviewsListByProject).toContain("COVERING INDEX reviews_project_requested_at");
+		expect(plans.reviewsListByProject).not.toContain("TEMP B-TREE");
+		expect(plans.reviewsListByState).toContain("COVERING INDEX reviews_state_requested_at");
+		expect(plans.reviewsListByState).not.toContain("TEMP B-TREE");
+		expect(plans.reviewsListByProjectState).toContain(
+			"COVERING INDEX reviews_project_state_requested_at",
+		);
+		expect(plans.reviewsListByProjectState).not.toContain("TEMP B-TREE");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {
@@ -3572,5 +3605,110 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.allByIdRowsRead).toBeLessThan(35);
 		expect(res.allLatestIds).toEqual(res.lastTenTaskIds);
 		expect(res.allLatestRowsRead).toBeLessThan(35);
+	});
+
+	it("ReviewStore.list streams newest-first via covering indexes, strips instructions/reports, and enforces maxBytes", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("reviews-list-index-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const baseNow = 1_750_000_000_000;
+				const stamp = (offset: number) =>
+					create(StampSchema, { at: BigInt(baseNow + offset), session: "rev-bench", host: "h" });
+				store.projects.add("rev-proj-a", [], stamp(0));
+				store.projects.add("rev-proj-b", [], stamp(1));
+
+				const bigInstructions = "I".repeat(3000);
+				const bigReport = "R".repeat(4000);
+				const createdA: number[] = [];
+				const createdAllOpen: number[] = [];
+				for (let i = 0; i < 200; i++) {
+					const proj = i % 2 === 0 ? "rev-proj-a" : "rev-proj-b";
+					const revState =
+						i % 3 === 0
+							? ReviewState.DONE
+							: i % 3 === 1
+								? ReviewState.CLOSED
+								: ReviewState.IN_PROGRESS;
+					const added = store.reviews.add(
+						proj,
+						create(ReviewSchema, {
+							title: `review-${i}`,
+							state: revState,
+							instructions: bigInstructions,
+							report: bigReport,
+							requested: stamp(100 + i * 10),
+							reviewers: [
+								create(ReviewerSchema, {
+									id: 1,
+									model: "test-model",
+									state: ReviewerState.DONE,
+									report: bigReport,
+								}),
+							],
+						}),
+					);
+					if (proj === "rev-proj-a") createdA.push(added.id);
+					if (revState === ReviewState.DONE || revState === ReviewState.IN_PROGRESS) {
+						createdAllOpen.push(added.id);
+					}
+				}
+
+				const measureReads = <T>(fn: () => T): { rowsRead: number; out: T } => {
+					const sql = state.storage.sql;
+					const origExec = sql.exec.bind(sql);
+					const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+					sql.exec = ((q: string, ...args: unknown[]) => {
+						const c = origExec(q, ...args);
+						cursors.push(c);
+						return c;
+					}) as typeof sql.exec;
+					try {
+						const out = fn();
+						return { rowsRead: cursors.reduce((n, c) => n + c.rowsRead, 0), out };
+					} finally {
+						sql.exec = origExec;
+					}
+				};
+
+				const top5Project = measureReads(() => store.reviews.list("rev-proj-a", [], 5));
+				const top8MultiState = measureReads(() =>
+					store.reviews.list("", [ReviewState.DONE, ReviewState.IN_PROGRESS], 8),
+				);
+				const capped = store.reviews.list("", [], 0, { maxBytes: 4000 });
+				const fullOne = store.reviews.get(createdA[createdA.length - 1]!, true);
+
+				return {
+					top5Ids: top5Project.out.map((r) => r.id),
+					wantTop5A: createdA.slice(-5).reverse(),
+					top5RowsRead: top5Project.rowsRead,
+					top5Stripped: top5Project.out.every(
+						(r) =>
+							r.report === "" &&
+							r.instructions === "" &&
+							r.reviewers.every((rv) => rv.report === ""),
+					),
+					top8Ids: top8MultiState.out.map((r) => r.id),
+					wantTop8Open: createdAllOpen.slice(-8).reverse(),
+					top8RowsRead: top8MultiState.rowsRead,
+					cappedCount: capped.length,
+					cappedNewestId: capped[0]?.id,
+					fullInstructionsLen: fullOne.instructions.length,
+					fullReportLen: fullOne.reviewers[0]?.report.length ?? 0,
+				};
+			},
+		);
+
+		expect(res.top5Ids).toEqual(res.wantTop5A);
+		expect(res.top5Stripped).toBe(true);
+		// O(limit): 5 index rows + 5 hydrated rows + project/count batch probes << 200 reviews.
+		expect(res.top5RowsRead).toBeLessThan(60);
+		expect(res.top8Ids).toEqual(res.wantTop8Open);
+		expect(res.top8RowsRead).toBeLessThan(100);
+		// maxBytes=4000 caps well below 200 reviews while returning at least 1 newest review.
+		expect(res.cappedCount).toBeGreaterThanOrEqual(1);
+		expect(res.cappedCount).toBeLessThan(15);
+		expect(res.fullInstructionsLen).toBe(3000);
+		expect(res.fullReportLen).toBe(4000);
 	});
 });

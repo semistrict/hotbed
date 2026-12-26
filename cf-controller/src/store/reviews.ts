@@ -42,6 +42,12 @@ const stateName = (s: ReviewState): string => enumName(ReviewStateSchema, s);
 // encoding and JSON overhead.
 const MAX_WALKTHROUGH_DOC_BYTES = 1_500_000;
 
+// Cap ListReviews responses safely below Connect's 4 MiB message limit even
+// when callers pass limit=0 across all projects.
+export const MAX_LIST_REVIEWS_BYTES = 3 * 1024 * 1024;
+const DEFAULT_UNBOUNDED_REVIEWS_LIMIT = 1000;
+const utf8Encoder = new TextEncoder();
+
 /**
  * A finding still to resolve: undecided, or accepted and not yet fixed (or
  * deferred, won't fix...). The WHERE of the review_findings_unresolved
@@ -304,37 +310,138 @@ export class ReviewStore {
 		return r;
 	}
 
-	list(project: string, states: ReviewState[], limit: number): Review[] {
-		const lim = limit > 0 ? limit : -1;
-		const clauses: string[] = [];
-		const args: unknown[] = [];
+	list(
+		project: string,
+		states: ReviewState[],
+		limit: number,
+		opts?: { maxBytes?: number },
+	): Review[] {
+		let projectId: number | undefined;
 		if (project) {
-			clauses.push("r.project_id = (SELECT id FROM projects WHERE name = ?)");
-			args.push(project);
+			projectId = this.projects.tryIdByName(project);
+			if (projectId === undefined) return [];
 		}
-		if (states.length > 0) {
-			const names = states.map(stateName);
-			clauses.push(`r.state IN (${names.map(() => "?").join(",")})`);
-			args.push(...names);
+		const stateNames = [...new Set(states.map(stateName))];
+		const fetchLimit = limit > 0 ? limit : DEFAULT_UNBOUNDED_REVIEWS_LIMIT;
+		const maxBytes = opts?.maxBytes && opts.maxBytes > 0 ? opts.maxBytes : MAX_LIST_REVIEWS_BYTES;
+
+		// Phase 1: select the newest candidate IDs strictly from covering
+		// (requested_at, id) indexes so SQLite never scans historical review docs
+		// or builds a temp B-tree sort.
+		let pickedIds: number[];
+		if (stateNames.length === 0) {
+			pickedIds = [];
+			const cur =
+				projectId !== undefined
+					? this.sql.exec(
+							`SELECT r.id FROM reviews r INDEXED BY reviews_project_requested_at
+							 WHERE r.project_id = ?
+							 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
+							projectId,
+							fetchLimit,
+						)
+					: this.sql.exec(
+							`SELECT r.id FROM reviews r INDEXED BY reviews_requested_at
+							 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
+							fetchLimit,
+						);
+			for (const row of cur) pickedIds.push(num(row.id));
+		} else if (stateNames.length === 1) {
+			pickedIds = [];
+			const st = stateNames[0]!;
+			const cur =
+				projectId !== undefined
+					? this.sql.exec(
+							`SELECT r.id FROM reviews r INDEXED BY reviews_project_state_requested_at
+							 WHERE r.project_id = ? AND r.state = ?
+							 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
+							projectId,
+							st,
+							fetchLimit,
+						)
+					: this.sql.exec(
+							`SELECT r.id FROM reviews r INDEXED BY reviews_state_requested_at
+							 WHERE r.state = ?
+							 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
+							st,
+							fetchLimit,
+						);
+			for (const row of cur) pickedIds.push(num(row.id));
+		} else {
+			const candidates: Array<{ id: number; requestedAt: number }> = [];
+			for (const st of stateNames) {
+				const cur =
+					projectId !== undefined
+						? this.sql.exec(
+								`SELECT r.id, r.requested_at FROM reviews r INDEXED BY reviews_project_state_requested_at
+								 WHERE r.project_id = ? AND r.state = ?
+								 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
+								projectId,
+								st,
+								fetchLimit,
+							)
+						: this.sql.exec(
+								`SELECT r.id, r.requested_at FROM reviews r INDEXED BY reviews_state_requested_at
+								 WHERE r.state = ?
+								 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
+								st,
+								fetchLimit,
+							);
+				for (const row of cur) {
+					candidates.push({ id: num(row.id), requestedAt: num(row.requested_at) });
+				}
+			}
+			candidates.sort((a, b) => b.requestedAt - a.requestedAt || b.id - a.id);
+			pickedIds = candidates.slice(0, fetchLimit).map((c) => c.id);
 		}
-		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+
+		if (pickedIds.length === 0) return [];
+
+		// Phase 2: hydrate only the picked IDs, stripping report and instructions
+		// (only GetReview returns full review reports/instructions), and stop
+		// before exceeding Connect's 4 MiB message limit.
 		const reviews: Review[] = [];
-		for (const row of this.sql.exec(
-			`SELECT r.id, p.name AS project,
-			        CASE WHEN json_valid(r.doc) THEN json_remove(r.doc, '$.report') ELSE r.doc END AS doc
-			 FROM reviews r JOIN projects p ON p.id = r.project_id
-			 ${where}
-			 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
-			...args,
-			lim,
-		)) {
-			const r = unmarshal(ReviewSchema, str(row.doc));
-			r.id = num(row.id);
-			r.project = str(row.project);
-			this.normalizeLegacy(r);
-			r.report = "";
-			for (const rv of r.reviewers) rv.report = "";
-			reviews.push(r);
+		let totalBytes = 0;
+		let capped = false;
+		for (const chunk of idChunks(pickedIds)) {
+			if (capped) break;
+			const hydrated = new Map<number, { project: string; doc: string }>();
+			for (const row of this.sql.exec(
+				`SELECT r.id, p.name AS project,
+				        CASE WHEN json_valid(r.doc)
+				             THEN json_remove(r.doc, '$.report', '$.instructions')
+				             ELSE r.doc END AS doc
+				 FROM reviews r JOIN projects p ON p.id = r.project_id
+				 WHERE r.id IN (${chunk.ph})`,
+				...chunk.ids,
+			)) {
+				hydrated.set(num(row.id), { project: str(row.project), doc: str(row.doc) });
+			}
+			for (const id of chunk.ids) {
+				const h = hydrated.get(id);
+				if (!h) continue;
+				const r = unmarshal(ReviewSchema, h.doc);
+				r.id = id;
+				r.project = h.project;
+				this.normalizeLegacy(r);
+				r.report = "";
+				r.instructions = "";
+				let removedReportBytes = 0;
+				for (const rv of r.reviewers) {
+					if (rv.report) {
+						removedReportBytes += utf8Encoder.encode(rv.report).byteLength;
+						rv.report = "";
+					}
+				}
+				const estBytes =
+					Math.max(256, utf8Encoder.encode(h.doc).byteLength - removedReportBytes) + 256;
+				if (reviews.length > 0 && totalBytes + estBytes > maxBytes) {
+					capped = true;
+					break;
+				}
+				totalBytes += estBytes;
+				reviews.push(r);
+			}
 		}
 		this.attachCountsBatch(reviews);
 		return reviews;
