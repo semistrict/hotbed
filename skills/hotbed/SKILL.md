@@ -311,8 +311,9 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   urgent, and wait for their yes. This is no question to go ahead on with a best guess. Then pass
   what they said: `--approved 'THEIR WORDS'`; it shows on the session. Set it back with
   `hotbed session priority normal` once the urgent part is done (lowering takes no approval). It
-  ends with the session: one resumed, or the next one, starts at `normal`. The jobs of a
-  `hotbed ci run` queue by themselves and do not take the session's priority.
+  ends with the session: one resumed, or the next one, starts at `normal`. The jobs of the CI runs
+  the session starts (`hotbed ci run`, `hotbed ci trigger`) have the session's priority as it is at
+  the time, so they too lose it when the session ends; those of a schedule or a webhook have none.
 - No per-command CPU or memory cgroup limits are imposed: commands use the full machine, and
   admission accounts for a command's expected peak (`--mem` or default reservation, growing to what
   it actually holds) while the host-level slice backstop and pressure holds protect the node.

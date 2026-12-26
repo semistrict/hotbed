@@ -502,7 +502,9 @@ theirs yet: one that waits at the controller, and those placed whose workspace i
 Lower sessions' queued commands leave them that room, but not base builds, which the run's workspace may
 wait for; and a worker whose controller stops answering forgets them after 30 s. The controller in turn
 does not count the queued commands a run goes before as taking the room it needs. Nothing running is
-stopped for any of it.
+stopped for any of it. A CI run's jobs work in sessions of their own, which take the priority of the
+session that started the run (`parent_session_id`) as it is at the time; a run from a schedule or a
+webhook has no such session and stays at 0.
 
 ## Measurements
 
