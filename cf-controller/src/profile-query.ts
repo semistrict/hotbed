@@ -316,7 +316,11 @@ function condenseStacks(
 		});
 		const stepMap = new Int32Array(cur.length);
 		const nextCur: Item[] = [];
-		const walk = (lo: number, hi: number, at: number) => {
+		// Iterative worklist (no call-stack recursion) so arbitrarily deep
+		// stacks can never hit V8's Maximum call stack size exceeded (#20268).
+		const work: Array<{ lo: number; hi: number; at: number }> = [{ lo: 0, hi: cur.length, at: 0 }];
+		while (work.length > 0) {
+			const { lo, hi, at } = work.pop()!;
 			let cutIdx: Map<string, number> | undefined;
 			let i = lo;
 			while (i < hi) {
@@ -354,7 +358,7 @@ function condenseStacks(
 					j++;
 				}
 				if (Number(samples) >= least && next !== rare) {
-					walk(i, j, at + 1);
+					work.push({ lo: i, hi: j, at: at + 1 });
 					i = j;
 					continue;
 				}
@@ -381,8 +385,7 @@ function condenseStacks(
 				}
 				i = j;
 			}
-		};
-		walk(0, cur.length, 0);
+		}
 		for (let i = 0; i < origToCur.length; i++) {
 			origToCur[i] = stepMap[origToCur[i]!]!;
 		}

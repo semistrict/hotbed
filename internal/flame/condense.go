@@ -82,44 +82,55 @@ type condenser struct {
 }
 
 // condense adds to c.out what becomes of stacks, which are sorted and alike in
-// the first at bytes of their frames.
+// the first at bytes of their frames. Iterative (no call-stack recursion) so a
+// deeply nested stack can never overflow the goroutine stack (#20268).
 func (c *condenser) condense(stacks []Weighted, at int) {
-	var cut map[StackKey]float64
-	for len(stacks) > 0 {
-		if len(stacks[0].Frames) == at {
-			whole := stacks[0]
-			for stacks = stacks[1:]; len(stacks) > 0 && stacks[0].StackKey == whole.StackKey; stacks = stacks[1:] {
-				whole.Samples += stacks[0].Samples
-			}
-			c.out = append(c.out, whole)
-			continue
-		}
-		next := stacks[0].Frames[at : at+frameLen]
-		n, samples := 0, 0.0
-		for n < len(stacks) && stacks[n].Frames[at:at+frameLen] == next {
-			samples += stacks[n].Samples
-			n++
-		}
-		alike := stacks[:n]
-		stacks = stacks[n:]
-		// Those cut before join those cut now, whatever they add up to.
-		if samples >= c.least && next != c.rare {
-			c.condense(alike, at+frameLen)
-			continue
-		}
-		if cut == nil {
-			cut = map[StackKey]float64{}
-		}
-		for _, st := range alike {
-			k := StackKey{Frames: st.Frames[:at] + c.rare, LeafType: st.LeafType}
-			if at > 0 { // else they are of many processes
-				k.Comm = st.Comm
-			}
-			cut[k] += st.Samples
-		}
+	type span struct {
+		stacks []Weighted
+		at     int
 	}
-	for k, samples := range cut {
-		c.out = append(c.out, Weighted{StackKey: k, Samples: samples})
+	work := []span{{stacks: stacks, at: at}}
+	for len(work) > 0 {
+		cur := work[len(work)-1]
+		work = work[:len(work)-1]
+		s, depth := cur.stacks, cur.at
+		var cut map[StackKey]float64
+		for len(s) > 0 {
+			if len(s[0].Frames) == depth {
+				whole := s[0]
+				for s = s[1:]; len(s) > 0 && s[0].StackKey == whole.StackKey; s = s[1:] {
+					whole.Samples += s[0].Samples
+				}
+				c.out = append(c.out, whole)
+				continue
+			}
+			next := s[0].Frames[depth : depth+frameLen]
+			n, samples := 0, 0.0
+			for n < len(s) && s[n].Frames[depth:depth+frameLen] == next {
+				samples += s[n].Samples
+				n++
+			}
+			alike := s[:n]
+			s = s[n:]
+			// Those cut before join those cut now, whatever they add up to.
+			if samples >= c.least && next != c.rare {
+				work = append(work, span{stacks: alike, at: depth + frameLen})
+				continue
+			}
+			if cut == nil {
+				cut = map[StackKey]float64{}
+			}
+			for _, st := range alike {
+				k := StackKey{Frames: st.Frames[:depth] + c.rare, LeafType: st.LeafType}
+				if depth > 0 { // else they are of many processes
+					k.Comm = st.Comm
+				}
+				cut[k] += st.Samples
+			}
+		}
+		for k, samples := range cut {
+			c.out = append(c.out, Weighted{StackKey: k, Samples: samples})
+		}
 	}
 }
 
@@ -162,8 +173,15 @@ func CondenseStacks(stacks []*pb.FoldedStack, limit int, rare uint32) ([]*pb.Fol
 		})
 		stepMap := make([]int, len(cur))
 		var nextCur []item
-		var walk func(slice []item, at int)
-		walk = func(slice []item, at int) {
+		type span struct {
+			slice []item
+			at    int
+		}
+		work := []span{{slice: cur, at: 0}}
+		for len(work) > 0 {
+			sp := work[len(work)-1]
+			work = work[:len(work)-1]
+			slice, at := sp.slice, sp.at
 			var cutIdx map[StackKey]int
 			for len(slice) > 0 {
 				if len(slice[0].key.Frames) == at {
@@ -187,7 +205,7 @@ func CondenseStacks(stacks []*pb.FoldedStack, limit int, rare uint32) ([]*pb.Fol
 				alike := slice[:n]
 				slice = slice[n:]
 				if float64(samples) >= least && next != rareBytes {
-					walk(alike, at+frameLen)
+					work = append(work, span{slice: alike, at: at + frameLen})
 					continue
 				}
 				if cutIdx == nil {
@@ -209,7 +227,6 @@ func CondenseStacks(stacks []*pb.FoldedStack, limit int, rare uint32) ([]*pb.Fol
 				}
 			}
 		}
-		walk(cur, 0)
 		for i, cIdx := range origToCur {
 			origToCur[i] = stepMap[cIdx]
 		}

@@ -303,7 +303,11 @@ func (e *Engine) CommandProfile(id string, req *pb.GetProfileRequest) (*pb.Comma
 			defer cancel()
 			prof, err := e.cfg.Runtime.CommandProfile(pctx, wsID, req)
 			if err == nil {
-				return prof, nil
+				if aerr := profiler.AdmitVM(prof); aerr != nil {
+					err = fmt.Errorf("guest profile rejected: %w", aerr)
+				} else {
+					return prof, nil
+				}
 			}
 			return &pb.CommandProfile{
 				CommandId:  id,
@@ -336,18 +340,22 @@ func (e *Engine) CommandProfile(id string, req *pb.GetProfileRequest) (*pb.Comma
 	if ok && isVM {
 		pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if prof, err := e.cfg.Runtime.CommandProfile(pctx, wsID, req); err == nil {
-			prof.Live = false
-			return prof, nil
-		} else {
-			return &pb.CommandProfile{
-				CommandId:  id,
-				Profiler:   profiler.EngineName,
-				Live:       false,
-				Active:     false,
-				StatusNote: err.Error(),
-			}, nil
+		prof, err := e.cfg.Runtime.CommandProfile(pctx, wsID, req)
+		if err == nil {
+			if aerr := profiler.AdmitVM(prof); aerr != nil {
+				err = fmt.Errorf("guest profile rejected: %w", aerr)
+			} else {
+				prof.Live = false
+				return prof, nil
+			}
 		}
+		return &pb.CommandProfile{
+			CommandId:  id,
+			Profiler:   profiler.EngineName,
+			Live:       false,
+			Active:     false,
+			StatusNote: err.Error(),
+		}, nil
 	}
 	// Command recently ended and may still have samples in memory.
 	if ok && e.cfg.Profiler != nil {
@@ -389,6 +397,10 @@ func (e *Engine) snapshotVMProfile(c *command) {
 	})
 	cancel()
 	if err != nil || snap == nil || snap.TotalSamples == 0 {
+		return
+	}
+	if aerr := profiler.AdmitVM(snap); aerr != nil {
+		slog.Warn("dropping invalid guest command profile snapshot", "command", cmdID, "workspace", wsID, "err", aerr)
 		return
 	}
 	snap.Live = false

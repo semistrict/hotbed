@@ -100,10 +100,39 @@ func LoadProfile(path string) (*pb.CommandProfile, error) {
 // IsNotExist reports whether err is a missing profile file.
 func IsNotExist(err error) bool { return errors.Is(err, os.ErrNotExist) }
 
+// Structural bounds enforced by Admit on profiles from untrusted guests or
+// stored payloads (#20268).
+const (
+	MaxProfileFrames    = 100_000
+	MaxProfileStacks    = 50_000
+	MaxStackDepth       = 1024
+	MaxTotalStackFrames = 1_000_000
+)
+
 // Admit checks a profile from elsewhere (stored, in a worker's event or its
 // reply) is one this build can read, or says why it is not: every frame and
-// stack index must name an entry of its table, and no sample count is negative.
+// stack index must name an entry of its table, stack depth and total frame
+// references stay within hard bounds, and no sample count is negative.
 func Admit(p *pb.CommandProfile) error {
+	if p == nil {
+		return errors.New("profile is nil")
+	}
+	if len(p.Frames) > MaxProfileFrames {
+		return fmt.Errorf("profile %s: has %d frames (max %d)", p.CommandId, len(p.Frames), MaxProfileFrames)
+	}
+	if len(p.Stacks) > MaxProfileStacks {
+		return fmt.Errorf("profile %s: has %d stacks (max %d)", p.CommandId, len(p.Stacks), MaxProfileStacks)
+	}
+	var totalStackFrames int
+	for i, st := range p.Stacks {
+		if len(st.Frames) > MaxStackDepth {
+			return fmt.Errorf("profile %s: stack %d has depth %d (max %d)", p.CommandId, i, len(st.Frames), MaxStackDepth)
+		}
+		totalStackFrames += len(st.Frames)
+		if totalStackFrames > MaxTotalStackFrames {
+			return fmt.Errorf("profile %s: exceeds %d total stack frame references", p.CommandId, MaxTotalStackFrames)
+		}
+	}
 	if err := flame.Check(p.Frames, p.Stacks, p.TopFunctions); err != nil {
 		return fmt.Errorf("profile %s: %w", p.CommandId, err)
 	}

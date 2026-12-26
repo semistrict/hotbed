@@ -271,12 +271,34 @@ func TestAdmitVMRefusesMadeUpProfiles(t *testing.T) {
 		"negative total":     func(p *pb.CommandProfile) { p.TotalSamples = -4 },
 		"kernel over":        func(p *pb.CommandProfile) { p.KernelSamples = 5 },
 		"VM over":            func(p *pb.CommandProfile) { p.Vms = []*pb.ProfileVM{{Id: "x", Samples: 5}} },
+		"stack too deep": func(p *pb.CommandProfile) {
+			p.Stacks[0].Frames = make([]uint32, MaxStackDepth+1)
+		},
+		"too many total stack frames": func(p *pb.CommandProfile) {
+			deep := make([]uint32, MaxStackDepth)
+			n := MaxTotalStackFrames/MaxStackDepth + 1
+			p.TotalSamples = int64(n)
+			p.MatchedSamples = int64(n)
+			p.Stacks = make([]*pb.FoldedStack, n)
+			for i := range n {
+				p.Stacks[i] = &pb.FoldedStack{Frames: deep, Samples: 1, LeafType: "native", Comm: "a"}
+			}
+		},
+		"too many frames": func(p *pb.CommandProfile) {
+			p.Frames = make([]*pb.ProfileFrame, MaxProfileFrames+1)
+		},
 	} {
 		p := good()
 		spoil(p)
 		if err := AdmitVM(p); err == nil {
 			t.Errorf("%s: admitted", name)
 		}
+	}
+	// A stack right at MaxStackDepth is still admitted.
+	atLimit := good()
+	atLimit.Stacks[0].Frames = make([]uint32, MaxStackDepth)
+	if err := AdmitVM(atLimit); err != nil {
+		t.Fatalf("stack at MaxStackDepth (%d): %v", MaxStackDepth, err)
 	}
 }
 

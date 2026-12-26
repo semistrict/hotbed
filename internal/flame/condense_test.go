@@ -153,3 +153,28 @@ func TestCondenseStacksMatchesCondenseAndMapsSources(t *testing.T) {
 		}
 	}
 }
+
+// TestCondenseDeepStackDoesNotOverflow verifies that iterative Condense and
+// CondenseStacks handle deeply nested stacks without growing the call stack (#20268).
+func TestCondenseDeepStackDoesNotOverflow(t *testing.T) {
+	const (
+		depth      = 20_000
+		deepRareID = uint32(depth + 100)
+	)
+	ids := make([]uint32, depth)
+	for i := range ids {
+		ids[i] = uint32(i + 1)
+	}
+	var kb []byte
+	for _, id := range ids {
+		kb = AppendID(kb, id)
+	}
+	gotW := Round(Condense([]Weighted{{StackKey: StackKey{Frames: string(kb), LeafType: "native", Comm: "deep"}, Samples: 5}}, 1, deepRareID))
+	if len(gotW) != 1 || len(gotW[0].Frames) != depth || gotW[0].Samples != 5 {
+		t.Fatalf("Condense(depth=%d) = %d stacks (frames=%d samples=%d)", depth, len(gotW), len(gotW[0].Frames), gotW[0].Samples)
+	}
+	gotS, orig := CondenseStacks([]*pb.FoldedStack{{Frames: ids, Samples: 5, LeafType: "native", Comm: "deep"}}, 1, deepRareID)
+	if len(gotS) != 1 || len(gotS[0].Frames) != depth || gotS[0].Samples != 5 || len(orig) != 1 || orig[0] != 0 {
+		t.Fatalf("CondenseStacks(depth=%d) = %d stacks (frames=%d samples=%d orig=%v)", depth, len(gotS), len(gotS[0].Frames), gotS[0].Samples, orig)
+	}
+}

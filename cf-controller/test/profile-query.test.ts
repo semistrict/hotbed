@@ -196,4 +196,26 @@ describe("queryProfile, as internal/profiler.QueryProfile", () => {
 			requeried.topFunctions.some((fn) => requeried.frames[fn.frame]?.name === "[rare stacks]"),
 		).toBe(false);
 	});
+
+	it("condenses very deep stacks iteratively without overflowing the call stack", () => {
+		const depth = 20_000;
+		const frames = [
+			create(ProfileFrameSchema, { name: "f0" }),
+			create(ProfileFrameSchema, { name: "f1" }),
+		];
+		const deep = Array.from({ length: depth }, (_, i) => i & 1);
+		const prof = create(CommandProfileSchema, {
+			totalSamples: 3n,
+			frames,
+			stacks: [
+				create(FoldedStackSchema, { frames: deep, samples: 1n }),
+				create(FoldedStackSchema, { frames: [...deep, 0], samples: 1n }),
+				create(FoldedStackSchema, { frames: [...deep, 1], samples: 1n }),
+			],
+		});
+
+		const out = queryProfile(prof, create(GetProfileRequestSchema, { limit: 2 }));
+		expect(out.stacks.length).toBeLessThanOrEqual(2);
+		expect(out.stacks.reduce((acc, s) => acc + s.samples, 0n)).toBe(3n);
+	});
 });
