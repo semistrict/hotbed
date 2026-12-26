@@ -19,7 +19,7 @@ import {
 	StampSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import type { ControllerStore } from "../src/store/index.ts";
-import { bindValue } from "../src/store/kernel.ts";
+import { bindValue, SqlKernel, type Row } from "../src/store/kernel.ts";
 
 const inController = <T>(fn: (store: ControllerStore) => T) =>
 	runInDurableObject(
@@ -51,6 +51,43 @@ describe("SqlKernel bindings", () => {
 			}
 		});
 		expect(res).toBe("18446744073709551615 does not fit a SQLite number exactly; store it as text");
+	});
+
+	it("streams rows() and first() via cursor iteration without calling .toArray()", () => {
+		let yielded = 0;
+		const makeCursor = (items: Row[]) => ({
+			toArray(): Row[] {
+				throw new Error("SQL query result set is too large to fit in memory");
+			},
+			[Symbol.iterator](): IterableIterator<Row> {
+				let i = 0;
+				return {
+					[Symbol.iterator]() {
+						return this;
+					},
+					next(): IteratorResult<Row> {
+						if (i >= items.length) return { done: true, value: undefined };
+						yielded++;
+						return { done: false, value: items[i++]! };
+					},
+				};
+			},
+		});
+
+		const rows: Row[] = [{ id: 1 }, { id: 2 }, { id: 3 }];
+		const fakeStorage = {
+			sql: {
+				exec: () => makeCursor(rows),
+			},
+		} as unknown as DurableObjectStorage;
+		const kernel = new SqlKernel(fakeStorage, {} as SqlKernel["db"]);
+
+		expect(kernel.rows("SELECT id FROM t")).toEqual(rows);
+		expect(yielded).toBe(3);
+
+		yielded = 0;
+		expect(kernel.first("SELECT id FROM t")).toEqual({ id: 1 });
+		expect(yielded).toBe(1);
 	});
 });
 

@@ -64,11 +64,11 @@ export class SnapshotStore {
 	}
 
 	get(id: string): WorkspaceSnapshot | null {
-		const rows = this.sql
-			.exec("SELECT doc FROM workspace_snapshots WHERE id = ? AND deleted_at IS NULL LIMIT 1", id)
-			.toArray();
-		if (rows.length === 0) return null;
-		return unmarshal(WorkspaceSnapshotSchema, str(rows[0].doc));
+		const row = this.sql.first(
+			"SELECT doc FROM workspace_snapshots WHERE id = ? AND deleted_at IS NULL LIMIT 1",
+			id,
+		);
+		return row ? unmarshal(WorkspaceSnapshotSchema, str(row.doc)) : null;
 	}
 
 	list(opts?: { project?: string; workspaceId?: string; sessionId?: string }): WorkspaceSnapshot[] {
@@ -86,13 +86,14 @@ export class SnapshotStore {
 			conds.push("session_id = ?");
 			params.push(opts.sessionId);
 		}
-		return this.sql
-			.exec(
-				`SELECT doc FROM workspace_snapshots WHERE ${conds.join(" AND ")} ORDER BY created_at DESC, id DESC`,
-				...params,
-			)
-			.toArray()
-			.map((r) => unmarshal(WorkspaceSnapshotSchema, str(r.doc)));
+		const out: WorkspaceSnapshot[] = [];
+		for (const r of this.sql.exec(
+			`SELECT doc FROM workspace_snapshots WHERE ${conds.join(" AND ")} ORDER BY created_at DESC, id DESC`,
+			...params,
+		)) {
+			out.push(unmarshal(WorkspaceSnapshotSchema, str(r.doc)));
+		}
+		return out;
 	}
 
 	markDeleted(id: string, nowMs: number): boolean {
@@ -113,13 +114,14 @@ export class SnapshotStore {
 
 	deletedCellsToRetire(allowedTenant: bigint | null | undefined): CladefsCell[] {
 		if (this.deletedCellsCache === null) {
-			this.deletedCellsCache = this.sql
-				.exec(
-					"SELECT doc FROM workspace_snapshots INDEXED BY workspace_snapshots_deleted WHERE deleted_at IS NOT NULL",
-				)
-				.toArray()
-				.map((r) => unmarshal(WorkspaceSnapshotSchema, str(r.doc)).cell)
-				.filter((c): c is CladefsCell => c !== undefined);
+			const cells: CladefsCell[] = [];
+			for (const r of this.sql.exec(
+				"SELECT doc FROM workspace_snapshots INDEXED BY workspace_snapshots_deleted WHERE deleted_at IS NOT NULL",
+			)) {
+				const cell = unmarshal(WorkspaceSnapshotSchema, str(r.doc)).cell;
+				if (cell !== undefined) cells.push(cell);
+			}
+			this.deletedCellsCache = cells;
 		}
 		const matched: CladefsCell[] = [];
 		for (const c of this.deletedCellsCache) {

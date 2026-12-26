@@ -12,6 +12,7 @@ import {
 	type Skill,
 	type SkillBriefing,
 	type SkillChange,
+	type SkillDescriptor,
 	type SkillFile,
 	type SkillFileMeta,
 	type SkillProvenance,
@@ -242,17 +243,14 @@ export class SkillStore {
 		const mimeType = str(metaRow.mime_type);
 		const data = new Uint8Array(totalSize);
 		if (totalSize > 0) {
-			const chunks = this.sql
-				.exec(
-					`SELECT data FROM skill_file_chunks
-					 WHERE skill_id = ? AND path = ?
-					 ORDER BY chunk_index ASC`,
-					skillId,
-					path,
-				)
-				.toArray();
 			let offset = 0;
-			for (const c of chunks) {
+			for (const c of this.sql.exec(
+				`SELECT data FROM skill_file_chunks
+				 WHERE skill_id = ? AND path = ?
+				 ORDER BY chunk_index ASC`,
+				skillId,
+				path,
+			)) {
 				const buf = c.data;
 				const bytes =
 					buf instanceof ArrayBuffer
@@ -268,17 +266,13 @@ export class SkillStore {
 	}
 
 	readAllFiles(skillId: number): SkillFile[] {
-		const metaRows = this.sql
-			.exec(
-				`SELECT path, size, mime_type FROM skill_files
-				 WHERE skill_id = ?
-				 ORDER BY path ASC`,
-				skillId,
-			)
-			.toArray();
-		if (metaRows.length === 0) return [];
 		const buffers = new Map<string, { data: Uint8Array; offset: number; mimeType: string }>();
-		for (const r of metaRows) {
+		for (const r of this.sql.exec(
+			`SELECT path, size, mime_type FROM skill_files
+			 WHERE skill_id = ?
+			 ORDER BY path ASC`,
+			skillId,
+		)) {
 			const path = str(r.path);
 			buffers.set(path, {
 				data: new Uint8Array(num(r.size)),
@@ -286,15 +280,13 @@ export class SkillStore {
 				mimeType: str(r.mime_type),
 			});
 		}
-		const chunkRows = this.sql
-			.exec(
-				`SELECT path, data FROM skill_file_chunks
-				 WHERE skill_id = ?
-				 ORDER BY path ASC, chunk_index ASC`,
-				skillId,
-			)
-			.toArray();
-		for (const c of chunkRows) {
+		if (buffers.size === 0) return [];
+		for (const c of this.sql.exec(
+			`SELECT path, data FROM skill_file_chunks
+			 WHERE skill_id = ?
+			 ORDER BY path ASC, chunk_index ASC`,
+			skillId,
+		)) {
 			const entry = buffers.get(str(c.path));
 			if (!entry || entry.data.byteLength === 0) continue;
 			const buf = c.data;
@@ -315,45 +307,41 @@ export class SkillStore {
 	}
 
 	get(id: number): Skill {
-		const rows = this.sql
-			.exec(
-				`${SKILL_SELECT}
-				 WHERE s.id = ?`,
-				id,
-			)
-			.toArray();
-		if (rows.length === 0) {
+		const row = this.sql.first(
+			`${SKILL_SELECT}
+			 WHERE s.id = ?`,
+			id,
+		);
+		if (!row) {
 			throw hotbedError(ErrorCode.NotFound, `no skill #${id}`).withSuggestion("hotbed skills ls");
 		}
-		return this.decodeRow(rows[0]);
+		return this.decodeRow(row);
 	}
 
 	findActiveByScopeName(scopeKey: string, name: string): Skill | null {
-		const rows = this.sql
-			.exec(
-				`${SKILL_SELECT}
-				 WHERE s.scope_key = ? AND s.name = ? AND s.state = ?
-				 LIMIT 1`,
-				scopeKey,
-				name,
-				stateName(SkillState.ACTIVE),
-			)
-			.toArray();
-		if (rows.length === 0) return null;
-		return this.decodeRow(rows[0]);
+		const row = this.sql.first(
+			`${SKILL_SELECT}
+			 WHERE s.scope_key = ? AND s.name = ? AND s.state = ?
+			 LIMIT 1`,
+			scopeKey,
+			name,
+			stateName(SkillState.ACTIVE),
+		);
+		return row ? this.decodeRow(row) : null;
 	}
 
 	findActiveByNameAnyScope(name: string): Skill[] {
-		return this.sql
-			.exec(
-				`${SKILL_SELECT}
-				 WHERE s.name = ? AND s.state = ?
-				 ORDER BY s.scope_key, s.id`,
-				name,
-				stateName(SkillState.ACTIVE),
-			)
-			.toArray()
-			.map((r) => this.decodeRow(r));
+		const out: Skill[] = [];
+		for (const r of this.sql.exec(
+			`${SKILL_SELECT}
+			 WHERE s.name = ? AND s.state = ?
+			 ORDER BY s.scope_key, s.id`,
+			name,
+			stateName(SkillState.ACTIVE),
+		)) {
+			out.push(this.decodeRow(r));
+		}
+		return out;
 	}
 
 	history(id: number): SkillChange[] {
@@ -424,18 +412,14 @@ export class SkillStore {
 							? "s.name ASC, s.id ASC"
 							: "s.rank ASC, s.updated_at DESC, s.id DESC";
 
-		const rows = this.sql
-			.exec(
-				`${SKILL_SELECT}
-				 WHERE ${whereSql}
-				 ORDER BY ${orderBy}`,
-				...args,
-			)
-			.toArray();
-
 		const tag = filter.tag.trim().toLowerCase();
 		const matched: Skill[] = [];
-		for (const r of rows) {
+		for (const r of this.sql.exec(
+			`${SKILL_SELECT}
+			 WHERE ${whereSql}
+			 ORDER BY ${orderBy}`,
+			...args,
+		)) {
 			const s = this.decodeRow(r);
 			if (tag && !s.tags.includes(tag)) continue;
 			matched.push(s);
@@ -450,34 +434,33 @@ export class SkillStore {
 		const cached = this.briefingCache.get(project);
 		if (cached) return clone(SkillBriefingSchema, cached);
 
-		const rows = this.sql
-			.exec(
-				`${SKILL_SELECT}
-				 WHERE s.state = ? AND (s.scope_key = '' OR s.scope_key = ?)
-				 ORDER BY s.rank ASC, s.updated_at DESC, s.id DESC`,
-				stateName(SkillState.ACTIVE),
-				project,
-			)
-			.toArray();
-
-		const descriptors = rows.map((r) => {
+		const descriptors: SkillDescriptor[] = [];
+		for (const r of this.sql.exec(
+			`${SKILL_SELECT}
+			 WHERE s.state = ? AND (s.scope_key = '' OR s.scope_key = ?)
+			 ORDER BY s.rank ASC, s.updated_at DESC, s.id DESC`,
+			stateName(SkillState.ACTIVE),
+			project,
+		)) {
 			const s = this.decodeRow(r);
-			return create(SkillDescriptorSchema, {
-				id: s.id,
-				name: s.name,
-				scope: s.scope,
-				project: s.project,
-				repo: s.repo,
-				description: s.description,
-				uri: s.uri,
-				fileCount: s.fileCount,
-				totalBytes: s.totalBytes,
-				revision: s.revision,
-				updatedAt: s.updatedAt,
-				compatibility: compatibilityFromFrontmatter(s.frontmatterJson),
-				source: s.source?.source ?? "",
-			});
-		});
+			descriptors.push(
+				create(SkillDescriptorSchema, {
+					id: s.id,
+					name: s.name,
+					scope: s.scope,
+					project: s.project,
+					repo: s.repo,
+					description: s.description,
+					uri: s.uri,
+					fileCount: s.fileCount,
+					totalBytes: s.totalBytes,
+					revision: s.revision,
+					updatedAt: s.updatedAt,
+					compatibility: compatibilityFromFrontmatter(s.frontmatterJson),
+					source: s.source?.source ?? "",
+				}),
+			);
+		}
 
 		const result = create(SkillBriefingSchema, {
 			skills: descriptors,

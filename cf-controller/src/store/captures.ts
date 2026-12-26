@@ -83,18 +83,18 @@ export class CaptureStore {
 	}
 
 	get(id: string): WorkspaceCapture | null {
-		const rows = this.sql
-			.exec("SELECT doc FROM workspace_captures WHERE id = ? AND deleted_at IS NULL LIMIT 1", id)
-			.toArray();
-		if (rows.length === 0) return null;
-		return unmarshal(WorkspaceCaptureSchema, str(rows[0].doc));
+		const row = this.sql.first(
+			"SELECT doc FROM workspace_captures WHERE id = ? AND deleted_at IS NULL LIMIT 1",
+			id,
+		);
+		return row ? unmarshal(WorkspaceCaptureSchema, str(row.doc)) : null;
 	}
 
 	private ensureHasActive(): boolean {
 		if (this.hasActive === null) {
 			this.hasActive =
-				this.sql.exec("SELECT 1 FROM workspace_captures WHERE deleted_at IS NULL LIMIT 1").toArray()
-					.length > 0;
+				this.sql.first("SELECT 1 FROM workspace_captures WHERE deleted_at IS NULL LIMIT 1") !==
+				undefined;
 		}
 		return this.hasActive;
 	}
@@ -115,13 +115,14 @@ export class CaptureStore {
 			conds.push("session_id = ?");
 			params.push(opts.sessionId);
 		}
-		return this.sql
-			.exec(
-				`SELECT doc FROM workspace_captures WHERE ${conds.join(" AND ")} ORDER BY updated_at DESC, id DESC`,
-				...params,
-			)
-			.toArray()
-			.map((r) => unmarshal(WorkspaceCaptureSchema, str(r.doc)));
+		const out: WorkspaceCapture[] = [];
+		for (const r of this.sql.exec(
+			`SELECT doc FROM workspace_captures WHERE ${conds.join(" AND ")} ORDER BY updated_at DESC, id DESC`,
+			...params,
+		)) {
+			out.push(unmarshal(WorkspaceCaptureSchema, str(r.doc)));
+		}
+		return out;
 	}
 
 	/**
@@ -213,11 +214,9 @@ export class CaptureStore {
 		if (!this.ensureHasActive()) return false;
 		if (this.activeCellsCache === null) {
 			const keys = new Set<string>();
-			for (const r of this.sql
-				.exec(
-					"SELECT tenant, cell FROM workspace_captures WHERE deleted_at IS NULL AND cell != '0'",
-				)
-				.toArray()) {
+			for (const r of this.sql.exec(
+				"SELECT tenant, cell FROM workspace_captures WHERE deleted_at IS NULL AND cell != '0'",
+			)) {
 				keys.add(`${str(r.tenant)}\0${str(r.cell)}`);
 			}
 			this.activeCellsCache = keys;
@@ -289,13 +288,14 @@ export class CaptureStore {
 
 	deletedCellsToRetire(allowedTenant: bigint | null | undefined): CladefsCell[] {
 		if (this.deletedCellsCache === null) {
-			this.deletedCellsCache = this.sql
-				.exec(
-					"SELECT doc FROM workspace_captures INDEXED BY workspace_captures_deleted WHERE deleted_at IS NOT NULL AND cell != '0'",
-				)
-				.toArray()
-				.map((r) => unmarshal(WorkspaceCaptureSchema, str(r.doc)).cell)
-				.filter((c): c is CladefsCell => c !== undefined && c.cell !== 0n);
+			const cells: CladefsCell[] = [];
+			for (const r of this.sql.exec(
+				"SELECT doc FROM workspace_captures INDEXED BY workspace_captures_deleted WHERE deleted_at IS NOT NULL AND cell != '0'",
+			)) {
+				const cell = unmarshal(WorkspaceCaptureSchema, str(r.doc)).cell;
+				if (cell !== undefined && cell.cell !== 0n) cells.push(cell);
+			}
+			this.deletedCellsCache = cells;
 		}
 		const matched: CladefsCell[] = [];
 		for (const c of this.deletedCellsCache) {

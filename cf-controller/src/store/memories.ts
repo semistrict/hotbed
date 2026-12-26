@@ -241,14 +241,12 @@ export class MemoryStore {
 	 * when no proposed rows exist.
 	 */
 	autoApproveLegacyProposed(): number {
-		const rows = this.sql
-			.exec(
-				`${MEMORY_SELECT}
-				 WHERE m.state = ?
-				 ORDER BY m.id ASC`,
-				stateName(MemoryState.PROPOSED),
-			)
-			.toArray();
+		const rows = this.sql.rows(
+			`${MEMORY_SELECT}
+			 WHERE m.state = ?
+			 ORDER BY m.id ASC`,
+			stateName(MemoryState.PROPOSED),
+		);
 		if (rows.length === 0) return 0;
 
 		return this.sql.tx(() => {
@@ -310,45 +308,41 @@ export class MemoryStore {
 	}
 
 	get(id: number): Memory {
-		const rows = this.sql
-			.exec(
-				`${MEMORY_SELECT}
-				 WHERE m.id = ?`,
-				id,
-			)
-			.toArray();
-		if (rows.length === 0) {
+		const row = this.sql.first(
+			`${MEMORY_SELECT}
+			 WHERE m.id = ?`,
+			id,
+		);
+		if (!row) {
 			throw hotbedError(ErrorCode.NotFound, `no memory #${id}`).withSuggestion("hotbed memory ls");
 		}
-		return this.decodeRow(rows[0]);
+		return this.decodeRow(row);
 	}
 
 	findApprovedByScopeSlug(scopeKey: string, slug: string): Memory | null {
-		const rows = this.sql
-			.exec(
-				`${MEMORY_SELECT}
-				 WHERE m.scope_key = ? AND m.slug = ? AND m.state = ?
-				 LIMIT 1`,
-				scopeKey,
-				slug,
-				stateName(MemoryState.APPROVED),
-			)
-			.toArray();
-		if (rows.length === 0) return null;
-		return this.decodeRow(rows[0]);
+		const row = this.sql.first(
+			`${MEMORY_SELECT}
+			 WHERE m.scope_key = ? AND m.slug = ? AND m.state = ?
+			 LIMIT 1`,
+			scopeKey,
+			slug,
+			stateName(MemoryState.APPROVED),
+		);
+		return row ? this.decodeRow(row) : null;
 	}
 
 	findApprovedBySlugAnyScope(slug: string): Memory[] {
-		return this.sql
-			.exec(
-				`${MEMORY_SELECT}
-				 WHERE m.slug = ? AND m.state = ?
-				 ORDER BY m.scope_key, m.id`,
-				slug,
-				stateName(MemoryState.APPROVED),
-			)
-			.toArray()
-			.map((r) => this.decodeRow(r));
+		const out: Memory[] = [];
+		for (const r of this.sql.exec(
+			`${MEMORY_SELECT}
+			 WHERE m.slug = ? AND m.state = ?
+			 ORDER BY m.scope_key, m.id`,
+			slug,
+			stateName(MemoryState.APPROVED),
+		)) {
+			out.push(this.decodeRow(r));
+		}
+		return out;
 	}
 
 	history(id: number): MemoryChange[] {
@@ -438,18 +432,14 @@ export class MemoryStore {
 							? "m.slug ASC, m.id ASC"
 							: "m.rank ASC, m.updated_at DESC, m.id DESC";
 
-		const rows = this.sql
-			.exec(
-				`${MEMORY_SELECT}
-				 WHERE ${whereSql}
-				 ORDER BY ${orderBy}`,
-				...args,
-			)
-			.toArray();
-
 		const tag = filter.tag.trim().toLowerCase();
 		const matched: Memory[] = [];
-		for (const r of rows) {
+		for (const r of this.sql.exec(
+			`${MEMORY_SELECT}
+			 WHERE ${whereSql}
+			 ORDER BY ${orderBy}`,
+			...args,
+		)) {
 			const m = this.decodeRow(r);
 			if (tag && !(m.content?.tags ?? []).includes(tag)) continue;
 			if (!filter.includeBody && m.content) {
@@ -463,7 +453,7 @@ export class MemoryStore {
 	}
 
 	private packStartupRows(
-		approvedRows: Row[],
+		approvedRows: Iterable<Row>,
 		maxCount: number,
 		maxBytes: number,
 		filter?: (m: Memory) => boolean,
@@ -524,15 +514,13 @@ export class MemoryStore {
 	private startupIndex(project: string): StartupIndexResult {
 		const cached = this.startupIndexCache.get(project);
 		if (cached) return cloneStartupIndex(cached);
-		const approvedRows = this.sql
-			.exec(
-				`${MEMORY_SELECT}
-				 WHERE m.state = ? AND (m.scope_key = '' OR m.scope_key = ?)
-				 ORDER BY m.rank ASC, m.updated_at DESC, m.id DESC`,
-				stateName(MemoryState.APPROVED),
-				project,
-			)
-			.toArray();
+		const approvedRows = this.sql.exec(
+			`${MEMORY_SELECT}
+			 WHERE m.state = ? AND (m.scope_key = '' OR m.scope_key = ?)
+			 ORDER BY m.rank ASC, m.updated_at DESC, m.id DESC`,
+			stateName(MemoryState.APPROVED),
+			project,
+		);
 		// When evaluating a concrete project, filter memories that carry `when_files`
 		// against the project's cached repo fingerprints (0 SQLite reads when warm).
 		// When `project === ""` (global-only budget bar), keep all global memories.
@@ -560,15 +548,13 @@ export class MemoryStore {
 		}
 		const cached = this.agentStartupIndexCache.get(agentId);
 		if (cached) return cloneStartupIndex(cached);
-		const approvedRows = this.sql
-			.exec(
-				`${MEMORY_SELECT}
-				 WHERE m.state = ? AND m.agent_id = ?
-				 ORDER BY m.rank ASC, m.updated_at DESC, m.id DESC`,
-				stateName(MemoryState.APPROVED),
-				agentId,
-			)
-			.toArray();
+		const approvedRows = this.sql.exec(
+			`${MEMORY_SELECT}
+			 WHERE m.state = ? AND m.agent_id = ?
+			 ORDER BY m.rank ASC, m.updated_at DESC, m.id DESC`,
+			stateName(MemoryState.APPROVED),
+			agentId,
+		);
 		const res = this.packStartupRows(
 			approvedRows,
 			MemoryStore.AGENT_BRIEFING_MAX_COUNT,
@@ -654,16 +640,13 @@ export class MemoryStore {
 
 	pendingCounts(): { total: number; global: number; byProject: Map<string, number> } {
 		if (!this.pendingCountsCache) {
-			const rows = this.sql
-				.exec(
-					`SELECT scope_key, COUNT(*) AS cnt FROM memories WHERE state = ? GROUP BY scope_key`,
-					stateName(MemoryState.PROPOSED),
-				)
-				.toArray();
 			let total = 0;
 			let global = 0;
 			const byProject = new Map<string, number>();
-			for (const r of rows) {
+			for (const r of this.sql.exec(
+				`SELECT scope_key, COUNT(*) AS cnt FROM memories WHERE state = ? GROUP BY scope_key`,
+				stateName(MemoryState.PROPOSED),
+			)) {
 				const sk = str(r.scope_key);
 				const cnt = num(r.cnt);
 				total += cnt;

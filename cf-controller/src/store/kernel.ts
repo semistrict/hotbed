@@ -73,12 +73,21 @@ export class SqlKernel {
 	}
 
 	rows(query: string, ...bindings: unknown[]): Row[] {
-		return this.exec(query, ...bindings).toArray();
+		// Stream via cursor iteration instead of `.toArray()` so large scans never
+		// hit Cloudflare DO SQLite's "result set is too large to fit in memory" cap.
+		const out: Row[] = [];
+		for (const row of this.exec(query, ...bindings)) {
+			out.push(row);
+		}
+		return out;
 	}
 
 	/** The query's first row, if any. */
 	first(query: string, ...bindings: unknown[]): Row | undefined {
-		return this.rows(query, ...bindings)[0];
+		for (const row of this.exec(query, ...bindings)) {
+			return row;
+		}
+		return undefined;
 	}
 
 	/** Runs an INSERT and returns the row ID it gave the new row. */

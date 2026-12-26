@@ -356,15 +356,16 @@ export class WorkerDO extends DurableObject<Env> {
 
 	private keptSamples(): WorkerSample[] {
 		if (this.samples === null) {
-			this.samples = this.hasTable("worker_samples")
-				? this.ctx.storage.sql
-						.exec(
-							`SELECT ${SAMPLE_COLUMNS} FROM worker_samples WHERE t >= ? ORDER BY t`,
-							Date.now() - KEEP_SAMPLES_MS,
-						)
-						.toArray()
-						.map(toWorkerSample)
-				: [];
+			const samples: WorkerSample[] = [];
+			if (this.hasTable("worker_samples")) {
+				for (const r of this.ctx.storage.sql.exec(
+					`SELECT ${SAMPLE_COLUMNS} FROM worker_samples WHERE t >= ? ORDER BY t`,
+					Date.now() - KEEP_SAMPLES_MS,
+				)) {
+					samples.push(toWorkerSample(r));
+				}
+			}
+			this.samples = samples;
 			this.samplesHead = 0;
 			this.seriesBlocks = null;
 		}

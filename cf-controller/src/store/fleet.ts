@@ -349,19 +349,17 @@ export class FleetStore {
 			this.placementsCache = { sinceMs, limit, items: filtered };
 			return filtered.slice();
 		}
-		const items = this.sql
-			.exec(
-				"SELECT id, at, doc FROM placements WHERE at >= ? ORDER BY at DESC, id DESC LIMIT ?",
-				sinceMs,
-				limit,
-			)
-			.toArray()
-			.map((r) => {
-				const d = unmarshal(PlacementDecisionSchema, str(r.doc));
-				d.id = big(r.id);
-				d.at = big(r.at);
-				return d;
-			});
+		const items: PlacementDecision[] = [];
+		for (const r of this.sql.exec(
+			"SELECT id, at, doc FROM placements WHERE at >= ? ORDER BY at DESC, id DESC LIMIT ?",
+			sinceMs,
+			limit,
+		)) {
+			const d = unmarshal(PlacementDecisionSchema, str(r.doc));
+			d.id = big(r.id);
+			d.at = big(r.at);
+			items.push(d);
+		}
 		if (limit > 0) {
 			this.placementsCache = { sinceMs, limit, items };
 		}

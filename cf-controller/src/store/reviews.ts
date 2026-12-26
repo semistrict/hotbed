@@ -322,24 +322,22 @@ export class ReviewStore {
 			args.push(...names);
 		}
 		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-		const rows = this.sql
-			.exec(
-				`SELECT r.id, p.name AS project, r.doc FROM reviews r JOIN projects p ON p.id = r.project_id
-				 ${where}
-				 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
-				...args,
-				lim,
-			)
-			.toArray();
-		const reviews = rows.map((row) => {
+		const reviews: Review[] = [];
+		for (const row of this.sql.exec(
+			`SELECT r.id, p.name AS project, r.doc FROM reviews r JOIN projects p ON p.id = r.project_id
+			 ${where}
+			 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
+			...args,
+			lim,
+		)) {
 			const r = unmarshal(ReviewSchema, str(row.doc));
 			r.id = num(row.id);
 			r.project = str(row.project);
 			this.normalizeLegacy(r);
 			r.report = "";
 			for (const rv of r.reviewers) rv.report = "";
-			return r;
-		});
+			reviews.push(r);
+		}
 		this.attachCountsBatch(reviews);
 		return reviews;
 	}
