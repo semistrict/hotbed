@@ -40,7 +40,11 @@ const (
 	// pull request or branch push (hotbed ci covers): its message names the job, its
 	// suggestion what to do instead.
 	CodeCIRunsThis Code = "CI_RUNS_THIS"
-	CodeInternal   Code = "INTERNAL"
+	// CodePipeDropsOutput is hotbed run, or hotbed schedule add, refusing a
+	// command whose script pipes output, errors too, through a filter that
+	// drops the rest for good: its suggestion is the pipe that keeps it.
+	CodePipeDropsOutput Code = "PIPE_DROPS_OUTPUT"
+	CodeInternal        Code = "INTERNAL"
 )
 
 // Error is a failure with a code, a hint for what to do next, and whether

@@ -4857,6 +4857,7 @@ service ScheduleService {
   rpc PutSchedule(PutScheduleRequest) returns (ScheduledCommand) {
     option (command) = {
       name: "schedule add"
+      before: ["ScheduleKeepsOutput"]
       omit: [
         "schedule.created_at",
         "schedule.updated_at",
@@ -5042,6 +5043,11 @@ message ScheduledRun {
 
 message PutScheduleRequest {
   ScheduledCommand schedule = 1 [(param) = {flatten: true}];
+  // Schedule it even though its script pipes a command's output, errors too,
+  // through a filter (2>&1 | grep, rg, head, tail) that drops the rest for good,
+  // which is otherwise refused (PIPE_DROPS_OUTPUT). To keep all of it, put
+  // hotbed-keep before the command instead.
+  bool allow_lossy_pipe = 2 [(param) = {local: true}];
 }
 
 message ListSchedulesRequest {

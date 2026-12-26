@@ -18,7 +18,6 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
-	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/outq"
 	"github.com/semistrict/hotbed/internal/worker"
 	"golang.org/x/sys/unix"
@@ -100,16 +99,6 @@ func (f filterFlags) args() []string {
 		}
 	}
 	return parts
-}
-
-// warnLossyPipes says which pipes of the script a command runs drop output
-// for good, its errors with it, and how each keeps all of it instead. The
-// command still runs as written.
-func warnLossyPipes(stderr io.Writer, args []string) {
-	for _, l := range kept.LossyPipes(args) {
-		fmt.Fprintf(stderr, "hotbed: warning: what %s drops here, errors too, is gone for good: %s\n"+
-			"hotbed: to keep all of it, to read with hotbed output ID --kept N: %s\n", l.Filter, l.Pipe, l.Kept)
-	}
 }
 
 // The time limits of an attached hotbed run, unless it says otherwise: the
@@ -325,6 +314,8 @@ type runCmd struct {
 	ReadyTimeout string `name:"ready-timeout" default:"2m" help:"How long --ready and --ready-port wait at most."`
 	// AllowCIStep runs what refuseCIStep would refuse.
 	AllowCIStep bool `name:"allow-ci-step" help:"Run it even though it is, word for word, a step of a CI job that the repo's CI runs anyway on the change's pull request or branch push (hotbed ci covers), which run otherwise refuses (CI_RUNS_THIS): for a run that must differ from CI's, such as in another environment or a debugging loop."`
+	// AllowLossyPipe runs what refuseLossyPipes would refuse.
+	AllowLossyPipe bool `name:"allow-lossy-pipe" help:"Run it even though its script pipes a command's output, errors too, through a filter (2>&1 | grep, rg, head, tail) that drops the rest for good, which run otherwise refuses (PIPE_DROPS_OUTPUT): for output no one will want. To keep all of it, put hotbed-keep before the command instead."`
 	commandFlags
 	placementFlags
 	filterFlags
@@ -412,7 +403,11 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		return 0, false, api.Errorf(api.CodeInvalidArgs, "--max-output bounds unfiltered output as it prints: a filtered run prints what its filter shows as it ends").
 			WithSuggestion("drop --max-output, or the filter")
 	}
-	warnLossyPipes(d.stderr, req.Args)
+	if !c.AllowLossyPipe {
+		if err := refuseLossyPipes(req.Args); err != nil {
+			return 0, false, err
+		}
+	}
 	if c.ResumeCapture != "" {
 		if c.NoCapture || c.Bench || c.Fresh || c.FromSnapshot != "" {
 			return 0, false, api.Errorf(api.CodeInvalidArgs, "--resume-capture cannot be combined with --no-capture, --bench, --fresh, or --from-snapshot")

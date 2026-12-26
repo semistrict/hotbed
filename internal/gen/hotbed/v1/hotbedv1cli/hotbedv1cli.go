@@ -68,6 +68,8 @@ type Hooks interface {
 	SavePollCursor(ctx context.Context, c *apicmd.Call, req *v1.PollRequest, res *v1.SessionEvents) error
 	// SaveResponsesCursor runs after review responses.
 	SaveResponsesCursor(ctx context.Context, c *apicmd.Call, req *v1.ListResponsesRequest, res *v1.ListResponsesResponse) error
+	// ScheduleKeepsOutput runs before schedule add, and may change its request.
+	ScheduleKeepsOutput(ctx context.Context, c *apicmd.Call, req *v1.PutScheduleRequest) error
 	// Seconds reads a param's text (schedule add).
 	Seconds(ctx context.Context, c *apicmd.Call, text string) (int64, error)
 	// SetAgentT3CodeThreadURL fills in a field (agent set).
@@ -158,6 +160,9 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.After["SaveResponsesCursor"] = func(ctx context.Context, c *apicmd.Call, req, res proto.Message) error {
 		return h.SaveResponsesCursor(ctx, c, req.(*v1.ListResponsesRequest), res.(*v1.ListResponsesResponse))
+	}
+	t.Before["ScheduleKeepsOutput"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
+		return h.ScheduleKeepsOutput(ctx, c, req.(*v1.PutScheduleRequest))
 	}
 	t.Parse["Seconds"] = func(ctx context.Context, c *apicmd.Call, text string) (any, error) {
 		return h.Seconds(ctx, c, text)

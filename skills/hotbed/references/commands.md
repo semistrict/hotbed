@@ -539,6 +539,7 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `--tail` |  | Only the last N lines (or, with grep, matches). |
 | `--paused` |  | Add it paused. |
 | `-p`, `--project` | `HOTBED_PROJECT` | The project its runs' sessions work on: the one named when it was added (default: HOTBED_PROJECT), or else the one that holds its repo. |
+| `--allow-lossy-pipe` |  | Schedule it even though its script pipes a command's output, errors too, through a filter (2>&1 \| grep, rg, head, tail) that drops the rest for good, which is otherwise refused (PIPE_DROPS_OUTPUT). To keep all of it, put hotbed-keep before the command instead. |
 
 ### `hotbed schedule ls`
 

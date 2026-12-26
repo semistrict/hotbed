@@ -26486,10 +26486,15 @@ func (x *ScheduledRun) GetStartingCommandId() string {
 }
 
 type PutScheduleRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Schedule      *ScheduledCommand      `protobuf:"bytes,1,opt,name=schedule,proto3" json:"schedule,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Schedule *ScheduledCommand      `protobuf:"bytes,1,opt,name=schedule,proto3" json:"schedule,omitempty"`
+	// Schedule it even though its script pipes a command's output, errors too,
+	// through a filter (2>&1 | grep, rg, head, tail) that drops the rest for good,
+	// which is otherwise refused (PIPE_DROPS_OUTPUT). To keep all of it, put
+	// hotbed-keep before the command instead.
+	AllowLossyPipe bool `protobuf:"varint,2,opt,name=allow_lossy_pipe,json=allowLossyPipe,proto3" json:"allow_lossy_pipe,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PutScheduleRequest) Reset() {
@@ -26527,6 +26532,13 @@ func (x *PutScheduleRequest) GetSchedule() *ScheduledCommand {
 		return x.Schedule
 	}
 	return nil
+}
+
+func (x *PutScheduleRequest) GetAllowLossyPipe() bool {
+	if x != nil {
+		return x.AllowLossyPipe
+	}
+	return false
 }
 
 type ListSchedulesRequest struct {
@@ -65575,9 +65587,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\b_slot_atB\v\n" +
 	"\t_ended_atB\f\n" +
 	"\n" +
-	"_exit_code\"U\n" +
+	"_exit_code\"\x87\x01\n" +
 	"\x12PutScheduleRequest\x12?\n" +
-	"\bschedule\x18\x01 \x01(\v2\x1b.hotbed.v1.ScheduledCommandB\x06\x82\xb5\x18\x02@\x01R\bschedule\"\xde\x01\n" +
+	"\bschedule\x18\x01 \x01(\v2\x1b.hotbed.v1.ScheduledCommandB\x06\x82\xb5\x18\x02@\x01R\bschedule\x120\n" +
+	"\x10allow_lossy_pipe\x18\x02 \x01(\bB\x06\x82\xb5\x18\x02P\x01R\x0eallowLossyPipe\"\xde\x01\n" +
 	"\x14ListSchedulesRequest\x127\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTH\x00R\aproject\x12#\n" +
 	"\fall_projects\x18\x02 \x01(\bH\x00R\vallProjects\x12.\n" +
@@ -69903,10 +69916,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x17AbortWorkspaceMigration\x12).hotbed.v1.AbortWorkspaceMigrationRequest\x1a*.hotbed.v1.AbortWorkspaceMigrationResponse\x12L\n" +
 	"\vReadKeptLog\x12\x1d.hotbed.v1.ReadKeptLogRequest\x1a\x1e.hotbed.v1.ReadKeptLogResponse\x12O\n" +
 	"\fWriteKeptLog\x12\x1e.hotbed.v1.WriteKeptLogRequest\x1a\x1f.hotbed.v1.WriteKeptLogResponse\x12^\n" +
-	"\x11ImportOSBaseImage\x12#.hotbed.v1.ImportOSBaseImageRequest\x1a$.hotbed.v1.ImportOSBaseImageResponse2\xbd\x17\n" +
-	"\x0fScheduleService\x12\xd4\t\n" +
-	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\x88\t\x82\xb5\x18\x83\t\n" +
-	"\fschedule addb\xa6\x01{{.name}}  {{.cron}}  {{.repo}}{{if .project}}  project={{.project}}{{end}}{{if .paused}}  paused{{else}}  next={{time .nextAt}}{{end}}{{with .reminder}}\n" +
+	"\x11ImportOSBaseImage\x12#.hotbed.v1.ImportOSBaseImageRequest\x1a$.hotbed.v1.ImportOSBaseImageResponse2\xd2\x17\n" +
+	"\x0fScheduleService\x12\xe9\t\n" +
+	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\x9d\t\x82\xb5\x18\x98\t\n" +
+	"\fschedule add:\x13ScheduleKeepsOutputb\xa6\x01{{.name}}  {{.cron}}  {{.repo}}{{if .project}}  project={{.project}}{{end}}{{if .paused}}  paused{{else}}  next={{time .nextAt}}{{end}}{{with .reminder}}\n" +
 	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj!schedule.command.estimate.secondsj schedule.command.estimate.sourcej\x1aschedule.command.placementj\"schedule.command.limits.cpu_weightj(schedule.command.limits.memory_low_bytesj)schedule.command.limits.memory_high_bytesr\xff\x02\n" +
 	"\rschedule.cron\x1a\xeb\x02When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late (a run that was already starting is taken up again), and a slot that comes while the previous run is in progress is skipped. \x01rZ\n" +
 	"\x15schedule.command.args\x1aAThe command, after --; it runs at /work/REPO, as with hotbed run.r!\n" +

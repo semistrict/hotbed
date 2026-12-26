@@ -269,9 +269,11 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   could not all be kept, since its worker took none of it for 5 minutes, the run says `not whole`.
   One killed with its `hotbed-keep` has `no word of its end`: its last words may be missing.
   **Never** write `cmd 2>&1 | grep FAIL` without it: what the pipe drops is gone, and with it why
-  a rare failure failed. `hotbed run` warns when it sees a command piping its output through `grep`,
-  `rg`, `head` or `tail`. `hotbed-keep` runs a program, not shell syntax: `hotbed-keep sh -c 'a && b'`,
-  and `X=1 hotbed-keep cmd`, not `hotbed-keep X=1 cmd`.
+  a rare failure failed. `hotbed run` and `hotbed schedule add` refuse (`PIPE_DROPS_OUTPUT`) a script
+  that pipes a command's errors and output through `grep`, `rg`, `head` or `tail` without it, and give
+  the line that keeps all of it: run that. `--allow-lossy-pipe` runs it as it is, for output no one
+  will want. `hotbed-keep` runs a program, not shell syntax: `hotbed-keep sh -c 'a && b'`, and
+  `X=1 hotbed-keep cmd`, not `hotbed-keep X=1 cmd`.
 - `--detach` is for **long** work and dev servers: it prints the command (with its ID) as an
   envelope and returns at once. It requires `--description` (`-d`, a short single-line description
   of what it does, displayed in `ps`, `poll`, and the cockpit and used to generate the command's

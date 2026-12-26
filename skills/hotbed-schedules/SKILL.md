@@ -24,6 +24,10 @@ hotbed schedule run nightly                 # a run now; prints its session, for
   keeps outside the workspace (such as what it pushes to git).
 - **Waiting for room.** A run that no node has room for waits 15 minutes, then ends as not started;
   give one that needs a busy node longer with `--queue-limit 6h`.
+- **Its log is all there is** of a failure at night, so keep all of it: in a script, put `hotbed-keep`
+  before a command whose output a filter cuts down (`hotbed-keep make 2>&1 | grep FAIL`), and read the
+  rest with `hotbed output COMMAND --kept N`. `schedule add` refuses a command that is itself such a
+  pipe without it (`PIPE_DROPS_OUTPUT`), but does not see into a script file.
 - **Its session's end.** A run is never abandoned while its command runs. One that succeeds ends
   its session. One that fails keeps it for the idle hour, so you can `hotbed run -s SESSION -r REPO --
   ...` in its workspace to look; its log stays (`hotbed logs COMMAND`).

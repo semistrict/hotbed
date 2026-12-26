@@ -133,33 +133,51 @@ func TestDetachedRunKeepsItsFilter(t *testing.T) {
 	}
 }
 
-// hotbed run warns of a pipe that loses a command's output, showing the same
-// pipe keeping it, and runs the command as written all the same. The pipe it
-// shows is one that works, and that it no longer warns of.
-func TestRunWarnsOfALossyPipe(t *testing.T) {
+// A script that drops output for good is refused, before anything is asked of
+// the controller, with the script that keeps it, which shows the same; a flag
+// runs it as it is. So is a scheduled command's.
+func TestLossyPipeIsRefused(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t)
 	c.addRepo(upstream(t))
 	c.ok(nil, "session", "start", "pipe-owl")
 	c.workspace("pipe-owl", nil)
 
-	code, out, stderr := c.hotbed("run", "-s", "pipe-owl", "-r", "app", "--", "sh", "-c", "seq 1 5 2>&1 | grep 3 | head -1")
+	const lossy, fixed = "seq 1 5 2>&1 | grep 3 | head -1", "hotbed-keep seq 1 5 2>&1 | grep 3 | head -1"
+	run := func(flags ...string) []string {
+		return append([]string{"run", "-s", "pipe-owl", "-r", "app"}, flags...)
+	}
+	add := func(flags ...string) []string {
+		return append([]string{"schedule", "add", "nightly", "-r", "app", "--cron", nightly}, flags...)
+	}
+	for what, args := range map[string][]string{"run": run(), "schedule add": add()} {
+		code, e := c.fails(append(args, "--", "sh", "-c", "cd app; "+lossy+"; make 2>&1 | tail -3")...)
+		if code != exitError || e.Code != api.CodePipeDropsOutput || e.Retryable ||
+			!strings.Contains(e.Message, "\n    grep drops the rest of: "+lossy+"\n    tail drops the rest of: make 2>&1 | tail -3") ||
+			!strings.Contains(e.Suggestion, "\n    "+fixed+"\n    hotbed-keep make 2>&1 | tail -3\n") || !strings.Contains(e.Suggestion, "--allow-lossy-pipe") {
+			t.Errorf("%s of a lossy pipe: exit %d, %+v; want it refused, naming both pipes and what keeps their output", what, code, e)
+		}
+	}
+	var ps pb.ListCommandsResponse
+	if c.ok(&ps, "ps", "-s", "pipe-owl"); len(ps.Commands) != 0 {
+		t.Errorf("refused, it still ran: %v", &ps)
+	}
+
+	code, out, stderr := c.hotbed(append(run(), "--", "sh", "-c", fixed)...)
 	if code != exitOK || out != "3\n" {
-		t.Fatalf("exit %d, stdout %q (stderr %q), want the command run as written", code, out, stderr)
-	}
-	const fixed = "hotbed-keep seq 1 5 2>&1 | grep 3 | head -1"
-	if !strings.Contains(stderr, "hotbed: warning: what grep drops here, errors too, is gone for good: seq 1 5 2>&1 | grep 3 | head -1\n") ||
-		!strings.Contains(stderr, "--kept N: "+fixed+"\n") {
-		t.Errorf("stderr %q, want a warning with the pipe that keeps its output", stderr)
-	}
-	code, out, stderr = c.hotbed("run", "-s", "pipe-owl", "-r", "app", "--", "sh", "-c", fixed)
-	if code != exitOK || out != "3\n" || strings.Contains(stderr, "gone for good") {
-		t.Errorf("the pipe it shows: exit %d, stdout %q, stderr %q; want the same output, and no such warning", code, out, stderr)
+		t.Fatalf("the pipe it shows: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 	var q pb.OutputQuery
 	c.ok(&q, "output", runID(t, stderr), "--kept", "1")
 	if q.TotalLines != 5 {
 		t.Errorf("the pipe it shows kept %v, want all 5 lines", &q)
+	}
+	if code, out, stderr := c.hotbed(append(run("--allow-lossy-pipe"), "--", "sh", "-c", lossy)...); code != exitOK || out != "3\n" {
+		t.Errorf("--allow-lossy-pipe: exit %d, stdout %q, stderr %q; want it run as written", code, out, stderr)
+	}
+	var sc pb.ScheduledCommand
+	if c.ok(&sc, append(add("--allow-lossy-pipe"), "--", "sh", "-c", lossy)...); sc.Command.GetArgs()[2] != lossy {
+		t.Errorf("schedule add --allow-lossy-pipe = %v, want it as written", &sc)
 	}
 }
 
