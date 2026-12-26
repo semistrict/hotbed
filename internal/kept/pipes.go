@@ -87,8 +87,13 @@ func findLossy(shell, script string) []lossyPipe {
 	}
 	p := pipeFinder{shell: shell, script: script, funcs: map[string]*syntax.Stmt{}, calling: map[string]bool{}}
 	syntax.Walk(f, func(n syntax.Node) bool {
-		if d, ok := n.(*syntax.FuncDecl); ok && d.Name != nil {
-			p.funcs[d.Name.Value] = d.Body
+		switch n := n.(type) {
+		case *syntax.FuncDecl:
+			if n.Name != nil {
+				p.funcs[n.Name.Value] = n.Body
+			}
+		case *syntax.CallExpr:
+			p.sources = p.sources || len(n.Args) > 0 && sources[literal(n.Args[0])]
 		}
 		return true
 	})
@@ -99,7 +104,10 @@ func findLossy(shell, script string) []lossyPipe {
 type pipeFinder struct {
 	shell, script string
 	funcs         map[string]*syntax.Stmt // the functions the script defines
-	// calling are those whose bodies are being looked into.
+	// sources says that it runs more of a script from elsewhere, which may
+	// define others.
+	sources bool
+	// calling are the functions whose bodies are being looked into.
 	calling map[string]bool
 	found   []lossyPipe
 }
@@ -109,6 +117,9 @@ func (p *pipeFinder) walk(n syntax.Node) {
 		switch n := n.(type) {
 		case *syntax.CmdSubst, *syntax.ProcSubst:
 			return false
+		case *syntax.Stmt:
+			// What a group's filters let by goes to its file, as one's own does.
+			return !hasStdoutRedirect(n.Redirs)
 		case *syntax.IfClause:
 			for _, s := range n.Then {
 				p.walk(s)
@@ -182,11 +193,11 @@ func after(stages []pipeStage, i int, out place) place {
 func (p *pipeFinder) check(stages []pipeStage) {
 	var loose []int // the stages whose errors come down the pipe unkept
 	for i, s := range stages {
-		if tool := filterOf(s.stmt); tool != "" && len(loose) > 0 {
+		if tool := p.filterOf(s.stmt); tool != "" && len(loose) > 0 {
 			p.add(stages, loose, i, tool)
 			return
 		}
-		if keepsInput(s.stmt) {
+		if p.keepsInput(s.stmt) {
 			loose = nil
 		}
 		if down := after(stages, i, elsewhere); down != elsewhere && p.errorsOf(s, down, elsewhere)[down] {
@@ -266,7 +277,7 @@ func (p *pipeFinder) errorsOfPipe(stages []pipeStage, out, errs place) places {
 		loose := from != elsewhere && ps[from]
 		delete(ps, from)
 		from = after(stages, i, out)
-		if loose && !keepsInput(s.stmt) {
+		if loose && !p.keepsInput(s.stmt) {
 			to, _ := redirected(s.stmt.Redirs, from, errs)
 			ps[to] = true
 		}
@@ -292,7 +303,7 @@ func (p *pipeFinder) errorsOfCall(call *syntax.CallExpr, out, errs place) places
 		return nil // hotbed-keep has the errors that go where the output does
 	}
 	tool := program(inner(call.Args)[0])
-	if _, filter := filters[tool]; filter || quiet[tool] {
+	if _, filter := filters[tool]; filter || aside[tool] || tool == "read" || tool == "tee" {
 		return nil
 	}
 	return places{errs: true}
@@ -316,20 +327,28 @@ func (p *pipeFinder) add(stages []pipeStage, loose []int, at int, tool string) {
 
 // canPrefix says whether hotbed-keep before the command of stage s keeps all
 // that it sends down the pipe: a program's, whose output goes there too, and
-// that is known not to be the shell's own.
+// that is known not to be the shell's own, nor to have a PATH of its own, on
+// which hotbed-keep would not be found.
 func (p *pipeFinder) canPrefix(s pipeStage) bool {
 	call := callOf(s.stmt)
 	if call == nil || p.shell != "sh" && p.shell != "bash" && p.shell != "dash" {
 		return false
 	}
 	name := literal(call.Args[0])
+	if p.sources && !strings.Contains(name, "/") ||
+		slices.ContainsFunc(call.Assigns, func(a *syntax.Assign) bool { return a.Name != nil && a.Name.Value == "PATH" }) {
+		return false
+	}
 	const down place = 1
 	out, _ := redirected(s.stmt.Redirs, down, elsewhere)
 	return out == down && name != "" && p.funcs[name] == nil && !builtins[name]
 }
 
-// callOf is the simple command that s is, nil for any other.
+// callOf is the simple command that s is, nil for any other, or for none.
 func callOf(s *syntax.Stmt) *syntax.CallExpr {
+	if s == nil {
+		return nil
+	}
 	if call, ok := s.Cmd.(*syntax.CallExpr); ok && len(call.Args) > 0 {
 		return call
 	}
@@ -362,18 +381,61 @@ func redirected(redirs []*syntax.Redirect, out, errs place) (place, place) {
 	return fds["1"], fds["2"]
 }
 
+// reader is the command that what comes down the pipe to s goes to: s, or the
+// first in it to read anything when it is a group of them ({ grep x || true; })
+// or a function. It is nil when none does. filed says that its output goes to
+// a file.
+func (p *pipeFinder) reader(s *syntax.Stmt) (r *syntax.Stmt, filed bool) {
+	filed = hasStdoutRedirect(s.Redirs)
+	var inside []*syntax.Stmt
+	switch c := s.Cmd.(type) {
+	case *syntax.Block:
+		inside = c.Stmts
+	case *syntax.Subshell:
+		inside = c.Stmts
+	case *syntax.BinaryCmd:
+		inside = []*syntax.Stmt{c.X}
+		if !isPipe(c) {
+			inside = append(inside, c.Y)
+		}
+	case *syntax.CallExpr:
+		if len(c.Args) == 0 {
+			return nil, filed
+		}
+		name := literal(c.Args[0])
+		if body := p.funcs[name]; body != nil && !p.calling[name] {
+			p.calling[name] = true
+			defer delete(p.calling, name)
+			inside = []*syntax.Stmt{body}
+		} else if aside[program(inner(c.Args)[0])] {
+			return nil, filed
+		} else {
+			return s, filed
+		}
+	default:
+		return s, filed
+	}
+	for _, s := range inside {
+		if r, to := p.reader(s); r != nil {
+			return r, filed || to
+		}
+	}
+	return nil, filed
+}
+
 // keepsInput says whether s, a command of a pipe, keeps all that comes down
 // it: hotbed-keep, or a tee into a file. One hotbed-keep runs that is no
 // filter counts too: what it makes of its input is kept.
-func keepsInput(s *syntax.Stmt) bool {
-	call := callOf(s)
+func (p *pipeFinder) keepsInput(s *syntax.Stmt) bool {
+	r, _ := p.reader(s)
+	call := callOf(r)
 	if call == nil {
 		return false
 	}
-	if program(call.Args[0]) == "tee" {
-		return slices.ContainsFunc(call.Args[1:], isFile)
+	if args := inner(call.Args); program(args[0]) == "tee" {
+		return slices.ContainsFunc(args[1:], isFile)
 	}
-	return namesKeep(call.Args) && filterOf(s) == ""
+	return namesKeep(call.Args) && p.filterOf(s) == ""
 }
 
 // isFile says whether w, an argument of tee, names a file that lasts.
@@ -389,9 +451,10 @@ func isFile(w *syntax.Word) bool {
 
 // filterOf is the filter that s is, when what it lets by goes on, down the
 // pipe or to the script's output; "" for none.
-func filterOf(s *syntax.Stmt) string {
-	call := callOf(s)
-	if call == nil || hasStdoutRedirect(s.Redirs) {
+func (p *pipeFinder) filterOf(s *syntax.Stmt) string {
+	r, filed := p.reader(s)
+	call := callOf(r)
+	if call == nil || filed {
 		return ""
 	}
 	args := inner(call.Args) // hotbed-keep grep keeps only what grep lets by

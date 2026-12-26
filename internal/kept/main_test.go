@@ -458,6 +458,9 @@ func TestKeepingWorks(t *testing.T) {
 		"a pipe in a pipe":     {"(sh -c 'echo why; echo FAIL' 2>&1 | grep FAIL; echo end) 2>&1 | tail -1", "why"},
 		"a builtin":            {"shopt 2>&1 | grep extglob", "nullglob"},
 		"a function":           {"f() { echo why; ls /none; echo FAIL; }; f 2>&1 | grep FAIL", "/none"},
+		"a sourced function":   {"echo 'f() { echo why; echo FAIL; }' >f.sh; . ./f.sh; f 2>&1 | grep FAIL", "why"},
+		"a PATH of its own":    {"PATH=/usr/bin:/bin sh -c 'echo why; echo FAIL' 2>&1 | grep FAIL", "why"},
+		"a filter in a group":  {"set -o pipefail; sh -c 'echo why; echo FAIL' 2>&1 | { grep NONE || echo none; }", "why"},
 		"a quoted name":        {`"sh" -c 'echo why; echo FAIL' 2>&1 | "grep" "FAIL"`, "why"},
 		"a filter run by env":  {"sh -c 'echo why; echo FAIL' 2>&1 | env LC_ALL=C grep FAIL", "why"},
 		"errors alone":         {"sh -c 'echo out; echo why >&2; echo FAIL >&2' 2>&1 >/dev/null | grep FAIL", "why"},
@@ -495,9 +498,12 @@ func TestCutOff(t *testing.T) {
 	for name, cut := range map[string]func(*os.File) ([]byte, bool){"cutOff": cutOff, "readLast": readLast} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			wholes := 0
 			const rounds = 300
+			var unsure []string // the rounds not called whole
 			for i := range rounds {
+				// A program that another test starts would, for a moment, have
+				// the pipe to read as well.
+				syscall.ForkLock.RLock()
 				r, w, err := os.Pipe()
 				must(t, err)
 				// Lines and blocks, small or past what a pipe takes at once,
@@ -521,7 +527,8 @@ func TestCutOff(t *testing.T) {
 					wrote <- total
 				}()
 				time.Sleep(time.Duration(i%11) * 20 * time.Microsecond)
-				if i%5 == 4 {
+				shared := i%5 == 4
+				if shared {
 					// Another may have the pipe to read too, for a while yet.
 					fd, err := unix.FcntlInt(r.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 					must(t, err)
@@ -531,17 +538,19 @@ func TestCutOff(t *testing.T) {
 						other.Close()
 					}()
 				}
+				start := time.Now()
 				rest, whole := cut(r)
-				total := <-wrote
-				if whole {
-					wholes++
+				syscall.ForkLock.RUnlock()
+				if !whole {
+					unsure = append(unsure, fmt.Sprintf("round %d (shared: %v) after %v", i, shared, time.Since(start)))
 				}
+				total := <-wrote
 				if len(rest) > total || whole && len(rest) != total {
 					t.Fatalf("round %d: of the %d bytes written, %d are there, called whole: %v", i, total, len(rest), whole)
 				}
 			}
-			if name == "cutOff" && runtime.GOOS == "linux" && wholes < rounds {
-				t.Errorf("%d of %d are not called whole", rounds-wholes, rounds)
+			if name == "cutOff" && runtime.GOOS == "linux" && len(unsure) > 0 {
+				t.Errorf("%d of %d are not called whole: %v", len(unsure), rounds, unsure)
 			}
 		})
 	}

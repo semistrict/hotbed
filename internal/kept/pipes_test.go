@@ -9,6 +9,7 @@ import (
 )
 
 func TestLossyPipes(t *testing.T) {
+	t.Parallel()
 	bash := func(script string) []string { return []string{"bash", "-c", script} }
 	for _, tc := range []struct {
 		args    []string
@@ -55,6 +56,10 @@ func TestLossyPipes(t *testing.T) {
 		{bash("go build -o bin/hotbed-keep ./cmd/hotbed 2>&1 | tail -3"), "tail", "hotbed-keep go build -o bin/hotbed-keep ./cmd/hotbed 2>&1 | tail -3"},
 		{bash("make 2>&1 | ./install.sh hotbed-keep | grep x"), "grep", "hotbed-keep make 2>&1 | ./install.sh hotbed-keep | grep x"},
 		{bash("if true; then make 2>&1 | tail -n 20; fi"), "tail", "if true; then hotbed-keep make 2>&1 | tail -n 20; fi"},
+		{bash("source ./env.sh; build 2>&1 | grep x"), "grep", "source ./env.sh; build 2>&1 | hotbed-keep | grep x"},
+		{bash(`eval "$(env.sh)" && ./build 2>&1 | grep x`), "grep", `eval "$(env.sh)" && hotbed-keep ./build 2>&1 | grep x`},
+		// Nor is hotbed-keep found on a PATH of the command's own.
+		{bash("PATH=/usr/bin:/bin make 2>&1 | grep x"), "grep", "PATH=/usr/bin:/bin make 2>&1 | hotbed-keep | grep x"},
 		{bash("shopt 2>&1 | grep glob"), "grep", "shopt 2>&1 | hotbed-keep | grep glob"},
 		{[]string{"zsh", "-c", "whence -v make 2>&1 | grep x"}, "grep", "whence -v make 2>&1 | hotbed-keep | grep x"},
 		// A pipe that drops twice, or is in one that drops more.
@@ -77,6 +82,10 @@ func TestLossyPipes(t *testing.T) {
 		{bash("make 2>&1 | stdbuf -oL grep FAIL"), "grep", "hotbed-keep make 2>&1 | stdbuf -oL grep FAIL"},
 		{bash("make 2>&1 | timeout -k 5 60 env -u X A=$b LC_ALL=C nice -n 5 grep FAIL"), "grep",
 			"hotbed-keep make 2>&1 | timeout -k 5 60 env -u X A=$b LC_ALL=C nice -n 5 grep FAIL"},
+		// A filter that reads for a group.
+		{bash("make 2>&1 | { grep FAIL || true; }"), "grep", "hotbed-keep make 2>&1 | { grep FAIL || true; }"},
+		{bash("make 2>&1 | (echo failed:; grep FAIL | sort) | cat"), "grep", "hotbed-keep make 2>&1 | (echo failed:; grep FAIL | sort) | cat"},
+		{bash("fails() { grep FAIL; }; make 2>&1 | fails"), "grep", "fails() { grep FAIL; }; hotbed-keep make 2>&1 | fails"},
 		// hotbed-keep has the errors only where they go with the output.
 		{bash("hotbed-keep make 2>&1 >/dev/null | grep FAIL"), "grep", "hotbed-keep make 2>&1 >/dev/null | hotbed-keep | grep FAIL"},
 		{bash("make 2>&1 | hotbed-keep sort 2>&1 >out | grep FAIL"), "grep", "make 2>&1 | hotbed-keep sort 2>&1 >out | hotbed-keep | grep FAIL"},
@@ -103,6 +112,8 @@ func TestLossyPipes(t *testing.T) {
 		{bash("make 2>&1 | tee -a build.log"), "", ""},
 		{bash(`make 2>&1 | "hotbed-keep" | tail`), "", ""},
 		{bash(`make 2>&1 | tee "build.log" | tail`), "", ""},
+		{bash("make 2>&1 | stdbuf -oL tee build.log | tail"), "", ""},
+		{bash("make 2>&1 | { tee build.log; } | tail"), "", ""},
 		// Nothing is dropped, or it is but a filter's own errors.
 		{bash("make 2>&1 | tail -n +1"), "", ""},
 		{bash("make 2>&1 | tail -n+1"), "", ""},
@@ -123,6 +134,12 @@ func TestLossyPipes(t *testing.T) {
 		{bash(`cmd 2>&1 | grep pattern --quiet && echo ok`), "", ""},
 		{bash(`diff <(sort a 2>&1 | grep x) <(sort b 2>&1 | head -5)`), "", ""},
 		{bash(`make 2>&1 | grep WARN > warns.log`), "", ""},
+		{bash(`(make 2>&1 | grep WARN) > warns.log`), "", ""},
+		{bash(`for t in a b; do ./$t.sh 2>&1 | grep WARN; done >> warns.log`), "", ""},
+		{bash(`make 2>&1 | { grep WARN || true; } > warns.log`), "", ""},
+		{bash(`make 2>&1 | if grep -q WARN; then echo some; fi`), "", ""},
+		{bash(`make 2>&1 | { grep -q WARN && echo some; }`), "", ""},
+		{bash(`make 2>&1 | while read -r l; do echo "$l"; done`), "", ""},
 		// Not a shell script.
 		{[]string{"cargo", "test", "2>&1", "|", "grep", "x"}, "", ""},
 		{[]string{"bash", "script.sh"}, "", ""},
@@ -151,36 +168,41 @@ func TestLossyPipes(t *testing.T) {
 // Whatever the pipe, what LossyPipes says to run instead is a script that
 // loses nothing itself, with as many lines as it had.
 func TestKeepingIsNotLossy(t *testing.T) {
+	t.Parallel()
 	sources := []string{"make 2>&1 |", "make |&", "make 2>&1 >/dev/null |", "shopt |&", "(make; ./t.sh) 2>&1 |", "f 2>&1 |",
-		"(make 2>&1 | grep x; ls) 2>&1 |", "hotbed-keep make |&", "for i in 1 2; do make |& tail; done |&", "cat 2>&1 <<X |\nbody\nX\n"}
+		"(make 2>&1 | grep x; ls) 2>&1 |", "hotbed-keep make |&", "for i in 1 2; do make |& tail; done |&", "PATH=/bin make |&", "cat 2>&1 <<X |\nbody\nX\n"}
 	stages := []string{"", "grep x |", "grep x |&", "sort |&", "tee log |", "hotbed-keep sort |", "hotbed-keep sort 2>&1 >out |", "(make | tail) |&",
-		"{ make |& hotbed-keep grep x; } |"}
-	filters := []string{"tail", "env A=b hotbed-keep head", "(sort | tail) 2>&1 | head", "f"}
+		"{ make |& hotbed-keep grep x; } |", "{ grep x || true; } |&"}
+	filters := []string{"tail", "env A=b hotbed-keep head", "(sort | tail) 2>&1 | head", "f", "{ grep x || f; }"}
 	for _, source := range sources {
-		for _, a := range stages {
-			for _, b := range stages {
-				for _, filter := range filters {
-					script := "f() { make |& tail; }; " + strings.Join([]string{source, a, b, filter}, " ") + "\necho done"
-					args := []string{"bash", "-c", script}
-					_, keeping := LossyPipes(args)
-					args[2] = changed(args, keeping)
-					if _, err := syntax.NewParser().Parse(strings.NewReader(args[2]), ""); err != nil {
-						t.Errorf("%q does not parse: %v", args[2], err)
-					}
-					if again, _ := LossyPipes(args); again != nil {
-						t.Errorf("%q, for %q, is lossy too: %v", args[2], script, again)
-					}
-					if strings.ReplaceAll(strings.ReplaceAll(args[2], Name+" | ", ""), Name+" ", "") != strings.ReplaceAll(script, Name+" ", "") {
-						t.Errorf("%q changes more of %q than to keep what it drops", args[2], script)
+		t.Run(source, func(t *testing.T) {
+			t.Parallel()
+			for _, a := range stages {
+				for _, b := range stages {
+					for _, filter := range filters {
+						script := "f() { make |& tail; }; " + strings.Join([]string{source, a, b, filter}, " ") + "\necho done"
+						args := []string{"bash", "-c", script}
+						_, keeping := LossyPipes(args)
+						args[2] = changed(args, keeping)
+						if _, err := syntax.NewParser().Parse(strings.NewReader(args[2]), ""); err != nil {
+							t.Errorf("%q does not parse: %v", args[2], err)
+						}
+						if again, _ := LossyPipes(args); again != nil {
+							t.Errorf("%q, for %q, is lossy too: %v", args[2], script, again)
+						}
+						if strings.ReplaceAll(strings.ReplaceAll(args[2], Name+" | ", ""), Name+" ", "") != strings.ReplaceAll(script, Name+" ", "") {
+							t.Errorf("%q changes more of %q than to keep what it drops", args[2], script)
+						}
 					}
 				}
 			}
-		}
+		})
 	}
 }
 
 // hotbed-keep cannot run any of bash's own commands.
 func TestBuiltins(t *testing.T) {
+	t.Parallel()
 	out, err := exec.Command("bash", "-c", "compgen -b").Output()
 	must(t, err)
 	for name := range strings.FieldsSeq(string(out)) {

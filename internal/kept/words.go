@@ -12,6 +12,9 @@ import (
 // literal is what the shell makes of w, quotes and all: "" when only running
 // the script tells ($CC).
 func literal(w *syntax.Word) string {
+	if plain := w.Lit(); plain != "" && !strings.ContainsAny(plain, "\\~{") {
+		return plain // as nearly all are, and expanding one is slow
+	}
 	static := true
 	syntax.Walk(w, func(n syntax.Node) bool {
 		switch n.(type) {
@@ -175,15 +178,17 @@ func namesKeep(args []*syntax.Word) bool {
 	return runs && slices.ContainsFunc(args, func(w *syntax.Word) bool { return program(w) == Name })
 }
 
-// quiet are the programs with nothing to say on stderr that a script would
-// miss: the shell's own that hold it together, and those that only pass on
-// what comes down a pipe.
-var quiet = map[string]bool{
+// aside are the shell's own commands that hold a script together: they read
+// nothing that comes down a pipe, and have nothing to say on stderr that a
+// script would miss.
+var aside = map[string]bool{
 	":": true, "true": true, "false": true, "[": true, "test": true, "echo": true, "printf": true, "sleep": true,
 	"cd": true, "pushd": true, "popd": true, "set": true, "shift": true, "unset": true, "export": true, "trap": true,
-	"wait": true, "exit": true, "return": true, "break": true, "continue": true, "read": true, "umask": true, "ulimit": true,
-	"tee": true,
+	"wait": true, "exit": true, "return": true, "break": true, "continue": true, "umask": true, "ulimit": true,
 }
+
+// sources are the shell's own commands that run more of a script.
+var sources = map[string]bool{".": true, "source": true, "eval": true}
 
 // builtins are all of bash's own commands (compgen -b), which hotbed-keep
 // cannot run: there is no program of the name, or one that does not do the
