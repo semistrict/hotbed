@@ -1483,7 +1483,7 @@ Rent a server and make it a worker. It takes some 10 to 20 minutes: the provider
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `--plan` |  | A plan of hotbed cloud offers (default: Vultr's vbm-6c-32gb-amd, the EPYC 4245P; AWS's r8id.2xlarge). |
-| `--region` |  | Its region (default: Vultr's ewr, New Jersey; AWS's us-east-1). |
+| `--region` |  | Its region (default: Vultr's ewr, New Jersey; AWS's us-east-2, Ohio). |
 | `--idle-destroy-after` |  | How long it may have no work before it is deleted, such as 30m or 2h; 0 never (default 30m). Anything running on it counts as work, and its idle time starts only once all of it has ended: commands, dev servers, shells, base builds and freshens, forks and captures. |
 | `--provider` |  | Who to rent from: vultr (the default) or aws. |
 | `--max-lifetime` |  | Delete it this long after its order, whatever runs on it, such as 4h (default: 4h on AWS, at most 24h there; no limit on Vultr). It cannot be moved later: an AWS server also shuts itself down soon after, in case the controller cannot delete it. |

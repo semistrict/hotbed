@@ -123,7 +123,7 @@ default, a VM with nested virtualization) up to `r8id.metal-48xl`, production's 
 
 ```sh
 scripts/setup-aws-cloud.sh --profile PROFILE         # once: a narrow access key, given to the controller
-hotbed cloud create --provider aws --region us-east-2
+hotbed cloud create --provider aws                   # in us-east-2 unless --region says otherwise
 hotbed cloud ls                                      # its HOST, once ready
 hotbed run --node HOST --kvm -- cargo test           # a run on it
 hotbed cloud destroy HOST                            # when done; it is billed by the second

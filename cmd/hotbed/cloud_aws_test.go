@@ -454,7 +454,7 @@ func (c *cluster) cloudNodes(args ...string) []*pb.CloudNode {
 func (c *cluster) createAWS(args ...string) *pb.CloudNode {
 	c.t.Helper()
 	var n pb.CloudNode
-	c.ok(&n, append([]string{"cloud", "create", "--provider", "aws", "--region", "us-east-2"}, args...)...)
+	c.ok(&n, append([]string{"cloud", "create", "--provider", "aws"}, args...)...)
 	return &n
 }
 
@@ -494,7 +494,7 @@ func TestAWSCloudNodeLifecycle(t *testing.T) {
 	aws.set(func(f *fakeAWS) { f.noNetwork = nil })
 	var offers pb.ListCloudOffersResponse
 	c.ok(&offers, "cloud", "offers") // the one provider whose secret is set
-	if offers.DefaultRegion != "us-east-1" || offers.RegionNames["us-east-2"] != "Ohio" || len(offers.Offers) != 5 {
+	if len(offers.DefaultRegions) != 1 || offers.DefaultRegions["aws"] != "us-east-2" || offers.RegionNames["us-east-2"] != "Ohio" || len(offers.Offers) != 5 {
 		t.Fatalf("cloud offers: %+v", &offers)
 	}
 	for _, o := range offers.Offers {
@@ -795,7 +795,7 @@ func TestAWSCloudRefusals(t *testing.T) {
 		message string
 	}{
 		{[]string{"--provider", "gcp"}, api.CodeInvalidArgs, "no cloud provider is called gcp"},
-		{[]string{"--provider", "aws"}, api.CodeInvalidArgs, "r8id.2xlarge can't run a cloud node: the account has no default network there (aws ec2 create-default-vpc --region us-east-1)"},
+		{[]string{"--provider", "aws", "--region", "us-east-1"}, api.CodeInvalidArgs, "r8id.2xlarge can't run a cloud node: the account has no default network there (aws ec2 create-default-vpc --region us-east-1)"},
 		{[]string{"--provider", "aws", "--region", "us-east-2", "--plan", "r8id.metal-48xl"}, api.CodeInvalidArgs, "r8id.metal-48xl can't run a cloud node: it has 192 vCPUs, and the account may run 64 there"},
 		{[]string{"--provider", "aws", "--region", "eu-west-1"}, api.CodeProviderFailed, "aws has no r8id.2xlarge in stock in eu-west-1"},
 		{nil, api.CodeNotInitialized, "cloud nodes need the secret vultr"},
@@ -825,7 +825,7 @@ func TestAWSCloudMetal(t *testing.T) {
 	c, aws := newAWSCluster(t)
 	aws.set(func(f *fakeAWS) { f.noNetwork = nil })
 	var n pb.CloudNode
-	c.ok(&n, "cloud", "create", "--provider", "aws", "--plan", "r8id.metal-48xl")
+	c.ok(&n, "cloud", "create", "--provider", "aws", "--region", "us-east-1", "--plan", "r8id.metal-48xl")
 	if n.Region != "us-east-1" || n.HourlyUsd != 15.96672 || n.DeleteAt == nil {
 		t.Fatalf("cloud create of a metal server made %+v", &n)
 	}
@@ -972,7 +972,7 @@ func TestCloudOffersWithoutOneProvider(t *testing.T) {
 	c.okIn(fakeAwsSecret, nil, "cloud", "set-secret", "aws", "--file", "-")
 	var offers pb.ListCloudOffersResponse
 	c.ok(&offers, "cloud", "offers")
-	if len(offers.Unavailable) != 0 || offers.DefaultRegion != "ewr" || len(offers.Offers) != 5 {
+	if len(offers.Unavailable) != 0 || offers.DefaultRegions["vultr"] != "ewr" || offers.DefaultRegions["aws"] != "us-east-2" || len(offers.Offers) != 5 {
 		t.Fatalf("cloud offers of both providers: %+v", &offers)
 	}
 
@@ -981,7 +981,7 @@ func TestCloudOffersWithoutOneProvider(t *testing.T) {
 	c.clock.advance(api.OnlineWindow + time.Second)
 	c.ok(&offers, "cloud", "offers")
 	if len(offers.Unavailable) != 1 || offers.Unavailable[0].Provider != "vultr" || !strings.HasPrefix(offers.Unavailable[0].Error, "no worker is online") ||
-		offers.DefaultRegion != "us-east-1" || len(offers.Offers) != 3 {
+		len(offers.DefaultRegions) != 1 || offers.DefaultRegions["aws"] != "us-east-2" || len(offers.Offers) != 3 {
 		t.Fatalf("cloud offers with Vultr out of reach: %+v", &offers)
 	}
 	code, out, stderr := c.hotbed("cloud", "offers")

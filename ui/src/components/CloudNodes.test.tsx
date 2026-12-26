@@ -167,13 +167,13 @@ describe("CreateCloudNodeDialog", () => {
     qc.setQueryData(
       ["cloud-offers", ""],
       create(ListCloudOffersResponseSchema, {
-        defaultRegion: "ewr",
+        defaultRegions: { vultr: "ewr" },
         regionNames: { ewr: "New Jersey", ams: "Amsterdam" },
         defaultPlans: { ewr: "vbm-6c-32gb-amd", ams: "vbm-24c-256gb-amd" },
         offers: [
-          create(CloudOfferSchema, { plan: "vbm-6c-32gb", cpuModel: "E-2286G", cores: 6, threads: 12, ramGib: 32, disks: "2x960GB SSD", hourlyUsd: 0.253, regions: ["ewr"] }),
-          create(CloudOfferSchema, { plan: "vbm-6c-32gb-amd", cpuModel: "EPYC 4245P", cores: 6, threads: 12, ramGib: 32, disks: "2x960GB NVMe", hourlyUsd: 0.41, regions: ["ewr", "ams"] }),
-          create(CloudOfferSchema, { plan: "vbm-24c-256gb-amd", cpuModel: "EPYC 7443P", cores: 24, threads: 48, ramGib: 256, disks: "2x960GB NVMe", hourlyUsd: 1.023, regions: ["ams"] }),
+          create(CloudOfferSchema, { provider: "vultr", plan: "vbm-6c-32gb", cpuModel: "E-2286G", cores: 6, threads: 12, ramGib: 32, disks: "2x960GB SSD", hourlyUsd: 0.253, regions: ["ewr"] }),
+          create(CloudOfferSchema, { provider: "vultr", plan: "vbm-6c-32gb-amd", cpuModel: "EPYC 4245P", cores: 6, threads: 12, ramGib: 32, disks: "2x960GB NVMe", hourlyUsd: 0.41, regions: ["ewr", "ams"] }),
+          create(CloudOfferSchema, { provider: "vultr", plan: "vbm-24c-256gb-amd", cpuModel: "EPYC 7443P", cores: 24, threads: 48, ramGib: 256, disks: "2x960GB NVMe", hourlyUsd: 1.023, regions: ["ams"] }),
         ],
       }),
     );
@@ -196,7 +196,7 @@ describe("CreateCloudNodeDialog for a reserved plan", () => {
     qc.setQueryData(
       ["cloud-offers", ""],
       create(ListCloudOffersResponseSchema, {
-        defaultRegion: "us-east-2",
+        defaultRegions: { aws: "us-east-2" },
         defaultPlans: { "us-east-2": "r8id.2xlarge" },
         unavailable: [{ provider: "vultr", error: "no worker is online to reach Vultr through" }],
         offers: [
@@ -211,25 +211,79 @@ describe("CreateCloudNodeDialog for a reserved plan", () => {
   });
 });
 
+describe("two providers", () => {
+  const offersOf = (defaultRegions: Record<string, string>) => create(ListCloudOffersResponseSchema, {
+    defaultRegions,
+    regionNames: { ewr: "New Jersey", "us-east-2": "Ohio" },
+    defaultPlans: { ewr: "vbm-6c-32gb-amd", "us-east-2": "r8id.2xlarge" },
+    offers: [
+      create(CloudOfferSchema, { provider: "vultr", plan: "vbm-6c-32gb-amd", hourlyUsd: 0.41, regions: ["ewr"] }),
+      create(CloudOfferSchema, { provider: "aws", plan: "r8id.2xlarge", hourlyUsd: 0.665, regions: ["us-east-2"] }),
+    ],
+    omitted: [
+      { provider: "vultr", plan: "vbm-6c-32gb", reason: "too few address bits", regions: ["ewr"] },
+      { provider: "aws", plan: "r8id.metal-48xl", reason: "it has 192 vCPUs", regions: ["us-east-2"] },
+      { provider: "aws", plan: "c8id.metal-48xl", reason: "no default network there", regions: ["us-east-1"] },
+    ],
+  });
+  const offers = offersOf({ vultr: "ewr", aws: "us-east-2" });
+  // It opens on the provider listed first.
+  const dialog = (data: typeof offers) => {
+    const qc = new QueryClient();
+    qc.setQueryData(["cloud-offers", ""], data);
+    return render(qc, <CreateCloudNodeDialog open onOpenChange={vi.fn()} />);
+  };
+  const onVultr = dialog(offers);
+  const onAws = dialog(offersOf({ aws: "us-east-2", vultr: "ewr" }));
+
+  it("names every provider, whichever one's plans are shown", () => {
+    for (const html of [onVultr, onAws]) {
+      expect(html).toMatch(/role="tab"[^>]*>vultr</);
+      expect(html).toMatch(/role="tab"[^>]*>aws</);
+    }
+  });
+
+  it("lists the chosen provider's regions and plans alone, from its own default region", () => {
+    expect(onVultr).toContain('data-select-value="ewr"');
+    expect(onVultr).toContain("Rent for $0.410/h");
+    expect(onVultr).not.toContain("r8id.2xlarge");
+    expect(onVultr).not.toContain("Ohio");
+    expect(onAws).toContain('data-select-value="us-east-2"');
+    expect(onAws).toContain("Ohio (us-east-2)");
+    expect(onAws).toContain("Rent for $0.665/h");
+    expect(onAws).not.toContain("vbm-6c-32gb-amd");
+    expect(onAws).not.toContain("New Jersey");
+  });
+
+  it("counts the plans that can't be rented in the chosen region", () => {
+    expect(onAws).toContain("Plans you can&#x27;t rent here (1)");
+  });
+
+  it("keeps each provider's plans apart in every region too", () => {
+    expect(cloudChoices(offers, "vultr", ALL_REGIONS).choices.map((c) => c.key)).toEqual(["vbm-6c-32gb-amd@ewr"]);
+    expect(cloudChoices(offers, "aws", ALL_REGIONS)).toMatchObject({ choices: [{ key: "r8id.2xlarge@us-east-2" }], defaultKey: "r8id.2xlarge@us-east-2" });
+  });
+});
+
 describe("cloudChoices", () => {
   const offers = create(ListCloudOffersResponseSchema, {
-    defaultRegion: "ewr",
+    defaultRegions: { vultr: "ewr" },
     regionNames: { ewr: "New Jersey", ams: "Amsterdam", lax: "Los Angeles" },
     defaultPlans: { ewr: "vbm-6c-32gb-amd", ams: "vbm-6c-32gb-amd", lax: "vbm-24c-256gb-amd" },
     offers: [
-      create(CloudOfferSchema, { plan: "vbm-6c-32gb-amd", cpuModel: "EPYC 4245P", hourlyUsd: 0.41, regions: ["ewr", "ams"] }),
-      create(CloudOfferSchema, { plan: "vbm-24c-256gb-amd", cpuModel: "EPYC 7443P", hourlyUsd: 1.023, regions: ["lax", "ams"] }),
+      create(CloudOfferSchema, { provider: "vultr", plan: "vbm-6c-32gb-amd", cpuModel: "EPYC 4245P", hourlyUsd: 0.41, regions: ["ewr", "ams"] }),
+      create(CloudOfferSchema, { provider: "vultr", plan: "vbm-24c-256gb-amd", cpuModel: "EPYC 7443P", hourlyUsd: 1.023, regions: ["lax", "ams"] }),
     ],
   });
 
   it("lists one region's plans, its default plan the default", () => {
-    const { choices, defaultKey } = cloudChoices(offers, "lax");
+    const { choices, defaultKey } = cloudChoices(offers, "vultr", "lax");
     expect(choices.map((c) => c.key)).toEqual(["vbm-24c-256gb-amd@lax"]);
     expect(defaultKey).toBe("vbm-24c-256gb-amd@lax");
   });
 
   it("lists every plan in every region it is in stock in, cheapest first and then by city, with the default region's default plan the default", () => {
-    const { choices, defaultKey } = cloudChoices(offers, ALL_REGIONS);
+    const { choices, defaultKey } = cloudChoices(offers, "vultr", ALL_REGIONS);
     expect(choices.map((c) => c.key)).toEqual(["vbm-6c-32gb-amd@ams", "vbm-6c-32gb-amd@ewr", "vbm-24c-256gb-amd@ams", "vbm-24c-256gb-amd@lax"]);
     expect(defaultKey).toBe("vbm-6c-32gb-amd@ewr");
   });

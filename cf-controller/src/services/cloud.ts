@@ -351,7 +351,9 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 			// One that can't be asked hides no other's plans; none at all is an error.
 			if (listed.length === 0) throw failed[0].reason;
 			return create(ListCloudOffersResponseSchema, {
-				defaultRegion: listed[0].policy.defaultRegion,
+				defaultRegions: Object.fromEntries(
+					listed.map(({ policy }) => [policy.name, policy.defaultRegion]),
+				),
 				regionNames: Object.assign({}, ...listed.map((l) => l.regionNames)) as Record<
 					string,
 					string

@@ -9813,8 +9813,8 @@ message UnavailableCloudProvider {
 message ListCloudOffersResponse {
   // Cheapest first.
   repeated CloudOffer offers = 1;
-  // The region cloud create takes when none is named.
-  string default_region = 2;
+  reserved 2;
+  reserved "default_region";
   // Each region's city, by its code: ewr is New Jersey.
   map<string, string> region_names = 3;
   // The plan cloud create takes in each region when none is named: the
@@ -9826,13 +9826,16 @@ message ListCloudOffersResponse {
   // The providers that could not be asked, whose plans are missing here. A
   // provider asked for by name, or the only one, fails the call instead.
   repeated UnavailableCloudProvider unavailable = 6;
+  // The region cloud create takes when none is named, by provider: of each
+  // whose plans are here.
+  map<string, string> default_regions = 7;
 }
 
 message CreateCloudNodeRequest {
   // A plan of hotbed cloud offers (default: Vultr's vbm-6c-32gb-amd, the
   // EPYC 4245P; AWS's r8id.2xlarge).
   string plan = 1;
-  // Its region (default: Vultr's ewr, New Jersey; AWS's us-east-1).
+  // Its region (default: Vultr's ewr, New Jersey; AWS's us-east-2, Ohio).
   string region = 2;
   // How long it may have no work before it is deleted, such as 30m or 2h;
   // 0 never (default 30m). Anything running on it counts as work, and its

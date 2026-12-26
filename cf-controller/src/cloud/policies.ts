@@ -92,9 +92,10 @@ export const CLOUD_POLICIES: Record<CloudProviderName, CloudPolicy> = {
 		secretHelp:
 			"An AWS access key that can do no more than cloud nodes need (scripts/setup-aws-cloud.sh makes one): AWS_ACCESS_KEY_ID= and AWS_SECRET_ACCESS_KEY= lines.",
 		secretSource: "scripts/setup-aws-cloud.sh makes one and sets it",
-		// The one region of the user's account whose vCPU limit (260) allows
-		// a metal server (192), 2026-12-25.
-		defaultRegion: "us-east-1",
+		// Where the default plan can be had. Metal needs us-east-1, the one
+		// region whose vCPU limit (260) allows its 192, and that has no default
+		// network yet (2026-12-26).
+		defaultRegion: "us-east-2",
 		preferredPlans: ["r8id.2xlarge"],
 		reserved: true,
 		// The user's choice, 2026-12-25: metal is $16 an hour.

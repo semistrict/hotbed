@@ -1,6 +1,6 @@
 import { ConnectError } from "@connectrpc/connect";
 import { Link } from "@tanstack/react-router";
-import { Clock, Cloud, Plus, Trash2 } from "lucide-react";
+import { ChevronRight, Clock, Cloud, Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
@@ -14,9 +14,11 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CloudNodeState, ErrorInfoSchema, type CloudNode, type CloudOffer, type ListCloudOffersResponse } from "../api";
 import { cloudStateLabel, useCloudNodes, useCloudOffers, useCreateCloudNode, useDestroyCloudNode, useUpdateCloudNode, usd } from "../lib/cloud";
 import { durationMs } from "../lib/ciTiming";
@@ -260,38 +262,57 @@ export interface CloudChoice {
 }
 
 /**
- * The plans offered in region, or with ALL_REGIONS a row for each plan in each region it is in
- * stock in, cheapest first; and the key of the one cloud create takes by default there.
+ * The provider's plans offered in region, or with ALL_REGIONS a row for each plan in each region it
+ * is in stock in, cheapest first; and the key of the one cloud create takes by default there.
  */
-export function cloudChoices(data: ListCloudOffersResponse | undefined, region: string): { choices: CloudChoice[]; defaultKey: string } {
+export function cloudChoices(
+  data: ListCloudOffersResponse | undefined,
+  provider: string,
+  region: string,
+): { choices: CloudChoice[]; defaultKey: string } {
   const all = region === ALL_REGIONS;
   const city = (r: string) => data?.regionNames[r] ?? r;
-  const choices = (data?.offers ?? []).flatMap((o) =>
+  const offers = (data?.offers ?? []).filter((o) => o.provider === provider);
+  const choices = offers.flatMap((o) =>
     (all ? o.regions : o.regions.filter((r) => r === region)).map((r) => ({ key: `${o.plan}@${r}`, offer: o, region: r })),
   );
   if (all) choices.sort((a, b) => a.offer.hourlyUsd - b.offer.hourlyUsd || city(a.region).localeCompare(city(b.region)));
-  const defaultIn = all ? (data?.defaultRegion ?? "") : region;
+  const defaultIn = all ? (data?.defaultRegions[provider] ?? "") : region;
   return { choices, defaultKey: `${data?.defaultPlans[defaultIn] ?? ""}@${defaultIn}` };
 }
 
 export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const offers = useCloudOffers("", open);
   const create = useCreateCloudNode();
+  const [picked, setPicked] = useState("");
   const [region, setRegion] = useState("");
   const [pick, setPick] = useState("");
   const [idle, setIdle] = useState("30m");
 
   const regionNames = offers.data?.regionNames ?? {};
   const cityOf = (r: string) => regionNames[r] ?? r;
-  const defaultRegion = offers.data?.defaultRegion ?? "";
+  const defaultRegions = offers.data?.defaultRegions ?? {};
+  const providers = Object.keys(defaultRegions);
+  const provider = providers.includes(picked) ? picked : (providers[0] ?? "");
+  const defaultRegion = defaultRegions[provider] ?? "";
   const chosenRegion = region || defaultRegion;
   const regions = useMemo(() => {
-    const set = new Set((offers.data?.offers ?? []).flatMap((o) => o.regions));
-    if (offers.data?.defaultRegion) set.add(offers.data.defaultRegion);
+    const set = new Set((offers.data?.offers ?? []).filter((o) => o.provider === provider).flatMap((o) => o.regions));
+    if (defaultRegion) set.add(defaultRegion);
     return [...set].sort((a, b) => (regionNames[a] ?? a).localeCompare(regionNames[b] ?? b));
-  }, [offers.data, regionNames]);
-  const { choices, defaultKey } = cloudChoices(offers.data, chosenRegion);
+  }, [offers.data, regionNames, provider, defaultRegion]);
+  const { choices, defaultKey } = cloudChoices(offers.data, provider, chosenRegion);
+  const omitted = (offers.data?.omitted ?? []).filter(
+    (o) => o.provider === provider && (chosenRegion === ALL_REGIONS || o.regions.includes(chosenRegion)),
+  );
   const chosen = choices.find((c) => c.key === pick) ?? choices.find((c) => c.key === defaultKey) ?? choices[0];
+
+  function pickProvider(next: string) {
+    setPicked(next);
+    setRegion("");
+    setPick("");
+    create.reset();
+  }
 
   function close(next: boolean) {
     if (!next && create.isPending) return;
@@ -313,7 +334,7 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
         <DialogHeader>
           <DialogTitle>Add a cloud node</DialogTitle>
           <DialogDescription>
-            Rents a server, which sets itself up and joins as a worker in some 10 to 20 minutes.
+            Rents a server, which sets itself up and joins as a worker within some 20 minutes.
           </DialogDescription>
         </DialogHeader>
         {offers.isLoading ? (
@@ -332,6 +353,18 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
                 {u.provider}'s plans are missing: {u.error}
               </p>
             ))}
+            <div className="space-y-1.5">
+              <span className="eyebrow block">rent from</span>
+              <Tabs value={provider} onValueChange={(v) => pickProvider(String(v))}>
+                <TabsList aria-label="Rent from" className="border border-border bg-card/70">
+                  {providers.map((p) => (
+                    <TabsTrigger key={p} value={p} disabled={create.isPending} className="px-3 font-mono text-[12px]">
+                      {p}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </Tabs>
+            </div>
             <label className="block space-y-1.5">
               <span className="eyebrow">region</span>
               <Select
@@ -380,6 +413,24 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
                     </button>
                   ))}
                 </div>
+              )}
+              {omitted.length > 0 && (
+                <Collapsible>
+                  <CollapsibleTrigger className="group flex cursor-pointer items-center gap-1 font-mono text-[11px] text-muted-foreground hover:text-foreground">
+                    <ChevronRight className="size-3 transition-transform group-data-panel-open:rotate-90" />
+                    {`Plans you can't rent${chosenRegion === ALL_REGIONS ? "" : " here"} (${new Set(omitted.map((o) => o.plan)).size})`}
+                  </CollapsibleTrigger>
+                  <CollapsibleContent>
+                    <ul className="mt-1.5 max-h-40 space-y-1.5 overflow-y-auto font-mono text-[10.5px] text-muted-foreground">
+                      {omitted.map((o) => (
+                        <li key={`${o.plan}@${o.regions.join()}`}>
+                          <span className="text-foreground">{o.plan}</span>
+                          {chosenRegion === ALL_REGIONS && ` · ${o.regions.join(", ")}`}: {o.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  </CollapsibleContent>
+                </Collapsible>
               )}
             </fieldset>
             <label className="block space-y-1.5">
