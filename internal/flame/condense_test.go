@@ -119,3 +119,37 @@ func TestCondenseLosesNoSamples(t *testing.T) {
 		}
 	}
 }
+
+func TestCondenseStacksMatchesCondenseAndMapsSources(t *testing.T) {
+	in := []*pb.FoldedStack{
+		{Frames: []uint32{1, 10, 20}, Samples: 40, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{1, 10, 21, 30}, Samples: 2, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{1, 10, 21, 31}, Samples: 1, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{1, 10, 22}, Samples: 2, LeafType: "native", Comm: "rustc"},
+		{Frames: []uint32{2, 10}, Samples: 30, LeafType: "native", Comm: "ld"},
+		{Frames: []uint32{3, 11}, Samples: 1, LeafType: "native", Comm: "sh"},
+	}
+	var weighted []Weighted
+	for _, st := range in {
+		weighted = append(weighted, weigh(st.Comm, float64(st.Samples), st.Frames...))
+	}
+	for _, limit := range []int{1, 2, 4, 6} {
+		want := Round(Condense(slices.Clone(weighted), limit, rareID))
+		got, origToOut := CondenseStacks(in, limit, rareID)
+		if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+			t.Errorf("limit %d (-Condense +CondenseStacks):\n%s", limit, diff)
+		}
+		if len(origToOut) != len(in) {
+			t.Fatalf("limit %d: origToOut len = %d, want %d", limit, len(origToOut), len(in))
+		}
+		sums := make([]int64, len(got))
+		for i, outIdx := range origToOut {
+			sums[outIdx] += in[i].Samples
+		}
+		for i, st := range got {
+			if sums[i] != st.Samples {
+				t.Errorf("limit %d: output stack %d samples = %d, mapped source sum = %d", limit, i, st.Samples, sums[i])
+			}
+		}
+	}
+}

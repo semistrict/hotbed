@@ -122,3 +122,137 @@ func (c *condenser) condense(stacks []Weighted, at int) {
 		c.out = append(c.out, Weighted{StackKey: k, Samples: samples})
 	}
 }
+
+// CondenseStacks condenses integer-sampled stacks to about limit stacks at
+// most using the same prefix-cutting rule as Condense, keeping every sample
+// and returning (out, origToOut) where out is sorted most-sampled first (ties
+// by frames, comm, leafType) and origToOut[i] is the index in out that
+// received stacks[i]'s samples.
+func CondenseStacks(stacks []*pb.FoldedStack, limit int, rare uint32) ([]*pb.FoldedStack, []int) {
+	if len(stacks) == 0 {
+		return nil, nil
+	}
+	limit = max(limit, 1)
+	type item struct {
+		key     StackKey
+		samples int64
+		pos     int // index in cur before sorting
+	}
+	cur := make([]item, len(stacks))
+	origToCur := make([]int, len(stacks))
+	total := 0.0
+	for i, st := range stacks {
+		var kb []byte
+		for _, id := range st.Frames {
+			kb = AppendID(kb, id)
+		}
+		cur[i] = item{
+			key:     StackKey{Frames: string(kb), LeafType: st.LeafType, Comm: st.Comm},
+			samples: st.Samples,
+			pos:     i,
+		}
+		origToCur[i] = i
+		total += float64(st.Samples)
+	}
+	rareBytes := string(AppendID(nil, rare))
+	least := 0.5
+	for {
+		slices.SortFunc(cur, func(a, b item) int {
+			return cmp.Or(cmp.Compare(a.key.Frames, b.key.Frames), cmp.Compare(a.key.Comm, b.key.Comm), cmp.Compare(a.key.LeafType, b.key.LeafType))
+		})
+		stepMap := make([]int, len(cur))
+		var nextCur []item
+		var walk func(slice []item, at int)
+		walk = func(slice []item, at int) {
+			var cutIdx map[StackKey]int
+			for len(slice) > 0 {
+				if len(slice[0].key.Frames) == at {
+					outIdx := len(nextCur)
+					whole := item{key: slice[0].key, samples: slice[0].samples, pos: outIdx}
+					stepMap[slice[0].pos] = outIdx
+					for slice = slice[1:]; len(slice) > 0 && slice[0].key == whole.key; slice = slice[1:] {
+						whole.samples += slice[0].samples
+						stepMap[slice[0].pos] = outIdx
+					}
+					nextCur = append(nextCur, whole)
+					continue
+				}
+				next := slice[0].key.Frames[at : at+frameLen]
+				n := 0
+				var samples int64
+				for n < len(slice) && slice[n].key.Frames[at:at+frameLen] == next {
+					samples += slice[n].samples
+					n++
+				}
+				alike := slice[:n]
+				slice = slice[n:]
+				if float64(samples) >= least && next != rareBytes {
+					walk(alike, at+frameLen)
+					continue
+				}
+				if cutIdx == nil {
+					cutIdx = map[StackKey]int{}
+				}
+				for _, st := range alike {
+					k := StackKey{Frames: st.key.Frames[:at] + rareBytes, LeafType: st.key.LeafType}
+					if at > 0 {
+						k.Comm = st.key.Comm
+					}
+					outIdx, ok := cutIdx[k]
+					if !ok {
+						outIdx = len(nextCur)
+						cutIdx[k] = outIdx
+						nextCur = append(nextCur, item{key: k, pos: outIdx})
+					}
+					nextCur[outIdx].samples += st.samples
+					stepMap[st.pos] = outIdx
+				}
+			}
+		}
+		walk(cur, 0)
+		for i, cIdx := range origToCur {
+			origToCur[i] = stepMap[cIdx]
+		}
+		cur = nextCur
+		if len(cur) <= limit || least > total {
+			break
+		}
+		least = max(2*least, total/float64(4*limit))
+	}
+
+	type outEntry struct {
+		curIdx int
+		stack  *pb.FoldedStack
+	}
+	entries := make([]outEntry, len(cur))
+	for i, it := range cur {
+		entries[i] = outEntry{
+			curIdx: i,
+			stack: &pb.FoldedStack{
+				Frames:   IDs(it.key.Frames),
+				Samples:  it.samples,
+				LeafType: it.key.LeafType,
+				Comm:     it.key.Comm,
+			},
+		}
+	}
+	slices.SortFunc(entries, func(a, b outEntry) int {
+		return cmp.Or(
+			cmp.Compare(b.stack.Samples, a.stack.Samples),
+			slices.Compare(a.stack.Frames, b.stack.Frames),
+			cmp.Compare(a.stack.Comm, b.stack.Comm),
+			cmp.Compare(a.stack.LeafType, b.stack.LeafType),
+		)
+	})
+	curToFinal := make([]int, len(cur))
+	out := make([]*pb.FoldedStack, len(entries))
+	for i, e := range entries {
+		curToFinal[e.curIdx] = i
+		out[i] = e.stack
+	}
+	origToOut := make([]int, len(stacks))
+	for i, cIdx := range origToCur {
+		origToOut[i] = curToFinal[cIdx]
+	}
+	return out, origToOut
+}

@@ -137,4 +137,63 @@ describe("queryProfile, as internal/profiler.QueryProfile", () => {
 		const actualBytes = toBinary(CommandProfileSchema, queried).byteLength;
 		expect(profileSizeUpperBound(queried)).toBeGreaterThanOrEqual(actualBytes);
 	});
+
+	it("condenses rare stacks into [rare stacks] without losing samples or listing [rare stacks] in topFunctions (#20192)", () => {
+		const frames = [
+			create(ProfileFrameSchema, { name: "rustc::main", frameType: "native" }),
+			create(ProfileFrameSchema, { name: "rustc::codegen", frameType: "native" }),
+			create(ProfileFrameSchema, { name: "rustc::typeck", frameType: "native" }),
+		];
+		const stacks = [];
+		const b0Idx: number[] = [];
+		const b0Cnt: bigint[] = [];
+		for (let i = 0; i < 40; i++) {
+			const leafId = frames.length;
+			frames.push(create(ProfileFrameSchema, { name: `leaf_${i}`, frameType: "native" }));
+			const caller = i < 20 ? 1 : 2;
+			stacks.push(
+				create(FoldedStackSchema, {
+					frames: [0, caller, leafId],
+					samples: 1n,
+					leafType: "native",
+					comm: "rustc",
+				}),
+			);
+			b0Idx.push(i);
+			b0Cnt.push(1n);
+		}
+		const prof = create(CommandProfileSchema, {
+			commandId: "cmd-condense",
+			totalSamples: 40n,
+			frames,
+			stacks,
+			buckets: [
+				create(ProfileBucketSchema, {
+					t: 5000n,
+					samples: 40n,
+					userSamples: 40n,
+					topFrame: 1,
+					durationMs: 5000n,
+					stackIndexes: b0Idx,
+					stackSamples: b0Cnt,
+				}),
+			],
+		});
+
+		const out = queryProfile(prof, create(GetProfileRequestSchema, { limit: 4 }));
+		expect(out.stacks.length).toBeLessThanOrEqual(4);
+		const totalOut = out.stacks.reduce((acc, s) => acc + s.samples, 0n);
+		expect(totalOut).toBe(40n);
+		expect(out.stacks.map((s) => s.frames.map((id) => out.frames[id]?.name).join(";"))).toEqual([
+			"rustc::main;rustc::codegen;[rare stacks]",
+			"rustc::main;rustc::typeck;[rare stacks]",
+		]);
+		expect(out.buckets[0]!.stackSamples.reduce((acc, n) => acc + n, 0n)).toBe(40n);
+
+		// Re-querying the condensed profile must not surface [rare stacks] in topFunctions.
+		const requeried = queryProfile(out, create(GetProfileRequestSchema, {}));
+		expect(
+			requeried.topFunctions.some((fn) => requeried.frames[fn.frame]?.name === "[rare stacks]"),
+		).toBe(false);
+	});
 });

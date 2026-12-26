@@ -214,24 +214,36 @@ func TestProfileOfDeepStacksListsFramesOnce(t *testing.T) {
 	status := &pb.ProfilerStatus{Active: true}
 
 	snap := s.Snapshot("tlc0000000", status)
-	if len(snap.Stacks) != maxSnapshotStack {
-		t.Fatalf("snapshot has %d stacks, want %d", len(snap.Stacks), maxSnapshotStack)
+	if len(snap.Stacks) == 0 || len(snap.Stacks) > maxSnapshotStack {
+		t.Fatalf("snapshot has %d stacks, want 1..%d", len(snap.Stacks), maxSnapshotStack)
 	}
 	if size := proto.Size(snap); size > 512<<10 {
 		t.Fatalf("snapshot of %d stacks is %d bytes, want at most 512 KiB", len(snap.Stacks), size)
 	}
-	if got := len(strings.Split(flame.Fold(snap.Frames, snap.Stacks[0]), ";")); got != 150 {
-		t.Fatalf("first stack has %d frames, want 150", got)
+	var snapSum int64
+	for _, st := range snap.Stacks {
+		snapSum += st.Samples
+	}
+	if snapSum != snap.MatchedSamples {
+		t.Fatalf("snapshot stacks sum to %d samples, want all %d", snapSum, snap.MatchedSamples)
 	}
 
 	reply := s.Query("tlc0000000", &pb.GetProfileRequest{Target: &pb.GetProfileRequest_CommandId{CommandId: "tlc0000000"}}, true, status)
-	if len(reply.Stacks) != 200 || len(reply.TopFunctions) != 200 {
-		t.Fatalf("reply has %d stacks and %d functions, want 200 of each", len(reply.Stacks), len(reply.TopFunctions))
+	if len(reply.Stacks) == 0 || len(reply.Stacks) > 200 || len(reply.TopFunctions) != 200 {
+		t.Fatalf("reply has %d stacks and %d functions, want 1..200 stacks and 200 functions", len(reply.Stacks), len(reply.TopFunctions))
+	}
+	var replySum int64
+	for _, st := range reply.Stacks {
+		replySum += st.Samples
+	}
+	if replySum != reply.MatchedSamples {
+		t.Fatalf("reply stacks sum to %d samples, want all %d", replySum, reply.MatchedSamples)
 	}
 }
 
 // When even listed once the frames of the stacks asked for would outgrow
-// MaxProfileBytes, the least sampled stacks give way.
+// MaxProfileBytes, the least sampled stacks condense into [rare stacks]
+// without losing samples (#20192).
 func TestProfileOverBudgetDropsLeastSampledStacks(t *testing.T) {
 	s := NewStore(20)
 	// Every frame of every stack distinct: 45 KB a stack, however listed.
@@ -242,17 +254,85 @@ func TestProfileOverBudgetDropsLeastSampledStacks(t *testing.T) {
 	if size := proto.Size(snap); size > MaxProfileBytes {
 		t.Fatalf("snapshot is %d bytes, over %d", size, MaxProfileBytes)
 	}
-	// Halving 300 stacks: 150, 75, 37, 18 (820 KB) fits.
-	if len(snap.Stacks) != 18 {
-		t.Fatalf("snapshot kept %d stacks, want 18", len(snap.Stacks))
+	if len(snap.Stacks) == 0 || len(snap.Stacks) > 20 {
+		t.Fatalf("snapshot kept %d stacks, want <= 20 to fit %d bytes", len(snap.Stacks), MaxProfileBytes)
 	}
-	for i, st := range snap.Stacks {
-		if st.Samples != int64(300-i) {
-			t.Fatalf("stack %d has %d samples, want the %dth most sampled (%d)", i, st.Samples, i+1, 300-i)
+	var sum int64
+	hasRare := false
+	for _, st := range snap.Stacks {
+		sum += st.Samples
+		if len(st.Frames) > 0 && flame.IsRare(snap.Frames[st.Frames[len(st.Frames)-1]]) {
+			hasRare = true
 		}
 	}
-	if want := int64(300 * 301 / 2); snap.MatchedSamples != want || snap.TotalSamples != want {
-		t.Fatalf("matched %d of %d samples, want all %d", snap.MatchedSamples, snap.TotalSamples, want)
+	want := int64(300 * 301 / 2)
+	if snap.MatchedSamples != want || snap.TotalSamples != want || sum != want {
+		t.Fatalf("samples matched=%d total=%d stackSum=%d, want all %d", snap.MatchedSamples, snap.TotalSamples, sum, want)
+	}
+	if !hasRare {
+		t.Fatal("expected over-budget snapshot to fold tail stacks into [rare stacks]")
+	}
+	for _, fn := range snap.TopFunctions {
+		if flame.IsRare(snap.Frames[fn.Frame]) {
+			t.Fatalf("TopFunctions unexpectedly included [rare stacks]: %+v", fn)
+		}
+	}
+}
+
+func TestSnapshotCondensesRareStacksAndPreservesWindowBuckets(t *testing.T) {
+	s := NewStore(99)
+	t0 := time.UnixMilli(1_795_300_000_000 / bucketDurationMs * bucketDurationMs)
+	// Record 800 unique stacks across 2 buckets under 2 shared callers so the
+	// 500-stack snapshot must condense rare tails while keeping callers' shares
+	// and per-bucket window totals intact (#20192).
+	for b := range 2 {
+		ts := t0.Add(time.Duration(b) * bucketDurationMs * time.Millisecond)
+		for i := range 400 {
+			caller := "rustc::codegen"
+			if i >= 200 {
+				caller = "rustc::typeck"
+			}
+			s.Record(Sample{
+				CommandID: "condense01",
+				Timestamp: ts,
+				Comm:      "rustc",
+				Frames: []ResolvedFrame{
+					{Name: "rustc::main", FrameType: "native"},
+					{Name: caller, FrameType: "native"},
+					{Name: fmt.Sprintf("leaf_%d_%d", b, i), FrameType: "native"},
+				},
+			})
+		}
+	}
+	snap := s.Snapshot("condense01", &pb.ProfilerStatus{Active: true})
+	if len(snap.Stacks) == 0 || len(snap.Stacks) > maxSnapshotStack {
+		t.Fatalf("snapshot has %d stacks, want 1..%d", len(snap.Stacks), maxSnapshotStack)
+	}
+	var totalStackSamples int64
+	for _, st := range snap.Stacks {
+		totalStackSamples += st.Samples
+	}
+	if totalStackSamples != 800 {
+		t.Fatalf("condensed snapshot stack sum = %d, want all 800", totalStackSamples)
+	}
+	for _, fn := range snap.TopFunctions {
+		if flame.IsRare(snap.Frames[fn.Frame]) {
+			t.Fatalf("TopFunctions included [rare stacks]: %+v", fn)
+		}
+	}
+	// Querying bucket 1 alone on the persisted condensed snapshot must still
+	// see all 400 samples in that window.
+	win := QueryProfile(snap, &pb.GetProfileRequest{
+		Target: &pb.GetProfileRequest_CommandId{CommandId: "condense01"},
+		FromMs: t0.UnixMilli() + bucketDurationMs,
+		ToMs:   t0.UnixMilli() + 2*bucketDurationMs - 1,
+	})
+	var winSum int64
+	for _, st := range win.Stacks {
+		winSum += st.Samples
+	}
+	if winSum != 400 {
+		t.Fatalf("windowed query on condensed snapshot summed to %d samples, want 400", winSum)
 	}
 }
 
@@ -657,9 +737,15 @@ func TestStoreCommandFramesAndCommsBounded(t *testing.T) {
 			t.Fatalf("TotalSamples = %d, want 5001", prof.TotalSamples)
 		}
 		// Bucket 0 stack fn_0_0 should have count 2 (1 initial + 1 post-cap).
+		// Query it directly because the unfiltered 200-stack view condenses
+		// thousands of 1-2 sample leaves under root;[rare stacks] (#20192).
+		reusedProf := s.Query("jit0000002", &pb.GetProfileRequest{
+			Target: &pb.GetProfileRequest_CommandId{CommandId: "jit0000002"},
+			Query:  "fn_0_0",
+		}, true, &pb.ProfilerStatus{Active: true})
 		foundReused := false
-		for _, st := range prof.Stacks {
-			if flame.Fold(prof.Frames, st) == "root;fn_0_0" && st.Samples == 2 {
+		for _, st := range reusedProf.Stacks {
+			if flame.Fold(reusedProf.Frames, st) == "root;fn_0_0" && st.Samples == 2 {
 				foundReused = true
 				break
 			}

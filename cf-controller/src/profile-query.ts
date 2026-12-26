@@ -16,6 +16,12 @@ import {
 const NO_TOP_FRAME = 0xffffffff;
 const MAX_SNAPSHOT_FUNCS = 200;
 const MAX_PROFILE_BYTES = 1 << 20;
+const RARE_FRAME_NAME = "[rare stacks]";
+const RARE_FRAME_TYPE = "unknown";
+
+function isRareFrame(f: ProfileFrame | undefined): boolean {
+	return f !== undefined && f.name === RARE_FRAME_NAME && f.frameType === RARE_FRAME_TYPE;
+}
 
 /**
  * A frame as flamegraphs name it, as Go's flame.Label: a `;` would split the
@@ -167,12 +173,14 @@ export function queryProfile(raw: CommandProfile, req: GetProfileRequest): Comma
 		if (a.stack.samples !== b.stack.samples) return a.stack.samples > b.stack.samples ? -1 : 1;
 		const fc = compareFrames(a.stack.frames, b.stack.frames);
 		if (fc !== 0) return fc;
-		return a.stack.comm < b.stack.comm ? -1 : a.stack.comm > b.stack.comm ? 1 : 0;
+		if (a.stack.comm !== b.stack.comm) return a.stack.comm < b.stack.comm ? -1 : 1;
+		return a.stack.leafType < b.stack.leafType ? -1 : a.stack.leafType > b.stack.leafType ? 1 : 0;
 	});
 
 	const denom = Number(matchedSamples);
 	const topFns: ProfileFunction[] = [];
 	for (const [id, fa] of fns.entries()) {
+		if (isRareFrame(raw.frames[id])) continue;
 		topFns.push(
 			create(ProfileFunctionSchema, {
 				frame: id,
@@ -222,16 +230,190 @@ export function queryProfile(raw: CommandProfile, req: GetProfileRequest): Comma
 		out.userSamples = bucketUser;
 	}
 
-	for (let n = Math.min(matchedStacks.length, limit); ; n = Math.floor(n / 2)) {
-		keepTop(out, raw.frames, matchedStacks.slice(0, n), trimmedFns, buckets);
+	if (matchedStacks.length <= limit) {
+		keepTop(out, raw.frames, matchedStacks, trimmedFns, buckets);
 		if (
-			n === 0 ||
+			matchedStacks.length === 0 ||
 			profileSizeUpperBound(out) <= MAX_PROFILE_BYTES ||
 			toBinary(CommandProfileSchema, out).byteLength <= MAX_PROFILE_BYTES
 		) {
 			return out;
 		}
 	}
+
+	let frames = raw.frames;
+	let rare = frames.findIndex((f) => isRareFrame(f));
+	if (rare < 0) {
+		rare = frames.length;
+		frames = [
+			...frames,
+			create(ProfileFrameSchema, { name: RARE_FRAME_NAME, frameType: RARE_FRAME_TYPE }),
+		];
+	}
+	const rawStacks = matchedStacks.map((ms) => ms.stack);
+	let n =
+		matchedStacks.length <= limit
+			? Math.max(Math.floor(matchedStacks.length / 2), 1)
+			: Math.min(limit, matchedStacks.length);
+	for (; ; n = Math.max(Math.floor(n / 2), 1)) {
+		const { stacks: condensed, origToOut } = condenseStacks(rawStacks, n, rare);
+		const kept: IndexedStack[] = condensed.map((stack, i) => ({ rawIdx: i, stack }));
+		const oldToNew = new Map<number, number>();
+		for (let i = 0; i < matchedStacks.length; i++) {
+			oldToNew.set(matchedStacks[i]!.rawIdx, origToOut[i]!);
+		}
+		keepTop(out, frames, kept, trimmedFns, buckets, oldToNew);
+		if (
+			n <= 1 ||
+			profileSizeUpperBound(out) <= MAX_PROFILE_BYTES ||
+			toBinary(CommandProfileSchema, out).byteLength <= MAX_PROFILE_BYTES
+		) {
+			return out;
+		}
+	}
+}
+
+/**
+ * Mirrors Go's flame.CondenseStacks: folds rare stack tails into the frame
+ * `rare` (`[rare stacks]`) so every caller keeps its share of samples and at
+ * most ~limit stacks remain.
+ */
+function condenseStacks(
+	stacks: FoldedStack[],
+	limit: number,
+	rare: number,
+): { stacks: FoldedStack[]; origToOut: number[] } {
+	if (stacks.length === 0) return { stacks: [], origToOut: [] };
+	const cap = Math.max(limit, 1);
+	interface Item {
+		frames: number[];
+		comm: string;
+		leafType: string;
+		samples: bigint;
+		pos: number;
+	}
+	let cur: Item[] = stacks.map((st, i) => ({
+		frames: st.frames,
+		comm: st.comm,
+		leafType: st.leafType,
+		samples: st.samples,
+		pos: i,
+	}));
+	const origToCur = stacks.map((_, i) => i);
+	let total = 0;
+	for (const st of stacks) total += Number(st.samples);
+
+	const keyOf = (frames: number[], comm: string, leafType: string) =>
+		`${frames.join(",")}\0${comm}\0${leafType}`;
+
+	let least = 0.5;
+	for (;;) {
+		cur.sort((a, b) => {
+			const fc = compareFrames(a.frames, b.frames);
+			if (fc !== 0) return fc;
+			if (a.comm !== b.comm) return a.comm < b.comm ? -1 : 1;
+			return a.leafType < b.leafType ? -1 : a.leafType > b.leafType ? 1 : 0;
+		});
+		const stepMap = new Int32Array(cur.length);
+		const nextCur: Item[] = [];
+		const walk = (lo: number, hi: number, at: number) => {
+			let cutIdx: Map<string, number> | undefined;
+			let i = lo;
+			while (i < hi) {
+				const first = cur[i]!;
+				if (first.frames.length === at) {
+					const outIdx = nextCur.length;
+					let samples = first.samples;
+					stepMap[first.pos] = outIdx;
+					let j = i + 1;
+					while (
+						j < hi &&
+						cur[j]!.frames.length === at &&
+						cur[j]!.comm === first.comm &&
+						cur[j]!.leafType === first.leafType
+					) {
+						samples += cur[j]!.samples;
+						stepMap[cur[j]!.pos] = outIdx;
+						j++;
+					}
+					nextCur.push({
+						frames: first.frames,
+						comm: first.comm,
+						leafType: first.leafType,
+						samples,
+						pos: outIdx,
+					});
+					i = j;
+					continue;
+				}
+				const next = first.frames[at]!;
+				let j = i;
+				let samples = 0n;
+				while (j < hi && cur[j]!.frames.length > at && cur[j]!.frames[at] === next) {
+					samples += cur[j]!.samples;
+					j++;
+				}
+				if (Number(samples) >= least && next !== rare) {
+					walk(i, j, at + 1);
+					i = j;
+					continue;
+				}
+				if (!cutIdx) cutIdx = new Map();
+				const cutFrames = [...first.frames.slice(0, at), rare];
+				for (let k = i; k < j; k++) {
+					const st = cur[k]!;
+					const comm = at > 0 ? st.comm : "";
+					const key = keyOf(cutFrames, comm, st.leafType);
+					let outIdx = cutIdx.get(key);
+					if (outIdx === undefined) {
+						outIdx = nextCur.length;
+						cutIdx.set(key, outIdx);
+						nextCur.push({
+							frames: cutFrames,
+							comm,
+							leafType: st.leafType,
+							samples: 0n,
+							pos: outIdx,
+						});
+					}
+					nextCur[outIdx]!.samples += st.samples;
+					stepMap[st.pos] = outIdx;
+				}
+				i = j;
+			}
+		};
+		walk(0, cur.length, 0);
+		for (let i = 0; i < origToCur.length; i++) {
+			origToCur[i] = stepMap[origToCur[i]!]!;
+		}
+		cur = nextCur;
+		if (cur.length <= cap || least > total) break;
+		least = Math.max(2 * least, total / (4 * cap));
+	}
+
+	const entries = cur.map((it, curIdx) => ({
+		curIdx,
+		stack: create(FoldedStackSchema, {
+			frames: it.frames,
+			samples: it.samples,
+			leafType: it.leafType,
+			comm: it.comm,
+		}),
+	}));
+	entries.sort((a, b) => {
+		if (a.stack.samples !== b.stack.samples) return a.stack.samples > b.stack.samples ? -1 : 1;
+		const fc = compareFrames(a.stack.frames, b.stack.frames);
+		if (fc !== 0) return fc;
+		if (a.stack.comm !== b.stack.comm) return a.stack.comm < b.stack.comm ? -1 : 1;
+		return a.stack.leafType < b.stack.leafType ? -1 : a.stack.leafType > b.stack.leafType ? 1 : 0;
+	});
+	const curToFinal = new Int32Array(cur.length);
+	const outStacks = entries.map((e, i) => {
+		curToFinal[e.curIdx] = i;
+		return e.stack;
+	});
+	const origToOut = origToCur.map((cIdx) => curToFinal[cIdx]!);
+	return { stacks: outStacks, origToOut };
 }
 
 /**
@@ -266,6 +448,7 @@ function keepTop(
 	stacks: IndexedStack[],
 	fns: ProfileFunction[],
 	buckets: ProfileBucket[],
+	oldToNewMap?: Map<number, number>,
 ): void {
 	const frameMap = new Map<string, number>();
 	const frames: ProfileFrame[] = [];
@@ -294,9 +477,9 @@ function keepTop(
 		return id;
 	};
 
-	const oldToNew = new Map<number, number>();
+	const oldToNew = oldToNewMap ?? new Map<number, number>();
 	out.stacks = stacks.map((e, i) => {
-		oldToNew.set(e.rawIdx, i);
+		if (!oldToNewMap) oldToNew.set(e.rawIdx, i);
 		return create(FoldedStackSchema, {
 			frames: e.stack.frames.map(internId),
 			samples: e.stack.samples,
@@ -327,16 +510,17 @@ function keepTop(
 		}
 		const m = Math.min(b.stackIndexes.length, b.stackSamples.length);
 		if (m > 0 && oldToNew.size > 0) {
-			const refs: Array<{ idx: number; samples: bigint }> = [];
+			const merged = new Map<number, bigint>();
 			for (let j = 0; j < m; j++) {
-				const newIdx = oldToNew.get(b.stackIndexes[j]);
-				if (newIdx !== undefined && b.stackSamples[j] > 0n) {
-					refs.push({ idx: newIdx, samples: b.stackSamples[j] });
+				const newIdx = oldToNew.get(b.stackIndexes[j]!);
+				const cnt = b.stackSamples[j]!;
+				if (newIdx !== undefined && cnt > 0n) {
+					merged.set(newIdx, (merged.get(newIdx) ?? 0n) + cnt);
 				}
 			}
-			refs.sort((a, b) => a.idx - b.idx);
-			nb.stackIndexes = refs.map((r) => r.idx);
-			nb.stackSamples = refs.map((r) => r.samples);
+			const refs = [...merged.entries()].sort((a, b) => a[0] - b[0]);
+			nb.stackIndexes = refs.map(([idx]) => idx);
+			nb.stackSamples = refs.map(([, samples]) => samples);
 		}
 		return nb;
 	});

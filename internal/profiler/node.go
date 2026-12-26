@@ -316,7 +316,7 @@ func fillNode(out *pb.CommandProfile, frames []*pb.ProfileFrame, stacks []flame.
 		for i, st := range flame.Round(stacks) {
 			kept = append(kept, indexedStack{rawIdx: uint32(i), stack: st})
 		}
-		keepTop(out, frames, kept, fns, buckets)
+		keepTop(out, frames, kept, fns, buckets, nil)
 		if limit <= 1 || proto.Size(out) <= MaxProfileBytes {
 			return out
 		}

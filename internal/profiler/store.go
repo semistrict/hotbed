@@ -688,10 +688,15 @@ func summarize(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandPro
 		if c := slices.Compare(a.Frames, b.Frames); c != 0 {
 			return c < 0
 		}
-		return a.Comm < b.Comm
+		if a.Comm != b.Comm {
+			return a.Comm < b.Comm
+		}
+		return a.LeafType < b.LeafType
 	})
 
-	topFns := fns.Top(raw.Frames, matchedSamples)
+	topFns := slices.DeleteFunc(fns.Top(raw.Frames, matchedSamples), func(fn *pb.ProfileFunction) bool {
+		return int(fn.Frame) < len(raw.Frames) && flame.IsRare(raw.Frames[fn.Frame])
+	})
 	topFns = topFns[:min(len(topFns), limit, maxSnapshotFuncs)]
 
 	out := &pb.CommandProfile{
@@ -717,9 +722,38 @@ func summarize(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandPro
 		out.KernelSamples = bucketKernel
 		out.UserSamples = bucketUser
 	}
-	for n := min(len(matchedStacks), limit); ; n /= 2 {
-		keepTop(out, raw.Frames, matchedStacks[:n], topFns, buckets)
-		if n == 0 || proto.Size(out) <= MaxProfileBytes {
+	if len(matchedStacks) <= limit {
+		keepTop(out, raw.Frames, matchedStacks, topFns, buckets, nil)
+		if len(matchedStacks) == 0 || proto.Size(out) <= MaxProfileBytes {
+			return out
+		}
+	}
+	frames := raw.Frames
+	rare := slices.IndexFunc(frames, flame.IsRare)
+	if rare < 0 {
+		rare = len(frames)
+		frames = append(slices.Clip(frames), flame.Rare)
+	}
+	rawStacks := make([]*pb.FoldedStack, len(matchedStacks))
+	for i, ms := range matchedStacks {
+		rawStacks[i] = ms.stack
+	}
+	n := min(limit, len(matchedStacks))
+	if len(matchedStacks) <= limit {
+		n = max(len(matchedStacks)/2, 1)
+	}
+	for ; ; n = max(n/2, 1) {
+		condensed, origToOut := flame.CondenseStacks(rawStacks, n, uint32(rare))
+		kept := make([]indexedStack, len(condensed))
+		for i, st := range condensed {
+			kept[i] = indexedStack{rawIdx: uint32(i), stack: st}
+		}
+		oldToNew := make(map[uint32]uint32, len(matchedStacks))
+		for i, ms := range matchedStacks {
+			oldToNew[ms.rawIdx] = uint32(origToOut[i])
+		}
+		keepTop(out, frames, kept, topFns, buckets, oldToNew)
+		if n <= 1 || proto.Size(out) <= MaxProfileBytes {
 			return out
 		}
 	}
@@ -733,14 +767,21 @@ type indexedStack struct {
 // keepTop sets out's stacks, functions and buckets to copies of these,
 // which name frames in from, naming them instead in a frames table of out's
 // own that lists only the frames they name. Per-bucket stack references are
-// remapped to the surviving indices in out.Stacks.
-func keepTop(out *pb.CommandProfile, from []*pb.ProfileFrame, stacks []indexedStack, fns []*pb.ProfileFunction, buckets []*pb.ProfileBucket) {
+// remapped to the surviving indices in out.Stacks (summing samples when
+// multiple input stacks were condensed into one output stack).
+func keepTop(out *pb.CommandProfile, from []*pb.ProfileFrame, stacks []indexedStack, fns []*pb.ProfileFunction, buckets []*pb.ProfileBucket, oldToNew map[uint32]uint32) {
 	var t flame.Table
 	out.Stacks = make([]*pb.FoldedStack, len(stacks))
-	oldToNew := make(map[uint32]uint32, len(stacks))
-	for i, e := range stacks {
-		out.Stacks[i] = &pb.FoldedStack{Frames: slices.Clone(e.stack.Frames), Samples: e.stack.Samples, LeafType: e.stack.LeafType, Comm: e.stack.Comm}
-		oldToNew[e.rawIdx] = uint32(i)
+	if oldToNew == nil {
+		oldToNew = make(map[uint32]uint32, len(stacks))
+		for i, e := range stacks {
+			out.Stacks[i] = &pb.FoldedStack{Frames: slices.Clone(e.stack.Frames), Samples: e.stack.Samples, LeafType: e.stack.LeafType, Comm: e.stack.Comm}
+			oldToNew[e.rawIdx] = uint32(i)
+		}
+	} else {
+		for i, e := range stacks {
+			out.Stacks[i] = &pb.FoldedStack{Frames: slices.Clone(e.stack.Frames), Samples: e.stack.Samples, LeafType: e.stack.LeafType, Comm: e.stack.Comm}
+		}
 	}
 	out.TopFunctions = make([]*pb.ProfileFunction, len(fns))
 	for i, fn := range fns {
@@ -753,6 +794,7 @@ func keepTop(out *pb.CommandProfile, from []*pb.ProfileFrame, stacks []indexedSt
 		samples int64
 	}
 	var refs []bucketRef
+	var merged map[uint32]int64
 	for i, b := range buckets {
 		nb := &pb.ProfileBucket{
 			T:             b.T,
@@ -766,13 +808,21 @@ func keepTop(out *pb.CommandProfile, from []*pb.ProfileFrame, stacks []indexedSt
 			nb.TopFrame = t.ID(from[b.TopFrame])
 		}
 		if m := min(len(b.StackIndexes), len(b.StackSamples)); m > 0 && len(oldToNew) > 0 {
-			refs = refs[:0]
+			if merged == nil {
+				merged = make(map[uint32]int64, m)
+			} else {
+				clear(merged)
+			}
 			for j := 0; j < m; j++ {
 				if newIdx, ok := oldToNew[b.StackIndexes[j]]; ok && b.StackSamples[j] > 0 {
-					refs = append(refs, bucketRef{idx: newIdx, samples: b.StackSamples[j]})
+					merged[newIdx] += b.StackSamples[j]
 				}
 			}
-			if len(refs) > 0 {
+			if len(merged) > 0 {
+				refs = refs[:0]
+				for idx, samples := range merged {
+					refs = append(refs, bucketRef{idx: idx, samples: samples})
+				}
 				slices.SortFunc(refs, func(a, b bucketRef) int { return cmp.Compare(a.idx, b.idx) })
 				nb.StackIndexes = make([]uint32, len(refs))
 				nb.StackSamples = make([]int64, len(refs))

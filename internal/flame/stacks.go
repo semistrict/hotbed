@@ -26,7 +26,7 @@ func (s Stacks) Folded() []*pb.FoldedStack {
 		out = append(out, &pb.FoldedStack{Frames: IDs(k.Frames), Samples: n, LeafType: k.LeafType, Comm: k.Comm})
 	}
 	slices.SortFunc(out, func(a, b *pb.FoldedStack) int {
-		return cmp.Or(cmp.Compare(b.Samples, a.Samples), slices.Compare(a.Frames, b.Frames), cmp.Compare(a.Comm, b.Comm))
+		return cmp.Or(cmp.Compare(b.Samples, a.Samples), slices.Compare(a.Frames, b.Frames), cmp.Compare(a.Comm, b.Comm), cmp.Compare(a.LeafType, b.LeafType))
 	})
 	return out
 }
