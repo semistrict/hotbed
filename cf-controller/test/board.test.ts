@@ -1329,4 +1329,159 @@ describe("BoardService", () => {
 		expect(msgIds).toContain(replyD.data.message.id);
 		expect(msgIds).not.toContain(replyB.data.message.id);
 	});
+
+	it("handles --by, --mentions, --owner, --for, and schedule filters past DO SQLite's 100-variable limit", async () => {
+		const doName = "board-many-actors-sql-vars";
+		await seedProject(doName, "alpha");
+		const owner = ownerCaller("ramon@echophase.com");
+		const bob = memberCaller("bob@echophase.com");
+
+		// Register 140 distinct agent profiles under owner's handle ("ramon/prof-000".."ramon/prof-139")
+		// directly in board_actors, plus one real post/task/schedule and a mention from bob.
+		await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName(doName),
+			(_instance, state) => {
+				const now = Date.now();
+				state.storage.sql.exec(
+					`INSERT OR IGNORE INTO board_actors (id, kind, handle, handle_lower, name, session_id, updated_at, doc)
+					 VALUES ('user:ramon@echophase.com', 'person', 'ramon', 'ramon', 'ramon', '', ?, '{"id":"user:ramon@echophase.com","kind":"BOARD_ACTOR_KIND_PERSON","handle":"ramon","name":"ramon","verified":true}')`,
+					now,
+				);
+				for (let i = 0; i < 140; i++) {
+					const prof = `prof-${String(i).padStart(3, "0")}`;
+					const id = `user:ramon@echophase.com+${prof}`;
+					const handle = `ramon/${prof}`;
+					const doc = JSON.stringify({
+						id,
+						kind: "BOARD_ACTOR_KIND_AGENT",
+						handle,
+						name: prof,
+						viaName: "ramon",
+						verified: true,
+					});
+					state.storage.sql.exec(
+						`INSERT OR IGNORE INTO board_actors (id, kind, handle, handle_lower, name, session_id, updated_at, doc)
+						 VALUES (?, 'agent', ?, ?, ?, '', ?, ?)`,
+						id,
+						handle,
+						handle.toLowerCase(),
+						prof,
+						now,
+						doc,
+					);
+				}
+			},
+		);
+
+		const authored = await rpc<{ task: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/CreateBoardTask",
+			{
+				project: "alpha",
+				text: "task from ramon",
+				asProfile: "prof-001",
+				forActor: "prof-002",
+			},
+			owner,
+		);
+		expect(authored.status).toBe(200);
+		const authoredId = authored.data.task.id;
+		const mentioned = await rpc<{ message: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/PostBoardMessage",
+			{ project: "alpha", text: "ping @ramon/prof-001 please look" },
+			bob,
+		);
+		expect(mentioned.status).toBe(200);
+		const sched = await rpc<{ schedule: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/ScheduleBoardMessage",
+			{
+				project: "alpha",
+				text: "daily check",
+				inSeconds: 3600,
+				asProfile: "prof-001",
+			},
+			owner,
+		);
+		expect(sched.status).toBe(200);
+
+		// Every filter below previously expanded all 140+ profiles into `IN (?, ?, ...)` and
+		// crashed with `SQLITE_ERROR: too many SQL variables`.
+		const byThreads = await rpc<{ threads?: { message: { id: string } }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardThreads",
+			{ project: "alpha", by: "ramon" },
+			owner,
+		);
+		expect(byThreads.status).toBe(200);
+		expect((byThreads.data.threads ?? []).map((t) => t.message.id)).toEqual([authoredId]);
+
+		const mentionThreads = await rpc<{ threads?: { message: { id: string } }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardThreads",
+			{ project: "alpha", mentions: "ramon" },
+			owner,
+		);
+		expect(mentionThreads.status).toBe(200);
+		expect((mentionThreads.data.threads ?? []).map((t) => t.message.id)).toEqual([
+			mentioned.data.message.id,
+		]);
+
+		const tasksBy = await rpc<{ tasks?: { message: { id: string } }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardTasks",
+			{ project: "alpha", by: "ramon" },
+			owner,
+		);
+		expect(tasksBy.status).toBe(200);
+		expect((tasksBy.data.tasks ?? []).map((t) => t.message.id)).toEqual([authoredId]);
+
+		const tasksOwner = await rpc<{ tasks?: { message: { id: string } }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardTasks",
+			{ project: "alpha", owner: "ramon" },
+			owner,
+		);
+		expect(tasksOwner.status).toBe(200);
+		expect((tasksOwner.data.tasks ?? []).map((t) => t.message.id)).toEqual([authoredId]);
+
+		const tasksFor = await rpc<{ tasks?: { message: { id: string } }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardTasks",
+			{ project: "alpha", forActor: "ramon" },
+			owner,
+		);
+		expect(tasksFor.status).toBe(200);
+		expect((tasksFor.data.tasks ?? []).map((t) => t.message.id)).toEqual([authoredId]);
+
+		const schedsBy = await rpc<{ schedules?: { id: string }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardSchedules",
+			{ project: "alpha", by: "ramon" },
+			owner,
+		);
+		expect(schedsBy.status).toBe(200);
+		expect((schedsBy.data.schedules ?? []).map((s) => s.id)).toEqual([sched.data.schedule.id]);
+
+		const evsBy = await rpc<{ events?: { messageId: string }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardEvents",
+			{ project: "alpha", last: 20, by: "ramon" },
+			owner,
+		);
+		expect(evsBy.status).toBe(200);
+		expect((evsBy.data.events ?? []).map((e) => e.messageId)).toContain(authoredId);
+
+		const evsMentions = await rpc<{ events?: { messageId: string }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardEvents",
+			{ project: "alpha", last: 20, mentions: "ramon" },
+			owner,
+		);
+		expect(evsMentions.status).toBe(200);
+		expect((evsMentions.data.events ?? []).map((e) => e.messageId)).toContain(
+			mentioned.data.message.id,
+		);
+	});
 });

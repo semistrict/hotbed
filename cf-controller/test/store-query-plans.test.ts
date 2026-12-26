@@ -486,15 +486,27 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 				responses: r.responses,
 				reviewerFindings: r.reviewers.map((rv) => rv.findingsCount),
 			});
+			let missingFindingSuggestion = "";
+			try {
+				store.reviews.changeFindings(r1.id, [999_999], "fixed", stamp("req-1", 15), () => {});
+			} catch (err) {
+				missingFindingSuggestion = (err as { suggestion?: string }).suggestion ?? "";
+			}
 			return {
 				list1: pick(byId.get(r1.id)!),
 				get1: pick(got1),
 				list2: pick(byId.get(r2.id)!),
 				get2: pick(got2),
+				r1Id: r1.id,
+				r1FindingIds: added1.map((f) => f.id),
+				missingFindingSuggestion,
 			};
 		});
 
 		expect(res.list1).toEqual(res.get1);
+		expect(res.missingFindingSuggestion).toContain(
+			`finding IDs on review ${res.r1Id}: ${res.r1FindingIds.join(", ")}`,
+		);
 		expect(res.list1).toEqual({
 			important: 1,
 			preExisting: 1,

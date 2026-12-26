@@ -625,72 +625,158 @@ export class BoardStore {
 		return { actors: rows.map((r) => unmarshalActor(str(r.doc))), cursor };
 	}
 
-	private resolveByTarget(raw: string): { actors: string[]; principals: string[] } {
+	private resolveByTarget(raw: string): {
+		exactActors: string[];
+		principals: string[];
+		handlePrefix: string | null;
+		handlePrefixUpper: string | null;
+	} {
 		const q = raw.trim().replace(/^@/, "");
-		if (!q) return { actors: [], principals: [] };
-		const actors = new Set<string>();
+		if (!q) {
+			return { exactActors: [], principals: [], handlePrefix: null, handlePrefixUpper: null };
+		}
+		const exactActors = new Set<string>();
+		const prefixActors = new Set<string>();
 		const principals = new Set<string>();
 		if (q.includes(":")) {
-			actors.add(q);
+			exactActors.add(q);
 			if (!q.includes("+")) principals.add(q);
 		}
 		const lower = q.toLowerCase();
 		const prefix = `${lower}/`;
 		const upper = prefixUpperBound(prefix);
-		// Exact handle match and prefix range seek are disjoint (prefix appends '/'),
-		// so UNION ALL uses board_actors_handle for both branches without full-table
-		// scans or loading doc blobs for prefix-matched agent profiles.
-		const rows = (
+		// Inline up to 30 prefix-matched profiles directly so small handles pay
+		// zero board_actors subquery overhead; once a handle has >30 historical
+		// session profiles, fall back to a 2-param board_actors_handle subquery
+		// so callers never exceed Cloudflare DO SQLite's 100-variable limit.
+		const PREFIX_INLINE_LIMIT = 30;
+		const rows =
 			upper !== null
 				? this.sql.exec(
 						`SELECT id, handle_lower, doc FROM board_actors WHERE handle_lower = ?
 						 UNION ALL
-						 SELECT id, handle_lower, '' AS doc FROM board_actors WHERE handle_lower >= ? AND handle_lower < ?`,
+						 SELECT id, handle_lower, doc FROM (
+						   SELECT id, handle_lower, '' AS doc FROM board_actors WHERE handle_lower >= ? AND handle_lower < ? LIMIT ?
+						 )`,
 						lower,
 						prefix,
 						upper,
+						PREFIX_INLINE_LIMIT + 1,
 					)
 				: this.sql.exec(
 						`SELECT id, handle_lower, doc FROM board_actors WHERE handle_lower = ?
 						 UNION ALL
-						 SELECT id, handle_lower, '' AS doc FROM board_actors WHERE handle_lower >= ?`,
+						 SELECT id, handle_lower, doc FROM (
+						   SELECT id, handle_lower, '' AS doc FROM board_actors WHERE handle_lower >= ? LIMIT ?
+						 )`,
 						lower,
 						prefix,
-					)
-		).toArray();
+						PREFIX_INLINE_LIMIT + 1,
+					);
+		let prefixCount = 0;
 		for (const r of rows) {
 			const id = str(r.id);
 			const hl = str(r.handle_lower);
 			if (hl === lower) {
-				actors.add(id);
+				exactActors.add(id);
 				const a = unmarshalActor(str(r.doc));
 				if (a.kind === BoardActorKind.PERSON && !id.includes("+")) {
 					principals.add(id);
 				}
 			} else if (hl.startsWith(prefix)) {
-				actors.add(id);
+				prefixCount++;
+				if (prefixCount <= PREFIX_INLINE_LIMIT) {
+					prefixActors.add(id);
+				}
 			}
 		}
-		return { actors: [...actors], principals: [...principals] };
+		if (prefixCount <= PREFIX_INLINE_LIMIT) {
+			for (const id of prefixActors) exactActors.add(id);
+			return {
+				exactActors: [...exactActors],
+				principals: [...principals],
+				handlePrefix: null,
+				handlePrefixUpper: null,
+			};
+		}
+		return {
+			exactActors: [...exactActors],
+			principals: [...principals],
+			handlePrefix: prefix,
+			handlePrefixUpper: upper,
+		};
+	}
+
+	private matchActorColumnSql(
+		column: string,
+		exactActors: readonly string[],
+		handlePrefix: string | null,
+		handlePrefixUpper: string | null,
+		vals: unknown[],
+	): string[] {
+		const parts: string[] = [];
+		if (exactActors.length > 0) {
+			parts.push(`${column} IN (${exactActors.map(() => "?").join(",")})`);
+			vals.push(...exactActors);
+		}
+		if (handlePrefix !== null) {
+			if (handlePrefixUpper !== null) {
+				parts.push(
+					`${column} IN (SELECT id FROM board_actors WHERE handle_lower >= ? AND handle_lower < ?)`,
+				);
+				vals.push(handlePrefix, handlePrefixUpper);
+			} else {
+				parts.push(`${column} IN (SELECT id FROM board_actors WHERE handle_lower >= ?)`);
+				vals.push(handlePrefix);
+			}
+		}
+		return parts;
+	}
+
+	private actorMatchesHandlePrefix(
+		actorId: string,
+		handlePrefix: string,
+		cache: Map<string, string>,
+	): boolean {
+		if (!actorId) return false;
+		let hl = cache.get(actorId);
+		if (hl === undefined) {
+			const row = this.first("SELECT handle_lower FROM board_actors WHERE id = ?", actorId);
+			hl = row ? str(row.handle_lower) : "";
+			cache.set(actorId, hl);
+		}
+		return hl.startsWith(handlePrefix);
 	}
 
 	private resolveMentionTarget(
 		raw: string,
 		callerActorId: string,
 		callerHandle: string,
-	): { terms: string[]; prefixes: string[] } {
+	): {
+		terms: string[];
+		prefixes: string[];
+		handlePrefix: string | null;
+		handlePrefixUpper: string | null;
+	} {
 		const q = raw.trim().replace(/^@/, "");
 		const terms = new Set<string>();
 		const prefixes = new Set<string>();
-		if (!q) return { terms: [], prefixes: [] };
+		if (!q) {
+			return { terms: [], prefixes: [], handlePrefix: null, handlePrefixUpper: null };
+		}
 		if (q === "me") {
 			if (callerActorId) terms.add(callerActorId);
 			if (callerHandle) terms.add(callerHandle.toLowerCase());
-			return { terms: [...terms], prefixes: [...prefixes] };
+			return {
+				terms: [...terms],
+				prefixes: [...prefixes],
+				handlePrefix: null,
+				handlePrefixUpper: null,
+			};
 		}
 		terms.add(mentionTerm(q));
 		const by = this.resolveByTarget(q);
-		for (const id of by.actors) terms.add(id);
+		for (const id of by.exactActors) terms.add(id);
 		for (const p of by.principals) {
 			terms.add(p);
 			prefixes.add(`${p}+`);
@@ -699,7 +785,12 @@ export class BoardStore {
 		if (!q.includes(":") && !q.includes("/")) {
 			prefixes.add(`${lower}/`);
 		}
-		return { terms: [...terms], prefixes: [...prefixes] };
+		return {
+			terms: [...terms],
+			prefixes: [...prefixes],
+			handlePrefix: by.handlePrefix,
+			handlePrefixUpper: by.handlePrefixUpper,
+		};
 	}
 
 	private settleTextMentions(
@@ -1843,11 +1934,13 @@ export class BoardStore {
 		const msgVals: unknown[] = [];
 		if (opts.by.trim()) {
 			const by = this.resolveByTarget(opts.by);
-			const parts: string[] = [];
-			if (by.actors.length > 0) {
-				parts.push(`m.by_actor IN (${by.actors.map(() => "?").join(",")})`);
-				msgVals.push(...by.actors);
-			}
+			const parts = this.matchActorColumnSql(
+				"m.by_actor",
+				by.exactActors,
+				by.handlePrefix,
+				by.handlePrefixUpper,
+				msgVals,
+			);
 			if (by.principals.length > 0) {
 				parts.push(`m.by_principal IN (${by.principals.map(() => "?").join(",")})`);
 				msgVals.push(...by.principals);
@@ -1856,11 +1949,13 @@ export class BoardStore {
 		}
 		if (opts.mentions.trim()) {
 			const m = this.resolveMentionTarget(opts.mentions, opts.callerActorId, opts.callerHandle);
-			const parts: string[] = [];
-			if (m.terms.length > 0) {
-				parts.push(`t.value IN (${m.terms.map(() => "?").join(",")})`);
-				msgVals.push(...m.terms);
-			}
+			const parts = this.matchActorColumnSql(
+				"t.value",
+				m.terms,
+				m.handlePrefix,
+				m.handlePrefixUpper,
+				msgVals,
+			);
 			for (const p of m.prefixes) {
 				const upper = prefixUpperBound(p);
 				if (upper !== null) {
@@ -2054,8 +2149,17 @@ export class BoardStore {
 		rootMsg: BoardMessage | null,
 		opts: {
 			labels: BoardLabelFilter[];
-			byResolved: { actors: string[]; principals: string[] } | null;
-			mentionResolved: { terms: string[]; prefixes: string[] } | null;
+			byResolved: {
+				exactActors: string[];
+				principals: string[];
+				handlePrefix: string | null;
+			} | null;
+			mentionResolved: {
+				terms: string[];
+				prefixes: string[];
+				handlePrefix: string | null;
+			} | null;
+			actorHandleCache: Map<string, string>;
 			textLower: string;
 		},
 	): boolean {
@@ -2063,10 +2167,18 @@ export class BoardStore {
 		if (opts.byResolved) {
 			const actor = msg.by?.actor ?? "";
 			const principal = msg.by?.principal ?? "";
-			if (
-				!opts.byResolved.actors.includes(actor) &&
-				!opts.byResolved.principals.includes(principal)
-			) {
+			const handleLower = (msg.author?.handle ?? "").toLowerCase();
+			const hitBy =
+				opts.byResolved.exactActors.includes(actor) ||
+				opts.byResolved.principals.includes(principal) ||
+				(opts.byResolved.handlePrefix !== null &&
+					(handleLower.startsWith(opts.byResolved.handlePrefix) ||
+						this.actorMatchesHandlePrefix(
+							actor,
+							opts.byResolved.handlePrefix,
+							opts.actorHandleCache,
+						)));
+			if (!hitBy) {
 				return false;
 			}
 		}
@@ -2078,7 +2190,13 @@ export class BoardStore {
 			const hit = terms.some(
 				(t) =>
 					opts.mentionResolved!.terms.includes(t) ||
-					opts.mentionResolved!.prefixes.some((p) => t.startsWith(p)),
+					opts.mentionResolved!.prefixes.some((p) => t.startsWith(p)) ||
+					(opts.mentionResolved!.handlePrefix !== null &&
+						this.actorMatchesHandlePrefix(
+							t,
+							opts.mentionResolved!.handlePrefix,
+							opts.actorHandleCache,
+						)),
 			);
 			if (!hit) return false;
 		}
@@ -2174,6 +2292,7 @@ export class BoardStore {
 		};
 
 		const matched: BoardEvent[] = [];
+		const actorHandleCache = new Map<string, string>();
 		let lastSeenSeq = opts.after;
 		for (const r of rows) {
 			const seq = num(r.seq);
@@ -2187,7 +2306,13 @@ export class BoardStore {
 				const rootMsg =
 					(afterMsg && afterMsg.re === 0n ? afterMsg : null) ??
 					(threadId > 0 ? getRoot(threadId) : null);
-				const filterObj = { labels: opts.labels, byResolved, mentionResolved, textLower };
+				const filterObj = {
+					labels: opts.labels,
+					byResolved,
+					mentionResolved,
+					actorHandleCache,
+					textLower,
+				};
 				const hit =
 					this.messageMatchesFilters(beforeMsg, rootMsg, filterObj) ||
 					this.messageMatchesFilters(afterMsg, rootMsg, filterObj);
@@ -2979,11 +3104,13 @@ export class BoardStore {
 
 		if (opts.by.trim()) {
 			const by = this.resolveByTarget(opts.by);
-			const parts: string[] = [];
-			if (by.actors.length > 0) {
-				parts.push(`r.by_actor IN (${by.actors.map(() => "?").join(",")})`);
-				baseVals.push(...by.actors);
-			}
+			const parts = this.matchActorColumnSql(
+				"r.by_actor",
+				by.exactActors,
+				by.handlePrefix,
+				by.handlePrefixUpper,
+				baseVals,
+			);
 			if (by.principals.length > 0) {
 				parts.push(`r.by_principal IN (${by.principals.map(() => "?").join(",")})`);
 				baseVals.push(...by.principals);
@@ -2992,20 +3119,34 @@ export class BoardStore {
 		}
 		if (opts.owner.trim()) {
 			const ownerRes = this.resolveByTarget(opts.owner);
-			const owners = new Set([opts.owner.trim(), ...ownerRes.actors, ...ownerRes.principals]);
-			baseWhere.push(`r.task_owner IN (${[...owners].map(() => "?").join(",")})`);
-			baseVals.push(...owners);
+			const owners = [
+				...new Set([opts.owner.trim(), ...ownerRes.exactActors, ...ownerRes.principals]),
+			];
+			const parts = this.matchActorColumnSql(
+				"r.task_owner",
+				owners,
+				ownerRes.handlePrefix,
+				ownerRes.handlePrefixUpper,
+				baseVals,
+			);
+			baseWhere.push(parts.length > 0 ? `(${parts.join(" OR ")})` : "1 = 0");
 		}
 		if (opts.forActor.trim()) {
 			const f = opts.forActor.trim();
 			const res = this.resolveByTarget(f);
-			const candidates = new Set([f, ...res.actors]);
+			const candidates = [...new Set([f, ...res.exactActors])];
 			// Also match suffix +profile without LIKE pattern length limits or wildcard escapes.
 			const suffix = `+${f.toLowerCase()}`;
-			baseWhere.push(
-				`(r.task_for IN (${[...candidates].map(() => "?").join(",")}) OR substr(lower(r.task_for), -length(?)) = ?)`,
+			const parts = this.matchActorColumnSql(
+				"r.task_for",
+				candidates,
+				res.handlePrefix,
+				res.handlePrefixUpper,
+				baseVals,
 			);
-			baseVals.push(...candidates, suffix, suffix);
+			parts.push("substr(lower(r.task_for), -length(?)) = ?");
+			baseVals.push(suffix, suffix);
+			baseWhere.push(`(${parts.join(" OR ")})`);
 		}
 		if (opts.needs > 0) {
 			baseWhere.push(
@@ -4046,9 +4187,15 @@ export class BoardStore {
 		}
 		if (opts.by.trim()) {
 			const by = this.resolveByTarget(opts.by);
-			if (by.actors.length === 0) return [];
-			where.push(`by_actor IN (${by.actors.map(() => "?").join(",")})`);
-			vals.push(...by.actors);
+			const parts = this.matchActorColumnSql(
+				"by_actor",
+				by.exactActors,
+				by.handlePrefix,
+				by.handlePrefixUpper,
+				vals,
+			);
+			if (parts.length === 0) return [];
+			where.push(`(${parts.join(" OR ")})`);
 		}
 		const schedules: BoardSchedule[] = [];
 		for (const r of this.sql.exec(

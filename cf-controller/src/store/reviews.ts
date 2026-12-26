@@ -889,7 +889,21 @@ export class ReviewStore {
 			fid,
 		);
 		if (!row) {
-			throw hotbedError(ErrorCode.NotFound, `review ${reviewId} has no finding ${fid}`);
+			const existingIds: number[] = [];
+			for (const fr of this.sql.exec(
+				"SELECT id FROM review_findings WHERE review_id = ? ORDER BY id LIMIT 20",
+				reviewId,
+			)) {
+				existingIds.push(num(fr.id));
+			}
+			const suggestion =
+				existingIds.length > 0
+					? `finding IDs on review ${reviewId}: ${existingIds.join(", ")} (or run \`hotbed review show ${reviewId}\`)`
+					: `review ${reviewId} has no findings yet (\`hotbed review show ${reviewId}\`)`;
+			throw hotbedError(
+				ErrorCode.NotFound,
+				`review ${reviewId} has no finding ${fid}`,
+			).withSuggestion(suggestion);
 		}
 		const f = unmarshal(FindingSchema, str(row.doc));
 		f.id = num(row.id);
