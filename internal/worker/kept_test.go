@@ -398,6 +398,24 @@ func TestKeptCommandWithNoWordOfItsEnd(t *testing.T) {
 	}
 }
 
+// A command its filter ended, having seen enough, is not named as one that
+// failed.
+func TestKeptCommandCutOffByItsFilter(t *testing.T) {
+	t.Parallel()
+	e := jobEngine(t, "c-c", "")
+	k := keeperOf(t, e, "c-c")
+	k.start("seq 1000000")
+	k.post("/1/end?exit=141&cutoff=1", "")
+	k.exited(k.start("other"), 141)
+	c, _ := e.Command("c-c")
+	if c.Kept.GetFailed() != 1 || len(c.Kept.Commands) != 1 || c.Kept.Commands[0].Number != 2 {
+		t.Errorf("the run says it kept %v, want only the second failed", c.Kept)
+	}
+	if q := queryKept(t, e, &pb.QueryOutputRequest{Id: "c-c", Kept: "1"}); q.KeptCommand.GetExitCode() != 141 {
+		t.Errorf("the first reads as %v, want its own exit status", q.KeptCommand)
+	}
+}
+
 // asIfDied copies a worker's files as they are now, not as it would leave
 // them were it told to stop, but for its sockets.
 func asIfDied(t *testing.T, dir string) string {
@@ -564,7 +582,7 @@ func TestWhatARunKeptMovesWhole(t *testing.T) {
 		late()
 		t.Error("the worker it left lets a request in")
 	}
-	if err := src.keptEnded(c, 2, new(int32), ""); !errors.Is(err, kept.ErrClosed) {
+	if err := src.keptEnded(c, 2, kept.End{Code: new(int32)}); !errors.Is(err, kept.ErrClosed) {
 		t.Errorf("the worker it left takes the end of a command: %v", err)
 	}
 	if err := src.db.all("command", func() proto.Message { return &pb.CommandRecord{} }, func(m proto.Message) {

@@ -47,7 +47,7 @@ func (e *Engine) registerKept(c *command) {
 	e.progress.Mount(c.rec.ProgressToken, "kept", e.guardTransfer(&kept.Handler{
 		Log:     c.kept,
 		Started: func(n int32, id, command string) error { return e.keptStarted(c, n, id, command) },
-		Ended:   func(n int32, code *int32, lost string) error { return e.keptEnded(c, n, code, lost) },
+		Ended:   func(n int32, end kept.End) error { return e.keptEnded(c, n, end) },
 		Admit:   func() (func(), error) { return e.admitKept(c) },
 	}))
 }
@@ -69,29 +69,27 @@ func (e *Engine) keptStarted(c *command, n int32, id, command string) error {
 	})
 }
 
-// keptEnded records on c that its nth kept command ended, with code (nil for
-// a pipe), and why the rest of what it wrote is not kept (lost, "" when all of
-// it is). One that is kept whole and did not fail need not be named any more.
-func (e *Engine) keptEnded(c *command, n int32, code *int32, lost string) error {
+// keptEnded records on c how its nth kept command ended. One that is kept
+// whole and did not fail need not be named any more.
+func (e *Engine) keptEnded(c *command, n int32, end kept.End) error {
 	return e.updateKept(c, func(k *pb.KeptOutput, st *pb.KeptState) bool {
 		open := keptWriter(st, n)
 		if open < 0 {
 			return false
 		}
 		st.Open = slices.Delete(st.Open, open, open+1)
-		failed := code != nil && *code != 0
-		if failed {
+		if end.Failed() {
 			k.Failed++
 		}
-		if lost != "" {
+		if end.Lost != "" {
 			k.Incomplete++
 		}
 		i := slices.IndexFunc(k.Commands, func(kc *pb.KeptCommand) bool { return kc.Number == n })
 		switch {
 		case i < 0:
-		case failed || lost != "":
+		case end.Failed() || end.Lost != "":
 			kc := k.Commands[i]
-			kc.ExitCode, kc.Lost, kc.Ended = code, lost, true
+			kc.ExitCode, kc.Lost, kc.Ended = end.Code, end.Lost, true
 		default:
 			k.Commands = slices.Delete(k.Commands, i, i+1)
 		}

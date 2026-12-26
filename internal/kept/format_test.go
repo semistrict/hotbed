@@ -97,9 +97,9 @@ func TestEachCommandReadsBackAsItWrote(t *testing.T) {
 			}
 		}
 	}
-	_, err := l.End(1, code(0), "")
+	_, err := l.End(1, End{Code: code(0)})
 	must(t, err)
-	_, err = l.End(2, code(3), "")
+	_, err = l.End(2, End{Code: code(3)})
 	must(t, err)
 	for _, size := range []int{1, 2, 3, 7, 4096} {
 		for n, all := range want {
@@ -128,9 +128,9 @@ func TestLogReadsAlone(t *testing.T) {
 	m := start(t, l, "ls")
 	must(t, l.Append(n, 4, []byte("c\n")))
 	must(t, l.Append(m, 0, []byte("x\n")))
-	_, err := l.End(m, nil, "")
+	_, err := l.End(m, End{})
 	must(t, err)
-	_, err = l.End(n, code(1), "")
+	_, err = l.End(n, End{Code: code(1)})
 	must(t, err)
 	want := "1$ sh -c 'make test'\n1| a\n1| \n1| b\n1~ no newline\n2$ ls\n1| c\n2| x\n2= ended\n1= exited 1\n"
 	if got := contents(t, l); got != want {
@@ -150,10 +150,10 @@ func TestSentAgainIsKeptOnce(t *testing.T) {
 		must(t, l.Append(1, 0, []byte("one\n")))
 	}
 	must(t, l.Append(1, 0, []byte("one\ntwo\n"))) // part of it taken before
-	if again, err := l.End(1, code(0), ""); again || err != nil {
+	if again, err := l.End(1, End{Code: code(0)}); again || err != nil {
 		t.Errorf("End = %v, %v", again, err)
 	}
-	if again, err := l.End(1, code(0), ""); !again || err != nil {
+	if again, err := l.End(1, End{Code: code(0)}); !again || err != nil {
 		t.Errorf("End, sent again = %v, %v", again, err)
 	}
 	if got, want := contents(t, l), "1$ cmd\n1| one\n1| two\n1= exited 0\n"; got != want {
@@ -185,7 +185,7 @@ func TestLogGoesOnAfterRestart(t *testing.T) {
 	if got := start(t, next, "c"); got != 3 {
 		t.Errorf("the next command is %d, want 3", got)
 	}
-	_, err := next.End(n, code(0), "")
+	_, err := next.End(n, End{Code: code(0)})
 	must(t, err)
 	if got, _ := read(t, l.path, n, 5); got != "one\ntwo\nthree\n" {
 		t.Errorf("command %d reads %q", n, got)
@@ -204,7 +204,7 @@ func TestSentAgainToTheNextWorkerIsKeptOnce(t *testing.T) {
 	must(t, err)
 	_, _, err = l.Start("third", "c")
 	must(t, err)
-	_, err = l.End(m, code(0), "")
+	_, err = l.End(m, End{Code: code(0)})
 	must(t, err)
 	was := l.State()
 	must(t, l.Close())
@@ -217,7 +217,7 @@ func TestSentAgainToTheNextWorkerIsKeptOnce(t *testing.T) {
 	if got, again, err := next.Start("third", "c"); got != 3 || !again || err != nil {
 		t.Errorf("the start of 3, sent again = %d, %v, %v", got, again, err)
 	}
-	if again, err := next.End(m, code(0), ""); !again || err != nil {
+	if again, err := next.End(m, End{Code: code(0)}); !again || err != nil {
 		t.Errorf("the end of 2, sent again = %v, %v", again, err)
 	}
 	must(t, next.Append(n, 8, []byte("three\n")))
@@ -247,7 +247,7 @@ func TestLongLineGoesOnAfterRestart(t *testing.T) {
 		next := NewLog(l.path, testLimit, n, l.State())
 		defer next.Close()
 		must(t, next.Append(n, int64(size), []byte("y")))
-		_, err := next.End(n, code(0), "")
+		_, err := next.End(n, End{Code: code(0)})
 		must(t, err)
 		if got, _ := read(t, l.path, n, 4096); got != x+"y" {
 			t.Errorf("a line of %d bytes and one more reads as %d, ending %q", size, len(got), got[len(got)-min(len(got), 5):])
@@ -262,7 +262,7 @@ func TestDroppedOutputIsSaid(t *testing.T) {
 	line := strings.Repeat("x", 1023) + "\n"
 	first := start(t, l, "first")
 	must(t, l.Append(first, 0, []byte("whole\n")))
-	_, err := l.End(first, code(0), "")
+	_, err := l.End(first, End{Code: code(0)})
 	must(t, err)
 	big := start(t, l, "big")
 	for i := range 8 {
@@ -271,7 +271,7 @@ func TestDroppedOutputIsSaid(t *testing.T) {
 	must(t, l.Append(big, 8<<20, []byte("the end\n")))
 	last := start(t, l, "last")
 	must(t, l.Append(last, 0, []byte("whole too\n")))
-	_, err = l.End(last, code(1), "")
+	_, err = l.End(last, End{Code: code(1)})
 	must(t, err)
 
 	d, err := cmdlog.ReadDropped(l.path)
@@ -322,9 +322,9 @@ func TestLostOutputIsSaid(t *testing.T) {
 	n, m := start(t, l, "a"), start(t, l, "b")
 	must(t, l.Append(n, 0, []byte("one\ntw")))
 	must(t, l.Append(m, 0, []byte("other\n")))
-	_, err := l.End(n, code(0), "the disk is full")
+	_, err := l.End(n, End{Code: code(0), Lost: "the disk is full"})
 	must(t, err)
-	_, err = l.End(m, nil, "")
+	_, err = l.End(m, End{})
 	must(t, err)
 	for _, size := range []int{1, 7, 4096} {
 		got, s := read(t, l.path, n, size)
@@ -347,7 +347,7 @@ func TestReadsTheSameHoweverCommandsTakeTurns(t *testing.T) {
 	wrote := func(off int64, s string) step {
 		return func(l *Log, n int32) error { return l.Append(n, off, []byte(s)) }
 	}
-	ended := func(l *Log, n int32) error { _, err := l.End(n, code(0), ""); return err }
+	ended := func(l *Log, n int32) error { _, err := l.End(n, End{Code: code(0)}); return err }
 	a, b := []step{wrote(0, "x"), wrote(1, "y"), ended}, []step{wrote(0, "p\nq"), wrote(3, "r\n"), ended}
 	const wantA, wantB = "xy", "p\nqr\n"
 	for order := range 1 << (len(a) + len(b)) {
@@ -414,7 +414,7 @@ func TestALineCutByAnothersIsOne(t *testing.T) {
 	reads("listen")
 	must(t, l.Append(n, 6, []byte("ing\nnext")))
 	reads("listening\nnext")
-	_, err := l.End(n, code(0), "")
+	_, err := l.End(n, End{Code: code(0)})
 	must(t, err)
 	reads("listening\nnext")
 	if got, _ := read(t, l.path, m, 3); got != "other\nlines" {

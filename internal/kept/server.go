@@ -16,7 +16,8 @@ import (
 //	POST /kept/N?offset=OFF    what it wrote from its byte OFF on
 //	POST /kept/N/end?exit=CODE how it ended; no exit for a pipe, and
 //	                           lost=WHY when the rest of what it wrote is
-//	                           not here
+//	                           not here, cutoff=1 when it ended as its
+//	                           pipe's reader left
 //
 // Each may be sent again when its answer was lost. A VM's hotbed-keep is as
 // old as its boot, so the worker must go on answering these.
@@ -33,12 +34,11 @@ type started struct {
 type Handler struct {
 	Log *Log
 	// Started and Ended record a command kept, by its number and its caller's
-	// own id, and how it ended: with no code for a pipe, and with why some of
-	// what it wrote is not kept, empty when all of it is. hotbed-keep hears of
-	// neither before it is recorded: one that fails is told again, and so may
-	// be one whose answer was lost.
+	// own id, and how it ended. hotbed-keep hears of neither before it is
+	// recorded: one that fails is told again, and so may be one whose answer
+	// was lost.
 	Started func(n int32, id, command string) error
-	Ended   func(n int32, code *int32, lost string) error
+	Ended   func(n int32, end End) error
 	// Admit, when set, is asked before a request touches the log, once all of
 	// it has come. It refuses it for now, or returns what to call once the
 	// request is done with.
@@ -113,22 +113,22 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request, command string) 
 }
 
 func (h *Handler) end(w http.ResponseWriter, r *http.Request, n int32) {
-	var code *int32
-	if exit := r.URL.Query().Get("exit"); exit != "" {
+	q := r.URL.Query()
+	end := End{Lost: Label(q.Get("lost")), CutOff: q.Get("cutoff") != ""}
+	if exit := q.Get("exit"); exit != "" {
 		v, err := strconv.ParseInt(exit, 10, 32)
 		if err != nil {
 			http.Error(w, "exit: want an exit status", http.StatusBadRequest)
 			return
 		}
 		c := int32(v)
-		code = &c
+		end.Code = &c
 	}
-	lost := Label(r.URL.Query().Get("lost"))
-	_, err := h.Log.End(n, code, lost)
-	if err == nil || lost != "" && refusal(err) == http.StatusServiceUnavailable {
+	_, err := h.Log.End(n, end)
+	if err == nil || end.Lost != "" && refusal(err) == http.StatusServiceUnavailable {
 		// A log that cannot be written may be why the rest was lost: the run's
 		// record is then what says so.
-		err = h.Ended(n, code, lost)
+		err = h.Ended(n, end)
 	}
 	if err != nil {
 		refuse(w, err)

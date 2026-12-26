@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,8 +83,9 @@ type testRun struct {
 	// failing is how many more times recording what is kept is to fail.
 	failing atomic.Int32
 
-	mu    sync.Mutex
-	ended map[int32]*pb.KeptCommand
+	mu     sync.Mutex
+	ended  map[int32]*pb.KeptCommand
+	failed []int32
 }
 
 func newTestRun(t *testing.T) *testRun {
@@ -106,13 +108,16 @@ func newTestRun(t *testing.T) *testRun {
 			r.ended[n] = &pb.KeptCommand{Number: n, Command: command}
 			return nil
 		},
-		Ended: func(n int32, code *int32, lost string) error {
+		Ended: func(n int32, end End) error {
 			if err := r.recording(); err != nil {
 				return err
 			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			r.ended[n].ExitCode, r.ended[n].Lost, r.ended[n].Ended = code, lost, true
+			r.ended[n].ExitCode, r.ended[n].Lost, r.ended[n].Ended = end.Code, end.Lost, true
+			if end.Failed() {
+				r.failed = append(r.failed, n)
+			}
 			return nil
 		}}
 	srv := httptest.NewServer(http.StripPrefix("/run"+Path, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -410,6 +415,24 @@ func TestKeepsWhatWasWrittenAsTheReaderLeft(t *testing.T) {
 				t.Errorf("it is recorded as %v", c)
 			}
 		})
+	}
+}
+
+// A command that its filter ends, having seen enough, did not fail, though it
+// has the exit status of its signal; one that fails some other way did.
+func TestEndedByItsFilterIsNoFailure(t *testing.T) {
+	t.Parallel()
+	r := newTestRun(t)
+	out, errs, _ := r.bash(t, `
+hotbed-keep seq 1000000 | head -1; echo ${PIPESTATUS[0]}
+hotbed-keep sh -c 'seq 1000000; exit $?' | head -1; echo ${PIPESTATUS[0]}
+hotbed-keep sh -c 'echo 1; sleep 0.3; exit 3' | head -1; echo ${PIPESTATUS[0]}
+hotbed-keep sh -c 'echo 1; kill -PIPE $$' | cat; echo ${PIPESTATUS[0]}`)
+	if want := "1\n141\n1\n141\n1\n3\n1\n141\n"; out != want {
+		t.Errorf("the script shows %q (%q), want %q", out, errs, want)
+	}
+	if !slices.Equal(r.failed, []int32{3, 4}) {
+		t.Errorf("%v failed, want 3, on its own, and 4, whose filter was still there", r.failed)
 	}
 }
 

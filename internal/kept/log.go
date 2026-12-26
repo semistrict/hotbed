@@ -210,10 +210,22 @@ func (l *Log) Append(n int32, off int64, p []byte) error {
 	return nil
 }
 
-// End notes that command n ended, with code, or without one for a pipe, and
-// why the rest of what it wrote is not here (lost, empty when it all is). It
-// says whether it had been told already.
-func (l *Log) End(n int32, code *int32, lost string) (again bool, err error) {
+// An End is how a kept command ended.
+type End struct {
+	Code *int32 // its exit status, nil for a pipe
+	// CutOff says that what read its output had enough and left, and that it
+	// ended of that (SIGPIPE), as it was to: it did not fail.
+	CutOff bool
+	// Lost is why the rest of what it wrote is not kept, empty when all of it
+	// is.
+	Lost string
+}
+
+// Failed says whether the command did.
+func (e End) Failed() bool { return e.Code != nil && *e.Code != 0 && !e.CutOff }
+
+// End notes how command n ended, and says whether it had been told already.
+func (l *Log) End(n int32, end End) (again bool, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := l.known(n); err != nil {
@@ -223,12 +235,12 @@ func (l *Log) End(n int32, code *int32, lost string) (again bool, err error) {
 		return true, nil
 	}
 	how := endedPipe
-	if code != nil {
-		how = exitedPrefix + strconv.Itoa(int(*code))
+	if end.Code != nil {
+		how = exitedPrefix + strconv.Itoa(int(*end.Code))
 	}
 	b := note(n, markEnd, how)
-	if lost != "" {
-		b = append(note(n, markLost, lost), b...)
+	if end.Lost != "" {
+		b = append(note(n, markLost, end.Lost), b...)
 	}
 	if err := l.write(n, b, false, false); err != nil {
 		return false, err

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -47,7 +48,10 @@ type recorder struct {
 	say    func(format string, args ...any)
 	giveUp time.Duration
 	n      int32
-	cut    string // why the command's last words may be missing, though all of buf was sent
+	// left says that what read the output left before its end, and cut, when
+	// not empty, why some of it may be missing then, though all of buf is sent.
+	left bool
+	cut  string
 
 	wake chan struct{} // signalled as more is written
 	done chan struct{} // closed once no more comes
@@ -119,6 +123,9 @@ func (r *recorder) finish(code *int) error {
 	how, patience := url.Values{}, r.giveUp
 	if code != nil {
 		how.Set("exit", strconv.Itoa(*code))
+		if r.left && *code == exitSignal+int(syscall.SIGPIPE) {
+			how.Set("cutoff", "1")
+		}
 	}
 	if r.failed != nil {
 		how.Set("lost", r.failed.Error())
