@@ -180,7 +180,7 @@ func (c *workspaceDownloadCmd) Exec(ctx context.Context, d deps) (any, error) {
 	defer cancel()
 	in, err := w.stream.DownloadFiles(ctx, &pb.DownloadFilesRequest{WorkspaceId: ws.Id, Paths: c.Paths})
 	if err != nil {
-		return nil, err
+		return nil, downloadErrorHint(err, c.Paths, c.Output, c.Workspace)
 	}
 	defer in.Close()
 	res := downloadResult{Workspace: ws.Id, Dir: dir}
@@ -214,13 +214,65 @@ func (c *workspaceDownloadCmd) Exec(ctx context.Context, d deps) (any, error) {
 		cancel()
 	}
 	if err := <-recvErr; err != nil {
-		return nil, err
+		return nil, downloadErrorHint(err, c.Paths, c.Output, c.Workspace)
 	}
 	if unpackErr != nil {
 		return nil, api.Errorf(api.CodeInternal, "unpack into %s: %v", dir, unpackErr)
 	}
 	res.Files, res.Dirs, res.Symlinks, res.Bytes = got.Files, got.Dirs, got.Symlinks, got.Bytes
 	return res, nil
+}
+
+// downloadErrorHint enriches common workspace-download argument mistakes with an
+// actionable suggestion without altering the error code or message.
+func downloadErrorHint(err error, paths []string, output, wsFlag string) error {
+	if err == nil || len(paths) < 2 {
+		return err
+	}
+	ae := api.FromConnect(err)
+	if ae == nil {
+		return err
+	}
+	if output == "." {
+		last := paths[len(paths)-1]
+		if looksLikeLocalDest(last) {
+			switch ae.Code {
+			case api.CodeNotFound:
+				if strings.HasPrefix(ae.Message, last+": ") || strings.HasPrefix(ae.Message, "/work/"+last+": ") {
+					cp := *ae
+					cp.Suggestion = "every positional argument is a path inside the workspace; pass the local destination directory with -o DIR"
+					return &cp
+				}
+			case api.CodeInvalidArgs:
+				if strings.Contains(ae.Message, "would both be unpacked as ") {
+					cp := *ae
+					cp.Suggestion = "every positional argument is a path inside the workspace; pass the local destination directory with -o DIR (or download same-named files one at a time into different directories)"
+					return &cp
+				}
+			}
+		}
+	}
+	if wsFlag == "" && ae.Code == api.CodeNotFound && ae.Suggestion == "" && !strings.Contains(paths[0], "/") && strings.HasPrefix(ae.Message, "/work/"+paths[0]+": ") {
+		cp := *ae
+		cp.Suggestion = fmt.Sprintf("if %q is a workspace ID, pass it with -w %s", paths[0], paths[0])
+		return &cp
+	}
+	return err
+}
+
+func looksLikeLocalDest(p string) bool {
+	if _, err := os.Stat(p); err == nil {
+		return true
+	}
+	if filepath.IsAbs(p) || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") {
+		dir := filepath.Dir(p)
+		if dir != "" && dir != "/" && dir != "." {
+			if st, err := os.Stat(dir); err == nil && st.IsDir() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type workspaceReleaseCmd struct{ workspaceOfSession }

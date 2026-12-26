@@ -309,6 +309,22 @@ func TestWorkspaceDownload(t *testing.T) {
 	if _, e := c.fails("workspace", "download", "-s", S, "-o", dst, "app/out/sub/notes.txt", "/tmp/notes.txt"); e.Code != api.CodeInvalidArgs {
 		t.Errorf("download of two paths of one name: %+v", e)
 	}
+	// Passing a local destination path as a second positional argument without -o
+	// hints to use -o DIR (both when basenames collide and when the local path is
+	// not found in the workspace).
+	localDir := t.TempDir()
+	localSameName := filepath.Join(localDir, "notes.txt")
+	if _, e := c.fails("workspace", "download", "-s", S, "app/out/sub/notes.txt", localSameName); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Suggestion, "-o DIR") {
+		t.Errorf("download with local same-name dest = %+v, want INVALID_ARGS with -o DIR suggestion", e)
+	}
+	localOtherName := filepath.Join(localDir, "saved.txt")
+	if _, e := c.fails("workspace", "download", "-s", S, "app/out/sub/notes.txt", localOtherName); e.Code != api.CodeNotFound || !strings.Contains(e.Suggestion, "-o DIR") {
+		t.Errorf("download with local dest = %+v, want NOT_FOUND with -o DIR suggestion", e)
+	}
+	// Passing a workspace ID as a positional argument instead of -w hints -w.
+	if _, e := c.fails("workspace", "download", "-s", S, ws.Id, "app/out/sub/notes.txt"); e.Code != api.CodeNotFound || !strings.Contains(e.Suggestion, "-w "+ws.Id) {
+		t.Errorf("download with positional workspace id = %+v, want NOT_FOUND with -w suggestion", e)
+	}
 }
 
 func TestWorkspacePutRmAndSnapshotsCLI(t *testing.T) {
