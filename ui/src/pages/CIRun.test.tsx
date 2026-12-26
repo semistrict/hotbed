@@ -1,6 +1,6 @@
 import { create } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -11,8 +11,9 @@ import {
   ListCIRunsResponseSchema,
   ListCIWorkflowsResponseSchema,
 } from "../api";
+import { keepPreviousForSameProfileTarget } from "../components/ContinuousProfilePanel";
 import { CIPage } from "./CI";
-import { CIRunPage, ciLogQueryKey } from "./CIRun";
+import { CIRunPage, ciLogQueryKey, ciRunQueryOptions, keepPreviousForSameJob } from "./CIRun";
 
 let mockSearch: { tab?: "dag" | "logs" | "blobs" | "annotations"; job?: string } = {};
 
@@ -128,5 +129,42 @@ describe("CIRunPage and CIPage error/status rendering", () => {
     });
     expect(html).toContain("Could not load CI workflows:");
     expect(html).toContain("permission denied");
+  });
+
+  it("drops previous CI run data when switching from /ci/run-1 to /ci/run-2", () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    });
+    const run1 = create(CIRunDetailSchema, {
+      run: create(CIRunSchema, { id: "run-1", project: "hotbed", workflowName: "build", status: "completed" }),
+    });
+    qc.setQueryData(["ci-run", "run-1"], run1);
+
+    const observer = new QueryObserver(qc, {
+      ...ciRunQueryOptions("run-1"),
+      queryFn: () => new Promise<never>(() => {}),
+    });
+    expect(observer.getCurrentResult().data?.run?.id).toBe("run-1");
+
+    observer.setOptions({
+      ...ciRunQueryOptions("run-2"),
+      queryFn: () => new Promise<never>(() => {}),
+    });
+    const next = observer.getCurrentResult();
+    expect(next.data).toBeUndefined();
+    expect(next.isPlaceholderData).toBe(false);
+    observer.destroy();
+  });
+
+  it("scopes keepPreviousForSameJob and keepPreviousForSameProfileTarget to the same entity", () => {
+    const logKey = ciLogQueryKey("run-1", "job-a", 1, "running", 512 * 1024);
+    expect(keepPreviousForSameJob("log-a", { queryKey: logKey }, "job-a", "run-1")).toBe("log-a");
+    expect(keepPreviousForSameJob("log-a", { queryKey: logKey }, "job-b", "run-1")).toBeUndefined();
+    expect(keepPreviousForSameJob("log-a", { queryKey: logKey }, "job-a", "run-2")).toBeUndefined();
+
+    const profKey = ["command-profile", "cmd-1", "alloc", "all", "", "all", 0] as const;
+    expect(keepPreviousForSameProfileTarget("p1", { queryKey: profKey }, "command-profile", "cmd-1")).toBe("p1");
+    expect(keepPreviousForSameProfileTarget("p1", { queryKey: profKey }, "command-profile", "cmd-2")).toBeUndefined();
+    expect(keepPreviousForSameProfileTarget("p1", { queryKey: profKey }, "node-profile", "cmd-1")).toBeUndefined();
   });
 });

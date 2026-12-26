@@ -1,4 +1,4 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, FileCode2, Flag, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -75,25 +75,40 @@ export interface ReviewSearch {
   file?: string;
 }
 
+export function keepPreviousForSameReview<T>(
+  prev: T | undefined,
+  prevQuery: { queryKey: readonly unknown[] } | undefined,
+  reviewId: number,
+): T | undefined {
+  return prevQuery?.queryKey[1] === reviewId ? prev : undefined;
+}
+
+export function reviewQueryOptions(reviewId: number) {
+  return queryOptions({
+    queryKey: ["review", reviewId] as const,
+    queryFn: () => clients.reviews.getReview({ id: reviewId }),
+    refetchInterval: (q) => (q.state.status === "error" ? false : q.state.data && ended(q.state.data.state) ? 30_000 : 2000),
+  });
+}
+
+export function reviewWalkthroughQueryOptions(reviewId: number, walkthroughUpdatedAt: bigint) {
+  return queryOptions({
+    queryKey: ["review-walkthrough", reviewId, String(walkthroughUpdatedAt)] as const,
+    queryFn: () => clients.reviews.getWalkthrough({ reviewId }),
+    enabled: walkthroughUpdatedAt > 0n,
+    placeholderData: (prev, prevQuery) => keepPreviousForSameReview(prev, prevQuery, reviewId),
+  });
+}
+
 export function ReviewPage() {
   const { id } = useParams({ from: "/reviews/$id" });
   const search = useSearch({ from: "/reviews/$id" });
   const navigate = useNavigate({ from: "/reviews/$id" });
   const { data: s } = useSnapshot();
   const reviewId = Number(id);
-  const review = useQuery({
-    queryKey: ["review", reviewId],
-    queryFn: () => clients.reviews.getReview({ id: reviewId }),
-    refetchInterval: (q) => (q.state.status === "error" ? false : q.state.data && ended(q.state.data.state) ? 30_000 : 2000),
-    placeholderData: keepPreviousData,
-  });
+  const review = useQuery(reviewQueryOptions(reviewId));
   const walkthroughUpdatedAt = review.data?.walkthroughUpdatedAt ?? 0n;
-  const walkthrough = useQuery({
-    queryKey: ["review-walkthrough", reviewId, String(walkthroughUpdatedAt)],
-    queryFn: () => clients.reviews.getWalkthrough({ reviewId }),
-    enabled: walkthroughUpdatedAt > 0n,
-    placeholderData: keepPreviousData,
-  });
+  const walkthrough = useQuery(reviewWalkthroughQueryOptions(reviewId, walkthroughUpdatedAt));
 
   const setSearch = useCallback(
     (next: Partial<ReviewSearch>) => void navigate({ search: (prev) => ({ ...prev, ...next }), replace: true }),

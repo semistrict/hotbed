@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,6 +21,15 @@ const RANGE_MS: Record<RangeKey, number> = {
   "15m": 15 * 60_000,
   all: 0,
 };
+
+export function keepPreviousForSameProfileTarget<T>(
+  prev: T | undefined,
+  prevQuery: { queryKey: readonly unknown[] } | undefined,
+  kind: "node-profile" | "command-profile",
+  targetKey: string,
+): T | undefined {
+  return prevQuery?.queryKey[0] === kind && prevQuery?.queryKey[1] === targetKey ? prev : undefined;
+}
 
 export interface ProfileTimeline {
   buckets: readonly ProfileBucket[];
@@ -118,8 +127,9 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
     setRangeTimeline(null);
   }, [targetKey, range]);
 
+  const profileKind = isNode ? "node-profile" : "command-profile";
   const profileQuery = useQuery({
-    queryKey: [isNode ? "node-profile" : "command-profile", targetKey, debouncedQuery, frameType, comm, isNode ? range : "all", windowBucket ? Number(windowBucket.t) : 0],
+    queryKey: [profileKind, targetKey, debouncedQuery, frameType, comm, isNode ? range : "all", windowBucket ? Number(windowBucket.t) : 0],
     enabled: !isNode || live,
     queryFn: () => {
       const fromMs = windowBucket ? windowBucket.t : isNode && RANGE_MS[range] > 0 ? BigInt(Date.now() - RANGE_MS[range]) : 0n;
@@ -135,7 +145,7 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
       });
     },
     refetchInterval: live ? 5000 : false,
-    placeholderData: keepPreviousData,
+    placeholderData: (prev, prevQuery) => keepPreviousForSameProfileTarget(prev, prevQuery, profileKind, targetKey),
   });
 
   const p = profileQuery.data;

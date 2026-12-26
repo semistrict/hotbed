@@ -1,5 +1,5 @@
 import { create, fromJson, toJson } from "@bufbuild/protobuf";
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   clients,
   WorkerConfigSchema,
@@ -553,7 +553,6 @@ export function useWorkerConfig(node = "") {
   return useQuery({
     queryKey: ["worker-config", node],
     queryFn: () => clients.cluster.getWorkerConfig({ node }),
-    placeholderData: keepPreviousData,
   });
 }
 

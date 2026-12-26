@@ -1,4 +1,4 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Clock, Play, Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -67,7 +67,6 @@ export function CIPage() {
         all: project === null,
       }),
     refetchInterval: (q) => (q.state.status === "error" ? false : 30_000),
-    placeholderData: keepPreviousData,
   });
   const wfData = wfQ.data;
 
@@ -85,7 +84,6 @@ export function CIPage() {
         : q.state.data?.runs.some((r) => r.status === "running" || r.status === "queued")
           ? 2500
           : 15_000,
-    placeholderData: keepPreviousData,
   });
   const data = runsQ.data;
 

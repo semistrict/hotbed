@@ -1,4 +1,4 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { Cpu, Download, FastForward, RotateCcw, SlidersHorizontal, Square, Terminal } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -40,7 +40,21 @@ export function ciLogQueryKey(runId: string, jobId: string, attempt: number, sta
   return ["ci-log", runId, jobId, attempt, status, maxBytes] as const;
 }
 
-export function keepPreviousForSameJob<T>(prev: T | undefined, prevQuery: { queryKey: readonly unknown[] } | undefined, jobId: string): T | undefined {
+export function ciRunQueryOptions(runId: string) {
+  return queryOptions({
+    queryKey: ["ci-run", runId] as const,
+    queryFn: () => clients.ci.getCIRun({ runId }),
+    refetchInterval: (q) => (q.state.status === "error" ? false : isCIRunActive(q.state.data) ? 1500 : 30_000),
+  });
+}
+
+export function keepPreviousForSameJob<T>(
+  prev: T | undefined,
+  prevQuery: { queryKey: readonly unknown[] } | undefined,
+  jobId: string,
+  runId?: string,
+): T | undefined {
+  if (runId !== undefined && prevQuery?.queryKey[1] !== runId) return undefined;
   return prevQuery?.queryKey[2] === jobId ? prev : undefined;
 }
 
@@ -60,12 +74,7 @@ export function CIRunPage() {
   const [overrideStep, setOverrideStep] = useState("");
   const [overrideKeepWs, setOverrideKeepWs] = useState(true);
 
-  const runQ = useQuery({
-    queryKey: ["ci-run", id],
-    queryFn: () => clients.ci.getCIRun({ runId: id }),
-    refetchInterval: (q) => (q.state.status === "error" ? false : isCIRunActive(q.state.data) ? 1500 : 30_000),
-    placeholderData: keepPreviousData,
-  });
+  const runQ = useQuery(ciRunQueryOptions(id));
   const data = runQ.data;
 
   const jobs = data?.jobs;
@@ -122,7 +131,7 @@ export function CIRunPage() {
     queryFn: () => clients.ci.getCILog({ runId: id, jobId: selectedJobId, afterOffset: 0n, maxBytes: logLimit }),
     enabled: tab === "logs" && Boolean(selectedJobId),
     refetchInterval: (q) => (q.state.status === "error" ? false : selectedJob?.status === "running" ? 1000 : false),
-    placeholderData: (prev, prevQuery) => keepPreviousForSameJob(prev, prevQuery, selectedJobId),
+    placeholderData: (prev, prevQuery) => keepPreviousForSameJob(prev, prevQuery, selectedJobId, id),
   });
   const logData = logQ.data;
 
@@ -130,7 +139,7 @@ export function CIRunPage() {
     queryKey: ["ci-output", id, selectedJobId, selectedJob?.attempt ?? 1],
     queryFn: () => clients.ci.getCIOutput({ runId: id, jobId: selectedJobId }),
     enabled: tab === "logs" && Boolean(selectedJobId && selectedJob && Object.keys(selectedJob.outputs).length > 0),
-    placeholderData: (prev, prevQuery) => keepPreviousForSameJob(prev, prevQuery, selectedJobId),
+    placeholderData: (prev, prevQuery) => keepPreviousForSameJob(prev, prevQuery, selectedJobId, id),
   });
 
   const rerunMut = useMutation({
