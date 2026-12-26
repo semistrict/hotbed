@@ -72,8 +72,8 @@ func MaxMachinedDiskBytesForOS(goos string) uint64 {
 const memoryBackendConnectDeadline = 5 * time.Minute
 
 // Transient cell-busy retry budgets after a prior VM stops while cladefsd
-// finishes releasing the cell session (var so unit tests can shorten them).
-var (
+// finishes releasing the cell session.
+const (
 	startCellBusyTimeout        = 15 * time.Second
 	startCellBusyInitialBackoff = 100 * time.Millisecond
 	deleteMemCellTimeout        = 15 * time.Second
@@ -278,11 +278,11 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 			Initramfs:   initramfs,
 			CommandLine: strings.Join(machinedBootArgsForOS(cfg, spec, goos, vcpus), " "),
 		},
-		Root:             &machinedv1.Cell{Tenant: tenant, Cell: cell},
-		VsockListenPorts: guestd.HostBridgePorts(),
-		Labels:           map[string]string{"hotbed-vm": m.ID},
+		Root:               &machinedv1.Cell{Tenant: tenant, Cell: cell},
+		VsockListenPorts:   guestd.HostBridgePorts(),
+		Labels:             map[string]string{"hotbed-vm": m.ID},
 		RootDaxWindowBytes: daxWindow,
-		Balloon:          true,
+		Balloon:            true,
 		// Linux needs a machined build supporting bounded nesting.
 		NestedVirtualization: cfg.requiresNestedVirtualization(goos, runtime.GOARCH),
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
@@ -488,14 +489,7 @@ func TestNativeAMD64TemplateDoesNotPromiseKVM(t *testing.T) {
 // EBUSY (errno 16). Machined.Start must recreate and retry instead of failing
 // the run immediately.
 func TestMachinedStartRetriesTransientCellBusy(t *testing.T) {
-	origTimeout, origBackoff := startCellBusyTimeout, startCellBusyInitialBackoff
-	startCellBusyTimeout = 2 * time.Second
-	startCellBusyInitialBackoff = 5 * time.Millisecond
-	t.Cleanup(func() {
-		startCellBusyTimeout = origTimeout
-		startCellBusyInitialBackoff = origBackoff
-	})
-
+	t.Parallel()
 	extDir := t.TempDir()
 	kernelPath := filepath.Join(extDir, "vmlinux")
 	guestdPath := filepath.Join(extDir, "hotbed-guestd")
@@ -505,52 +499,54 @@ func TestMachinedStartRetriesTransientCellBusy(t *testing.T) {
 	if err := os.WriteFile(guestdPath, []byte("fake-guestd"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	fc := newFakeMachinedClient()
-	fc.startErrFn = func(attempt int) error {
-		if attempt <= 2 {
-			return status.Error(codes.InvalidArgument,
-				"Firecracker PUT /actions returned HTTP 400: Start microvm error: Cannot create extent-store device: Cannot open the cell 0/c4cp8001nm: opening cell 0/c4cp8001nm: EBUSY (errno 16)")
-		}
-		return nil
-	}
-	mem := &fakeMemMigrator{}
-	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
+	imagesDir := t.TempDir()
+	sockDir := t.TempDir()
 	vmDir := t.TempDir()
-	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-sbg67lsw") })
-	m := Machine{
-		ID:         "sbg67lsw",
-		Unit:       "hotbed-vm-sbg67lsw",
-		Dir:        vmDir,
-		ConsoleLog: filepath.Join(vmDir, "console.log"),
-	}
-	spec := LaunchSpec{ID: m.ID, CellHostPath: "1/42", VCPUs: 4, MemMiB: 2048}
-	cfg := Config{KernelPath: kernelPath, GuestdBin: guestdPath}
 
-	booted, err := vmm.Boot(t.Context(), m, spec, cfg)
-	if err != nil {
-		t.Fatalf("Boot with transient EBUSY: %v", err)
-	}
-	if booted.VsockUDS == "" {
-		t.Fatalf("Boot returned empty VsockUDS: %+v", booted)
-	}
-	if len(fc.startReqs) != 3 || len(fc.createReqs) != 3 {
-		t.Fatalf("createReqs=%d startReqs=%d, want 3 each (2 EBUSY retries + 1 success)", len(fc.createReqs), len(fc.startReqs))
-	}
-	if len(mem.deleted) != 0 {
-		t.Fatalf("mem.deleted = %v, want empty (memory cell kept across transient EBUSY retries)", mem.deleted)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fc := newFakeMachinedClient()
+		fc.startErrFn = func(attempt int) error {
+			if attempt <= 2 {
+				return status.Error(codes.InvalidArgument,
+					"Firecracker PUT /actions returned HTTP 400: Start microvm error: Cannot create extent-store device: Cannot open the cell 0/c4cp8001nm: opening cell 0/c4cp8001nm: EBUSY (errno 16)")
+			}
+			return nil
+		}
+		mem := &fakeMemMigrator{}
+		vmm := NewMachined(fc, imagesDir, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
+		m := Machine{
+			ID:         "sbg67lsw",
+			Unit:       "hotbed-vm-sbg67lsw",
+			Dir:        vmDir,
+			ConsoleLog: filepath.Join(vmDir, "console.log"),
+		}
+		defer vmm.stopConsole(m.Unit)
+		spec := LaunchSpec{ID: m.ID, CellHostPath: "1/42", VCPUs: 4, MemMiB: 2048}
+		cfg := Config{KernelPath: kernelPath, GuestdBin: guestdPath}
+
+		start := time.Now()
+		booted, err := vmm.Boot(t.Context(), m, spec, cfg)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Boot with transient EBUSY: %v", err)
+		}
+		if booted.VsockUDS == "" {
+			t.Fatalf("Boot returned empty VsockUDS: %+v", booted)
+		}
+		if len(fc.startReqs) != 3 || len(fc.createReqs) != 3 {
+			t.Fatalf("createReqs=%d startReqs=%d, want 3 each (2 EBUSY retries + 1 success)", len(fc.createReqs), len(fc.startReqs))
+		}
+		if want := 300 * time.Millisecond; elapsed != want {
+			t.Fatalf("elapsed virtual backoff = %v, want %v (100ms + 200ms)", elapsed, want)
+		}
+		if len(mem.deleted) != 0 {
+			t.Fatalf("mem.deleted = %v, want empty (memory cell kept across transient EBUSY retries)", mem.deleted)
+		}
+	})
 }
 
 func TestMachinedStartDoesNotRetryNonBusyError(t *testing.T) {
-	origTimeout, origBackoff := startCellBusyTimeout, startCellBusyInitialBackoff
-	startCellBusyTimeout = 2 * time.Second
-	startCellBusyInitialBackoff = 5 * time.Millisecond
-	t.Cleanup(func() {
-		startCellBusyTimeout = origTimeout
-		startCellBusyInitialBackoff = origBackoff
-	})
-
+	t.Parallel()
 	extDir := t.TempDir()
 	kernelPath := filepath.Join(extDir, "vmlinux")
 	guestdPath := filepath.Join(extDir, "hotbed-guestd")
@@ -560,42 +556,43 @@ func TestMachinedStartDoesNotRetryNonBusyError(t *testing.T) {
 	if err := os.WriteFile(guestdPath, []byte("fake-guestd"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	fc := newFakeMachinedClient()
-	fc.startErr = status.Error(codes.InvalidArgument, "Firecracker PUT /actions returned HTTP 400: invalid machine config")
-	mem := &fakeMemMigrator{}
-	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
+	imagesDir := t.TempDir()
+	sockDir := t.TempDir()
 	vmDir := t.TempDir()
-	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-sbg67lsw") })
-	m := Machine{
-		ID:         "badcfg",
-		Unit:       "hotbed-vm-badcfg",
-		Dir:        vmDir,
-		ConsoleLog: filepath.Join(vmDir, "console.log"),
-	}
-	spec := LaunchSpec{ID: m.ID, CellHostPath: "1/42", VCPUs: 4, MemMiB: 2048}
-	cfg := Config{KernelPath: kernelPath, GuestdBin: guestdPath}
 
-	if _, err := vmm.Boot(t.Context(), m, spec, cfg); err == nil {
-		t.Fatal("Boot succeeded on invalid config, want error")
-	}
-	if len(fc.startReqs) != 1 {
-		t.Fatalf("startReqs = %d, want 1 (no retry on non-EBUSY error)", len(fc.startReqs))
-	}
-	if len(mem.deleted) != 1 {
-		t.Fatalf("mem.deleted = %v, want 1 (memory cell cleaned up on fatal start error)", mem.deleted)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fc := newFakeMachinedClient()
+		fc.startErr = status.Error(codes.InvalidArgument, "Firecracker PUT /actions returned HTTP 400: invalid machine config")
+		mem := &fakeMemMigrator{}
+		vmm := NewMachined(fc, imagesDir, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
+		m := Machine{
+			ID:         "badcfg",
+			Unit:       "hotbed-vm-badcfg",
+			Dir:        vmDir,
+			ConsoleLog: filepath.Join(vmDir, "console.log"),
+		}
+		defer vmm.stopConsole(m.Unit)
+		spec := LaunchSpec{ID: m.ID, CellHostPath: "1/42", VCPUs: 4, MemMiB: 2048}
+		cfg := Config{KernelPath: kernelPath, GuestdBin: guestdPath}
+
+		start := time.Now()
+		if _, err := vmm.Boot(t.Context(), m, spec, cfg); err == nil {
+			t.Fatal("Boot succeeded on invalid config, want error")
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("elapsed virtual time = %v, want 0 (no retry backoff on non-EBUSY error)", elapsed)
+		}
+		if len(fc.startReqs) != 1 {
+			t.Fatalf("startReqs = %d, want 1 (no retry on non-EBUSY error)", len(fc.startReqs))
+		}
+		if len(mem.deleted) != 1 {
+			t.Fatalf("mem.deleted = %v, want 1 (memory cell cleaned up on fatal start error)", mem.deleted)
+		}
+	})
 }
 
 func TestMachinedStartExhaustedBusyReturnsErrCellBusy(t *testing.T) {
-	origTimeout, origBackoff := startCellBusyTimeout, startCellBusyInitialBackoff
-	startCellBusyTimeout = 25 * time.Millisecond
-	startCellBusyInitialBackoff = 5 * time.Millisecond
-	t.Cleanup(func() {
-		startCellBusyTimeout = origTimeout
-		startCellBusyInitialBackoff = origBackoff
-	})
-
+	t.Parallel()
 	extDir := t.TempDir()
 	kernelPath := filepath.Join(extDir, "vmlinux")
 	guestdPath := filepath.Join(extDir, "hotbed-guestd")
@@ -605,32 +602,43 @@ func TestMachinedStartExhaustedBusyReturnsErrCellBusy(t *testing.T) {
 	if err := os.WriteFile(guestdPath, []byte("fake-guestd"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	fc := newFakeMachinedClient()
-	fc.startErr = status.Error(codes.FailedPrecondition, "inspecting root cell 0/dg5ya001z3: Errno(EBUSY)")
-	mem := &fakeMemMigrator{}
-	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
+	imagesDir := t.TempDir()
+	sockDir := t.TempDir()
 	vmDir := t.TempDir()
-	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-sbg67lsw") })
-	m := Machine{
-		ID:         "wedged",
-		Unit:       "hotbed-vm-wedged",
-		Dir:        vmDir,
-		ConsoleLog: filepath.Join(vmDir, "console.log"),
-	}
-	spec := LaunchSpec{ID: m.ID, CellHostPath: "0/dg5ya001z3", VCPUs: 4, MemMiB: 2048}
-	cfg := Config{KernelPath: kernelPath, GuestdBin: guestdPath}
 
-	_, err := vmm.Boot(t.Context(), m, spec, cfg)
-	if !errors.Is(err, ErrCellBusy) {
-		t.Fatalf("Boot error = %v, want errors.Is(_, ErrCellBusy)", err)
-	}
-	if len(fc.startReqs) < 2 {
-		t.Fatalf("startReqs = %d, want >= 2 (retried before giving up)", len(fc.startReqs))
-	}
-	if len(mem.deleted) != 1 {
-		t.Fatalf("mem.deleted = %v, want 1 (memory cell cleaned up after exhausted EBUSY)", mem.deleted)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fc := newFakeMachinedClient()
+		fc.startErr = status.Error(codes.FailedPrecondition, "inspecting root cell 0/dg5ya001z3: Errno(EBUSY)")
+		mem := &fakeMemMigrator{}
+		vmm := NewMachined(fc, imagesDir, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
+		m := Machine{
+			ID:         "wedged",
+			Unit:       "hotbed-vm-wedged",
+			Dir:        vmDir,
+			ConsoleLog: filepath.Join(vmDir, "console.log"),
+		}
+		defer vmm.stopConsole(m.Unit)
+		spec := LaunchSpec{ID: m.ID, CellHostPath: "0/dg5ya001z3", VCPUs: 4, MemMiB: 2048}
+		cfg := Config{KernelPath: kernelPath, GuestdBin: guestdPath}
+
+		start := time.Now()
+		_, err := vmm.Boot(t.Context(), m, spec, cfg)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrCellBusy) {
+			t.Fatalf("Boot error = %v, want errors.Is(_, ErrCellBusy)", err)
+		}
+		// Under fake time, 100ms + 200ms + 400ms + 800ms + 14*1s = 15.5s crosses
+		// the 15s startCellBusyTimeout after 18 sleeps (19 start attempts total).
+		if len(fc.startReqs) != 19 {
+			t.Fatalf("startReqs = %d, want 19 (retried with exponential backoff until 15s deadline)", len(fc.startReqs))
+		}
+		if want := 15500 * time.Millisecond; elapsed != want {
+			t.Fatalf("elapsed virtual time = %v, want %v", elapsed, want)
+		}
+		if len(mem.deleted) != 1 {
+			t.Fatalf("mem.deleted = %v, want 1 (memory cell cleaned up after exhausted EBUSY)", mem.deleted)
+		}
+	})
 }
 
 func TestGuestKVMReloadWaitsForLegacyBoots(t *testing.T) {
@@ -659,10 +667,7 @@ func TestGuestKVMReloadWaitsForLegacyBoots(t *testing.T) {
 }
 
 func TestMachinedBootServesFreshMemorySocketAfterStopAndOnRetries(t *testing.T) {
-	origBackoff := startCellBusyInitialBackoff
-	startCellBusyInitialBackoff = 5 * time.Millisecond
-	t.Cleanup(func() { startCellBusyInitialBackoff = origBackoff })
-
+	t.Parallel()
 	extDir := t.TempDir()
 	kernelPath := filepath.Join(extDir, "vmlinux")
 	guestdPath := filepath.Join(extDir, "hotbed-guestd")
@@ -672,69 +677,78 @@ func TestMachinedBootServesFreshMemorySocketAfterStopAndOnRetries(t *testing.T) 
 	if err := os.WriteFile(guestdPath, []byte("fake-guestd"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	imagesDir := t.TempDir()
+	sockDir := t.TempDir()
+	vmDir := t.TempDir()
 
-	fc := newFakeMachinedClient()
-	var servedDeadlines []time.Duration
-	var sawDeleteBeforeFirstServe bool
-	mem := &fakeMemMigrator{}
-	mem.onServe = func(_, _ string, deadline time.Duration) error {
-		servedDeadlines = append(servedDeadlines, deadline)
-		if len(servedDeadlines) == 1 {
-			fc.mu.Lock()
-			sawDeleteBeforeFirstServe = len(fc.deleteReqs) > 0
-			fc.mu.Unlock()
-		}
-		return nil
-	}
-	fc.startErrFn = func(attempt int) error {
-		switch attempt {
-		case 1:
-			return status.Error(codes.FailedPrecondition, "inspecting root cell 0/1: Errno(EBUSY)")
-		case 2:
-			return status.Error(codes.NotFound, "memory_backend_socket /run/machined/mem-ws-1234.sock not found")
-		default:
+	synctest.Test(t, func(t *testing.T) {
+		fc := newFakeMachinedClient()
+		var servedDeadlines []time.Duration
+		var sawDeleteBeforeFirstServe bool
+		mem := &fakeMemMigrator{}
+		mem.onServe = func(_, _ string, deadline time.Duration) error {
+			servedDeadlines = append(servedDeadlines, deadline)
+			if len(servedDeadlines) == 1 {
+				fc.mu.Lock()
+				sawDeleteBeforeFirstServe = len(fc.deleteReqs) > 0
+				fc.mu.Unlock()
+			}
 			return nil
 		}
-	}
-
-	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
-	vmDir := t.TempDir()
-	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-prmwromc") })
-	m := Machine{
-		ID:         "prmwromc",
-		Unit:       "hotbed-vm-prmwromc",
-		Dir:        vmDir,
-		ConsoleLog: filepath.Join(vmDir, "console.log"),
-	}
-	booted, err := vmm.Boot(t.Context(), m, LaunchSpec{
-		ID:           m.ID,
-		CellHostPath: "0/9",
-		VCPUs:        4,
-		MemMiB:       2048,
-	}, Config{KernelPath: kernelPath, GuestdBin: guestdPath})
-	if err != nil {
-		t.Fatalf("Boot: %v", err)
-	}
-	if !sawDeleteBeforeFirstServe {
-		t.Fatal("Boot called ServeMemoryCell before deleting old machine")
-	}
-	if len(servedDeadlines) != 3 {
-		t.Fatalf("ServeMemoryCell calls = %d, want 3 (fresh one-shot socket per attempt)", len(servedDeadlines))
-	}
-	for i, d := range servedDeadlines {
-		if d < 5*time.Minute {
-			t.Errorf("attempt %d connect deadline = %v, want >= 5m", i+1, d)
+		fc.startErrFn = func(attempt int) error {
+			switch attempt {
+			case 1:
+				return status.Error(codes.FailedPrecondition, "inspecting root cell 0/1: Errno(EBUSY)")
+			case 2:
+				return status.Error(codes.NotFound, "memory_backend_socket /run/machined/mem-ws-1234.sock not found")
+			default:
+				return nil
+			}
 		}
-	}
-	s1 := fc.createReqs[0].GetSpec().GetMemoryBackendSocket()
-	s2 := fc.createReqs[1].GetSpec().GetMemoryBackendSocket()
-	s3 := fc.createReqs[2].GetSpec().GetMemoryBackendSocket()
-	if s1 == "" || s2 == "" || s3 == "" || s1 == s2 || s2 == s3 || s1 == s3 {
-		t.Fatalf("expected distinct fresh memory sockets across retries, got %q, %q, %q", s1, s2, s3)
-	}
-	if booted.MemoryBackendSock != s3 {
-		t.Fatalf("booted.MemoryBackendSock = %q, want final attempt socket %q", booted.MemoryBackendSock, s3)
-	}
+
+		vmm := NewMachined(fc, imagesDir, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
+		m := Machine{
+			ID:         "prmwromc",
+			Unit:       "hotbed-vm-prmwromc",
+			Dir:        vmDir,
+			ConsoleLog: filepath.Join(vmDir, "console.log"),
+		}
+		defer vmm.stopConsole(m.Unit)
+		start := time.Now()
+		booted, err := vmm.Boot(t.Context(), m, LaunchSpec{
+			ID:           m.ID,
+			CellHostPath: "0/9",
+			VCPUs:        4,
+			MemMiB:       2048,
+		}, Config{KernelPath: kernelPath, GuestdBin: guestdPath})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Boot: %v", err)
+		}
+		if want := 300 * time.Millisecond; elapsed != want {
+			t.Fatalf("elapsed virtual backoff = %v, want %v (100ms + 200ms)", elapsed, want)
+		}
+		if !sawDeleteBeforeFirstServe {
+			t.Fatal("Boot called ServeMemoryCell before deleting old machine")
+		}
+		if len(servedDeadlines) != 3 {
+			t.Fatalf("ServeMemoryCell calls = %d, want 3 (fresh one-shot socket per attempt)", len(servedDeadlines))
+		}
+		for i, d := range servedDeadlines {
+			if d < 5*time.Minute {
+				t.Errorf("attempt %d connect deadline = %v, want >= 5m", i+1, d)
+			}
+		}
+		s1 := fc.createReqs[0].GetSpec().GetMemoryBackendSocket()
+		s2 := fc.createReqs[1].GetSpec().GetMemoryBackendSocket()
+		s3 := fc.createReqs[2].GetSpec().GetMemoryBackendSocket()
+		if s1 == "" || s2 == "" || s3 == "" || s1 == s2 || s2 == s3 || s1 == s3 {
+			t.Fatalf("expected distinct fresh memory sockets across retries, got %q, %q, %q", s1, s2, s3)
+		}
+		if booted.MemoryBackendSock != s3 {
+			t.Fatalf("booted.MemoryBackendSock = %q, want final attempt socket %q", booted.MemoryBackendSock, s3)
+		}
+	})
 }
 
 type deleteHookMemStore struct {
