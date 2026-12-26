@@ -1535,16 +1535,33 @@ export function createWorkspaceService(
 			if (claimed.allBusy) {
 				const hosts = claimed.busyHosts ?? [];
 				const reasons = claimed.busyReasons ?? [];
+				if (!req.waitForCapacity) {
+					if (!ciWait) {
+						// Yield scheduled background CI briefly so a human/agent retrying
+						// `hotbed run --detach` can claim the next freed slot (#19101).
+						const waiterSess = getSession();
+						if (waiterSess) {
+							ctrl.markInteractiveCapacityWaiter?.(
+								waiterSess.id,
+								req.placement?.arch ?? "",
+								ctrl.now() + 15_000,
+							);
+						}
+					}
+					const notQueuedMsg =
+						reasons.length > 0
+							? `all eligible nodes are currently full (not queued):\n  ${reasons.join("\n  ")}`
+							: `all eligible nodes are currently full (${hosts.join(", ")}) (not queued)`;
+					throw hotbedError(ErrorCode.NodesBusy, notQueuedMsg, {
+						retryable: true,
+						suggestion:
+							"retry shortly, or run attached (without --detach) so hotbed run waits for a node to free up",
+					});
+				}
 				const busyMsg =
 					reasons.length > 0
 						? `all eligible nodes are currently full; queued at controller, waiting for capacity:\n  ${reasons.join("\n  ")}`
 						: `all eligible nodes are currently full (${hosts.join(", ")}); queued at controller, waiting for any to free up`;
-				if (!req.waitForCapacity) {
-					throw hotbedError(ErrorCode.NodesBusy, busyMsg, {
-						retryable: true,
-						suggestion: "hotbed run waits automatically until a node frees up",
-					});
-				}
 				const nowMs = Date.now();
 				if (capacityWaitStartedAt === 0) {
 					capacityWaitStartedAt = nowMs;

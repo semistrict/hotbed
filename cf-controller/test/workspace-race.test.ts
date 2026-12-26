@@ -2,6 +2,7 @@ import { create } from "@bufbuild/protobuf";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { ControllerContext } from "../src/context.ts";
 import { ErrorCode, hotbedError, type HotbedError } from "../src/errors.ts";
+import { CIMemoryQueue } from "../src/placement.ts";
 import {
 	AbortWorkspaceMigrationResponseSchema,
 	AdmissionSchema,
@@ -236,6 +237,7 @@ describe("createWhenFree max queue wait", () => {
 			bases: [],
 			workspaces: [],
 		};
+		const markedWaiters: Array<{ sid: string; arch: string; untilMs: number }> = [];
 		const ctrl = {
 			now: () => 10_000,
 			placementWaitCapMs: 15,
@@ -248,6 +250,9 @@ describe("createWhenFree max queue wait", () => {
 			follows: () => 0,
 			noteSessionWork: () => {},
 			beginActiveSessionWork: () => () => {},
+			markInteractiveCapacityWaiter: (sid: string, arch: string, untilMs: number) => {
+				markedWaiters.push({ sid, arch, untilMs });
+			},
 			readonlyViews: () => [fullNode],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			store: {
@@ -271,6 +276,29 @@ describe("createWhenFree max queue wait", () => {
 		} as unknown as ControllerContext;
 
 		const { helpers } = createWorkspaceService(ctrl);
+		let caught: unknown;
+		try {
+			await helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					sessionId: "detached-agent-sess",
+					waitForCapacity: false,
+					placement: create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 10n * GiB }),
+				}),
+				{ signal: AbortSignal.timeout(5_000) },
+			);
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		const msg = (caught as Error).message;
+		expect(msg).toContain("all eligible nodes are currently full (not queued)");
+		expect(msg).not.toContain("queued at controller");
+		// Non-CI waitForCapacity:false (--detach) still registers a brief
+		// interactive waiter so scheduled background CI yields the next slot.
+		expect(markedWaiters).toEqual([{ sid: "detached-agent-sess", arch: "amd64", untilMs: 25_000 }]);
+
+		// CI calls (ciWait: true) must NOT mark an interactive waiter.
+		markedWaiters.length = 0;
 		await expect(
 			helpers.createWhenFree(
 				create(CreateWorkspaceRequestSchema, {
@@ -278,9 +306,13 @@ describe("createWhenFree max queue wait", () => {
 					waitForCapacity: false,
 					placement: create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 10n * GiB }),
 				}),
-				{ signal: AbortSignal.timeout(5_000) },
+				{
+					signal: AbortSignal.timeout(5_000),
+					ciWait: { queue: new CIMemoryQueue(), jobId: "ci-1/job", now: 10_000, scheduled: true },
+				},
 			),
-		).rejects.toThrow(/all eligible nodes are currently full/);
+		).rejects.toThrow(/all eligible nodes are currently full \(not queued\)/);
+		expect(markedWaiters).toEqual([]);
 	});
 
 	it("defers lazySession.ensure until placement picks a node (never on NodesBusy or mismatch)", async () => {
