@@ -48,7 +48,7 @@ func pass(from *os.File, rec *recorder, errs bool) {
 		_, _ = rec.Write(rest)
 	}
 	if !whole {
-		rec.cut = "what read it left while it wrote on"
+		rec.cut = "what read it left before it ended, so its last words may be missing"
 	}
 }
 
@@ -78,7 +78,8 @@ func unread(to *os.File) bool {
 
 // readLast reads what is in the pipe from, and closes it. That lets a writer
 // the full pipe held up write more, so it reads on until nothing comes for a
-// moment, and says so (whole); one that never pauses is cut off all the same.
+// moment; one that never pauses is cut off all the same. Only when it came to
+// the end is that whole: what may be written just before the close is lost.
 func readLast(from *os.File) (rest []byte, whole bool) {
 	defer from.Close()
 	if !piped(from) {
@@ -89,7 +90,7 @@ func readLast(from *os.File) (rest []byte, whole bool) {
 		fds := []unix.PollFd{{Fd: int32(from.Fd()), Events: unix.POLLIN}}
 		n, err := unix.Poll(fds, 1)
 		if err == nil && n == 0 {
-			return rest, true
+			break
 		}
 		if err == nil {
 			n, err = unix.Read(int(from.Fd()), buf)
@@ -97,7 +98,7 @@ func readLast(from *os.File) (rest []byte, whole bool) {
 		switch {
 		case err == unix.EINTR || err == unix.EAGAIN:
 		case err != nil || n <= 0:
-			return rest, true // its end
+			return rest, err == nil // its end
 		default:
 			rest = append(rest, buf[:n]...)
 		}

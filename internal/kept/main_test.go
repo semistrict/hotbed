@@ -10,12 +10,15 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/cmdprogress"
@@ -391,50 +394,81 @@ func TestKeepsWhatWasWrittenAsTheReaderLeft(t *testing.T) {
 		"a pipe":               `write-until-closed 2>&1 | hotbed-keep | sleep 0.5; cat wrote`,
 		"a command, at once":   `hotbed-keep write-until-closed 2>&1 | head -c 1 >/dev/null; cat wrote`,
 		"a command, under way": `hotbed-keep write-until-closed 2>&1 | head -c 1000000 >/dev/null; cat wrote`,
+		// The shell has the pipe to read as well, so it takes more until that
+		// is done with it: how much, hotbed-keep cannot know.
+		"a pipe the shell has too": `write-until-closed 2>&1 | { hotbed-keep | head -c 1 >/dev/null; }; cat wrote`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := newTestRun(t)
 			out, errs, _ := r.bash(t, script)
-			if got := len(r.kept(t, 1)); out == "" || out == "0" || fmt.Sprint(got) != out {
+			c := r.ended[1]
+			if got := len(r.kept(t, 1)); out == "" || c.Lost == "" && fmt.Sprint(got) != out {
 				t.Errorf("of the %s bytes it wrote, %d are kept (%q)", out, got, errs)
 			}
-			if c := r.ended[1]; !c.Ended || c.Lost != "" {
-				t.Errorf("it is recorded as %v, want it whole", c)
+			if known := runtime.GOOS == "linux" && !strings.Contains(name, "shell"); !c.Ended || (c.Lost == "") != known {
+				t.Errorf("it is recorded as %v", c)
 			}
 		})
 	}
 }
 
-// Where a pipe can only be read, not copied, what its writer adds as that
-// makes room is read too; and when the writer does not stop, that is said.
-func TestReadLast(t *testing.T) {
+// Whenever a pipe is cut off, and whatever is just being written to it, what
+// its writer was told went in is there, or it is not called whole.
+func TestCutOff(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		writes int // of 64 KiB each
-		whole  bool
-	}{{0, true}, {1, true}, {2, true}, {10, true}, {1 << 20, false}} {
-		r, w, err := os.Pipe()
-		must(t, err)
-		wrote := make(chan int)
-		go func() {
-			defer w.Close()
-			total := 0
-			for range tc.writes {
-				n, err := w.Write(make([]byte, 64<<10))
-				total += n
-				if err != nil {
-					break
+	for name, cut := range map[string]func(*os.File) ([]byte, bool){"cutOff": cutOff, "readLast": readLast} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			wholes := 0
+			const rounds = 300
+			for i := range rounds {
+				r, w, err := os.Pipe()
+				must(t, err)
+				// Lines and blocks, small or past what a pipe takes at once,
+				// with pauses or without: some ended, some under way, some
+				// held up by the full pipe.
+				size, pause, writes := []int{7, 4096, 100_000}[i%3], time.Duration(i%7)*10*time.Microsecond, []int{0, 1, 3, 1 << 30}[i%4]
+				wrote := make(chan int)
+				go func() {
+					defer w.Close()
+					total := 0
+					for range writes {
+						n, err := w.Write(make([]byte, size))
+						total += n
+						if err != nil {
+							break
+						}
+						if pause > 0 {
+							time.Sleep(pause)
+						}
+					}
+					wrote <- total
+				}()
+				time.Sleep(time.Duration(i%11) * 20 * time.Microsecond)
+				if i%5 == 4 {
+					// Another may have the pipe to read too, for a while yet.
+					fd, err := unix.FcntlInt(r.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+					must(t, err)
+					other := os.NewFile(uintptr(fd), "other")
+					go func() {
+						time.Sleep(time.Duration(i%4) * time.Millisecond)
+						other.Close()
+					}()
+				}
+				rest, whole := cut(r)
+				total := <-wrote
+				if whole {
+					wholes++
+				}
+				if len(rest) > total || whole && len(rest) != total {
+					t.Fatalf("round %d: of the %d bytes written, %d are there, called whole: %v", i, total, len(rest), whole)
 				}
 			}
-			wrote <- total
-		}()
-		time.Sleep(50 * time.Millisecond) // until the pipe is full
-		rest, whole := readLast(r)
-		// One that is to write on for good may pause all the same.
-		if total := <-wrote; tc.whole && !whole || whole && len(rest) != total || len(rest) > total {
-			t.Errorf("of the %d bytes written it read %d, and calls that whole: %v", total, len(rest), whole)
-		}
+			if name == "cutOff" && runtime.GOOS == "linux" && wholes < rounds {
+				t.Errorf("%d of %d are not called whole", rounds-wholes, rounds)
+			}
+		})
 	}
 }
 

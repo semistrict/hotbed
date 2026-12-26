@@ -13005,8 +13005,9 @@ type KeptCommand struct {
 	// Its exit status, once it exited; never set for a pipe.
 	ExitCode *int32 `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3,oneof" json:"exit_code,omitempty"`
 	// Why the rest of what it wrote is not kept: its worker refused it, or was
-	// out of reach for minutes, or (on macOS) it wrote on, without a pause, as
-	// what read its output left. Empty when it is all there.
+	// out of reach for minutes, or what read its output left before it ended,
+	// on macOS, where its last words may then be missing. Empty when it is all
+	// there.
 	Lost string `protobuf:"bytes,4,opt,name=lost,proto3" json:"lost,omitempty"`
 	// Whether hotbed-keep said that it ended.
 	Ended         bool `protobuf:"varint,5,opt,name=ended,proto3" json:"ended,omitempty"`

@@ -5760,8 +5760,9 @@ export type KeptCommand = Message<"hotbed.v1.KeptCommand"> & {
 
   /**
    * Why the rest of what it wrote is not kept: its worker refused it, or was
-   * out of reach for minutes, or (on macOS) it wrote on, without a pause, as
-   * what read its output left. Empty when it is all there.
+   * out of reach for minutes, or what read its output left before it ended,
+   * on macOS, where its last words may then be missing. Empty when it is all
+   * there.
    *
    * @generated from field: string lost = 4;
    */

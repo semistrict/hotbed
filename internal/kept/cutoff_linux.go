@@ -1,6 +1,7 @@
 package kept
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -12,43 +13,53 @@ import (
 // to it from then on fails, as it would have to the pipe it stands in. It
 // returns what had been written and not yet read, and whether that is whole.
 //
-// Reading that would let a writer the full pipe holds up write more, to be
-// lost as it is closed. So it is copied, and stays there until the close.
+// It is read after the close, not before, or what is written between the two
+// would be lost: a writer the full pipe held up writes on as soon as some of
+// it is read. An end to write to, never used, keeps the pipe there meanwhile.
 func cutOff(from *os.File) (rest []byte, whole bool) {
-	fd := int(from.Fd())
-	size, err := unix.FcntlInt(from.Fd(), unix.F_GETPIPE_SZ, 0)
-	if err != nil {
+	if _, err := unix.FcntlInt(from.Fd(), unix.F_GETPIPE_SZ, 0); err != nil {
 		return readLast(from) // not a pipe
 	}
-	r, w, err := os.Pipe()
+	w, err := reopen(from, os.O_WRONLY)
 	if err != nil {
 		return readLast(from)
 	}
-	defer r.Close()
 	defer w.Close()
-	_, _ = unix.FcntlInt(w.Fd(), unix.F_SETPIPE_SZ, size)
-	// Once as much is there as a moment ago, its writer waits: for room, or
-	// for more to say.
-	there := -1
-	for range 100 {
-		was := there
-		if there, err = unix.IoctlGetInt(fd, unix.TIOCINQ); err != nil {
-			return readLast(from)
-		}
-		if there == was {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if there == 0 {
-		return nil, from.Close() == nil
-	}
-	n, err := unix.Tee(fd, int(w.Fd()), size, unix.SPLICE_F_NONBLOCK)
-	if there, ierr := unix.IoctlGetInt(fd, unix.TIOCINQ); err != nil || ierr != nil || int64(there) != n {
-		return readLast(from) // not all of it fits
-	}
 	from.Close()
-	w.Close()
-	rest, err = io.ReadAll(r)
-	return rest, err == nil
+	for range 100 {
+		// With no one to read it no more can come, and this is all there is.
+		// Someone else still may: in cmd | { hotbed-keep | head -1; } the shell.
+		closed := unread(w)
+		n, err := unix.IoctlGetInt(int(w.Fd()), unix.TIOCINQ)
+		if err != nil {
+			return rest, false
+		}
+		if closed && n == 0 {
+			return rest, true
+		}
+		// To be read, the pipe is opened again, and what is written until it
+		// is closed is for the next round. A writer held up is to find it
+		// closed first.
+		time.Sleep(time.Millisecond)
+		if n == 0 {
+			continue
+		}
+		r, err := reopen(w, os.O_RDONLY)
+		if err != nil {
+			return rest, false
+		}
+		more := make([]byte, n)
+		n, err = io.ReadFull(r, more)
+		r.Close()
+		rest = append(rest, more[:n]...)
+		if err != nil {
+			return rest, false
+		}
+	}
+	return rest, false
+}
+
+// reopen opens an end of the pipe f is one of.
+func reopen(f *os.File, end int) (*os.File, error) {
+	return os.OpenFile(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), end|unix.O_NONBLOCK, 0)
 }
