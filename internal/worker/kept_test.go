@@ -24,6 +24,7 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/runtime"
+	"github.com/semistrict/hotbed/internal/unit"
 )
 
 // keeper sends what hotbed-keep would, from inside command id of e.
@@ -667,5 +668,157 @@ func TestOutputPusherPushesWhatIsKept(t *testing.T) {
 	})
 	if got[false] != "own\n" || got[true] != "1$ make\n1= exited 1\n" || eof[false] != 1 || eof[true] != 1 {
 		t.Errorf("pushed %v, ends %v; want the run's own output and its kept log, each ended once", got, eof)
+	}
+}
+
+// Regression test for #20140: a guest slowly trickling a /kept POST body must
+// not hold e.transfers or delay worker restarts; once tryBeginRestart latches
+// e.restarting, the slow request is rejected with 503 after its body arrives.
+func TestSlowKeptUploadDoesNotBlockWorkerRestart(t *testing.T) {
+	t.Parallel()
+	e, _ := outputEngine(t, cmdlog.Limit{})
+	startTestCommand(t, e, "c-slow-kept", func(r *pb.RunCommandRequest) { r.Args = []string{"sleep", "300"} })
+	k := keeperOf(t, e, "c-slow-kept")
+
+	pr, pw := io.Pipe()
+	reqSent := make(chan struct{})
+	done := make(chan *http.Response, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodPost, k.url+"?id=slow1", pr)
+		if err != nil {
+			t.Errorf("NewRequest: %v", err)
+			return
+		}
+		close(reqSent)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Errorf("Do: %v", err)
+			return
+		}
+		done <- resp
+	}()
+	<-reqSent
+	// Write part of the body so the server handler is definitely inside io.ReadAll.
+	if _, err := pw.Write([]byte("echo ")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an idle non-host command for restart eligibility (native-host live
+	// commands hold restart on their own; here we verify transfers specifically).
+	h := e.restartHold()
+	if h.transfers != 0 {
+		t.Fatalf("restartHold().transfers = %d while /kept body is still streaming, want 0", h.transfers)
+	}
+	e.mu.Lock()
+	e.restarting = true
+	e.mu.Unlock()
+
+	if _, err := pw.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	_ = pw.Close()
+
+	resp := <-done
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 once restarting latched", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Errorf("missing Retry-After header on 503")
+	}
+	e.mu.Lock()
+	keptCount := e.commands["c-slow-kept"].cmd().GetKept().GetCount()
+	e.mu.Unlock()
+	if keptCount != 0 {
+		t.Fatalf("kept count = %d after 503 refusal, want 0", keptCount)
+	}
+}
+
+// Regression test for #20141: /kept?id=... rejects invalid UTF-8, control
+// characters, oversized IDs, and opening more than kept.MaxOpen concurrent
+// commands, without poisoning worker.db or blocking subsequent valid starts.
+func TestKeptStartRejectsInvalidIDAndCapsOpen(t *testing.T) {
+	t.Parallel()
+	e, _ := outputEngine(t, cmdlog.Limit{})
+	startTestCommand(t, e, "c-bounds", func(r *pb.RunCommandRequest) { r.Args = []string{"sleep", "300"} })
+	k := keeperOf(t, e, "c-bounds")
+
+	for _, bad := range []struct {
+		name  string
+		query string
+	}{
+		{"empty", "?id="},
+		{"invalid-utf8", "?id=%ff%fe"},
+		{"control-char", "?id=abc%00def"},
+		{"newline", "?id=abc%0adef"},
+		{"too-long", "?id=" + strings.Repeat("a", kept.MaxID+1)},
+	} {
+		status, body := k.send(bad.query, "echo bad")
+		if status != http.StatusBadRequest {
+			t.Errorf("%s: status = %d (%q), want 400", bad.name, status, body)
+		}
+	}
+
+	// Open kept.MaxOpen commands concurrently; retries of an open ID succeed,
+	// while one more new ID is rejected with 400, and ending one frees a slot.
+	for i := range kept.MaxOpen {
+		n := k.startAs(fmt.Sprintf("id-%03d", i), "echo ok")
+		if n != int32(i+1) {
+			t.Fatalf("start %d = %d, want %d", i, n, i+1)
+		}
+	}
+	if n := k.startAs("id-000", "echo ok"); n != 1 {
+		t.Fatalf("idempotent retry at MaxOpen = %d, want 1", n)
+	}
+	if status, body := k.send("?id=overflow-id", "echo over"); status != http.StatusBadRequest {
+		t.Fatalf("start past MaxOpen: status = %d (%q), want 400", status, body)
+	}
+	k.exited(1, 0)
+	if n := k.startAs("after-close", "echo ok"); n != int32(kept.MaxOpen+1) {
+		t.Fatalf("start after closing one = %d, want %d", n, kept.MaxOpen+1)
+	}
+}
+
+// Regression test for #20170: guest-reported memory peaks are clamped to
+// physical host/VM bounds so a compromised guest cannot poison history.
+func TestObserveClampsGuestReportedMemory(t *testing.T) {
+	t.Parallel()
+	e, _ := outputEngine(t, cmdlog.Limit{})
+	e.mu.Lock()
+	e.resources = &pb.Resources{
+		MemoryBytes: 16 << 30,
+		SwapBytes:   8 << 30,
+	}
+	e.workspaces["ws-vm"] = &workspace{
+		rec:    &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "ws-vm", Runtime: runtime.KindVM}},
+		vmBoot: unit.VMBoot{MemMiB: 4096}, // 4 GiB VM -> 8 GiB cap (< 24 GiB host)
+	}
+	e.vmWorkspaces.Store("ws-vm", struct{}{})
+	c := &command{
+		rec: &pb.CommandRecord{
+			Command: &pb.Command{Id: "c-bogus-mem", WorkspaceId: "ws-vm", State: pb.CommandState_COMMAND_STATE_RUNNING},
+		},
+	}
+	e.commands["c-bogus-mem"] = c
+	e.mu.Unlock()
+	const bogus = int64(1 << 60)
+	e.observe(t.Context(), c, unit.State{
+		Loaded:         true,
+		Running:        true,
+		Memory:         bogus,
+		MemoryUse:      &unit.MemoryUse{Anon: bogus, Swap: bogus},
+		MemoryAnon:     bogus,
+		MemoryAnonPeak: bogus,
+		MemoryPeak:     bogus,
+	}, e.now())
+	e.mu.Lock()
+	peak := c.rec.PeakMemoryBytes
+	cur := c.cmd().MemoryBytes
+	swap := c.cmd().SwapBytes
+	e.mu.Unlock()
+
+	const wantCap = int64(4096) << 21 // 8 GiB
+	if peak != wantCap || cur != wantCap || swap != wantCap {
+		t.Fatalf("clamped memory = (peak=%d, cur=%d, swap=%d), want all %d", peak, cur, swap, wantCap)
 	}
 }

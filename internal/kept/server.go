@@ -63,10 +63,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.Admit != nil {
 		done, err := h.Admit()
 		if err != nil {
+			w.Header().Set("Retry-After", "1")
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		defer done()
+		defer func() {
+			// Flush the response before releasing the restart/migration guard
+			// so hotbed-keep sees its answer before the worker re-execs.
+			_ = http.NewResponseController(w).Flush()
+			done()
+		}()
 	}
 	if strings.Trim(r.URL.Path, "/") == "" {
 		h.start(w, r, string(body))
@@ -101,7 +107,7 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request, command string) 
 		return
 	}
 	n, _, err := h.Log.Start(id, command)
-	if err == nil {
+	if err == nil && h.Started != nil {
 		err = h.Started(n, id, Label(command))
 	}
 	if err != nil {
@@ -125,7 +131,7 @@ func (h *Handler) end(w http.ResponseWriter, r *http.Request, n int32) {
 		end.Code = &c
 	}
 	_, err := h.Log.End(n, end)
-	if err == nil || end.Lost != "" && refusal(err) == http.StatusServiceUnavailable {
+	if (err == nil || end.Lost != "" && refusal(err) == http.StatusServiceUnavailable) && h.Ended != nil {
 		// A log that cannot be written may be why the rest was lost: the run's
 		// record is then what says so.
 		err = h.Ended(n, end)

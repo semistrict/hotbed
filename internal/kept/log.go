@@ -7,10 +7,12 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"slices"
 	"strconv"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -49,6 +51,32 @@ type writer struct {
 
 // ErrClosed is what a Log no longer written to answers.
 var ErrClosed = errors.New("the run has ended")
+
+const (
+	// MaxID bounds a caller's start id (hotbed-keep uses a 26-byte rand.Text()).
+	MaxID = 128
+	// MaxOpen bounds concurrently unended kept commands per run so a guest
+	// cannot grow KeptState.Open unboundedly (#20141).
+	MaxOpen = 128
+)
+
+func validID(id string) error {
+	if id == "" {
+		return &wrongError{"id: want one of the caller's own"}
+	}
+	if len(id) > MaxID {
+		return &wrongError{fmt.Sprintf("id: too long (%d bytes, max %d)", len(id), MaxID)}
+	}
+	if !utf8.ValidString(id) {
+		return &wrongError{"id: must be valid UTF-8"}
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] == 0x7f {
+			return &wrongError{"id: must not contain control characters"}
+		}
+	}
+	return nil
+}
 
 // wrongError is what a Log says of what it was never sent rightly, however
 // often it is sent.
@@ -152,12 +180,21 @@ func (l *Log) State() *pb.KeptState {
 // Start starts keeping command, and gives it its number. id is the caller's
 // own for this start: asked again, it answers the same.
 func (l *Log) Start(id, command string) (n int32, again bool, err error) {
+	if err := validID(id); err != nil {
+		return 0, false, err
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for n, w := range l.open {
 		if w.id == id {
 			return n, true, nil
 		}
+	}
+	if len(l.open) >= MaxOpen {
+		return 0, false, &wrongError{fmt.Sprintf("too many open kept commands (%d, max %d)", len(l.open), MaxOpen)}
+	}
+	if l.last == math.MaxInt32 {
+		return 0, false, &wrongError{"kept command number overflow"}
 	}
 	if err := l.openFile(); err != nil {
 		return 0, false, err

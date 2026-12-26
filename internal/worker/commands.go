@@ -1033,6 +1033,15 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 			cmd.CpuCores = float64(st.CPUNanos-oldest.nanos) / 1e9 / dt.Seconds()
 		}
 	}
+	wsID := cmd.WorkspaceId
+	st.Memory = e.clampGuestMemoryLocked(wsID, st.Memory)
+	st.MemoryAnon = e.clampGuestMemoryLocked(wsID, st.MemoryAnon)
+	st.MemoryAnonPeak = e.clampGuestMemoryLocked(wsID, st.MemoryAnonPeak)
+	st.MemoryPeak = e.clampGuestMemoryLocked(wsID, st.MemoryPeak)
+	if hasMem {
+		mem.Anon = e.clampGuestMemoryLocked(wsID, mem.Anon)
+		mem.Swap = e.clampGuestMemoryLocked(wsID, mem.Swap)
+	}
 	if st.Memory > 0 {
 		cmd.MemoryBytes = st.Memory
 	}
@@ -1128,6 +1137,29 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 		reason = diskNote
 	}
 	e.end(c, state, &code, reason)
+}
+
+// clampGuestMemoryLocked bounds guest-reported memory counters (from untrusted
+// guestd) to what the host or VM could physically hold, preventing a guest from
+// poisoning command history and future placement estimates (#20170).
+func (e *Engine) clampGuestMemoryLocked(wsID string, v int64) int64 {
+	if v <= 0 {
+		return 0
+	}
+	var ceiling int64
+	if total := e.resources.GetMemoryBytes() + e.resources.GetSwapBytes(); total > 0 {
+		ceiling = total
+	}
+	if w := e.workspaces[wsID]; w != nil && w.vmBoot.MemMiB > 0 {
+		vmCap := int64(w.vmBoot.MemMiB) << 21 // 2x configured VM RAM (RAM + zram/swap)
+		if ceiling == 0 || vmCap < ceiling {
+			ceiling = vmCap
+		}
+	}
+	if ceiling > 0 && v > ceiling {
+		return ceiling
+	}
+	return v
 }
 
 const (

@@ -32,7 +32,7 @@ func must(t *testing.T, err error) {
 
 func start(t *testing.T, l *Log, command string) int32 {
 	t.Helper()
-	n, _, err := l.Start(command, command)
+	n, _, err := l.Start(Label(command), command)
 	must(t, err)
 	return n
 }

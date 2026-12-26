@@ -44,12 +44,12 @@ func (e *Engine) registerKept(c *command) {
 	if c.kept == nil {
 		c.kept = kept.NewLog(cmdlog.KeptPath(path), e.cfg.LogLimit, c.cmd().GetKept().GetCount(), c.rec.KeptState)
 	}
-	e.progress.Mount(c.rec.ProgressToken, "kept", e.guardTransfer(&kept.Handler{
+	e.progress.Mount(c.rec.ProgressToken, "kept", &kept.Handler{
 		Log:     c.kept,
 		Started: func(n int32, id, command string) error { return e.keptStarted(c, n, id, command) },
 		Ended:   func(n int32, end kept.End) error { return e.keptEnded(c, n, end) },
 		Admit:   func() (func(), error) { return e.admitKept(c) },
-	}))
+	})
 }
 
 // keptStarted records on c that hotbed-keep, which calls itself id, keeps
@@ -156,24 +156,28 @@ func (c *command) closeKept() {
 	}
 }
 
-// admitKept lets a request of c's hotbed-keep in, returning what to call once
-// it is done with, or refuses it for now: it will come again, to the worker
-// that has the run then. What was let in is recorded before it is answered,
-// so a run that moves, or a worker that stops, waits for those (waitKept).
+// admitKept lets a request of c's hotbed-keep in AFTER its body has been read,
+// returning what to call once it is done with, or refuses it for now: it will
+// come again, to the worker that has the run then. Counting e.transfers here
+// instead of before body read prevents a slow guest POST from holding off
+// worker restarts indefinitely (#20140), while still letting an admitted write
+// and its HTTP answer finish before re-exec.
 func (e *Engine) admitKept(c *command) (done func(), err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	w := e.workspaces[c.cmd().WorkspaceId]
 	switch {
-	case e.closing:
+	case e.closing || e.restarting:
 		return nil, errWorkerStopping
 	case e.commands[c.cmd().Id] != c, w != nil && w.migrationFrozen:
 		return nil, errors.New("the run is moving to another worker")
 	}
 	c.keeping++
+	e.transfers++
 	return func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
+		e.transfers--
 		if c.keeping--; c.keeping == 0 {
 			e.notify()
 		}
