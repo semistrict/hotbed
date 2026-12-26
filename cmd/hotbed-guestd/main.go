@@ -29,16 +29,16 @@ func main() {
 		os.Exit(ci.RunExecMain(os.Args[2:]))
 	}
 	var (
-		workDir     = flag.String("work-dir", "/work", "workspace root directory")
-		stateDir    = flag.String("state-dir", "/run/hotbed-guestd", "runtime state directory for logs and sync bundles")
-		listenDir   = flag.String("listen-dir", "", "if set, listen on Unix sockets in this directory instead of AF_VSOCK (for tests)")
+		workDir      = flag.String("work-dir", "/work", "workspace root directory")
+		stateDir     = flag.String("state-dir", "/run/hotbed-guestd", "runtime state directory for logs and sync bundles")
+		listenDir    = flag.String("listen-dir", "", "if set, listen on Unix sockets in this directory instead of AF_VSOCK (for tests)")
 		gitAuthSock  = flag.String("git-auth-sock", "/run/hotbed/git-auth/git-cred.sock", "guest Unix socket path bridged to host git-auth over vsock (empty disables)")
 		cfAuthAddr   = flag.String("cf-auth-addr", "127.0.0.1:8981", "guest TCP address bridged to host Cloudflare v4 API proxy over vsock (empty disables)")
 		progressAddr = flag.String("progress-addr", "127.0.0.1:8982", "guest TCP address bridged to host command progress HTTP server over vsock (empty disables)")
-		dockerSock  = flag.String("docker-sock", guestd.DefaultDockerSock, "guest Unix socket path for on-demand socket-activated dockerd (empty disables)")
-		nofileFlag  = flag.Uint64("nofile", 0, "RLIMIT_NOFILE soft and hard limit for guestd and spawned commands (0 = HOTBED_NOFILE or default 65536)")
-		pid1        = flag.Bool("pid1", false, "mount Linux API filesystems and supervise child when running as PID 1")
-		noPID1      = flag.Bool("no-pid1", false, "run server directly without PID 1 supervisor wrapper")
+		dockerSock   = flag.String("docker-sock", guestd.DefaultDockerSock, "guest Unix socket path for on-demand socket-activated dockerd (empty disables)")
+		nofileFlag   = flag.Uint64("nofile", 0, "RLIMIT_NOFILE soft and hard limit for guestd and spawned commands (0 = HOTBED_NOFILE or default 65536)")
+		pid1         = flag.Bool("pid1", false, "mount Linux API filesystems and supervise child when running as PID 1")
+		noPID1       = flag.Bool("no-pid1", false, "run server directly without PID 1 supervisor wrapper")
 	)
 	flag.Parse()
 
@@ -68,7 +68,12 @@ func main() {
 	// profiling. Until it is loaded, profile queries report it inactive.
 	var prof profiler.Profiler
 	if *listenDir == "" {
-		otelProf := profiler.NewOTel(profiler.DefaultSampleHz)
+		noWaits := ""
+		if os.Getenv("HOTBED_MEASURED") != "" {
+			noWaits = "waits are not sampled in a VM booted for a measurement, which it would slow a little"
+			_ = os.Unsetenv("HOTBED_MEASURED") // no command's business
+		}
+		otelProf := profiler.NewOTel(profiler.DefaultSampleHz, noWaits)
 		go func() {
 			if err := otelProf.Start(ctx); err != nil {
 				log.Warn("always-on OpenTelemetry eBPF profiler could not start in guest; continuing without continuous profiling", "err", err)

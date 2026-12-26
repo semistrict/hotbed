@@ -77,67 +77,89 @@ func ExtractVMFromCgroup(cgroupContent string) string {
 	return ""
 }
 
-func (s *Store) recordNodeLocked(tsMs, bt int64, sample Sample, leafType string, isKernel bool) {
-	b := s.nodeBuckets[bt]
-	if b == nil {
-		if len(s.nodeBuckets) >= s.maxNodeBuckets {
-			oldest := slices.Min(slices.Collect(maps.Keys(s.nodeBuckets)))
-			if bt < oldest {
-				return
-			}
-			delete(s.nodeBuckets, oldest)
-		}
-		b = &nodeBucket{
-			t:          bt,
-			startedAt:  tsMs,
-			updatedAt:  tsMs,
-			stacks:     flame.Stacks{},
-			leafCounts: map[uint32]int64{},
-			types:      map[string]bool{},
-			vms:        map[string]int64{},
-		}
-		s.nodeBuckets[bt] = b
-	}
-	b.startedAt = min(b.startedAt, tsMs)
-	b.updatedAt = max(b.updatedAt, tsMs)
-	b.samples++
-	if sample.ranGuest() {
-		b.vms[sample.VM]++
-		return
-	}
-	if isKernel {
-		b.kernel++
-	} else {
-		b.user++
-	}
-	var keyScratch [256]byte
-	key := keyScratch[:0]
-	if need := 4 * (len(sample.Frames) + 1); need > len(keyScratch) {
-		key = make([]byte, 0, need)
-	}
+func (s *Store) recordNodeLocked(sample *Sample, leafType string) {
+	inGuest := sample.ranGuest()
 	program := sample.program()
-	if program != "" && sample.Frames[0].Name != program {
-		key = flame.AppendID(key, frameID(&s.nodeFrames, ResolvedFrame{Name: program, FrameType: "process"}))
-	}
-	root := len(key)
-	var leaf uint32
-	for _, fr := range sample.Frames {
-		if fr.FrameType != "" {
-			b.types[fr.FrameType] = true
+	var (
+		keyScratch [256]byte
+		key        = keyScratch[:0]
+		root       int // how much of key names the program
+		leaf       uint32
+	)
+	if !inGuest {
+		if need := 4 * (len(sample.Frames) + 1); need > len(keyScratch) {
+			key = make([]byte, 0, need)
 		}
-		leaf = frameID(&s.nodeFrames, fr)
-		key = flame.AppendID(key, leaf)
+		if program != "" && sample.Frames[0].Name != program {
+			key = flame.AppendID(key, frameID(&s.nodeFrames, ResolvedFrame{Name: program, FrameType: "process"}))
+		}
+		root = len(key)
+		for _, fr := range sample.Frames {
+			leaf = frameID(&s.nodeFrames, fr)
+			key = flame.AppendID(key, leaf)
+		}
 	}
-	stack := flame.StackKey{Frames: string(key), LeafType: leafType, Comm: program}
-	if _, known := b.stacks[stack]; !known && len(b.stacks) >= maxStacksPerBucket {
-		// Too many differ in this bucket to keep each: count its program.
-		stack.Frames = string(flame.AppendID(key[:root], s.nodeFrames.ID(flame.Rare)))
+	whole := flame.StackKey{Frames: string(key), LeafType: leafType, Comm: program}
+	for _, sp := range sample.spans(bucketDurationMs, s.maxNodeBuckets) {
+		b := s.nodeBucketLocked(sp.bucket, sp.from)
+		if b == nil {
+			break // it and those before it are older than the ring
+		}
+		b.startedAt = min(b.startedAt, sp.from)
+		b.updatedAt = max(b.updatedAt, sp.to)
+		b.samples += sp.samples
+		if inGuest {
+			b.vms[sample.VM] += sp.samples
+			continue
+		}
+		if leafType == "kernel" {
+			b.kernel += sp.samples
+		} else {
+			b.user += sp.samples
+		}
+		for _, fr := range sample.Frames {
+			if fr.FrameType != "" {
+				b.types[fr.FrameType] = true
+			}
+		}
+		stack := whole
+		if _, known := b.stacks[stack]; !known && len(b.stacks) >= maxStacksPerBucket {
+			// Too many differ in this bucket to keep each: count its program.
+			stack.Frames = string(flame.AppendID(key[:root:root], s.nodeFrames.ID(flame.Rare)))
+		}
+		b.stacks[stack] += sp.samples
+		b.leafCounts[leaf] += sp.samples
 	}
-	b.stacks[stack]++
-	b.leafCounts[leaf]++
 	if n := len(s.nodeFrames.Frames()); n > s.maxNodeFrames && n > 2*s.nodeKept {
 		s.compactNodeFramesLocked()
 	}
+}
+
+// nodeBucketLocked is the node's bucket that starts at t, in place of the oldest
+// if it is new and the ring is full, first sampled at at. It is nil if t is
+// older than all of a full ring.
+func (s *Store) nodeBucketLocked(t, at int64) *nodeBucket {
+	if b := s.nodeBuckets[t]; b != nil {
+		return b
+	}
+	if len(s.nodeBuckets) >= s.maxNodeBuckets {
+		oldest := slices.Min(slices.Collect(maps.Keys(s.nodeBuckets)))
+		if t < oldest {
+			return nil
+		}
+		delete(s.nodeBuckets, oldest)
+	}
+	b := &nodeBucket{
+		t:          t,
+		startedAt:  at,
+		updatedAt:  at,
+		stacks:     flame.Stacks{},
+		leafCounts: map[uint32]int64{},
+		types:      map[string]bool{},
+		vms:        map[string]int64{},
+	}
+	s.nodeBuckets[t] = b
+	return b
 }
 
 // compactNodeFramesLocked rebuilds the node's frames table from the frames
@@ -181,6 +203,7 @@ func (s *Store) compactNodeFramesLocked() {
 func (s *Store) QueryNode(node string, req *pb.GetProfileRequest, status *pb.ProfilerStatus) *pb.CommandProfile {
 	raw := &pb.CommandProfile{
 		Node:       node,
+		Kind:       s.kind,
 		Profiler:   EngineName,
 		Live:       true,
 		Active:     status.GetActive(),
@@ -277,6 +300,7 @@ func selectNode(raw *pb.CommandProfile, stacks flame.Stacks, req *pb.GetProfileR
 func nodeHeader(p *pb.CommandProfile) *pb.CommandProfile {
 	return &pb.CommandProfile{
 		Node:         p.Node,
+		Kind:         p.Kind,
 		Profiler:     p.Profiler,
 		Live:         p.Live,
 		Active:       p.Active,

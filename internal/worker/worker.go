@@ -328,7 +328,10 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 	}
 	baseSpec := workerBaseSpec(effCfg, uid, gid)
 	store := storage.NewDir(dir)
-	prof := profiler.NewOTel(profiler.DefaultSampleHz)
+	prof := profiler.NewOTel(profiler.DefaultSampleHz,
+		// Nothing but VMs does the work here, and it would cost them all a little
+		// at every switch of a vCPU's thread, those of measurements too.
+		"a node's own waits are not sampled, only those inside its VMs")
 	if err := prof.Start(ctx); err != nil {
 		slog.Warn("always-on OpenTelemetry eBPF profiler could not start; continuing without continuous profiling", "err", err)
 	}

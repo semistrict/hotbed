@@ -1001,6 +1001,7 @@ func (s *Server) GetProfile(_ context.Context, req *pb.GetProfileRequest) (*pb.C
 		if s.profiler == nil {
 			return &pb.CommandProfile{
 				Node:       node,
+				Kind:       req.GetKind(),
 				Profiler:   profiler.EngineName,
 				Live:       true,
 				Active:     false,
@@ -1024,6 +1025,7 @@ func (s *Server) GetProfile(_ context.Context, req *pb.GetProfileRequest) (*pb.C
 	if s.profiler == nil {
 		return &pb.CommandProfile{
 			CommandId:  cmdID,
+			Kind:       req.GetKind(),
 			Profiler:   profiler.EngineName,
 			Live:       isLive,
 			Active:     false,

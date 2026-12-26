@@ -5609,6 +5609,21 @@ message ProcessSample {
   repeated ProfileFrame frames = 23;
 }
 
+// What a continuous profile's samples count.
+enum ProfileKind {
+  // As PROFILE_KIND_CPU.
+  PROFILE_KIND_UNSPECIFIED = 0;
+  // Times a thread was found running on a CPU.
+  PROFILE_KIND_CPU = 1;
+  // Milliseconds threads were not running: blocked (on a lock, a disk, a
+  // child, a timer), or ready to run while every CPU was taken, whose stacks
+  // end in the frame "[waiting for a CPU]". A wait is seen when it ends. Those
+  // over 0.1s all are; of the shorter ones a random share, which counts for
+  // the rest. Only what runs in a VM not booted for a measurement is sampled:
+  // it costs a little at every switch of threads.
+  PROFILE_KIND_WAIT = 2;
+}
+
 message GetProfileRequest {
   // Whose profile to query: one command (live or persisted) or host-wide across a node.
   oneof target {
@@ -5627,10 +5642,12 @@ message GetProfileRequest {
   // Optional time range filter (unix ms, inclusive).
   int64 from_ms = 6;
   int64 to_ms = 7;
-  // Maximum top functions / stacks to return (default 200). A command's
-  // rarer stacks are left out; a node's end in a "[rare stacks]" frame where
-  // they part from the common ones, so its stacks still add up.
+  // Maximum top functions / stacks to return (default 200). Rarer stacks end
+  // in a "[rare stacks]" frame where they part from the common ones, so what is
+  // returned still adds up.
   int32 limit = 8;
+  // What to count.
+  ProfileKind kind = 9;
 }
 
 // One function in a stack. A message carrying stacks lists each of its
@@ -5716,13 +5733,19 @@ message CommandProfile {
   // counted once, as the node measured it, and broken down by program and
   // function as their own profilers saw it.
   repeated ProfileVM vms = 20;
+  // What its samples count; unspecified from a worker or VM too old to have
+  // any but a CPU profile.
+  ProfileKind kind = 21;
+  // With the stored CPU profile of a finished command, its profile of waits.
+  CommandProfile waits = 22;
 }
 
-// How much CPU one VM used in a node's profile.
+// How much CPU one VM used, or how long its threads waited, in a node's profile.
 message ProfileVM {
   // The workspace the VM runs, or the ID of one that builds a base.
   string id = 1;
-  // The node's samples taken while the VM's own code ran.
+  // The node's samples taken while the VM's own code ran. In a profile of
+  // waits, the VM's own.
   int64 samples = 2;
   // Why they could not be broken down, empty when they were.
   string note = 3;

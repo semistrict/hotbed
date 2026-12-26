@@ -2981,7 +2981,7 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 	} else if e.cfg.Profiler != nil {
 		snap = e.cfg.Profiler.Snapshot(cmd.Id)
 	}
-	if snap != nil && snap.TotalSamples > 0 {
+	if profiler.Sampled(snap) {
 		if path, err := e.profilePath(cmd.Id); err != nil {
 			slog.Warn("save command profile", "command", cmd.Id, "err", err)
 		} else if err := profiler.SaveProfile(path, snap); err != nil {

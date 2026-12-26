@@ -425,7 +425,7 @@ func machinedBootArgsForOS(cfg Config, spec LaunchSpec, goos string, vcpus int) 
 			"HOTBED_ROOT=" + rootSpec,
 		}
 	}
-	args = append(args, guestdBootParams(cfg, vcpus)...)
+	args = append(args, guestdBootParams(cfg, spec, vcpus)...)
 	if extra := strings.TrimSpace(spec.ExtraBootArgs); extra != "" {
 		args = append(args, extra)
 	}

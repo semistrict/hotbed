@@ -40,7 +40,31 @@
       { "t": 11000, "samples": 4, "userSamples": 4, "topFrame": 9, "durationMs": 5000, "stackIndexes": [4, 6], "stackSamples": [2, 2] },
       { "t": 16000, "samples": 13, "userSamples": 13, "topFrame": 4, "durationMs": 5000, "stackIndexes": [7, 8], "stackSamples": [6, 7] },
       { "t": 21000, "durationMs": 5000, "topFrame": 4294967295 }
-    ]
+    ],
+    "waits": {
+      "commandId": "cmd-conformance",
+      "kind": "PROFILE_KIND_WAIT",
+      "profiler": "ebpf",
+      "startedAt": 1500,
+      "updatedAt": 12000,
+      "totalSamples": 10600,
+      "comms": ["app"],
+      "frameTypes": ["kernel", "native"],
+      "frames": [
+        { "name": "main", "module": "app", "frameType": "native" },
+        { "name": "futex_wait", "module": "vmlinux", "frameType": "kernel" },
+        { "name": "[waiting for a CPU]", "frameType": "kernel" }
+      ],
+      "stacks": [
+        { "frames": [0, 1], "samples": 10500, "leafType": "kernel", "comm": "app" },
+        { "frames": [0, 2], "samples": 100, "leafType": "kernel", "comm": "app" }
+      ],
+      "buckets": [
+        { "t": 0, "durationMs": 5000, "samples": 3500, "kernelSamples": 3500, "topFrame": 1, "stackIndexes": [0], "stackSamples": [3500] },
+        { "t": 5000, "durationMs": 5000, "samples": 5100, "kernelSamples": 5100, "topFrame": 1, "stackIndexes": [0, 1], "stackSamples": [5000, 100] },
+        { "t": 10000, "durationMs": 5000, "samples": 2000, "kernelSamples": 2000, "topFrame": 1, "stackIndexes": [0], "stackSamples": [2000] }
+      ]
+    }
   },
   "queries": [
     {
@@ -1383,6 +1407,58 @@
           {"t": 11000, "samples": 4, "topFrame": "mystery", "stackIndexes": [1, 2], "stackSamples": [2, 2]},
           {"t": 16000, "samples": 13, "topFrame": "runtime.mallocgc", "stackIndexes": [0, 1], "stackSamples": [7, 6]},
           {"t": 21000, "samples": 0, "topFrame": null, "stackIndexes": [], "stackSamples": []}
+        ]
+      }
+    },
+    {
+      "name": "waits, which are stored in the profile of the CPU",
+      "request": {"kind": "PROFILE_KIND_WAIT"},
+      "want": {
+        "totalSamples": 10600,
+        "matchedSamples": 10600,
+        "kernelSamples": 10600,
+        "userSamples": 0,
+        "frames": [
+          {"name": "main", "module": "app", "frameType": "native", "sourceFile": "", "sourceLine": 0},
+          {"name": "futex_wait", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0},
+          {"name": "[waiting for a CPU]", "module": "", "frameType": "kernel", "sourceFile": "", "sourceLine": 0}
+        ],
+        "folded": [
+          "main;futex_wait_[k] 10500 kernel app",
+          "main;[waiting for a CPU]_[k] 100 kernel app"
+        ],
+        "topFunctions": [
+          {"frame": "futex_wait_[k]", "selfSamples": 10500, "totalSamples": 10500, "selfPct": 99.05660377358491, "totalPct": 99.05660377358491},
+          {"frame": "[waiting for a CPU]_[k]", "selfSamples": 100, "totalSamples": 100, "selfPct": 0.9433962264150944, "totalPct": 0.9433962264150944},
+          {"frame": "main", "selfSamples": 0, "totalSamples": 10600, "selfPct": 0, "totalPct": 100}
+        ],
+        "buckets": [
+          {"t": 0, "samples": 3500, "topFrame": "futex_wait_[k]", "stackIndexes": [0], "stackSamples": [3500]},
+          {"t": 5000, "samples": 5100, "topFrame": "futex_wait_[k]", "stackIndexes": [0, 1], "stackSamples": [5000, 100]},
+          {"t": 10000, "samples": 2000, "topFrame": "futex_wait_[k]", "stackIndexes": [0], "stackSamples": [2000]}
+        ]
+      }
+    },
+    {
+      "name": "waits for a CPU in a window",
+      "request": {"kind": "PROFILE_KIND_WAIT", "query": "waiting for", "fromMs": "5000", "toMs": "9999"},
+      "want": {
+        "totalSamples": 10600,
+        "matchedSamples": 100,
+        "kernelSamples": 100,
+        "userSamples": 0,
+        "frames": [
+          {"name": "main", "module": "app", "frameType": "native", "sourceFile": "", "sourceLine": 0},
+          {"name": "[waiting for a CPU]", "module": "", "frameType": "kernel", "sourceFile": "", "sourceLine": 0},
+          {"name": "futex_wait", "module": "vmlinux", "frameType": "kernel", "sourceFile": "", "sourceLine": 0}
+        ],
+        "folded": ["main;[waiting for a CPU]_[k] 100 kernel app"],
+        "topFunctions": [
+          {"frame": "[waiting for a CPU]_[k]", "selfSamples": 100, "totalSamples": 100, "selfPct": 100, "totalPct": 100},
+          {"frame": "main", "selfSamples": 0, "totalSamples": 100, "selfPct": 0, "totalPct": 100}
+        ],
+        "buckets": [
+          {"t": 5000, "samples": 5100, "topFrame": "futex_wait_[k]", "stackIndexes": [0], "stackSamples": [100]}
         ]
       }
     }

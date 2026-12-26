@@ -1,12 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { clients, type CommandProfile, type ProfileBucket, type ProfileFrame } from "../api";
+import { clients, ProfileKind, type CommandProfile, type ProfileBucket, type ProfileFrame } from "../api";
 import { foldStack } from "../api/folded";
 import { duration, hhmmss } from "../lib/format";
 import { CopyButton } from "./CopyButton";
@@ -14,6 +14,7 @@ import { FlameGraph } from "./FlameGraph";
 import { Card, Empty } from "./Panel";
 
 type ProfileView = "flamegraph" | "top" | "folded";
+type CountedKind = ProfileKind.CPU | ProfileKind.WAIT;
 type RangeKey = "all" | "1m" | "5m" | "15m";
 
 const RANGE_MS: Record<RangeKey, number> = {
@@ -30,6 +31,11 @@ export function keepPreviousForSameProfileTarget<T>(
   targetKey: string,
 ): T | undefined {
   return prevQuery?.queryKey[0] === kind && prevQuery?.queryKey[1] === targetKey ? prev : undefined;
+}
+
+/** What `samples` of a profile come to: one of waits counts milliseconds. */
+export function profileAmount(kind: ProfileKind, samples: bigint): string {
+  return kind === ProfileKind.WAIT ? duration(Number(samples) / 1000) : `${samples.toLocaleString()} samples`;
 }
 
 export interface ProfileTimeline {
@@ -110,6 +116,9 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
   const isNode = node !== undefined;
   const targetKey = isNode ? node : id;
 
+  const [kind, setKind] = useState<CountedKind>(ProfileKind.CPU);
+  const waits = kind === ProfileKind.WAIT;
+  const amount = useCallback((samples: number | bigint) => profileAmount(kind, BigInt(samples)), [kind]);
   const [queryText, setQueryText] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [frameType, setFrameType] = useState("");
@@ -125,21 +134,23 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
     return () => clearTimeout(timer);
   }, [queryText]);
 
-  // Reset bucket selection when switching targets or range.
+  // Reset bucket selection when switching targets, range or what is counted.
   useEffect(() => {
     setWindowBucket(null);
     setRangeTimeline(null);
-  }, [targetKey, range]);
+  }, [targetKey, range, kind]);
 
   const profileKind = isNode ? "node-profile" : "command-profile";
+  const countedKey = `${kind}/${targetKey}`;
   const profileQuery = useQuery({
-    queryKey: [profileKind, targetKey, debouncedQuery, frameType, comm, isNode ? range : "all", windowBucket ? Number(windowBucket.t) : 0],
+    queryKey: [profileKind, countedKey, debouncedQuery, frameType, comm, isNode ? range : "all", windowBucket ? Number(windowBucket.t) : 0],
     enabled: !isNode || live,
     queryFn: () => {
       const fromMs = windowBucket ? windowBucket.t : isNode && RANGE_MS[range] > 0 ? BigInt(Date.now() - RANGE_MS[range]) : 0n;
       const toMs = windowBucket ? windowBucket.t + windowBucket.durationMs - 1n : 0n;
       return clients.workspaces.getProfile({
         target: isNode ? { case: "node", value: node } : { case: "commandId", value: id },
+        kind,
         query: debouncedQuery,
         frameType,
         comm,
@@ -150,7 +161,7 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
     },
     // A node's asks the profiler in each of its VMs.
     refetchInterval: live ? (isNode ? 15_000 : 5000) : false,
-    placeholderData: (prev, prevQuery) => keepPreviousForSameProfileTarget(prev, prevQuery, profileKind, targetKey),
+    placeholderData: (prev, prevQuery) => keepPreviousForSameProfileTarget(prev, prevQuery, profileKind, countedKey),
   });
 
   const p = profileQuery.data;
@@ -183,7 +194,7 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `hotbed-${targetKey}-profile.folded`;
+    a.download = `hotbed-${targetKey}-${waits ? "waits" : "profile"}.folded`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -193,7 +204,8 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
       {p.active ? (
         <Badge variant="secondary" className="gap-1.5 bg-ember-wash px-2.5 font-mono text-[10.5px] font-normal text-primary">
           {p.live && <span className="live-dot h-1.5 w-1.5 rounded-full bg-primary" />}
-          {p.live ? "sampling" : "captured"} · {p.sampleHz} Hz
+          {p.live ? "sampling" : "captured"}
+          {!waits && ` · ${p.sampleHz} Hz`}
         </Badge>
       ) : (
         <Badge variant="secondary" className="px-2.5 font-mono text-[10.5px] font-normal text-muted-foreground">
@@ -202,9 +214,9 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
       )}
       {p.totalSamples > 0n && (
         <Badge variant="outline" className="num px-2.5 font-mono text-[10.5px] font-normal text-muted-foreground">
-          {p.matchedSamples === p.totalSamples ? `${p.totalSamples.toLocaleString()} samples` : `${p.matchedSamples.toLocaleString()} / ${p.totalSamples.toLocaleString()} samples`}
-          {" · "}
-          {userPct}% user / {kernelPct}% kernel
+          {p.matchedSamples !== p.totalSamples && `${waits ? amount(p.matchedSamples) : p.matchedSamples.toLocaleString()} / `}
+          {amount(p.totalSamples)}
+          {waits ? " waited" : ` · ${userPct}% user / ${kernelPct}% kernel`}
         </Badge>
       )}
       <Button
@@ -224,7 +236,7 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
       title="Continuous Profile"
       sub={
         isNode
-          ? "OpenTelemetry eBPF profiler · rolling 30m · every program on the host and inside its VMs"
+          ? `OpenTelemetry eBPF profiler · rolling 30m · ${waits ? "what threads inside its VMs waited in, idle ones too" : "every program on the host and inside its VMs"}`
           : "OpenTelemetry eBPF profiler · always on · queryable live and after exit"
       }
       right={statusBadge}
@@ -243,6 +255,22 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
               aria-label="Filter profile functions"
               className="w-full bg-background/70 font-mono text-[11.5px] placeholder:text-faint sm:min-w-[220px] sm:flex-1"
             />
+            <div className="max-w-full overflow-x-auto no-scrollbar">
+              <Tabs value={String(kind)} onValueChange={(v) => setKind(Number(v))}>
+                <TabsList className="h-8 border border-border font-mono text-[11px]">
+                  <TabsTrigger value={String(ProfileKind.CPU)} className="px-2.5 font-mono text-[11px]" title="What ran on a CPU">
+                    On CPU
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value={String(ProfileKind.WAIT)}
+                    className="px-2.5 font-mono text-[11px]"
+                    title="What threads inside VMs waited in: blocked, or ready to run with every CPU taken. An idle thread waits too."
+                  >
+                    Waiting
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+            </div>
             {isNode && (
               <div className="max-w-full overflow-x-auto no-scrollbar">
                 <Tabs
@@ -330,17 +358,18 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
           )}
 
           {p && p.vms.length > 0 && <ProfileVMs profile={p} />}
+          {p && p.statusNote !== "" && p.totalSamples > 0n && <div className="font-mono text-[10.5px] text-warning-ink">{p.statusNote}</div>}
 
           {/* Timeline buckets: 5 s, longer for a long command */}
           {displayBuckets.length > 1 && (
             <div>
               <div className="mb-1 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-faint">
-                <span>SAMPLES OVER TIME ({duration(Number(displayBuckets[0]!.durationMs) / 1000)} buckets · click to filter)</span>
+                <span>{waits ? "TIME WAITED" : "SAMPLES OVER TIME"} ({duration(Number(displayBuckets[0]!.durationMs) / 1000)} buckets · click to filter)</span>
                 <span>
                   {hhmmss(displayBuckets[0]!.t)} — {hhmmss(displayBuckets[displayBuckets.length - 1]!.t)}
                 </span>
               </div>
-              <TimelineBuckets buckets={displayBuckets} frames={displayTimeline.frames} selected={windowBucket} onSelect={(b) => setWindowBucket(windowBucket?.t === b.t ? null : b)} />
+              <TimelineBuckets buckets={displayBuckets} frames={displayTimeline.frames} selected={windowBucket} kind={kind} onSelect={(b) => setWindowBucket(windowBucket?.t === b.t ? null : b)} />
             </div>
           )}
 
@@ -357,16 +386,20 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
                 ? "No profile samples match the active filter or selected time window."
                 : p?.statusNote
                   ? `Continuous profiler: ${p.statusNote}`
-                  : isNode
+                  : waits
+                    ? live
+                      ? "No thread has waited yet in a VM whose waits are sampled."
+                      : "No waits were sampled for this command."
+                    : isNode
                     ? `Waiting for host-wide eBPF stack samples (collected continuously at ${sampleHz} Hz while processes execute on CPU)...`
                     : live
                       ? `Waiting for eBPF stack samples (collected continuously at ${sampleHz} Hz while processes execute on CPU)...`
                       : "No continuous eBPF samples were recorded for this command."}
             </Empty>
           ) : hasActiveFilter && p.matchedSamples === 0n ? (
-            <Empty>No profile samples match the active filter ({p.totalSamples.toLocaleString()} total samples in range).</Empty>
+            <Empty>No profile samples match the active filter ({amount(p.totalSamples)} in range).</Empty>
           ) : view === "flamegraph" ? (
-            <FlameGraph stacks={p.stacks} frames={p.frames} highlight={queryText} />
+            <FlameGraph stacks={p.stacks} frames={p.frames} highlight={queryText} amount={amount} />
           ) : view === "top" ? (
             <Table
               containerClassName="max-h-[420px] overflow-auto rounded-lg border border-border"
@@ -377,7 +410,7 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
                 <tr className="border-b border-border">
                   <th className="px-3 py-2 text-right">Self %</th>
                   <th className="px-3 py-2 text-right">Total %</th>
-                  <th className="px-3 py-2 text-right">Samples</th>
+                  <th className="px-3 py-2 text-right">{waits ? "Waited" : "Samples"}</th>
                   <th className="px-3 py-2">Runtime</th>
                   <th className="px-3 py-2">Function</th>
                   <th className="px-3 py-2">Module</th>
@@ -396,7 +429,7 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
                       <td className="num px-3 py-1.5 text-right text-primary">{fn.selfPct.toFixed(1)}%</td>
                       <td className="num px-3 py-1.5 text-right text-foreground">{fn.totalPct.toFixed(1)}%</td>
                       <td className="num px-3 py-1.5 text-right text-muted-foreground">
-                        {String(fn.selfSamples)} / {String(fn.totalSamples)}
+                        {waits ? `${amount(fn.selfSamples)} / ${amount(fn.totalSamples)}` : `${fn.selfSamples} / ${fn.totalSamples}`}
                       </td>
                       <td className="px-3 py-1.5">
                         <RuntimePill type={frameType} />
@@ -440,8 +473,8 @@ export function ContinuousProfilePanel({ id, node, live }: ContinuousProfileProp
 
 const SHOWN_VMS = 6;
 
-/** Whose time a node's profile breaks down: its VMs by CPU used, and those that could not say on what. */
-export function ProfileVMs({ profile }: { profile: Pick<CommandProfile, "vms" | "totalSamples"> }) {
+/** Whose time a node's profile breaks down: its VMs by CPU used or time waited, and those that could not say on what. */
+export function ProfileVMs({ profile }: { profile: Pick<CommandProfile, "vms" | "totalSamples" | "kind"> }) {
   const { vms, totalSamples } = profile;
   const pct = (samples: bigint) => (totalSamples > 0n ? `${((100 * Number(samples)) / Number(totalSamples)).toFixed(1)}%` : "0%");
   const used = vms.reduce((sum, vm) => sum + vm.samples, 0n);
@@ -450,7 +483,7 @@ export function ProfileVMs({ profile }: { profile: Pick<CommandProfile, "vms" | 
     <div className="space-y-1 font-mono text-[10.5px] text-muted-foreground">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <span>
-          {vms.length} {vms.length === 1 ? "VM" : "VMs"} used {pct(used)} of this time:
+          {vms.length} {vms.length === 1 ? "VM" : "VMs"} {profile.kind === ProfileKind.WAIT ? "waited, each this share" : `used ${pct(used)} of this time`}:
         </span>
         {vms.slice(0, SHOWN_VMS).map((vm) => (
           <Link key={vm.id} to="/workspaces/$id" params={{ id: vm.id }} className="hover:text-primary">
@@ -497,11 +530,13 @@ export function TimelineBuckets({
   buckets,
   frames,
   selected,
+  kind = ProfileKind.CPU,
   onSelect,
 }: {
   buckets: readonly ProfileBucket[];
   frames: readonly ProfileFrame[];
   selected: ProfileBucket | null;
+  kind?: ProfileKind;
   onSelect: (b: ProfileBucket) => void;
 }) {
   // `buckets` arrive aggregated already (displayBuckets).
@@ -521,7 +556,7 @@ export function TimelineBuckets({
             key={String(b.t)}
             type="button"
             onClick={() => onSelect(b)}
-            title={`${hhmmss(b.t)} · ${samples} samples (${b.userSamples} user, ${b.kernelSamples} kernel)${topFunction ? ` · top: ${topFunction}` : ""}`}
+            title={`${hhmmss(b.t)} · ${kind === ProfileKind.WAIT ? `${profileAmount(kind, b.samples)} waited` : `${samples} samples (${b.userSamples} user, ${b.kernelSamples} kernel)`}${topFunction ? ` · top: ${topFunction}` : ""}`}
             className={`group flex h-full min-w-0 flex-1 flex-col justify-end rounded-xs transition-opacity ${isSel ? "ring-1 ring-primary" : "opacity-85 hover:opacity-100"}`}
           >
             {samples === 0 ? (

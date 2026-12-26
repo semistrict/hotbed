@@ -27,6 +27,9 @@ func AdmitVM(p *pb.CommandProfile) error {
 	if err := Admit(p); err != nil {
 		return err
 	}
+	if p.Waits != nil {
+		return errors.New("it has waits nobody asked for")
+	}
 	inStacks := int64(0)
 	for _, st := range p.Stacks {
 		if st.Samples < 0 || st.Samples > p.MatchedSamples-inStacks {
@@ -61,11 +64,14 @@ const noProfile = "VMs without a profile"
 // what: they are scaled to host's count. Taken as they are they would count
 // that time twice, and wrongly: a guest's clock runs on while its vCPU waits
 // for a CPU, so on a busy node it samples time it never got. Only when nothing
-// was sampled on the host itself (a Mac's) do a VM's samples count as they are.
+// was sampled on the host itself (a Mac's) do a VM's samples count as they are,
+// and in a profile of waits: how long a guest's threads waited is theirs to say.
+//
+// It is VMTimeMeasured that tells these apart.
 func MergeNode(host *pb.CommandProfile, vms []VMProfile, req *pb.GetProfileRequest) *pb.CommandProfile {
 	m := nodeMerge{
 		out:      nodeHeader(host),
-		measured: host.Active,
+		measured: VMTimeMeasured(host),
 		stacks:   map[flame.StackKey]float64{},
 		fns:      map[uint32]*mergedFunction{},
 		comms:    map[string]float64{},
@@ -83,6 +89,12 @@ func MergeNode(host *pb.CommandProfile, vms []VMProfile, req *pb.GetProfileReque
 		m.addVM(vm, used[vm.ID])
 	}
 	return m.profile()
+}
+
+// VMTimeMeasured reports whether host, a node's own profile, says how much of
+// what it counts was each VM's, and lists all VMs that had any in Vms.
+func VMTimeMeasured(host *pb.CommandProfile) bool {
+	return host.Active && host.Kind != pb.ProfileKind_PROFILE_KIND_WAIT
 }
 
 type mergedFunction struct{ self, total float64 }

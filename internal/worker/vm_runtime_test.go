@@ -1303,9 +1303,28 @@ func TestVMCommandInspectTraceSampleDiagnoseAndProfile(t *testing.T) {
 	if _, stacks := nodeProfile(&pb.GetProfileRequest{Comm: "python3"}); !slices.Equal(stacks, []string{ranInVM}) {
 		t.Fatalf("NodeProfile with the VM's profile kept = %q, want %q", stacks, ranInVM)
 	}
+	// Its waits are what its own threads say, live and kept.
+	waited := func(when string) {
+		t.Helper()
+		p, stacks := nodeProfile(&pb.GetProfileRequest{Kind: pb.ProfileKind_PROFILE_KIND_WAIT})
+		if want := []string{"python3;pipe_read_[k] 1500"}; p.TotalSamples != 1500 || !slices.Equal(stacks, want) {
+			t.Fatalf("NodeProfile of waits %s = %d ms of %q (note %q), want %q", when, p.TotalSamples, stacks, p.StatusNote, want)
+		}
+	}
+	guestProf.Waits.Record(profiler.Sample{
+		CommandID: cmd.Id,
+		Timestamp: sampledAt.Add(2 * time.Second),
+		Since:     sampledAt.Add(500 * time.Millisecond),
+		Waited:    1500,
+		Comm:      "python3",
+		Frames:    []profiler.ResolvedFrame{{Name: "pipe_read", FrameType: "kernel"}},
+	})
+	waited("of a VM that is up")
+	eng.keepVMProfiles(ctx)
 	resolver.mu.Lock()
 	delete(resolver.clients, wsID)
 	resolver.mu.Unlock()
+	waited("after the VM stopped")
 	if p, stacks := nodeProfile(&pb.GetProfileRequest{Comm: "python3"}); !slices.Equal(stacks, []string{ranInVM}) || p.Vms[0].Note != "" {
 		t.Fatalf("NodeProfile after the VM stopped = %q (VMs %v), want %q", stacks, p.Vms, ranInVM)
 	}
@@ -1343,6 +1362,17 @@ func TestVMCommandInspectTraceSampleDiagnoseAndProfile(t *testing.T) {
 	}
 	if persisted.Live || persisted.TotalSamples != 1 {
 		t.Fatalf("unexpected persisted VM CommandProfile: live=%v samples=%d", persisted.Live, persisted.TotalSamples)
+	}
+
+	waits, err := eng.CommandProfile(cmd.Id, &pb.GetProfileRequest{
+		Target: &pb.GetProfileRequest_CommandId{CommandId: cmd.Id},
+		Kind:   pb.ProfileKind_PROFILE_KIND_WAIT,
+	})
+	if err != nil {
+		t.Fatalf("Engine.CommandProfile(persisted vm, waits): %v", err)
+	}
+	if waits.Live || waits.TotalSamples != 1500 {
+		t.Fatalf("unexpected persisted waits: live=%v ms=%d note=%q", waits.Live, waits.TotalSamples, waits.StatusNote)
 	}
 
 	// 6. Ended VM command returns CONFLICT suggesting `hotbed profile`.

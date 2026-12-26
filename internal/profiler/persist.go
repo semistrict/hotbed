@@ -117,6 +117,14 @@ func Admit(p *pb.CommandProfile) error {
 	if p == nil {
 		return errors.New("profile is nil")
 	}
+	if p.Waits != nil {
+		if p.Waits.Waits != nil {
+			return fmt.Errorf("profile %s: its waits have waits of their own", p.CommandId)
+		}
+		if err := Admit(p.Waits); err != nil {
+			return fmt.Errorf("its waits: %w", err)
+		}
+	}
 	if len(p.Frames) > MaxProfileFrames {
 		return fmt.Errorf("profile %s: has %d frames (max %d)", p.CommandId, len(p.Frames), MaxProfileFrames)
 	}

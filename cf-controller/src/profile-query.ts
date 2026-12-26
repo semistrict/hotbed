@@ -5,6 +5,7 @@ import {
 	ProfileBucketSchema,
 	ProfileFrameSchema,
 	ProfileFunctionSchema,
+	ProfileKind,
 	type CommandProfile,
 	type FoldedStack,
 	type GetProfileRequest,
@@ -55,12 +56,35 @@ interface IndexedStack {
 	stack: FoldedStack;
 }
 
+/** As internal/profiler's noWaits. */
+const NO_WAITS = "no waits were sampled for this command";
+
+/**
+ * Whether `p`, the reply to `req`, is of the kind that asked for: a worker too
+ * old to know of kinds answers with its CPU profile whatever was asked. Mirrors
+ * internal/profiler.IsKind.
+ */
+export function isProfileKind(p: CommandProfile, req: GetProfileRequest): boolean {
+	return (p.kind === ProfileKind.WAIT) === (req.kind === ProfileKind.WAIT);
+}
+
 /**
  * Applies GetProfileRequest filters (query, frameType, comm, fromMs, toMs, limit)
  * to a persisted CommandProfile stored in controller SQLite.
  * Mirrors internal/profiler.QueryProfile, frame for frame.
  */
 export function queryProfile(raw: CommandProfile, req: GetProfileRequest): CommandProfile {
+	if (req.kind === ProfileKind.WAIT && raw.kind !== ProfileKind.WAIT) {
+		if (!raw.waits) {
+			return create(CommandProfileSchema, {
+				commandId: raw.commandId,
+				kind: req.kind,
+				profiler: raw.profiler,
+				statusNote: NO_WAITS,
+			});
+		}
+		raw = raw.waits;
+	}
 	const q = req.query.trim().toLowerCase();
 	const ftFilter = req.frameType.trim().toLowerCase();
 	const commFilter = req.comm.trim();
@@ -203,6 +227,7 @@ export function queryProfile(raw: CommandProfile, req: GetProfileRequest): Comma
 
 	const out = create(CommandProfileSchema, {
 		commandId: raw.commandId,
+		kind: raw.kind,
 		node: raw.node,
 		profiler: raw.profiler,
 		live: false,

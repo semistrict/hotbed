@@ -799,6 +799,7 @@ type profileCmd struct {
 	sessionFlag
 	Command   string        `arg:"" optional:"" help:"The command's ID (live or finished). Mutually exclusive with --node."`
 	Node      string        `help:"Query the continuous profile of all that runs on a node, inside its VMs too, by program (hostname or ID), instead of one command."`
+	Kind      string        `enum:"cpu,wait" default:"cpu" help:"What to profile: cpu (what ran) or wait (what threads waited in, inside VMs: blocked, or ready with every CPU taken; counted in milliseconds)."`
 	Last      time.Duration `help:"Only include samples from the last duration (e.g. 5m, 15m) when --from is not set."`
 	Query     string        `short:"q" help:"Filter stacks/functions containing this substring (case-insensitive)."`
 	FrameType string        `name:"type" help:"Filter by runtime/frame type (kernel, native, go, python, v8, ruby, hotspot, ...)."`
@@ -828,12 +829,16 @@ func (c *profileCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		return 0, false, err
 	}
 	req := &pb.GetProfileRequest{
+		Kind:      pb.ProfileKind_PROFILE_KIND_CPU,
 		Query:     c.Query,
 		FrameType: c.FrameType,
 		Comm:      c.Comm,
 		FromMs:    fromMs,
 		ToMs:      c.ToMs,
 		Limit:     c.Limit,
+	}
+	if c.Kind == "wait" {
+		req.Kind = pb.ProfileKind_PROFILE_KIND_WAIT
 	}
 	var prof *pb.CommandProfile
 	if c.Node != "" {
@@ -859,8 +864,16 @@ func (c *profileCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		if prof.Node != "" {
 			scope = "  Node: " + prof.Node
 		}
-		fmt.Fprintf(d.stdout, "Profiler: %s (%d Hz)%s  Total: %d samples  Matched: %d (user: %d, kernel: %d)\n",
-			prof.Profiler, prof.SampleHz, scope, prof.TotalSamples, prof.MatchedSamples, prof.UserSamples, prof.KernelSamples)
+		// How much n samples are, in one of the table's columns or outside it.
+		amount := func(n int64) string { return strconv.FormatInt(n, 10) }
+		if c.Kind == "wait" {
+			amount = func(ms int64) string { return waited(ms).String() }
+			fmt.Fprintf(d.stdout, "Profiler: %s%s  Waited: %s  Matched: %s\n",
+				prof.Profiler, scope, amount(prof.TotalSamples), amount(prof.MatchedSamples))
+		} else {
+			fmt.Fprintf(d.stdout, "Profiler: %s (%d Hz)%s  Total: %d samples  Matched: %d (user: %d, kernel: %d)\n",
+				prof.Profiler, prof.SampleHz, scope, prof.TotalSamples, prof.MatchedSamples, prof.UserSamples, prof.KernelSamples)
+		}
 		if prof.StatusNote != "" {
 			fmt.Fprintf(d.stdout, "Note: %s\n", prof.StatusNote)
 		}
@@ -881,8 +894,8 @@ func (c *profileCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 					loc += " (" + f.Module + ")"
 				}
 			}
-			fmt.Fprintf(d.stdout, "%6.2f%% %6.2f%% %8d %8d  %-8s  %s\n",
-				fn.SelfPct, fn.TotalPct, fn.SelfSamples, fn.TotalSamples, frameType, loc)
+			fmt.Fprintf(d.stdout, "%6.2f%% %6.2f%% %8s %8s  %-8s  %s\n",
+				fn.SelfPct, fn.TotalPct, amount(fn.SelfSamples), amount(fn.TotalSamples), frameType, loc)
 		}
 		return exitOK, true, nil
 	case "json":
@@ -900,8 +913,22 @@ func (c *profileCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}
 }
 
-// writeProfileVMs says how much of a node's CPU time its VMs used, and which of
-// them have no profile to say on what.
+// waited is ms, rounded to what tells it apart from the others of a profile.
+func waited(ms int64) time.Duration {
+	d := time.Duration(ms) * time.Millisecond
+	switch {
+	case d >= time.Hour:
+		return d.Round(time.Minute)
+	case d >= time.Minute:
+		return d.Round(time.Second)
+	case d >= time.Second:
+		return d.Round(100 * time.Millisecond)
+	}
+	return d
+}
+
+// writeProfileVMs says how much of a node's CPU time its VMs used, or how much
+// of the waiting was in them, and which have no profile to say on what.
 func writeProfileVMs(w io.Writer, prof *pb.CommandProfile) {
 	if len(prof.Vms) == 0 || prof.TotalSamples == 0 {
 		return
@@ -911,7 +938,11 @@ func writeProfileVMs(w io.Writer, prof *pb.CommandProfile) {
 	for _, vm := range prof.Vms {
 		used += vm.Samples
 	}
-	fmt.Fprintf(w, "VMs: %d used %.1f%% of the samples, shown below as what ran inside them\n", len(prof.Vms), pct(used))
+	if prof.Kind == pb.ProfileKind_PROFILE_KIND_WAIT {
+		fmt.Fprintf(w, "VMs: %d, all of whose threads' waits are added up below\n", len(prof.Vms))
+	} else {
+		fmt.Fprintf(w, "VMs: %d used %.1f%% of the samples, shown below as what ran inside them\n", len(prof.Vms), pct(used))
+	}
 	for _, vm := range prof.Vms {
 		if vm.Note != "" {
 			fmt.Fprintf(w, "  except %s's %.1f%%: %s\n", vm.Id, pct(vm.Samples), vm.Note)

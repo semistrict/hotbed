@@ -160,9 +160,14 @@ func (c Config) size(spec LaunchSpec) (vcpus, memMiB int) {
 // guestdBootParams is what hotbed-guestd's PID 1 takes from the kernel
 // command line of a VM of vcpus vCPUs under cfg, whichever VMM boots it: the
 // vCPUs it must find online (HOTBED_VCPUS, which it stops the VM without:
-// issue 38's VMM brought up only one), its RLIMIT_NOFILE, the host's clock.
-func guestdBootParams(cfg Config, vcpus int) []string {
+// issue 38's VMM brought up only one), whether the VM is for a measurement,
+// which guestd then keeps its waits' sampling out of (HOTBED_MEASURED), its
+// RLIMIT_NOFILE, the host's clock.
+func guestdBootParams(cfg Config, spec LaunchSpec, vcpus int) []string {
 	params := []string{fmt.Sprintf("HOTBED_VCPUS=%d", vcpus)}
+	if spec.BenchCPUs != "" {
+		params = append(params, "HOTBED_MEASURED=1")
+	}
 	if cfg.Nofile > 0 {
 		params = append(params, fmt.Sprintf("HOTBED_NOFILE=%d", cfg.Nofile))
 	}

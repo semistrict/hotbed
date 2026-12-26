@@ -297,80 +297,84 @@ func (e *Engine) CommandProfile(id string, req *pb.GetProfileRequest) (*pb.Comma
 	}
 	e.mu.Unlock()
 
-	if isLive {
-		if isVM {
-			pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			prof, err := e.cfg.Runtime.CommandProfile(pctx, wsID, req)
-			if err == nil {
-				if aerr := profiler.AdmitVM(prof); aerr != nil {
-					err = fmt.Errorf("guest profile rejected: %w", aerr)
-				} else {
-					return prof, nil
-				}
-			}
-			return &pb.CommandProfile{
-				CommandId:  id,
-				Profiler:   profiler.EngineName,
-				Live:       true,
-				Active:     false,
-				StatusNote: err.Error(),
-			}, nil
-		}
-		if e.cfg.Profiler == nil {
-			return &pb.CommandProfile{
-				CommandId:  id,
-				Profiler:   profiler.EngineName,
-				Live:       true,
-				Active:     false,
-				StatusNote: "continuous profiler not configured on this worker",
-			}, nil
-		}
-		return e.cfg.Profiler.Query(id, req, true), nil
+	unsampled := func(why string) *pb.CommandProfile {
+		return &pb.CommandProfile{CommandId: id, Kind: req.GetKind(), Profiler: profiler.EngineName, Live: isLive, StatusNote: why}
 	}
+	if !isLive {
+		// Command ended (or forgotten): check saved profile on disk first.
+		if saved, err := profiler.LoadProfile(path); err == nil {
+			saved.Live = false
+			return profiler.QueryProfile(saved, req), nil
+		} else if !profiler.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	// Recently ended, it may still have samples in memory.
+	switch {
+	case !ok:
+		return nil, notFound("command", id)
+	case isVM:
+		timeout := 3 * time.Second
+		if isLive {
+			timeout = 5 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		prof, err := e.guestProfile(ctx, wsID, req)
+		if err != nil {
+			return unsampled(err.Error()), nil
+		}
+		prof.Live = isLive
+		return prof, nil
+	case e.cfg.Profiler == nil:
+		return unsampled("continuous profiler not configured on this worker"), nil
+	default:
+		return e.cfg.Profiler.Query(id, req, isLive), nil
+	}
+}
 
-	// Command ended (or forgotten): check saved profile on disk first.
-	if saved, err := profiler.LoadProfile(path); err == nil {
-		saved.Live = false
-		return profiler.QueryProfile(saved, req), nil
-	} else if !profiler.IsNotExist(err) {
+// errNoWaitsInVM is guestProfile's answer for a VM that booted before its
+// profiler could sample waits.
+var errNoWaitsInVM = errors.New("its VM started before hotbed could sample waits: only a VM started since can say what waits in it")
+
+// guestProfile asks the profiler inside workspace wsID's VM what req asks.
+// Commands there may have made the reply up, so it is checked first.
+func (e *Engine) guestProfile(ctx context.Context, wsID string, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
+	if e.cfg.Runtime == nil {
+		return nil, api.Errorf(api.CodeConflict, "this worker runs no VMs")
+	}
+	p, err := e.cfg.Runtime.CommandProfile(ctx, wsID, req)
+	if err != nil {
 		return nil, err
 	}
+	if err := profiler.AdmitVM(p); err != nil {
+		return nil, fmt.Errorf("guest profile rejected: %w", err)
+	}
+	if !profiler.IsKind(p, req) {
+		return nil, errNoWaitsInVM
+	}
+	return p, nil
+}
 
-	if ok && isVM {
-		pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		prof, err := e.cfg.Runtime.CommandProfile(pctx, wsID, req)
-		if err == nil {
-			if aerr := profiler.AdmitVM(prof); aerr != nil {
-				err = fmt.Errorf("guest profile rejected: %w", aerr)
-			} else {
-				prof.Live = false
-				return prof, nil
-			}
-		}
-		return &pb.CommandProfile{
-			CommandId:  id,
-			Profiler:   profiler.EngineName,
-			Live:       false,
-			Active:     false,
-			StatusNote: err.Error(),
-		}, nil
+// guestProfiles is, of what req asks the profiler inside workspace wsID's VM,
+// both kinds of profile, to be kept: the CPU's with its waits. Should only the
+// waits fail to come, it goes without.
+func (e *Engine) guestProfiles(ctx context.Context, wsID string, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
+	waitReq := proto.CloneOf(req)
+	waitReq.Kind = pb.ProfileKind_PROFILE_KIND_WAIT
+	var waits *pb.CommandProfile
+	var waitErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { waits, waitErr = e.guestProfile(ctx, wsID, waitReq) })
+	cpu, err := e.guestProfile(ctx, wsID, req)
+	wg.Wait()
+	if err != nil {
+		return nil, err
 	}
-	// Command recently ended and may still have samples in memory.
-	if ok && e.cfg.Profiler != nil {
-		return e.cfg.Profiler.Query(id, req, false), nil
+	if waitErr != nil && !errors.Is(waitErr, errNoWaitsInVM) {
+		slog.Warn("a VM's profile is kept without its waits", "workspace", wsID, "err", waitErr)
 	}
-	if ok {
-		return &pb.CommandProfile{
-			CommandId:  id,
-			Profiler:   profiler.EngineName,
-			Live:       false,
-			Active:     false,
-			StatusNote: "continuous profiler not configured on this worker",
-		}, nil
-	}
-	return nil, notFound("command", id)
+	return profiler.WithWaits(cpu, waits), nil
 }
 
 // snapshotVMProfile synchronously fetches and forgets a finished VM command's
@@ -391,16 +395,16 @@ func (e *Engine) snapshotVMProfile(c *command) {
 		return
 	}
 	pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	snap, err := e.cfg.Runtime.CommandProfile(pctx, wsID, &pb.GetProfileRequest{
+	snap, err := e.guestProfiles(pctx, wsID, &pb.GetProfileRequest{
 		Target: &pb.GetProfileRequest_CommandId{CommandId: cmdID},
 		Limit:  500,
 	})
 	cancel()
-	if err != nil || snap == nil || snap.TotalSamples == 0 {
+	if err != nil {
+		slog.Warn("a finished command's profile is lost", "command", cmdID, "workspace", wsID, "err", err)
 		return
 	}
-	if aerr := profiler.AdmitVM(snap); aerr != nil {
-		slog.Warn("dropping invalid guest command profile snapshot", "command", cmdID, "workspace", wsID, "err", aerr)
+	if !profiler.Sampled(snap) {
 		return
 	}
 	snap.Live = false
@@ -419,6 +423,7 @@ func (e *Engine) NodeProfile(ctx context.Context, node string, req *pb.GetProfil
 	host := cmp.Or(e.cfg.Host, node)
 	hostProf := &pb.CommandProfile{
 		Node:       host,
+		Kind:       req.GetKind(),
 		Profiler:   profiler.EngineName,
 		Live:       true,
 		StatusNote: "continuous profiler not configured on this worker",
@@ -426,15 +431,17 @@ func (e *Engine) NodeProfile(ctx context.Context, node string, req *pb.GetProfil
 	if e.cfg.Profiler != nil {
 		hostProf = e.cfg.Profiler.QueryNode(host, req)
 	}
-	// A VM that used no CPU here has nothing to add. Where the host itself is
-	// not sampled (a Mac), every VM may have.
+	// A VM that used no CPU here has nothing to add. Where the host cannot say,
+	// every VM may have.
 	var ids []string
-	if hostProf.Active {
+	if profiler.VMTimeMeasured(hostProf) {
 		for _, vm := range hostProf.Vms {
 			ids = append(ids, vm.Id)
 		}
 	} else {
-		ids = e.vmWorkspaceIDs()
+		ids = append(e.vmWorkspaceIDs(), e.vmProfiles.IDs(req)...)
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
 	}
 	vmReq := proto.CloneOf(req)
 	vmReq.Limit = profiler.VMStacks
@@ -447,7 +454,17 @@ func (e *Engine) NodeProfile(ctx context.Context, node string, req *pb.GetProfil
 		wg.Go(func() { vms[i] = e.vmProfile(ctx, id, vmReq) })
 	}
 	wg.Wait()
-	return profiler.MergeNode(hostProf, vms, req), nil
+	merged := profiler.MergeNode(hostProf, vms, req)
+	old := 0
+	for _, vm := range vms {
+		if vm.Note == errNoWaitsInVM.Error() {
+			old++
+		}
+	}
+	if old > 0 {
+		merged.StatusNote = fmt.Sprintf("without %d of %d VMs, which started before hotbed could sample waits", old, len(vms))
+	}
+	return merged, nil
 }
 
 // vmWorkspaceIDs lists the workspaces that may have a VM up.
@@ -477,7 +494,7 @@ func (e *Engine) vmProfile(ctx context.Context, id string, req *pb.GetProfileReq
 	ctx, cancel := context.WithTimeout(ctx, vmProfileTimeout)
 	defer cancel()
 	out := profiler.VMProfile{ID: id}
-	live, err := e.queryVMProfile(ctx, id, req)
+	live, err := e.guestProfile(ctx, id, ofVM(id, req))
 	if err != nil {
 		out.Note = err.Error()
 	} else {
@@ -489,27 +506,16 @@ func (e *Engine) vmProfile(ctx context.Context, id string, req *pb.GetProfileReq
 	return out
 }
 
-// queryVMProfile asks the profiler inside VM id, if that is up, what req asks
-// of all that runs there.
-func (e *Engine) queryVMProfile(ctx context.Context, id string, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
-	if e.cfg.Runtime == nil {
-		return nil, api.Errorf(api.CodeConflict, "this worker runs no VMs")
-	}
+// ofVM is req asked of all that runs in VM id.
+func ofVM(id string, req *pb.GetProfileRequest) *pb.GetProfileRequest {
 	req = proto.CloneOf(req)
 	req.Target = &pb.GetProfileRequest_Node{Node: id}
-	p, err := e.cfg.Runtime.CommandProfile(ctx, id, req)
-	if err != nil {
-		return nil, err
-	}
-	if err := profiler.AdmitVM(p); err != nil {
-		return nil, fmt.Errorf("VM %s's profile is not usable: %w", id, err)
-	}
-	return p, nil
+	return req
 }
 
 // keepVMProfile keeps what ran in VM id until now for its node's profile.
 func (e *Engine) keepVMProfile(ctx context.Context, id string) error {
-	p, err := e.queryVMProfile(ctx, id, &pb.GetProfileRequest{Limit: profiler.VMStacks})
+	p, err := e.guestProfiles(ctx, id, ofVM(id, &pb.GetProfileRequest{Limit: profiler.VMStacks}))
 	if err != nil {
 		return err
 	}

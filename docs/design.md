@@ -407,6 +407,13 @@ while `host`-runtime workspaces run directly on macOS.
   command takes all its CPU answers late, so the worker reads each VM's profile every two minutes
   and just before it stops (`vm.Manager.SetBeforeStop`), and keeps the last one as long as the
   node's 30-minute ring has its time.
+- **Waits are sampled in guests, by time and not by count.** `profile --kind wait` says what threads
+  waited in. A thread's wait is sampled as it ends, with a chance of its share of 0.1 s, and always
+  when longer: long waits are exact, and a million short ones cost a few stacks. One sample is a
+  millisecond, and a wait counts in each bucket it lasted through. The probe costs every switch of
+  threads a little, so hosts, on which all VMs' vCPUs switch, and VMs booted for a measurement
+  (`HOTBED_MEASURED`) go without. A finished command's waits are stored inside its CPU profile
+  (`CommandProfile.waits`).
 
 ## Getting code in
 

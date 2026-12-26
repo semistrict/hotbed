@@ -48,8 +48,21 @@ func (vm *keptVM) sampledIn(req *pb.GetProfileRequest) bool {
 // a VM's profiler starts over with it.
 func (vm *keptVM) sameBoot(p *pb.CommandProfile) bool { return p.StartedAt <= vm.endedAt }
 
-// Keep keeps p, all that VM id's profiler has seen by now, in place of what was
-// kept of the same boot.
+// IDs lists the VMs of which there is a profile of the time req asks for.
+func (s *VMProfiles) IDs(req *pb.GetProfileRequest) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []string
+	for _, vm := range s.vms {
+		if vm.sampledIn(req) {
+			ids = append(ids, vm.id)
+		}
+	}
+	return ids
+}
+
+// Keep keeps p, all that VM id's profiler has seen by now (WithWaits), in place
+// of what was kept of the same boot.
 func (s *VMProfiles) Keep(id string, p *pb.CommandProfile, now time.Time) error {
 	if p.GetTotalSamples() == 0 {
 		return nil
@@ -94,6 +107,13 @@ func (s *VMProfiles) Profiles(id string, live *pb.CommandProfile, req *pb.GetPro
 		p, err := DecodeProfile(enc)
 		if err != nil {
 			return nil, fmt.Errorf("read the kept profile of VM %s: %w", id, err)
+		}
+		if req.GetKind() == pb.ProfileKind_PROFILE_KIND_WAIT {
+			if p = p.Waits; p == nil {
+				continue
+			}
+		} else {
+			p.Waits = nil
 		}
 		if !newStackFilter(p.Frames, req).all() {
 			p = selectNode(p, keyed(p.Stacks), req)

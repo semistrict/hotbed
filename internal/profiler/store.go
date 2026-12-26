@@ -31,6 +31,8 @@ const (
 	// noTopFrame marks a ProfileBucket with no recorded leaf frame (e.g.
 	// when the command frame table is saturated and only unseen leaves arrived).
 	noTopFrame uint32 = math.MaxUint32
+	// noStack is no index of cmdAcc.stackList: that of a stack left out.
+	noStack uint32 = math.MaxUint32
 	// maxCmdBuckets bounds a command's timeline: past it, its buckets
 	// double in length, two merging into one.
 	maxCmdBuckets    = 720
@@ -86,6 +88,11 @@ type Sample struct {
 	// empty for a kernel thread or where it is not known.
 	Comm    string
 	Process string
+	// Waited is how many milliseconds of waiting the sample stands for, and
+	// Since when the wait began: it lasted until Timestamp. Both are zero in a
+	// CPU profile, whose samples count one each.
+	Waited int64
+	Since  time.Time
 	// Frames ordered root -> leaf (outermost caller first, innermost leaf last).
 	Frames []ResolvedFrame
 }
@@ -180,6 +187,7 @@ func frameID(t *flame.Table, fr ResolvedFrame) uint32 {
 // Store accumulates continuous profile samples per command and in a bounded
 // host-wide ring buffer of 5-second buckets for the node.
 type Store struct {
+	kind           pb.ProfileKind
 	sampleHz       int32
 	maxNodeBuckets int
 	maxNodeFrames  int
@@ -203,6 +211,7 @@ func NewStore(sampleHz int32) *Store {
 		sampleHz = DefaultSampleHz
 	}
 	return &Store{
+		kind:           pb.ProfileKind_PROFILE_KIND_CPU,
 		sampleHz:       sampleHz,
 		maxNodeBuckets: defaultMaxNodeBuckets,
 		maxNodeFrames:  defaultMaxNodeFrames,
@@ -214,8 +223,56 @@ func NewStore(sampleHz int32) *Store {
 	}
 }
 
+// NewWaitStore creates a Store for a profile of waits.
+func NewWaitStore() *Store {
+	s := NewStore(0)
+	s.kind, s.sampleHz = pb.ProfileKind_PROFILE_KIND_WAIT, 0
+	return s
+}
+
 // TotalSamples returns total samples observed across the node.
 func (s *Store) TotalSamples() int64 { return s.totalSamples.Load() }
+
+// span is the part of a sample that falls in one bucket.
+type span struct {
+	bucket   int64 // when it starts
+	from, to int64
+	samples  int64
+}
+
+// spans shares sample out over the buckets, width long, that it lasted through,
+// the last first and no more of them than most: what was before those is left
+// out.
+func (s *Sample) spans(width int64, most int) []span {
+	to := s.Timestamp.UnixMilli()
+	from := to
+	if !s.Since.IsZero() {
+		from = min(to, s.Since.UnixMilli())
+	}
+	samples := max(1, s.Waited)
+	took := max(1, to-from)
+	var out []span
+	left := samples
+	for end := to; len(out) < most; {
+		sp := span{bucket: end / width * width, to: end}
+		sp.from = max(from, sp.bucket)
+		// What is left before it: rounding must not lose any.
+		before := int64(float64(samples) * float64(sp.from-from) / float64(took))
+		if sp.from == from {
+			before = 0
+		}
+		sp.samples = left - before
+		left = before
+		if sp.samples > 0 {
+			out = append(out, sp)
+		}
+		if sp.from == from {
+			break
+		}
+		end = sp.bucket - 1
+	}
+	return out
+}
 
 // Record ingests one stack sample into the node ring buffer and, when
 // attributed to a hotbed command, into that command's accumulator.
@@ -224,30 +281,27 @@ func (s *Store) Record(sample Sample) {
 	if len(sample.Frames) == 0 {
 		return
 	}
-	tsMs := sample.Timestamp.UnixMilli()
-	if tsMs == 0 {
-		tsMs = time.Now().UnixMilli()
+	if sample.Timestamp.UnixMilli() == 0 {
+		sample.Timestamp = time.Now()
 	}
 	leafType := sample.Frames[len(sample.Frames)-1].FrameType
 	if leafType == "" {
 		leafType = "native"
 	}
-	isKernel := leafType == "kernel"
-	bt := bucketOf(tsMs)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	s.recordNodeLocked(tsMs, bt, sample, leafType, isKernel)
-
-	if sample.CommandID == "" {
-		return
+	s.recordNodeLocked(&sample, leafType)
+	if sample.CommandID != "" {
+		s.recordCmdLocked(&sample, leafType)
 	}
+}
+
+func (s *Store) recordCmdLocked(sample *Sample, leafType string) {
 	acc := s.cmds[sample.CommandID]
 	if acc == nil {
 		acc = &cmdAcc{
-			startedAt:  tsMs,
-			updatedAt:  tsMs,
+			startedAt:  sample.Timestamp.UnixMilli(),
 			stackIndex: map[flame.StackKey]uint32{},
 			comms:      map[string]bool{},
 			types:      map[string]bool{},
@@ -256,40 +310,59 @@ func (s *Store) Record(sample Sample) {
 		}
 		s.cmds[sample.CommandID] = acc
 	}
-	if tsMs < acc.startedAt {
-		acc.startedAt = tsMs
-	}
-	if tsMs > acc.updatedAt {
-		acc.updatedAt = tsMs
-	}
-	acc.total++
-	if isKernel {
-		acc.kernel++
-	} else {
-		acc.user++
-	}
 	if sample.Comm != "" {
 		if _, ok := acc.comms[sample.Comm]; ok || len(acc.comms) < s.maxCmdComms {
 			acc.comms[sample.Comm] = true
 		}
 	}
-	cbt := tsMs / acc.bucketMs * acc.bucketMs
-	b := acc.buckets[cbt]
-	if b == nil {
-		b = &bucketAcc{
-			t:          cbt,
-			stacks:     map[uint32]int64{},
-			leafCounts: map[uint32]int64{},
+	if !sample.Since.IsZero() {
+		for sample.Timestamp.Sub(sample.Since).Milliseconds()/acc.bucketMs > maxCmdBuckets {
+			acc.coarsen()
 		}
-		acc.buckets[cbt] = b
 	}
-	b.samples++
-	if isKernel {
-		b.kernel++
-	} else {
-		b.user++
+	stack, leaf := noStack, noTopFrame
+	for i, sp := range sample.spans(acc.bucketMs, math.MaxInt) {
+		b := acc.buckets[sp.bucket]
+		if b == nil {
+			b = &bucketAcc{
+				t:          sp.bucket,
+				stacks:     map[uint32]int64{},
+				leafCounts: map[uint32]int64{},
+			}
+			acc.buckets[sp.bucket] = b
+		}
+		if i == 0 {
+			stack, leaf = s.internCmdStack(acc, sample, leafType, len(b.stacks) < maxStacksPerBucket)
+		}
+		acc.startedAt = min(acc.startedAt, sp.from)
+		acc.updatedAt = max(acc.updatedAt, sp.to)
+		acc.total += sp.samples
+		b.samples += sp.samples
+		if leafType == "kernel" {
+			acc.kernel += sp.samples
+			b.kernel += sp.samples
+		} else {
+			acc.user += sp.samples
+			b.user += sp.samples
+		}
+		if stack != noStack {
+			if _, exists := b.stacks[stack]; exists || len(b.stacks) < maxStacksPerBucket {
+				b.stacks[stack] += sp.samples
+			}
+		}
+		if leaf != noTopFrame {
+			b.leafCounts[leaf] += sp.samples
+		}
 	}
+	for len(acc.buckets) > maxCmdBuckets {
+		acc.coarsen()
+	}
+}
 
+// internCmdStack is the ID of sample's stack in acc.stackList and of its leaf in
+// acc.frames, added if they are new and there is room, which roomInBucket says
+// of the bucket it is for: else noStack, and noTopFrame.
+func (s *Store) internCmdStack(acc *cmdAcc, sample *Sample, leafType string, roomInBucket bool) (stack, leaf uint32) {
 	// Look up all frames before interning so rejected stacks never grow
 	// acc.frames or acc.stackList. Stack-allocate the scratch buffer for stacks
 	// up to 64 frames deep.
@@ -299,7 +372,6 @@ func (s *Store) Record(sample Sample) {
 		ids = make([]byte, 0, need)
 	}
 	allKnown := true
-	var leaf uint32
 	for _, fr := range sample.Frames {
 		id, ok := acc.frames.Lookup(fr.Name, fr.FrameType)
 		if !ok {
@@ -310,19 +382,19 @@ func (s *Store) Record(sample Sample) {
 		ids = flame.AppendID(ids, id)
 	}
 	if allKnown {
-		sk := flame.StackKey{Frames: string(ids), LeafType: leafType, Comm: sample.Comm}
-		if sid, known := acc.stackIndex[sk]; known {
-			if _, exists := b.stacks[sid]; exists || len(b.stacks) < maxStacksPerBucket {
-				b.stacks[sid]++
-			}
-		} else if len(acc.stackList) < s.maxCmdStacks && len(b.stacks) < maxStacksPerBucket {
-			sid = uint32(len(acc.stackList))
-			acc.stackList = append(acc.stackList, sk)
-			acc.stackIndex[sk] = sid
-			b.stacks[sid]++
+		if sid, known := acc.stackIndex[flame.StackKey{Frames: string(ids), LeafType: leafType, Comm: sample.Comm}]; known {
+			return sid, leaf
 		}
-		b.leafCounts[leaf]++
-	} else if len(acc.stackList) < s.maxCmdStacks && len(b.stacks) < maxStacksPerBucket && canInternFrames(&acc.frames, sample.Frames, s.maxCmdFrames) {
+	}
+	room := roomInBucket && len(acc.stackList) < s.maxCmdStacks
+	if !allKnown {
+		if !room || !canInternFrames(&acc.frames, sample.Frames, s.maxCmdFrames) {
+			leafFr := sample.Frames[len(sample.Frames)-1]
+			if id, ok := acc.frames.Lookup(leafFr.Name, leafFr.FrameType); ok {
+				return noStack, id
+			}
+			return noStack, noTopFrame
+		}
 		ids = ids[:0]
 		for _, fr := range sample.Frames {
 			if fr.FrameType != "" {
@@ -331,21 +403,15 @@ func (s *Store) Record(sample Sample) {
 			leaf = frameID(&acc.frames, fr)
 			ids = flame.AppendID(ids, leaf)
 		}
-		sk := flame.StackKey{Frames: string(ids), LeafType: leafType, Comm: sample.Comm}
-		sid := uint32(len(acc.stackList))
-		acc.stackList = append(acc.stackList, sk)
-		acc.stackIndex[sk] = sid
-		b.stacks[sid]++
-		b.leafCounts[leaf]++
-	} else {
-		leafFr := sample.Frames[len(sample.Frames)-1]
-		if id, ok := acc.frames.Lookup(leafFr.Name, leafFr.FrameType); ok {
-			b.leafCounts[id]++
-		}
 	}
-	for len(acc.buckets) > maxCmdBuckets {
-		acc.coarsen()
+	if !room {
+		return noStack, leaf
 	}
+	stack = uint32(len(acc.stackList))
+	sk := flame.StackKey{Frames: string(ids), LeafType: leafType, Comm: sample.Comm}
+	acc.stackList = append(acc.stackList, sk)
+	acc.stackIndex[sk] = stack
+	return stack, leaf
 }
 
 // canInternFrames reports whether interning all frames of stack into t stays
@@ -429,11 +495,14 @@ func (s *Store) Query(cmdID string, req *pb.GetProfileRequest, live bool, status
 	acc := s.cmds[cmdID]
 	if acc == nil {
 		s.mu.RUnlock()
-		return emptyProfile(cmdID, live, s.sampleHz, status)
+		p := emptyProfile(cmdID, live, s.sampleHz, status)
+		p.Kind = s.kind
+		return p
 	}
 	// Frames are never changed once recorded, so the copy shares them.
 	raw := &pb.CommandProfile{
 		CommandId:    cmdID,
+		Kind:         s.kind,
 		Profiler:     EngineName,
 		Live:         live,
 		Active:       status.GetActive(),
@@ -527,8 +596,17 @@ func QueryProfile(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.Command
 	if raw == nil {
 		return nil
 	}
+	if req.GetKind() == pb.ProfileKind_PROFILE_KIND_WAIT && raw.Kind != pb.ProfileKind_PROFILE_KIND_WAIT {
+		if raw.Waits == nil {
+			return &pb.CommandProfile{CommandId: raw.CommandId, Kind: req.Kind, Profiler: raw.Profiler, StatusNote: noWaits}
+		}
+		raw = raw.Waits
+	}
 	return summarize(raw, req)
 }
+
+// noWaits is what a finished command's profile of waits says when it has none.
+const noWaits = "no waits were sampled for this command"
 
 // bucketOf is when the 5-second bucket that holds tsMs starts.
 func bucketOf(tsMs int64) int64 { return tsMs / bucketDurationMs * bucketDurationMs }
@@ -701,6 +779,7 @@ func summarize(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandPro
 
 	out := &pb.CommandProfile{
 		CommandId:      raw.CommandId,
+		Kind:           raw.Kind,
 		Node:           raw.Node,
 		Profiler:       raw.Profiler,
 		Live:           raw.Live,

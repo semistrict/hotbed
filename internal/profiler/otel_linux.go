@@ -52,9 +52,11 @@ func ownerFromCgroup(cgroupContent string) processOwner {
 // OTelProfiler embeds the official OpenTelemetry eBPF Profiler directly inside
 // a hotbed Linux worker, always on at 20 Hz with <1% CPU overhead.
 type OTelProfiler struct {
-	store      *Store
+	*Stores
 	symbolizer *Symbolizer
 	sampleHz   int
+	// noWaits says why waits are not sampled, empty when they are to be.
+	noWaits string
 
 	// lifeMu serializes Start and Stop. Loading the eBPF programs can take
 	// many seconds (under nested virtualization especially), so it is held
@@ -66,6 +68,7 @@ type OTelProfiler struct {
 	recv     xreceiver.Profiles
 	active   bool
 	startErr string
+	waitErr  string // why waits are not sampled though CPUs are
 
 	// Bounded cache for the fallback PID -> owner lookup, for a process that
 	// was in no cgroup of ours yet when it was enriched.
@@ -98,18 +101,22 @@ type pidCacheEntry struct {
 	at    time.Time
 }
 
-// NewOTel creates an always-on OpenTelemetry eBPF profiler backed by an
-// in-memory Store and local ELF/Go symbolizer.
-func NewOTel(sampleHz int) *OTelProfiler {
+// NewOTel creates an always-on OpenTelemetry eBPF profiler backed by
+// in-memory Stores and local ELF/Go symbolizer. It samples waits too, unless
+// noWaits says why not.
+func NewOTel(sampleHz int, noWaits string) *OTelProfiler {
 	if sampleHz <= 0 {
 		sampleHz = DefaultSampleHz
 	}
-	return &OTelProfiler{
-		store:      NewStore(int32(sampleHz)),
+	p := &OTelProfiler{
 		symbolizer: NewSymbolizer(512),
 		sampleHz:   sampleHz,
+		noWaits:    noWaits,
+		waitErr:    noWaits,
 		pidCache:   map[libpf.PID]pidCacheEntry{},
 	}
+	p.Stores = NewStores(int32(sampleHz), p.status)
+	return p
 }
 
 // Start loads and attaches the OpenTelemetry eBPF Profiler. If the kernel or
@@ -184,6 +191,12 @@ func (p *OTelProfiler) startOTelReceiver(ctx context.Context) (xreceiver.Profile
 		ErrorMode:              ebpfconfig.PropagateError,
 	}
 
+	host := receiverHost{}
+	if p.noWaits == "" {
+		cfg.Probes = []component.ID{waitProbeID}
+		host[waitProbeID] = waitExtension{&waitProbe{failed: p.setWaitErr}}
+	}
+
 	enricher := process.MetaEnricherFunc(func(procBase string, meta *process.Meta) {
 		var owner processOwner
 		if b, err := os.ReadFile(procBase + "cgroup"); err == nil {
@@ -235,7 +248,7 @@ func (p *OTelProfiler) startOTelReceiver(ctx context.Context) (xreceiver.Profile
 	if err != nil {
 		return nil, fmt.Errorf("create opentelemetry ebpf profiler: %w", err)
 	}
-	if err := recv.Start(ctx, nopHost{}); err != nil {
+	if err := recv.Start(ctx, host); err != nil {
 		return nil, fmt.Errorf("start opentelemetry ebpf profiler: %w", err)
 	}
 	return recv, nil
@@ -244,6 +257,13 @@ func (p *OTelProfiler) startOTelReceiver(ctx context.Context) (xreceiver.Profile
 func (p *OTelProfiler) setStartErr(err error) {
 	p.mu.Lock()
 	p.startErr = err.Error()
+	p.mu.Unlock()
+}
+
+func (p *OTelProfiler) setWaitErr(err error) {
+	slog.Warn("waits cannot be sampled; continuing with CPU profiles only", "err", err)
+	p.mu.Lock()
+	p.waitErr = err.Error()
 	p.mu.Unlock()
 }
 
@@ -265,32 +285,26 @@ func (p *OTelProfiler) Stop() {
 }
 
 func (p *OTelProfiler) Status() *pb.ProfilerStatus {
+	return p.status(pb.ProfileKind_PROFILE_KIND_CPU)
+}
+
+func (p *OTelProfiler) status(kind pb.ProfileKind) *pb.ProfilerStatus {
 	p.mu.Lock()
-	active, errStr := p.active, p.startErr
+	active, errStr, waitErr := p.active, p.startErr, p.waitErr
 	p.mu.Unlock()
+	if kind == pb.ProfileKind_PROFILE_KIND_WAIT {
+		if errStr == "" {
+			errStr = waitErr
+		}
+		return &pb.ProfilerStatus{Active: active && errStr == "", Engine: EngineName, TotalSamples: p.Waits.TotalSamples(), Error: errStr}
+	}
 	return &pb.ProfilerStatus{
 		Active:       active,
 		Engine:       EngineName,
 		SampleHz:     int32(p.sampleHz),
-		TotalSamples: p.store.TotalSamples(),
+		TotalSamples: p.CPU.TotalSamples(),
 		Error:        errStr,
 	}
-}
-
-func (p *OTelProfiler) Query(cmdID string, req *pb.GetProfileRequest, live bool) *pb.CommandProfile {
-	return p.store.Query(cmdID, req, live, p.Status())
-}
-
-func (p *OTelProfiler) QueryNode(node string, req *pb.GetProfileRequest) *pb.CommandProfile {
-	return p.store.QueryNode(node, req, p.Status())
-}
-
-func (p *OTelProfiler) Snapshot(cmdID string) *pb.CommandProfile {
-	return p.store.Snapshot(cmdID, p.Status())
-}
-
-func (p *OTelProfiler) Forget(cmdID string) {
-	p.store.Forget(cmdID)
 }
 
 func (p *OTelProfiler) lookupPIDOwner(pid libpf.PID) processOwner {
@@ -334,6 +348,12 @@ func (r *hotbedReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.Trac
 	if trace == nil || meta == nil || len(trace.Frames) == 0 {
 		return nil
 	}
+	waited := meta.ProfileType == waitSamples
+	if waited && meta.ExecutablePath == libpf.NullString {
+		// A kernel thread, with nothing to do most of the time: of processes
+		// it does not know yet, ebpf-profiler reports nothing.
+		return nil
+	}
 	owner := processOwner{cmdID: meta.ExtraMeta[hotbedCmdMetaKey], vmID: meta.ExtraMeta[hotbedVMMetaKey]}
 	if owner == (processOwner{}) {
 		owner = r.owner.lookupPIDOwner(meta.PID)
@@ -342,7 +362,7 @@ func (r *hotbedReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.Trac
 	// ebpf-profiler emits frames leaf-first (kernel leaf -> user leaf -> root).
 	// Reverse to root -> leaf for standard flamegraph folded format.
 	n := len(trace.Frames)
-	frames := make([]ResolvedFrame, 0, n)
+	frames := make([]ResolvedFrame, 0, n+1)
 	for i := n - 1; i >= 0; i-- {
 		fr := trace.Frames[i].Value()
 		rf := r.owner.resolveFrame(fr)
@@ -350,23 +370,33 @@ func (r *hotbedReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.Trac
 			frames = append(frames, rf)
 		}
 	}
-	if len(frames) == 0 {
-		r.owner.store.totalSamples.Add(1)
-		return nil
-	}
 	ts := time.Unix(0, int64(meta.Timestamp))
 	if meta.Timestamp == 0 {
 		ts = time.Now()
 	}
-	r.owner.store.Record(Sample{
+	sample := Sample{
 		CommandID: owner.cmdID,
 		VM:        owner.vmID,
 		Timestamp: ts,
 		Comm:      meta.Comm.String(),
 		Process:   programName(meta.ExecutablePath.String()),
 		Frames:    frames,
-	})
+	}
+	if waited {
+		r.owner.recordWait(sample, sampledWait(meta.ContextValues[0]))
+		return nil
+	}
+	r.owner.CPU.Record(sample) // one without frames only counts
 	return nil
+}
+
+func (p *OTelProfiler) recordWait(sample Sample, wait sampledWait) {
+	sample.Frames = waitFrames(sample.Frames, wait.forCPU())
+	sample.Waited = wait.stands().Milliseconds()
+	if wait.took() >= waitPeriod {
+		sample.Since = sample.Timestamp.Add(-wait.took())
+	}
+	p.Waits.Record(sample)
 }
 
 func (p *OTelProfiler) resolveFrame(fr libpf.Frame) ResolvedFrame {
@@ -431,8 +461,3 @@ func (e *localExecReporter) ReportExecutable(args *reporter.ExecutableMetadata) 
 		e.sym.IndexELF(fileID, ra)
 	}
 }
-
-// nopHost satisfies component.Host for standalone receiver execution.
-type nopHost struct{}
-
-func (nopHost) GetExtensions() map[component.ID]component.Component { return nil }

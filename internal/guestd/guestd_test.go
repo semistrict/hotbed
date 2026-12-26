@@ -766,6 +766,17 @@ func TestGuestdCommandProfileEndpoints(t *testing.T) {
 		t.Fatalf("unexpected guest NodeProfile: active=%v node=%q samples=%d", gotNode.Active, gotNode.Node, gotNode.TotalSamples)
 	}
 
+	gotWaits, err := client.CommandProfile(ctx, &pb.GetProfileRequest{
+		Target: &pb.GetProfileRequest_CommandId{CommandId: "cmd-prof-1"},
+		Kind:   pb.ProfileKind_PROFILE_KIND_WAIT,
+	})
+	if err != nil {
+		t.Fatalf("CommandProfile(waits): %v", err)
+	}
+	if gotWaits.Kind != pb.ProfileKind_PROFILE_KIND_WAIT || gotWaits.TotalSamples != 0 {
+		t.Fatalf("waits of a command that never waited: kind=%v samples=%d", gotWaits.Kind, gotWaits.TotalSamples)
+	}
+
 	if err := client.ForgetCommandProfile(ctx, "cmd-prof-1"); err != nil {
 		t.Fatalf("ForgetCommandProfile: %v", err)
 	}

@@ -201,6 +201,28 @@ func TestInspectTraceAndContinuousProfileE2E(t *testing.T) {
 		t.Fatalf("profile --format folded: code=%d out=%q", code, foldedProf)
 	}
 
+	// What it waited in is another profile, counted in milliseconds.
+	prof.Waits.Record(profiler.Sample{
+		CommandID: cmd.Id,
+		Timestamp: now.Add(9 * time.Second),
+		Since:     now,
+		Waited:    9000,
+		Comm:      "worker.test",
+		Frames: []profiler.ResolvedFrame{
+			{Name: "testing.tRunner", Module: "worker.test", FrameType: "go"},
+			{Name: "futex_wait", Module: "vmlinux", FrameType: "kernel"},
+		},
+	})
+	var liveWaits pb.CommandProfile
+	c.ok(&liveWaits, "profile", cmd.Id, "--kind", "wait")
+	if liveWaits.Kind != pb.ProfileKind_PROFILE_KIND_WAIT || liveWaits.TotalSamples != 9000 || len(liveWaits.Buckets) < 2 {
+		t.Fatalf("unexpected live waits: %+v", &liveWaits)
+	}
+	code, topOut, _ = c.hotbed("profile", cmd.Id, "--kind", "wait", "--format", "top")
+	if code != 0 || !strings.Contains(topOut, "Waited: 9s  Matched: 9s") || !strings.Contains(topOut, "futex_wait") || strings.Contains(topOut, "hotbed.Work") {
+		t.Fatalf("profile --kind wait --format top: code=%d out=%q", code, topOut)
+	}
+
 	// 4. Stop command -> profile is persisted in controller SQLite and remains queryable after exit!
 	c.ok(nil, "stop", "-s", sess.Id, cmd.Id)
 
@@ -235,6 +257,12 @@ func TestInspectTraceAndContinuousProfileE2E(t *testing.T) {
 	if persisted.Live || persisted.TotalSamples != 10 || persisted.MatchedSamples != 8 {
 		t.Fatalf("expected persisted profile from controller DB, got live=%v total=%d matched=%d",
 			persisted.Live, persisted.TotalSamples, persisted.MatchedSamples)
+	}
+
+	c.ok(&persisted, "profile", cmd.Id, "--kind", "wait")
+	if persisted.Live || persisted.Kind != pb.ProfileKind_PROFILE_KIND_WAIT || persisted.TotalSamples != 9000 {
+		t.Fatalf("expected persisted waits from controller DB, got live=%v kind=%v total=%d note=%q",
+			persisted.Live, persisted.Kind, persisted.TotalSamples, persisted.StatusNote)
 	}
 
 	// 5. Host-wide node profile via `hotbed profile --node HOST`: includes both

@@ -262,11 +262,20 @@ func (Inspector) Sample(_ context.Context, target inspect.Target, req *pb.Sample
 
 // Profiler is an in-memory always-on continuous Profiler for tests.
 type Profiler struct {
-	Store *profiler.Store
+	*profiler.Stores
+	Store *profiler.Store // Stores.CPU
 }
 
 func NewProfiler() *Profiler {
-	return &Profiler{Store: profiler.NewStore(profiler.DefaultSampleHz)}
+	p := &Profiler{}
+	p.Stores = profiler.NewStores(profiler.DefaultSampleHz, func(kind pb.ProfileKind) *pb.ProfilerStatus {
+		if kind == pb.ProfileKind_PROFILE_KIND_WAIT {
+			return &pb.ProfilerStatus{Active: true, Engine: profiler.EngineName, TotalSamples: p.Waits.TotalSamples()}
+		}
+		return p.Status()
+	})
+	p.Store = p.CPU
+	return p
 }
 
 func (p *Profiler) Start(context.Context) error { return nil }
@@ -279,20 +288,4 @@ func (p *Profiler) Status() *pb.ProfilerStatus {
 		SampleHz:     profiler.DefaultSampleHz,
 		TotalSamples: p.Store.TotalSamples(),
 	}
-}
-
-func (p *Profiler) Query(cmdID string, req *pb.GetProfileRequest, live bool) *pb.CommandProfile {
-	return p.Store.Query(cmdID, req, live, p.Status())
-}
-
-func (p *Profiler) QueryNode(node string, req *pb.GetProfileRequest) *pb.CommandProfile {
-	return p.Store.QueryNode(node, req, p.Status())
-}
-
-func (p *Profiler) Snapshot(cmdID string) *pb.CommandProfile {
-	return p.Store.Snapshot(cmdID, p.Status())
-}
-
-func (p *Profiler) Forget(cmdID string) {
-	p.Store.Forget(cmdID)
 }

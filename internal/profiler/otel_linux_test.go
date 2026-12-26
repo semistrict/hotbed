@@ -23,7 +23,7 @@ func (f *fakeOTelReceiver) Shutdown(context.Context) error {
 }
 
 func TestOTelProfilerStartRetriesTransientSystemAnalysisError(t *testing.T) {
-	p := NewOTel(DefaultSampleHz)
+	p := NewOTel(DefaultSampleHz, "")
 	p.retryBackoffs = []time.Duration{time.Millisecond, time.Millisecond}
 	var attempts int
 	fake := &fakeOTelReceiver{}
@@ -52,7 +52,7 @@ func TestOTelProfilerStartRetriesTransientSystemAnalysisError(t *testing.T) {
 }
 
 func TestOTelProfilerStartDoesNotRetryPermanentError(t *testing.T) {
-	p := NewOTel(DefaultSampleHz)
+	p := NewOTel(DefaultSampleHz, "")
 	p.retryBackoffs = []time.Duration{time.Millisecond, time.Millisecond}
 	var attempts int
 	permErr := errors.New("start opentelemetry ebpf profiler: operation not permitted")
@@ -75,7 +75,7 @@ func TestOTelProfilerStartDoesNotRetryPermanentError(t *testing.T) {
 
 func TestOTelProfilerStartRespectsContextCancelDuringBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	p := NewOTel(DefaultSampleHz)
+	p := NewOTel(DefaultSampleHz, "")
 	p.retryBackoffs = []time.Duration{10 * time.Second}
 	var attempts int
 	p.startReceiverFn = func(context.Context) (xreceiver.Profiles, error) {

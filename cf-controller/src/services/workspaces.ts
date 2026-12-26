@@ -80,10 +80,12 @@ import {
 	WorkspaceState,
 	type Base,
 	type Command,
+	type CommandProfile,
 	type CreateWorkspaceRequest,
 	type DaemonLogEntry,
 	type DaemonLogSource,
 	type FinishedCommand,
+	type GetProfileRequest,
 	type Node,
 	type OutputFilter,
 	type PlacementDecision,
@@ -134,7 +136,7 @@ import {
 	queryStoredKept,
 	queryStoredOutputPages,
 } from "../output-query.ts";
-import { queryProfile } from "../profile-query.ts";
+import { isProfileKind, queryProfile } from "../profile-query.ts";
 import {
 	sessionEndedError,
 	workspaceReleasedError,
@@ -583,6 +585,30 @@ export function createWorkspaceService(
 				},
 			);
 		}
+	}
+
+	/** What `nodeId`'s worker, `host`, answers a GetProfile with, if it can profile what `req` asks. */
+	async function workerProfile(
+		nodeId: string,
+		host: string,
+		req: GetProfileRequest,
+	): Promise<CommandProfile> {
+		const res = await ctrl.tunnel.callUnary(
+			nodeId,
+			host,
+			"/hotbed.v1.WorkspaceService/GetProfile",
+			GetProfileRequestSchema,
+			req,
+			CommandProfileSchema,
+			WORKER_RPC_TIMEOUT_MS,
+		);
+		if (!isProfileKind(res, req)) {
+			throw hotbedError(
+				ErrorCode.PlatformNotSupported,
+				`${host}'s worker is too old to profile waits`,
+			).withSuggestion("wait for the worker to upgrade to the controller's build (hotbed nodes)");
+		}
+		return res;
 	}
 
 	function commandOf(id: string): { host: string; nodeId: string; session: string } {
@@ -4209,20 +4235,13 @@ export function createWorkspaceService(
 				}
 				try {
 					const { host, nodeId } = commandOf(id);
-					return await ctrl.tunnel.callUnary(
-						nodeId,
-						host,
-						"/hotbed.v1.WorkspaceService/GetProfile",
-						GetProfileRequestSchema,
-						req,
-						CommandProfileSchema,
-						WORKER_RPC_TIMEOUT_MS,
-					);
+					return await workerProfile(nodeId, host, req);
 				} catch (err) {
 					const f = ctrl.store.commands.finished(id);
 					if (f) {
 						return create(CommandProfileSchema, {
 							commandId: id,
+							kind: req.kind,
 							profiler: "opentelemetry-ebpf-profiler",
 							live: false,
 							active: false,
@@ -4242,15 +4261,7 @@ export function createWorkspaceService(
 				}
 				const n = ctrl.findNodeByNameOrId(target);
 				const { host } = ensureOnlineWorker(n.node.id);
-				const res = await ctrl.tunnel.callUnary(
-					n.node.id,
-					host,
-					"/hotbed.v1.WorkspaceService/GetProfile",
-					GetProfileRequestSchema,
-					req,
-					CommandProfileSchema,
-					WORKER_RPC_TIMEOUT_MS,
-				);
+				const res = await workerProfile(n.node.id, host, req);
 				if (!res.node) res.node = host;
 				return res;
 			}

@@ -137,6 +137,7 @@ const FlamePlot = memo(function FlamePlot({
   totalH,
   treeTotal,
   query,
+  amount,
   onZoom,
   onHoverEnter,
   onHoverLeave,
@@ -145,6 +146,7 @@ const FlamePlot = memo(function FlamePlot({
   totalH: number;
   treeTotal: number;
   query: string;
+  amount: (samples: number) => string;
   onZoom: (path: string[]) => void;
   onHoverEnter: (key: string) => void;
   onHoverLeave: (key: string) => void;
@@ -166,7 +168,7 @@ const FlamePlot = memo(function FlamePlot({
               onMouseLeave={() => onHoverLeave(fr.key)}
               onFocus={() => onHoverEnter(fr.key)}
               onBlur={() => onHoverLeave(fr.key)}
-              title={`${fr.name} (${fr.total} samples, ${pctOfAll.toFixed(1)}%)`}
+              title={`${fr.name} (${amount(fr.total)}, ${pctOfAll.toFixed(1)}%)`}
               style={{
                 left: `${fr.xPct}%`,
                 width: `calc(${fr.wPct}% - 1px)`,
@@ -187,7 +189,20 @@ const FlamePlot = memo(function FlamePlot({
   );
 });
 
-export function FlameGraph({ stacks, frames: frameTable, highlight = "" }: { stacks: FoldedStack[]; frames: readonly ProfileFrame[]; highlight?: string }) {
+const countSamples = (n: number) => `${n} samples`;
+
+/** `amount` says what a number of samples comes to; it must keep its identity between renders. */
+export function FlameGraph({
+  stacks,
+  frames: frameTable,
+  highlight = "",
+  amount = countSamples,
+}: {
+  stacks: FoldedStack[];
+  frames: readonly ProfileFrame[];
+  highlight?: string;
+  amount?: (samples: number) => string;
+}) {
   const tree = useMemo(() => buildTree(stacks, frameTable), [stacks, frameTable]);
   const [zoomPath, setZoomPath] = useState<string[] | null>(null);
   const [hoverKey, setHoverKey] = useState<string | null>(null);
@@ -254,6 +269,7 @@ export function FlameGraph({ stacks, frames: frameTable, highlight = "" }: { sta
         totalH={totalH}
         treeTotal={tree.total}
         query={q}
+        amount={amount}
         onZoom={handleZoom}
         onHoverEnter={handleHoverEnter}
         onHoverLeave={handleHoverLeave}
@@ -264,11 +280,11 @@ export function FlameGraph({ stacks, frames: frameTable, highlight = "" }: { sta
           <>
             <span className="truncate text-foreground">{hover.name}</span>
             <span className="num shrink-0 text-muted-foreground">
-              {hover.frameType} · total {hover.total} ({((100 * hover.total) / tree.total).toFixed(1)}%) · self {hover.self} ({((100 * hover.self) / tree.total).toFixed(1)}%)
+              {hover.frameType} · total {amount(hover.total)} ({((100 * hover.total) / tree.total).toFixed(1)}%) · self {amount(hover.self)} ({((100 * hover.self) / tree.total).toFixed(1)}%)
             </span>
           </>
         ) : (
-          <span className="text-faint">Hover a frame to inspect sample counts and self/total share.</span>
+          <span className="text-faint">Hover a frame to inspect its total and self/total share.</span>
         )}
       </div>
     </div>

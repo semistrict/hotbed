@@ -687,6 +687,18 @@ func (dc *devCluster) seedProfiles(ubu1CmdID, asahiCmdID string) {
 				{Name: "__x64_sys_fdatasync", Module: "vmlinux", FrameType: "kernel"},
 				{Name: "vfs_fsync_range", Module: "vmlinux", FrameType: "kernel"},
 			})
+			dw.prof.Waits.Record(profiler.Sample{
+				CommandID: ubu1CmdID,
+				Timestamp: now,
+				Since:     now.Add(-9 * time.Second),
+				Waited:    9000,
+				Comm:      "cladefs-test",
+				Frames: []profiler.ResolvedFrame{
+					{Name: "cladefs_core::wal::Journal::sync", Module: "cladefs-test", FrameType: "native"},
+					{Name: "__x64_sys_fdatasync", Module: "vmlinux", FrameType: "kernel"},
+					{Name: "folio_wait_writeback", Module: "vmlinux", FrameType: "kernel"},
+				},
+			})
 			record(dw.prof, "", "hotbed-worker", 6, []profiler.ResolvedFrame{
 				{Name: "runtime.mcall", Module: "hotbed", FrameType: "go"},
 				{Name: "ep_poll", Module: "vmlinux", FrameType: "kernel"},
