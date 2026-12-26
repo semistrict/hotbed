@@ -244,7 +244,13 @@ export class AwsProvider implements CloudProvider {
 			status === 401 ||
 			status === 403 ||
 			code === "UnauthorizedOperation" ||
-			code === "AuthFailure";
+			code === "AuthFailure" ||
+			code === "AccessDeniedException" ||
+			code === "UnrecognizedClientException" ||
+			code === "InvalidClientTokenId" ||
+			code === "InvalidSignatureException" ||
+			code === "SignatureDoesNotMatch" ||
+			code === "ExpiredTokenException";
 		const throttled = code === "RequestLimitExceeded" || /Throttl/.test(code) || status === 429;
 		const err = new AwsError(
 			denied ? ErrorCode.NotAuthorized : ErrorCode.ProviderFailed,

@@ -983,4 +983,21 @@ describe("VultrProvider offers concurrency and 429 retry", () => {
 		expect(h.destroyMock).toHaveBeenCalledWith({ id: "bm-1", region: "ord" });
 		expect(h.getNode().state).toBe(CloudNodeState.DESTROYING);
 	});
+
+	it("maps HTTP 400 UnrecognizedClientException from AWS JSON APIs to NOT_AUTHORIZED", async () => {
+		const fetchVia: CloudFetch = async () => ({
+			status: 400,
+			text: JSON.stringify({
+				__type: "UnrecognizedClientException",
+				message: "The security token included in the request is invalid.",
+			}),
+		});
+		const aws = new AwsProvider(
+			{ accessKeyId: "AKIAINVALID", secretAccessKey: "bad-secret" },
+			fetchVia,
+		);
+		await expect(aws.offers("")).rejects.toMatchObject({
+			code: ErrorCode.NotAuthorized,
+		});
+	});
 });
