@@ -27,7 +27,7 @@ type shellCmd struct {
 	controllerClient
 	sessionFlag
 	repoFlag
-	Args []string `arg:"" optional:"" passthrough:"" help:"Command to run in the shell, after -- (omit for an interactive shell)."`
+	Args []string `arg:"" optional:"" passthrough:"" help:"Command to run in the shell, after -- (omit for an interactive shell; when stdin is piped to a bare shell, the first 16 KiB is recorded in command history, so do not pipe secrets)."`
 	Sync bool     `help:"Sync the checkout this is run in to the workspace before opening the shell (default: open the workspace as it is)."`
 	Env  []string `help:"KEY=VALUE for the shell. Repeatable."`
 	placementFlags
