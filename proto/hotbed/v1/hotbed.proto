@@ -12486,6 +12486,7 @@ service FailureWatchService {
     option (command) = {
       name: "on-failure show"
       read_only: true
+      format: "{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}  {{if .paused}}paused{{else}}active{{end}}\nproject  {{.project}}{{if .events}}  events={{join \",\" .events}}{{end}}\ntarget   {{.host}}:{{.dir}}{{if .base}}  base={{.base}}{{end}}{{if .provider}}\nmodel    {{.provider}}{{if .model}}/{{.model}}{{end}}{{if .options}} ({{join \", \" .options}}){{end}}{{end}}{{if .prompt}}\nprompt   {{.prompt}}{{end}}{{if .launches}}\nlaunches ({{len .launches}}):{{range .launches}}\n  #{{pad 4 .id}}  {{pad 10 (state .state)}}  {{ts .createdAt}}{{with .failure}}  {{.runId}}{{end}}{{if .threadUrl}}  {{.threadUrl}}{{else if .threadId}}  t3={{.threadId}}{{end}}{{if .error}}  {{.error}}{{end}}{{end}}{{else}}\n(no launches yet){{end}}"
     };
   }
   // Remove a failure watch and its launches; threads already started go on.

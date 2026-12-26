@@ -69717,7 +69717,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{.cockpitUrl}}{{end}}\x12\x92\x01\n" +
 	"\x0fDeleteBenchmark\x12!.hotbed.v1.DeleteBenchmarkRequest\x1a\".hotbed.v1.DeleteBenchmarkResponse\"8\x82\xb5\x184\n" +
 	"\bbench rm\x18\x01X\x01b\x1c#{{.id}}  {{.slug}}  removedz\x06delete\x1aR\x82\xb5\x18N\n" +
-	"\x05bench\x12ERecord, view, and compare structured benchmark and profiling results.2\xe0\x0e\n" +
+	"\x05bench\x12ERecord, view, and compare structured benchmark and profiling results.2\xdc\x14\n" +
 	"\x13FailureWatchService\x12\xf7\x02\n" +
 	"\x0fPutFailureWatch\x12!.hotbed.v1.PutFailureWatchRequest\x1a\x17.hotbed.v1.FailureWatch\"\xa7\x02\x82\xb5\x18\xa2\x02\n" +
 	"\x0eon-failure add\x18\x01:\x14FailureWatchCheckoutb\xb7\x01{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}\n" +
@@ -69725,9 +69725,16 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"dir_remote\x12\xad\x03\n" +
 	"\x12ListFailureWatches\x12$.hotbed.v1.ListFailureWatchesRequest\x1a%.hotbed.v1.ListFailureWatchesResponse\"\xc9\x02\x82\xb5\x18\xc1\x02\n" +
 	"\ron-failure lsP\x01b\xad\x02{{range .watches}}{{pad 24 .name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}{{with .launches}}{{with index . 0}}  last={{with .failure}}{{.runId}}{{end}} {{state .state}}{{with .threadUrl}} {{.}}{{end}}{{end}}{{end}}\n" +
-	"{{end}}\x90\x02\x02\x12i\n" +
-	"\x0fGetFailureWatch\x12!.hotbed.v1.GetFailureWatchRequest\x1a\x17.hotbed.v1.FailureWatch\"\x1a\x82\xb5\x18\x13\n" +
-	"\x0fon-failure showP\x01\x90\x02\x02\x12x\n" +
+	"{{end}}\x90\x02\x02\x12\xe4\x06\n" +
+	"\x0fGetFailureWatch\x12!.hotbed.v1.GetFailureWatchRequest\x1a\x17.hotbed.v1.FailureWatch\"\x94\x06\x82\xb5\x18\x8c\x06\n" +
+	"\x0fon-failure showP\x01b\xf6\x05{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}  {{if .paused}}paused{{else}}active{{end}}\n" +
+	"project  {{.project}}{{if .events}}  events={{join \",\" .events}}{{end}}\n" +
+	"target   {{.host}}:{{.dir}}{{if .base}}  base={{.base}}{{end}}{{if .provider}}\n" +
+	"model    {{.provider}}{{if .model}}/{{.model}}{{end}}{{if .options}} ({{join \", \" .options}}){{end}}{{end}}{{if .prompt}}\n" +
+	"prompt   {{.prompt}}{{end}}{{if .launches}}\n" +
+	"launches ({{len .launches}}):{{range .launches}}\n" +
+	"  #{{pad 4 .id}}  {{pad 10 (state .state)}}  {{ts .createdAt}}{{with .failure}}  {{.runId}}{{end}}{{if .threadUrl}}  {{.threadUrl}}{{else if .threadId}}  t3={{.threadId}}{{end}}{{if .error}}  {{.error}}{{end}}{{end}}{{else}}\n" +
+	"(no launches yet){{end}}\x90\x02\x02\x12x\n" +
 	"\x12DeleteFailureWatch\x12$.hotbed.v1.DeleteFailureWatchRequest\x1a%.hotbed.v1.DeleteFailureWatchResponse\"\x15\x82\xb5\x18\x11\n" +
 	"\ron-failure rmX\x01\x12\xc5\x02\n" +
 	"\x11PauseFailureWatch\x12#.hotbed.v1.PauseFailureWatchRequest\x1a\x17.hotbed.v1.FailureWatch\"\xf1\x01\x82\xb5\x18\x7f\n" +

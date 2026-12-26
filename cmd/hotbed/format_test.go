@@ -624,4 +624,45 @@ func TestScheduleAndEnumStateFormats(t *testing.T) {
 	if !strings.Contains(submitOut.String(), "verdict=request-changes") {
 		t.Errorf("review submit output = %q, want verdict=request-changes", submitOut.String())
 	}
+
+	var watchOut bytes.Buffer
+	if err := apicmd.FormatPlain(&watchOut, schema.Command("on-failure show").FormatTmpl, &pb.FailureWatch{
+		Name:     "cladefs-hunt",
+		Job:      &pb.FailureWatch_Workflow{Workflow: "hunt"},
+		Project:  "cladefs",
+		Events:   []string{"schedule"},
+		Host:     "Ramons-MacBook-Pro.local",
+		Dir:      "/Users/ramon/src/fxdax",
+		Base:     "origin/main",
+		Provider: "antigravity",
+		Model:    "gemini-4-neon",
+		Launches: []*pb.ThreadLaunch{
+			{
+				Id:        12,
+				State:     pb.ThreadLaunchState_THREAD_LAUNCH_STATE_STARTED,
+				CreatedAt: startedAt,
+				Failure:   &pb.JobFailure{RunId: "ci-d4563cf4"},
+				ThreadUrl: "https://t3.example/threads/abc",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("on-failure show format: %v", err)
+	}
+	for _, want := range []string{
+		"cladefs-hunt  workflow cladefs/hunt  active",
+		"project  cladefs  events=schedule",
+		"target   Ramons-MacBook-Pro.local:/Users/ramon/src/fxdax  base=origin/main",
+		"model    antigravity/gemini-4-neon",
+		"launches (1):",
+		"#12    started",
+		"ci-d4563cf4",
+		"https://t3.example/threads/abc",
+	} {
+		if !strings.Contains(watchOut.String(), want) {
+			t.Errorf("on-failure show missing %q:\n%s", want, watchOut.String())
+		}
+	}
+	if strings.Contains(watchOut.String(), "THREAD_LAUNCH_STATE_") {
+		t.Errorf("on-failure show leaked raw enum:\n%s", watchOut.String())
+	}
 }

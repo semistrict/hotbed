@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"time"
 
@@ -127,6 +128,16 @@ func (e *Engine) watchIdle(c *command, st unit.State, held int64, at time.Time) 
 	c.idle.see(heavy, cpuMark{at: at, nanos: st.CPUNanos, held: held})
 }
 
+// formatIdleCores formats an idle command's average CPU cores so values just
+// below idleHogCores (e.g. 0.498) never round up to "0.50" next to "under 0.5".
+func formatIdleCores(cores float64) string {
+	s := fmt.Sprintf("%.2f", cores)
+	if cores < idleHogCores && s == fmt.Sprintf("%.2f", idleHogCores) {
+		return fmt.Sprintf("%.3f", math.Min(cores, idleHogCores-0.001))
+	}
+	return s
+}
+
 // stopIdleHogs stops each command that held over idleHogShare of the node's
 // memory for work for idleHogWindow while keeping under idleHogCores busy.
 // Each stop is the node's own intervention, so its diagnostics are taken
@@ -147,8 +158,8 @@ func (e *Engine) stopIdleHogs() {
 		}
 		id := c.cmd().Id
 		why := fmt.Sprintf(
-			"for %s it held %s of the %s this node has for work, over %.0f%%, while using %.2f CPU cores on average, under %.1f: stopped as idle to free that memory for the work queued behind it (hotbed run --keep-idle keeps a command that rightly holds much memory while idle)",
-			over.Round(time.Second), gib(held), gib(limit), idleHogShare*100, cores, idleHogCores)
+			"for %s it held %s of the %s this node has for work, over %.0f%%, while using %s CPU cores on average, under %.1f: stopped as idle to free that memory for the work queued behind it (hotbed run --keep-idle keeps a command that rightly holds much memory while idle)",
+			over.Round(time.Second), gib(held), gib(limit), idleHogShare*100, formatIdleCores(cores), idleHogCores)
 		// Watched afresh, should its stop not come to pass.
 		c.idle = idleWatch{}
 		e.idleStops.Add(1)

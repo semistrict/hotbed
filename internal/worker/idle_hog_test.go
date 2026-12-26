@@ -252,3 +252,21 @@ func TestIdleWatchStartsOverWhenCPUTimeGoesBack(t *testing.T) {
 		t.Fatalf("5m after = (%s, %.2f, %s, %v), want (5m0s, 0.00, 6.0 GiB, true)", over, cores, gib(held), ok)
 	}
 }
+
+func TestFormatIdleCoresNeverRoundsToThreshold(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		cores float64
+		want  string
+	}{
+		{0.0, "0.00"},
+		{0.40, "0.40"},
+		{0.494, "0.49"},
+		{0.498, "0.498"},
+		{0.4999, "0.499"},
+	} {
+		if got := formatIdleCores(tc.cores); got != tc.want {
+			t.Errorf("formatIdleCores(%v) = %q, want %q", tc.cores, got, tc.want)
+		}
+	}
+}
