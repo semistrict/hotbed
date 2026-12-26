@@ -190,7 +190,7 @@ describe("shouldCaptureProjectBase", () => {
 		).toBe(true);
 	});
 
-	it("auto-captures synced --fork workspaces when the base is missing or stale, but stays ephemeral when fresh or in-flight", () => {
+	it("never auto-captures --fork (throwaway) workspaces, even when synced and base is missing or stale (#20109)", () => {
 		expect(
 			shouldCaptureProjectBase({
 				req: create(CreateWorkspaceRequestSchema, {
@@ -204,7 +204,7 @@ describe("shouldCaptureProjectBase", () => {
 				captureIntervalMs: intervalMs,
 				nowMs,
 			}),
-		).toBe(true);
+		).toBe(false);
 
 		expect(
 			shouldCaptureProjectBase({
@@ -214,6 +214,22 @@ describe("shouldCaptureProjectBase", () => {
 					throwaway: true,
 					baseCommit: "bbbb",
 					baseCommitTime: 1_700_001_000n,
+				}),
+				hosted,
+				latest: staleBase,
+				inFlight: false,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(false);
+
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					syncDir: "/repo",
+					throwaway: true,
+					captureBase: true,
 				}),
 				hosted,
 				latest: staleBase,
