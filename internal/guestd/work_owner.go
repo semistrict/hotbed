@@ -121,7 +121,11 @@ func (s *Server) probeCaptureRepoHeads(ctx context.Context) []*guestdv1.RepoHead
 			commitTime, _ = strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64)
 		}
 		dirty := false
-		if subj, err := g.Run(pctx, "log", "-1", "--format=%s", "HEAD", "--"); err == nil && strings.TrimSpace(subj) == "hotbed sync" {
+		subj, err := g.Run(pctx, "log", "-1", "--format=%s", "HEAD", "--")
+		if err != nil {
+			// Fail safe when git cannot prove the repo is clean (#20218).
+			dirty = true
+		} else if strings.TrimSpace(subj) == "hotbed sync" {
 			// gitops.Snapshot always creates a "hotbed sync" commit on top of
 			// HEAD; it carried uncommitted edits iff its tree differs from its
 			// parent's tree (or has no parent, e.g. unborn HEAD / tree-only sync).
@@ -132,7 +136,7 @@ func (s *Server) probeCaptureRepoHeads(ctx context.Context) []*guestdv1.RepoHead
 			}
 		}
 		if !dirty {
-			if st, err := g.Run(pctx, "status", "--porcelain", "--untracked-files=no"); err == nil && strings.TrimSpace(st) != "" {
+			if st, err := g.Run(pctx, "status", "--porcelain", "--untracked-files=no"); err != nil || strings.TrimSpace(st) != "" {
 				dirty = true
 			}
 		}
