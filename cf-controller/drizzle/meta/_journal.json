@@ -512,6 +512,13 @@
 			"when": 1798282809297,
 			"tag": "0072_bright_madame_hydra",
 			"breakpoints": true
+		},
+		{
+			"idx": 73,
+			"version": "6",
+			"when": 1798286299831,
+			"tag": "0073_fancy_tarot",
+			"breakpoints": true
 		}
 	]
 }

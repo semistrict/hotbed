@@ -1,0 +1,2 @@
+CREATE INDEX `session_calls_outcome_started` ON `session_calls` (`outcome`,`started_at`);--> statement-breakpoint
+CREATE INDEX `session_calls_command_started` ON `session_calls` (`command`,`started_at`);

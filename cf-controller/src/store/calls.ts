@@ -68,6 +68,13 @@ function buildCallQuery(
 	return { from: parts.join(" "), where: `WHERE ${clauses.join(" AND ")}`, args };
 }
 
+function selectCallIndex(f: CallFilter): string {
+	if (f.session) return " INDEXED BY session_calls_session";
+	if (f.command) return " INDEXED BY session_calls_command_started";
+	if (f.outcome) return " INDEXED BY session_calls_outcome_started";
+	return " INDEXED BY session_calls_started";
+}
+
 function compareCallsNewestFirst(a: SessionCall, b: SessionCall): number {
 	if (a.startedAt !== b.startedAt) return a.startedAt > b.startedAt ? -1 : 1;
 	return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
@@ -139,12 +146,10 @@ export class CallStore {
 	/** The newest `limit` calls, and how many older ones match. */
 	list(filter: CallFilter, limit: number): { calls: SessionCall[]; more: number } {
 		if (limit <= 0) return { calls: [], more: 0 };
-		// Stream directly off session_calls_session or session_calls_started in
+		// Stream directly off the most selective (prefix, started_at) index in
 		// started_at DESC order so SQLite never builds a TEMP B-TREE over the full
 		// window; tie-break same-millisecond rows by id ASC in JS.
-		const indexHint = filter.session
-			? " INDEXED BY session_calls_session"
-			: " INDEXED BY session_calls_started";
+		const indexHint = selectCallIndex(filter);
 		const q = buildCallQuery(filter, {
 			needSession: true,
 			needProject: filter.project === "",
@@ -205,9 +210,7 @@ export class CallStore {
 	): SummarizeCallsResponse {
 		const needProject = by === CallGrouping.PROJECT;
 		const needSession = by === CallGrouping.MODEL;
-		const indexHint = filter.session
-			? " INDEXED BY session_calls_session"
-			: " INDEXED BY session_calls_started";
+		const indexHint = selectCallIndex(filter);
 		const q = buildCallQuery(filter, { needSession, needProject, indexHint });
 		const groups = new Map<string, Tally>();
 		const total = new Tally();
@@ -221,7 +224,10 @@ export class CallStore {
 			let group = groups.get(key);
 			if (!group) groups.set(key, (group = new Tally()));
 			const seconds = r.seconds === null ? null : num(r.seconds);
-			for (const t of [group, total]) t.add(num(r.outcome), str(r.session_id), seconds);
+			const outcome = num(r.outcome);
+			const session = str(r.session_id);
+			group.add(outcome, session, seconds);
+			total.add(outcome, session, seconds);
 		}
 		return create(SummarizeCallsResponseSchema, {
 			groups: [...groups]

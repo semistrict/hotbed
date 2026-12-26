@@ -326,6 +326,11 @@ export const sessionCalls = sqliteTable(
 	(t) => [
 		index("session_calls_started").on(t.startedAt),
 		index("session_calls_session").on(t.sessionId, t.startedAt),
+		// CallStore.list / summarize filtered by --outcome or --command stream in
+		// started_at DESC order and serve COUNT(*) from a covering index without
+		// scanning every call's heap row in the window.
+		index("session_calls_outcome_started").on(t.outcome, t.startedAt),
+		index("session_calls_command_started").on(t.command, t.startedAt),
 	],
 );
 
