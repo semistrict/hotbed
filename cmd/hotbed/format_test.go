@@ -538,3 +538,90 @@ func TestEmptyListFormatMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduleAndEnumStateFormats(t *testing.T) {
+	t.Parallel()
+	schema, err := apiSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextAt := int64(1798270200000)
+	startedAt := int64(1798183814901)
+	sched := &pb.ScheduledCommand{
+		Name:    "perf-nightly",
+		Project: "cladefs",
+		Repo:    "cladefs",
+		Arch:    "amd64",
+		Cron:    "CRON_TZ=UTC 30 7 * * *",
+		NextAt:  &nextAt,
+		Command: &pb.RunCommandRequest{
+			Args:        []string{"python3", "scripts/perf_nightly.py", "run"},
+			Description: "Nightly perf",
+			Bench:       true,
+		},
+		Runs: []*pb.ScheduledRun{
+			{
+				Id:        33,
+				Schedule:  "perf-nightly",
+				StartedAt: startedAt,
+				Outcome:   pb.RunOutcome_RUN_OUTCOME_NOT_STARTED,
+				SessionId: "perf-nightly-20261225-0730",
+				Reason:    "no node available",
+			},
+		},
+	}
+
+	var lsOut bytes.Buffer
+	if err := apicmd.FormatPlain(&lsOut, schema.Command("schedule ls").FormatTmpl, &pb.ListSchedulesResponse{
+		Schedules: []*pb.ScheduledCommand{sched},
+	}); err != nil {
+		t.Fatalf("schedule ls format: %v", err)
+	}
+	if !strings.Contains(lsOut.String(), "last=not-started") {
+		t.Errorf("schedule ls output = %q, want last=not-started", lsOut.String())
+	}
+	if strings.Contains(lsOut.String(), "RUN_OUTCOME_") {
+		t.Errorf("schedule ls output leaked raw enum: %q", lsOut.String())
+	}
+
+	var showOut bytes.Buffer
+	if err := apicmd.FormatPlain(&showOut, schema.Command("schedule show").FormatTmpl, sched); err != nil {
+		t.Fatalf("schedule show format: %v", err)
+	}
+	for _, want := range []string{
+		"perf-nightly  [cladefs]  CRON_TZ=UTC 30 7 * * *",
+		"repo     cladefs  arch=amd64",
+		"command  Nightly perf · python3 scripts/perf_nightly.py run  (bench)",
+		"runs (1):",
+		"#33    not-started",
+		"session=perf-nightly-20261225-0730",
+		"no node available",
+	} {
+		if !strings.Contains(showOut.String(), want) {
+			t.Errorf("schedule show missing %q:\n%s", want, showOut.String())
+		}
+	}
+	if strings.Contains(showOut.String(), "RUN_OUTCOME_") {
+		t.Errorf("schedule show leaked raw enum:\n%s", showOut.String())
+	}
+
+	var runOut bytes.Buffer
+	if err := apicmd.FormatPlain(&runOut, schema.Command("schedule run").FormatTmpl, sched.Runs[0]); err != nil {
+		t.Fatalf("schedule run format: %v", err)
+	}
+	if !strings.Contains(runOut.String(), "#33  perf-nightly  not-started  session=perf-nightly-20261225-0730") {
+		t.Errorf("schedule run output = %q", runOut.String())
+	}
+
+	var submitOut bytes.Buffer
+	if err := apicmd.FormatPlain(&submitOut, schema.Command("review submit").FormatTmpl, &pb.ReviewBatch{
+		Id:       7,
+		ReviewId: 42,
+		Verdict:  pb.ReviewVerdict_REVIEW_VERDICT_REQUEST_CHANGES,
+	}); err != nil {
+		t.Fatalf("review submit format: %v", err)
+	}
+	if !strings.Contains(submitOut.String(), "verdict=request-changes") {
+		t.Errorf("review submit output = %q, want verdict=request-changes", submitOut.String())
+	}
+}

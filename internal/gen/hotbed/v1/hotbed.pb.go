@@ -69246,23 +69246,28 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x18ImportWorkspaceMigration\x12*.hotbed.v1.ImportWorkspaceMigrationRequest\x1a+.hotbed.v1.ImportWorkspaceMigrationResponse\x12y\n" +
 	"\x1aFinalizeWorkspaceMigration\x12,.hotbed.v1.FinalizeWorkspaceMigrationRequest\x1a-.hotbed.v1.FinalizeWorkspaceMigrationResponse\x12p\n" +
 	"\x17AbortWorkspaceMigration\x12).hotbed.v1.AbortWorkspaceMigrationRequest\x1a*.hotbed.v1.AbortWorkspaceMigrationResponse\x12^\n" +
-	"\x11ImportOSBaseImage\x12#.hotbed.v1.ImportOSBaseImageRequest\x1a$.hotbed.v1.ImportOSBaseImageResponse2\xc9\x12\n" +
+	"\x11ImportOSBaseImage\x12#.hotbed.v1.ImportOSBaseImageRequest\x1a$.hotbed.v1.ImportOSBaseImageResponse2\xbd\x17\n" +
 	"\x0fScheduleService\x12\xd4\t\n" +
 	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\x88\t\x82\xb5\x18\x83\t\n" +
 	"\fschedule addb\xa6\x01{{.name}}  {{.cron}}  {{.repo}}{{if .project}}  project={{.project}}{{end}}{{if .paused}}  paused{{else}}  next={{time .nextAt}}{{end}}{{with .reminder}}\n" +
 	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj!schedule.command.estimate.secondsj schedule.command.estimate.sourcej\x1aschedule.command.placementj\"schedule.command.limits.cpu_weightj(schedule.command.limits.memory_low_bytesj)schedule.command.limits.memory_high_bytesr\xff\x02\n" +
 	"\rschedule.cron\x1a\xeb\x02When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late (a run that was already starting is taken up again), and a slot that comes while the previous run is in progress is skipped. \x01rZ\n" +
 	"\x15schedule.command.args\x1aAThe command, after --; it runs at /work/REPO, as with hotbed run.r!\n" +
-	"\x0fschedule.paused\x1a\x0eAdd it paused.\x12\xb1\x02\n" +
-	"\rListSchedules\x12\x1f.hotbed.v1.ListSchedulesRequest\x1a .hotbed.v1.ListSchedulesResponse\"\xdc\x01\x82\xb5\x18\xd4\x01\n" +
-	"\vschedule ls\x18\x01P\x01b\xc0\x01{{range .schedules}}{{pad 20 .name}}  {{pad 12 .project}}  {{pad 18 .cron}}  {{if .paused}}paused{{else}}next={{time .nextAt}}{{end}}{{with .runs}}  last={{(index . 0).outcome}}{{end}}\n" +
-	"{{end}}\x90\x02\x02\x12c\n" +
-	"\vGetSchedule\x12\x1d.hotbed.v1.GetScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\x18\x82\xb5\x18\x11\n" +
-	"\rschedule showP\x01\x90\x02\x02\x12j\n" +
+	"\x0fschedule.paused\x1a\x0eAdd it paused.\x12\xb7\x02\n" +
+	"\rListSchedules\x12\x1f.hotbed.v1.ListSchedulesRequest\x1a .hotbed.v1.ListSchedulesResponse\"\xe2\x01\x82\xb5\x18\xda\x01\n" +
+	"\vschedule ls\x18\x01P\x01b\xc6\x01{{range .schedules}}{{pad 20 .name}}  {{pad 12 .project}}  {{pad 18 .cron}}  {{if .paused}}paused{{else}}next={{time .nextAt}}{{end}}{{with .runs}}  last={{state (index . 0).outcome}}{{end}}\n" +
+	"{{end}}\x90\x02\x02\x12\xc9\x05\n" +
+	"\vGetSchedule\x12\x1d.hotbed.v1.GetScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xfd\x04\x82\xb5\x18\xf5\x04\n" +
+	"\rschedule showP\x01b\xe1\x04{{.name}}  [{{.project}}]  {{.cron}}  {{if .paused}}paused{{else if .nextAt}}next={{ts .nextAt}}{{else}}active{{end}}\n" +
+	"repo     {{.repo}}{{if .arch}}  arch={{.arch}}{{end}}{{if .node}}  node={{.node}}{{end}}{{with .command}}\n" +
+	"command  {{if .description}}{{.description}} · {{end}}{{join \" \" .args}}{{if .bench}}  (bench){{end}}{{end}}{{if .runs}}\n" +
+	"runs ({{len .runs}}):{{range .runs}}\n" +
+	"  #{{pad 4 .id}}  {{pad 11 (state .outcome)}}  {{ts .startedAt}}{{if .sessionId}}  session={{.sessionId}}{{end}}{{if .commandId}}  cmd={{.commandId}}{{end}}{{if .reason}}  {{.reason}}{{end}}{{end}}{{else}}\n" +
+	"(no runs yet){{end}}\x90\x02\x02\x12j\n" +
 	"\x0eDeleteSchedule\x12 .hotbed.v1.DeleteScheduleRequest\x1a!.hotbed.v1.DeleteScheduleResponse\"\x13\x82\xb5\x18\x0f\n" +
-	"\vschedule rmX\x01\x12\xc8\x01\n" +
-	"\vRunSchedule\x12\x1d.hotbed.v1.RunScheduleRequest\x1a\x17.hotbed.v1.ScheduledRun\"\x80\x01\x82\xb5\x18|\n" +
-	"\fschedule runbl#{{.id}}  {{.schedule}}  {{.outcome}}{{with .sessionId}}  session={{.}}{{end}}{{with .reason}}  {{.}}{{end}}\x12\xd3\x02\n" +
+	"\vschedule rmX\x01\x12\xcf\x01\n" +
+	"\vRunSchedule\x12\x1d.hotbed.v1.RunScheduleRequest\x1a\x17.hotbed.v1.ScheduledRun\"\x87\x01\x82\xb5\x18\x82\x01\n" +
+	"\fschedule runbr#{{.id}}  {{.schedule}}  {{state .outcome}}{{with .sessionId}}  session={{.}}{{end}}{{with .reason}}  {{.}}{{end}}\x12\xd3\x02\n" +
 	"\rPauseSchedule\x12\x1f.hotbed.v1.PauseScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\x83\x02\x82\xb5\x18Q\n" +
 	"\x0eschedule pause\x12\x1cStart no runs until resumed.*\x0e\n" +
 	"\x06paused\x12\x04trueb\x11{{.name}}  paused\x82\xb5\x18\xa9\x01\n" +

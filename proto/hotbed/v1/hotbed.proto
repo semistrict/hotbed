@@ -4785,7 +4785,7 @@ service ScheduleService {
       name: "schedule ls"
       session: true
       read_only: true
-      format: "{{range .schedules}}{{pad 20 .name}}  {{pad 12 .project}}  {{pad 18 .cron}}  {{if .paused}}paused{{else}}next={{time .nextAt}}{{end}}{{with .runs}}  last={{(index . 0).outcome}}{{end}}\n{{end}}"
+      format: "{{range .schedules}}{{pad 20 .name}}  {{pad 12 .project}}  {{pad 18 .cron}}  {{if .paused}}paused{{else}}next={{time .nextAt}}{{end}}{{with .runs}}  last={{state (index . 0).outcome}}{{end}}\n{{end}}"
     };
   }
   // A scheduled command and its runs, each with its session (hotbed logs -s
@@ -4795,6 +4795,7 @@ service ScheduleService {
     option (command) = {
       name: "schedule show"
       read_only: true
+      format: "{{.name}}  [{{.project}}]  {{.cron}}  {{if .paused}}paused{{else if .nextAt}}next={{ts .nextAt}}{{else}}active{{end}}\nrepo     {{.repo}}{{if .arch}}  arch={{.arch}}{{end}}{{if .node}}  node={{.node}}{{end}}{{with .command}}\ncommand  {{if .description}}{{.description}} · {{end}}{{join \" \" .args}}{{if .bench}}  (bench){{end}}{{end}}{{if .runs}}\nruns ({{len .runs}}):{{range .runs}}\n  #{{pad 4 .id}}  {{pad 11 (state .outcome)}}  {{ts .startedAt}}{{if .sessionId}}  session={{.sessionId}}{{end}}{{if .commandId}}  cmd={{.commandId}}{{end}}{{if .reason}}  {{.reason}}{{end}}{{end}}{{else}}\n(no runs yet){{end}}"
     };
   }
   // Remove a scheduled command; a run in progress goes on.
@@ -4809,7 +4810,7 @@ service ScheduleService {
   rpc RunSchedule(RunScheduleRequest) returns (ScheduledRun) {
     option (command) = {
       name: "schedule run"
-      format: "#{{.id}}  {{.schedule}}  {{.outcome}}{{with .sessionId}}  session={{.}}{{end}}{{with .reason}}  {{.}}{{end}}"
+      format: "#{{.id}}  {{.schedule}}  {{state .outcome}}{{with .sessionId}}  session={{.}}{{end}}{{with .reason}}  {{.}}{{end}}"
     };
   }
   // PauseSchedule stops (or, with paused false, resumes) a schedule's runs.

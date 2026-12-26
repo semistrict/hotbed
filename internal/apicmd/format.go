@@ -90,18 +90,31 @@ var formatFuncs = template.FuncMap{
 	"trim":  strings.TrimSpace,
 	"lower": strings.ToLower,
 	"upper": strings.ToUpper,
-	// state turns enum names like QUESTION_STATE_OPEN or MEMORY_MODE_ON_DEMAND into "open" or "on-demand".
+	// state turns enum names like QUESTION_STATE_OPEN, MEMORY_MODE_ON_DEMAND,
+	// RUN_OUTCOME_NOT_STARTED, or REVIEW_VERDICT_REQUEST_CHANGES into "open",
+	// "on-demand", "not-started", or "request-changes".
 	"state": func(v any) string {
 		// A field the response leaves out (an older peer's) is nil.
 		s, _ := v.(string)
-		switch {
-		case strings.Contains(s, "_STATE_"):
-			s = s[strings.LastIndex(s, "_STATE_")+len("_STATE_"):]
-		case strings.Contains(s, "_MODE_"):
-			s = s[strings.LastIndex(s, "_MODE_")+len("_MODE_"):]
-		case strings.Contains(s, "_SCOPE_"):
-			s = s[strings.LastIndex(s, "_SCOPE_")+len("_SCOPE_"):]
-		default:
+		matched := false
+		for _, marker := range []string{
+			"_STATE_",
+			"_MODE_",
+			"_SCOPE_",
+			"_OUTCOME_",
+			"_VERDICT_",
+			"_KIND_",
+			"_SEVERITY_",
+			"_LEVEL_",
+			"_DECISION_",
+		} {
+			if idx := strings.LastIndex(s, marker); idx >= 0 {
+				s = s[idx+len(marker):]
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			if i := strings.LastIndex(s, "_"); i >= 0 && s == strings.ToUpper(s) {
 				s = s[i+1:]
 			}
