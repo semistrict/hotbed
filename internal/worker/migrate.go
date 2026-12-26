@@ -115,7 +115,14 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 			liveCmds++
 			residentBytes += max(c.cmd().MemoryBytes, c.rec.PeakHeldBytes)
 		}
+		if req.GetColdOnly() && liveCmds > 0 {
+			e.mu.Unlock()
+			err := api.Errorf(api.CodeConflict, "workspace %s is busy (%d live command(s)); cold-only migration refused", wsID, liveCmds)
+			err.Retryable = true
+			return nil, err
+		}
 		w.migrating = true
+		w.migrationColdOnly = req.GetColdOnly()
 		w.migrationOp = true
 		w.migratingSince = e.now()
 		cpuVendor = e.resources.GetCpuVendor()
@@ -135,6 +142,7 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 	rollbackFlag := func() {
 		e.mu.Lock()
 		w.migrating = false
+		w.migrationColdOnly = false
 		w.migrationFrozen = false
 		w.migrationVMFrozen = false
 		w.migratingSince = time.Time{}
@@ -164,6 +172,13 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 			residentBytes += max(c.cmd().MemoryBytes, c.rec.PeakHeldBytes)
 		}
 		e.mu.Unlock()
+		if req.GetColdOnly() && liveCmds > 0 {
+			w.vm.Unlock()
+			rollbackFlag()
+			err := api.Errorf(api.CodeConflict, "workspace %s became busy (%d live command(s)); cold-only migration refused", wsID, liveCmds)
+			err.Retryable = true
+			return nil, err
+		}
 		if liveCmds == 0 {
 			if mgr := b.Manager(); mgr != nil && mgr.Get(wsID) != nil {
 				if err := mgr.Stop(ctx, wsID, true); err != nil {
@@ -188,6 +203,12 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		if inst := mgr.Get(wsID); inst != nil {
 			st, serr := mgr.Status(ctx, wsID)
 			if serr == nil && st.Running {
+				if req.GetColdOnly() {
+					rollbackFlag()
+					err := api.Errorf(api.CodeConflict, "workspace %s still has a running VM; cold-only migration refused", wsID)
+					err.Retryable = true
+					return nil, err
+				}
 				// Firecracker snapshots omit nested vCPU state. Even an idle
 				// workspace may still have an L2 guest running.
 				if inst.NestedKVM {
@@ -397,6 +418,13 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 	recSnap := proto.Clone(w.rec).(*pb.WorkspaceRecord)
 	vmUsed := w.vmUsed
 	vmBoot := w.vmBoot
+	coldOnly := req.GetColdOnly() || w.migrationColdOnly
+	if coldOnly && len(cmds) > 0 {
+		e.mu.Unlock()
+		err := api.Errorf(api.CodeConflict, "workspace %s became busy (%d live command(s)) before cold-only migration cutover", wsID, len(cmds))
+		err.Retryable = true
+		return nil, err
+	}
 	e.mu.Unlock()
 	e.changed()
 
@@ -411,6 +439,11 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 	if mgr := b.Manager(); mgr != nil {
 		if inst := mgr.Get(wsID); inst != nil {
 			if st, serr := mgr.Status(ctx, wsID); serr == nil && st.Running {
+				if coldOnly {
+					err := api.Errorf(api.CodeConflict, "workspace %s has a running VM before cold-only migration cutover", wsID)
+					err.Retryable = true
+					return nil, err
+				}
 				// A nested-KVM VM may have booted between Prepare and Freeze;
 				// Firecracker cannot snapshot nested vCPU state, so refuse
 				// before pausing without leaving the VM suspended.
@@ -837,6 +870,7 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 
 	e.mu.Lock()
 	w.migrating = false
+	w.migrationColdOnly = false
 	w.migrationFrozen = false
 	w.migrationVMFrozen = false
 	w.migrationOp = false

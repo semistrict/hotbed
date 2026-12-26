@@ -24541,7 +24541,11 @@ type PrepareWorkspaceMigrationRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	WorkspaceId string                 `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
 	// Fencing token for promoting an ephemeral disk cell (or memory cell) on source.
-	FencingToken  uint64 `protobuf:"varint,2,opt,name=fencing_token,json=fencingToken,proto3" json:"fencing_token,omitempty"`
+	FencingToken uint64 `protobuf:"varint,2,opt,name=fencing_token,json=fencingToken,proto3" json:"fencing_token,omitempty"`
+	// When true (automatic placement mobility), refuse with retryable CONFLICT if
+	// the workspace has any live command or running VM instead of starting a
+	// live-migration pre-copy or failing with nested-KVM errors.
+	ColdOnly      bool `protobuf:"varint,3,opt,name=cold_only,json=coldOnly,proto3" json:"cold_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -24588,6 +24592,13 @@ func (x *PrepareWorkspaceMigrationRequest) GetFencingToken() uint64 {
 		return x.FencingToken
 	}
 	return 0
+}
+
+func (x *PrepareWorkspaceMigrationRequest) GetColdOnly() bool {
+	if x != nil {
+		return x.ColdOnly
+	}
+	return false
 }
 
 type PrepareWorkspaceMigrationResponse struct {
@@ -24716,9 +24727,12 @@ func (x *PrepareWorkspaceMigrationResponse) GetCpuFingerprint() string {
 }
 
 type FreezeWorkspaceMigrationRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	WorkspaceId   string                 `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
-	FencingToken  uint64                 `protobuf:"varint,2,opt,name=fencing_token,json=fencingToken,proto3" json:"fencing_token,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	WorkspaceId  string                 `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
+	FencingToken uint64                 `protobuf:"varint,2,opt,name=fencing_token,json=fencingToken,proto3" json:"fencing_token,omitempty"`
+	// When true, refuse with retryable CONFLICT if any command or VM became live
+	// before cutover instead of unregistering commands or suspending a running VM.
+	ColdOnly      bool `protobuf:"varint,3,opt,name=cold_only,json=coldOnly,proto3" json:"cold_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -24765,6 +24779,13 @@ func (x *FreezeWorkspaceMigrationRequest) GetFencingToken() uint64 {
 		return x.FencingToken
 	}
 	return 0
+}
+
+func (x *FreezeWorkspaceMigrationRequest) GetColdOnly() bool {
+	if x != nil {
+		return x.ColdOnly
+	}
+	return false
 }
 
 type FreezeWorkspaceMigrationResponse struct {
@@ -65412,10 +65433,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aC\n" +
 	"\x15FailedStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"j\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x87\x01\n" +
 	" PrepareWorkspaceMigrationRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12#\n" +
-	"\rfencing_token\x18\x02 \x01(\x04R\ffencingToken\"\xa9\x03\n" +
+	"\rfencing_token\x18\x02 \x01(\x04R\ffencingToken\x12\x1b\n" +
+	"\tcold_only\x18\x03 \x01(\bR\bcoldOnly\"\xa9\x03\n" +
 	"!PrepareWorkspaceMigrationResponse\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x1e\n" +
 	"\vhas_live_vm\x18\x02 \x01(\bR\thasLiveVm\x12\x19\n" +
@@ -65431,10 +65453,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0eprecopy_millis\x18\t \x01(\x03R\rprecopyMillis\x12#\n" +
 	"\rlive_commands\x18\n" +
 	" \x01(\x05R\fliveCommands\x12'\n" +
-	"\x0fcpu_fingerprint\x18\v \x01(\tR\x0ecpuFingerprint\"i\n" +
+	"\x0fcpu_fingerprint\x18\v \x01(\tR\x0ecpuFingerprint\"\x86\x01\n" +
 	"\x1fFreezeWorkspaceMigrationRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12#\n" +
-	"\rfencing_token\x18\x02 \x01(\x04R\ffencingToken\"~\n" +
+	"\rfencing_token\x18\x02 \x01(\x04R\ffencingToken\x12\x1b\n" +
+	"\tcold_only\x18\x03 \x01(\bR\bcoldOnly\"~\n" +
 	" FreezeWorkspaceMigrationResponse\x125\n" +
 	"\apayload\x18\x01 \x01(\v2\x1b.hotbed.v1.MigrationPayloadR\apayload\x12#\n" +
 	"\rfreeze_millis\x18\x02 \x01(\x03R\ffreezeMillis\"K\n" +

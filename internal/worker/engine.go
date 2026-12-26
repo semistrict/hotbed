@@ -582,6 +582,7 @@ type workspace struct {
 	// reapStaleMigrations can abort migrations orphaned by a controller reset.
 	// Guarded by e.mu.
 	migrating         bool
+	migrationColdOnly bool
 	migrationFrozen   bool
 	migrationVMFrozen bool
 	migrationOp       bool

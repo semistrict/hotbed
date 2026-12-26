@@ -4615,6 +4615,10 @@ message PrepareWorkspaceMigrationRequest {
   string workspace_id = 1;
   // Fencing token for promoting an ephemeral disk cell (or memory cell) on source.
   uint64 fencing_token = 2;
+  // When true (automatic placement mobility), refuse with retryable CONFLICT if
+  // the workspace has any live command or running VM instead of starting a
+  // live-migration pre-copy or failing with nested-KVM errors.
+  bool cold_only = 3;
 }
 
 message PrepareWorkspaceMigrationResponse {
@@ -4635,6 +4639,9 @@ message PrepareWorkspaceMigrationResponse {
 message FreezeWorkspaceMigrationRequest {
   string workspace_id = 1;
   uint64 fencing_token = 2;
+  // When true, refuse with retryable CONFLICT if any command or VM became live
+  // before cutover instead of unregistering commands or suspending a running VM.
+  bool cold_only = 3;
 }
 
 message FreezeWorkspaceMigrationResponse {

@@ -68,6 +68,7 @@ import {
 	capabilitiesCommandsNeed,
 	hasPendingMigrations,
 	KeptLogCopies,
+	migrateWorkspace,
 	PENDING_MIGRATIONS_META_KEY,
 	RECONCILE_RPC_TIMEOUT_MS,
 	RECONCILE_STEP_BUDGET_MS,
@@ -1785,6 +1786,105 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 			unknown
 		>;
 		expect(Object.keys(remaining)).toEqual(["ws-hung"]);
+	});
+
+	it("coldOnly migration propagates coldOnly=true on Prepare and Freeze RPCs", async () => {
+		const metaMap = new Map<string, string>();
+		const seenColdOnly: Array<{ proc: string; coldOnly: boolean }> = [];
+		const makeView = (id: string, hostname: string, workspaces: unknown[]): NodeView => ({
+			node: create(NodeSchema, { id, hostname, online: true }),
+			online: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					os: "linux",
+					cpus: 16,
+					memoryBytes: BigInt(32 * 1024 ** 3),
+					runtimes: ["vm"],
+					capabilities: ["cold-migrate", "live-migrate"],
+				}),
+			}),
+			workspaces: workspaces as never,
+			commands: [],
+			bases: [],
+		});
+		const wsProto = create(WorkspaceSchema, {
+			id: "ws-cold-1",
+			sessionId: "s-1",
+			runtime: "vm",
+			state: WorkspaceState.IDLE,
+		});
+		const views = [makeView("node-src", "src", [wsProto]), makeView("node-dst", "dst", [])];
+		let token = 1n;
+		const ctrl = {
+			now: () => 1_700_000_000_000,
+			activeMigrations: new Set<string>(),
+			activeMigrationPromises: new Map<string, Promise<void>>(),
+			readonlyViews: () => views,
+			beginMigrationCutover: () => () => {},
+			store: {
+				meta: {
+					get: (k: string) => metaMap.get(k) ?? null,
+					set: (k: string, v: string) => {
+						metaMap.set(k, v);
+					},
+					delete: (k: string) => {
+						metaMap.delete(k);
+					},
+				},
+				workspaces: {
+					get: () => ({ id: "ws-cold-1", node: "node-src", session: "s-1", released: false }),
+				},
+				cladefs: {
+					nextFencingToken: () => token++,
+				},
+				fleet: {
+					tryGetActive: (id: string) => views.find((v) => v.node.id === id),
+				},
+				daemonLogs: {
+					log: () => {},
+				},
+			},
+			tunnel: {
+				isConnected: () => true,
+				callUnary: (
+					_nodeId: string,
+					_host: string,
+					proc: string,
+					_reqSchema: unknown,
+					reqMsg: { coldOnly?: boolean },
+				) => {
+					if (
+						proc === "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration" ||
+						proc === "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration"
+					) {
+						seenColdOnly.push({ proc, coldOnly: Boolean(reqMsg.coldOnly) });
+					}
+					if (proc === "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration") {
+						return Promise.resolve(
+							create(PrepareWorkspaceMigrationResponseSchema, {
+								workspaceId: "ws-cold-1",
+								hasLiveVm: false,
+								liveCommands: 0,
+							}),
+						);
+					}
+					if (proc === "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration") {
+						return Promise.reject(new Error("stop after verifying coldOnly on Freeze"));
+					}
+					return Promise.resolve(create(AbortWorkspaceMigrationResponseSchema));
+				},
+			},
+		};
+
+		await expect(
+			migrateWorkspace(ctrl as never, "ws-cold-1", { targetNode: "node-dst", coldOnly: true }),
+		).rejects.toThrow("stop after verifying coldOnly on Freeze");
+		expect(seenColdOnly).toEqual([
+			{ proc: "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration", coldOnly: true },
+			{ proc: "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration", coldOnly: true },
+		]);
+		expect(hasPendingMigrations(ctrl.store.meta as never)).toBe(false);
 	});
 });
 

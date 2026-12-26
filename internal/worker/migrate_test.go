@@ -697,9 +697,10 @@ func TestFreezeAbortedAsItWaitsStaysAborted(t *testing.T) {
 
 type fakeLiveMigratorLauncher struct {
 	*fakeVMLauncher
-	freezeErr   error
-	freezeCalls atomic.Int32
-	abortCalls  atomic.Int32
+	freezeErr    error
+	precopyCalls atomic.Int32
+	freezeCalls  atomic.Int32
+	abortCalls   atomic.Int32
 }
 
 func (l *fakeLiveMigratorLauncher) SupportsLiveMigration(vm.Config) bool { return true }
@@ -708,6 +709,7 @@ func (l *fakeLiveMigratorLauncher) PromoteMemoryCell(context.Context, string, ui
 }
 func (l *fakeLiveMigratorLauncher) SyncMemoryCell(context.Context, string) error { return nil }
 func (l *fakeLiveMigratorLauncher) PreCopySnapshot(context.Context, vm.Machine, vm.Booted) (vm.PersistedMemory, error) {
+	l.precopyCalls.Add(1)
 	return vm.PersistedMemory{Tenant: 1, Cell: 100, Version: 1}, nil
 }
 func (l *fakeLiveMigratorLauncher) FreezeForMigration(context.Context, vm.Machine, vm.Booted) (vm.FrozenVMState, error) {
@@ -853,6 +855,84 @@ func TestFreezeNestedKVMOrFailedVMFreezeAbortsCleanly(t *testing.T) {
 		}
 		if got := lm.abortCalls.Load(); got != 1 {
 			t.Fatalf("AbortFrozenMigration calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("cold-only Prepare refuses busy workspace without live pre-copy or nested-KVM error", func(t *testing.T) {
+		t.Parallel()
+		for _, nestedKVM := range []bool{false, true} {
+			lm := &fakeLiveMigratorLauncher{fakeVMLauncher: newFakeVMLauncher()}
+			eng, vmb := newEngineWithMigrator(t, lm)
+			ws := "ws-cold-busy"
+			if nestedKVM {
+				ws = "ws-cold-nested"
+			}
+			idleWorkspace(t, eng, ws)
+			seedRunningVM(lm, vmb, ws, nestedKVM)
+			eng.mu.Lock()
+			eng.commands["cmd-live"] = &command{rec: &pb.CommandRecord{
+				Command: &pb.Command{Id: "cmd-live", WorkspaceId: ws, State: pb.CommandState_COMMAND_STATE_RUNNING},
+			}}
+			eng.mu.Unlock()
+
+			_, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
+				WorkspaceId:  ws,
+				FencingToken: 1,
+				ColdOnly:     true,
+			})
+			var ae *api.Error
+			if !errors.As(err, &ae) || ae.Code != api.CodeConflict || !ae.Retryable {
+				t.Fatalf("nested=%v PrepareWorkspaceMigration(cold_only) = %v, want retryable CONFLICT", nestedKVM, err)
+			}
+			if got := lm.precopyCalls.Load(); got != 0 {
+				t.Fatalf("nested=%v PreCopySnapshot calls = %d, want 0", nestedKVM, got)
+			}
+			eng.mu.Lock()
+			migrating := eng.workspaces[ws].migrating
+			eng.mu.Unlock()
+			if migrating {
+				t.Fatalf("nested=%v workspace left migrating after cold-only refusal", nestedKVM)
+			}
+		}
+	})
+
+	t.Run("cold-only Freeze refuses VM that booted after Prepare without suspending it", func(t *testing.T) {
+		t.Parallel()
+		for _, nestedKVM := range []bool{false, true} {
+			lm := &fakeLiveMigratorLauncher{fakeVMLauncher: newFakeVMLauncher()}
+			eng, vmb := newEngineWithMigrator(t, lm)
+			ws := "ws-cold-freeze"
+			if nestedKVM {
+				ws = "ws-cold-freeze-nested"
+			}
+			idleWorkspace(t, eng, ws)
+			if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
+				WorkspaceId:  ws,
+				FencingToken: 1,
+				ColdOnly:     true,
+			}); err != nil {
+				t.Fatalf("nested=%v PrepareWorkspaceMigration: %v", nestedKVM, err)
+			}
+			seedRunningVM(lm, vmb, ws, nestedKVM)
+
+			_, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{
+				WorkspaceId:  ws,
+				FencingToken: 2,
+				ColdOnly:     true,
+			})
+			var ae *api.Error
+			if !errors.As(err, &ae) || ae.Code != api.CodeConflict || !ae.Retryable {
+				t.Fatalf("nested=%v FreezeWorkspaceMigration(cold_only) = %v, want retryable CONFLICT", nestedKVM, err)
+			}
+			if got := lm.freezeCalls.Load(); got != 0 {
+				t.Fatalf("nested=%v FreezeForMigration calls = %d, want 0", nestedKVM, got)
+			}
+			if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
+				t.Fatalf("nested=%v AbortWorkspaceMigration: %v", nestedKVM, err)
+			}
+			if got := lm.abortCalls.Load(); got != 0 {
+				t.Fatalf("nested=%v AbortFrozenMigration calls = %d, want 0", nestedKVM, got)
+			}
 		}
 	})
 }

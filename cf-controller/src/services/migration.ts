@@ -285,6 +285,7 @@ export async function migrateWorkspace(
 				create(PrepareWorkspaceMigrationRequestSchema, {
 					workspaceId,
 					fencingToken: sourceToken,
+					coldOnly: Boolean(opts.coldOnly),
 				}),
 				PrepareWorkspaceMigrationResponseSchema,
 				MIGRATION_PREPARE_TIMEOUT_MS,
@@ -401,6 +402,7 @@ export async function migrateWorkspace(
 				create(FreezeWorkspaceMigrationRequestSchema, {
 					workspaceId,
 					fencingToken: sourceToken,
+					coldOnly: Boolean(opts.coldOnly),
 				}),
 				FreezeWorkspaceMigrationResponseSchema,
 				MIGRATION_FREEZE_TIMEOUT_MS,
