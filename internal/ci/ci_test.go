@@ -691,29 +691,29 @@ jobs:
     steps:
       - name: Start intentional daemon
         run: |
-          sleep 30 </dev/null >/dev/null 2>&1 &
+          sleep 60 </dev/null >/dev/null 2>&1 &
           echo $! > "` + daemonPidFile + `"
           echo "daemon-started"
       - name: Spawn leaky background child and exit 0
         run: |
           echo "step2-before-bg"
-          sleep 30 &
+          sleep 60 &
           echo $! > "` + pidFile + `"
           echo "step2-after-bg"
       - name: Verify next step runs and daemon survived
         run: |
           kill -0 "$(cat "` + daemonPidFile + `")"
+          kill -0 "$(cat "` + pidFile + `")"
           kill "$(cat "` + daemonPidFile + `")"
           kill "$(cat "` + pidFile + `")" 2>/dev/null || true
           echo "step3-ok"
       - name: Spawn leaky background child and exit 1
         run: |
-          sleep 30 &
+          sleep 60 &
           echo $! > "` + pidFile + `"
           echo "step4-failing"
           exit 7
 `
-	start := time.Now()
 	var stdout, stderr bytes.Buffer
 	res := ExecuteJob(context.Background(), JobSpec{
 		RunID:        "ci-orphan-1",
@@ -726,9 +726,17 @@ jobs:
 		WorkflowYAML: wfYAML,
 		WorkDir:      tmp,
 	}, &stdout, &stderr)
-	elapsed := time.Since(start)
-	if elapsed > 5*time.Second {
-		t.Fatalf("ExecuteJob hung for %v (want < 5s) when background child held stdout/stderr\nstdout:\n%s\nstderr:\n%s", elapsed, stdout.String(), stderr.String())
+	// Verify ExecuteJob returned while step 4's leaked background child was
+	// still alive (holding stdout/stderr open), instead of asserting against a
+	// wall-clock duration that flakes under heavy host load (#20259).
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read leaked child pid file: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	leakedPID := strings.TrimSpace(string(pidBytes))
+	if out, err := exec.Command("kill", "-0", leakedPID).CombinedOutput(); err != nil {
+		t.Fatalf("ExecuteJob did not return before leaked background child (pid %s) exited: %v (%s)\nstdout:\n%s\nstderr:\n%s",
+			leakedPID, err, strings.TrimSpace(string(out)), stdout.String(), stderr.String())
 	}
 	if res.Conclusion != "failure" {
 		t.Fatalf("conclusion = %q, want failure (from step 4 exit 7)\nstdout:\n%s\nstderr:\n%s", res.Conclusion, stdout.String(), stderr.String())
