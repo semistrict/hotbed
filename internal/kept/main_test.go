@@ -2,6 +2,7 @@ package kept
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,25 +20,38 @@ import (
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/cmdprogress"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/pty"
 )
 
 func TestMain(m *testing.M) {
 	ExitIfInvoked()
-	if filepath.Base(os.Args[0]) == interrupted {
+	got := make(chan os.Signal, 8)
+	switch filepath.Base(os.Args[0]) {
+	case interrupted:
 		// Like perf record or tcpdump, it ends as it is interrupted, though
 		// its script started it ignoring that, in the background.
-		got := make(chan os.Signal, 1)
 		signal.Notify(got, os.Interrupt)
 		fmt.Println("up")
 		<-got
 		fmt.Println("interrupted")
 		os.Exit(0)
+	case interrupts:
+		signal.Notify(got, os.Interrupt)
+		fmt.Fprintln(os.Stderr, "ready")
+		<-got
+		time.Sleep(500 * time.Millisecond) // for one too many
+		fmt.Println(1 + len(got))
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }
 
-// interrupted is a program on a testRun's PATH that runs until it is.
-const interrupted = "until-interrupted"
+// Programs on a testRun's PATH: one runs until it is interrupted, the other
+// also says how often it was.
+const (
+	interrupted = "until-interrupted"
+	interrupts  = "count-interrupts"
+)
 
 // A testRun is a run hotbed-keep keeps output for: its worker's side, and a
 // PATH with hotbed-keep on it.
@@ -47,6 +61,8 @@ type testRun struct {
 	env      []string
 	// before, when set, sees each request first, and says whether it goes on.
 	before atomic.Pointer[func(http.ResponseWriter, *http.Request) bool]
+	// failing is how many more times recording what is kept is to fail.
+	failing atomic.Int32
 
 	mu    sync.Mutex
 	ended map[int32]*pb.KeptCommand
@@ -58,18 +74,28 @@ func newTestRun(t *testing.T) *testRun {
 	must(t, err)
 	bin := t.TempDir()
 	must(t, Install(bin, exe))
-	must(t, os.Symlink(exe, filepath.Join(bin, interrupted)))
+	for _, name := range []string{interrupted, interrupts} {
+		must(t, os.Symlink(exe, filepath.Join(bin, name)))
+	}
 	r := &testRun{log: newTestLog(t, cmdlog.Limit{Head: 16 << 20, Tail: 16 << 20}), ended: map[int32]*pb.KeptCommand{}}
 	h := &Handler{Log: r.log,
-		Started: func(n int32, command string) {
+		Started: func(n int32, _, command string) error {
+			if err := r.recording(); err != nil {
+				return err
+			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			r.ended[n] = &pb.KeptCommand{Number: n, Command: command}
+			return nil
 		},
-		Ended: func(n int32, code *int32, lost string) {
+		Ended: func(n int32, code *int32, lost string) error {
+			if err := r.recording(); err != nil {
+				return err
+			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			r.ended[n].ExitCode, r.ended[n].Lost = code, lost
+			r.ended[n].ExitCode, r.ended[n].Lost, r.ended[n].Ended = code, lost, true
+			return nil
 		}}
 	srv := httptest.NewServer(http.StripPrefix("/run"+Path, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if before := r.before.Load(); before != nil && !(*before)(w, req) {
@@ -83,6 +109,13 @@ func newTestRun(t *testing.T) *testRun {
 		cmdprogress.EnvVar+"="+r.endpoint,
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return r
+}
+
+func (r *testRun) recording() error {
+	if r.failing.Add(-1) >= 0 {
+		return errors.New("disk full")
+	}
+	return nil
 }
 
 // bash runs script as hotbed does, with no terminal, and returns what it
@@ -233,6 +266,111 @@ kill -TERM 0; sleep 0.5; touch done; while [ ! -s out ]; do sleep 0.05; done; ca
 		if out, errs, _ := r.bash(t, strings.Replace(script, "KEEP", keep, 1)); out != "1\n" {
 			t.Errorf("with %q the command got %q signals (%q), want 1", keep, out, errs)
 		}
+	}
+}
+
+// Whatever terminal its script has, a signal sent to hotbed-keep reaches the
+// command, and one the terminal sends reaches it once.
+func TestSignalsInATerminal(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		script, typed string
+		want          string
+	}{
+		"sent to it alone": {script: `KEEP until-interrupted > out & while [ ! -s out ]; do sleep 0.05; done; kill -INT $!; wait $!; cat out`,
+			want: "up\r\ninterrupted\r\n"},
+		"typed": {script: `trap : INT; KEEP count-interrupts | (trap '' INT; exec cat)`,
+			typed: "\x03", want: "ready\r\n^C1\r\n"},
+	} {
+		for _, keep := range []string{"", Name} {
+			t.Run(name+" "+keep, func(t *testing.T) {
+				t.Parallel()
+				r := newTestRun(t)
+				master, slave, _, err := pty.Open()
+				must(t, err)
+				defer master.Close()
+				script := strings.Replace(tc.script, "KEEP", keep, 1)
+				cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+				cmd.Dir, cmd.Env = t.TempDir(), r.env
+				cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+				must(t, cmd.Start())
+				slave.Close()
+				var out bytes.Buffer
+				buf := make([]byte, 4096)
+				for typed := tc.typed == ""; ; {
+					n, err := master.Read(buf)
+					out.Write(buf[:n])
+					if !typed && strings.Contains(out.String(), "ready") {
+						typed = true
+						_, err := master.WriteString(tc.typed)
+						must(t, err)
+					}
+					if err != nil {
+						break // EIO on Linux, once no one has the terminal
+					}
+				}
+				_ = cmd.Wait()
+				if out.String() != tc.want {
+					t.Errorf("the terminal shows %q, want %q", out.String(), tc.want)
+				}
+			})
+		}
+	}
+}
+
+// Whichever end of the pipe closes, the other learns so while the command
+// runs on, as it would have without hotbed-keep between them.
+func TestLetsGoOfThePipes(t *testing.T) {
+	t.Parallel()
+	const until = `while [ ! -e done ]; do sleep 0.05; done; echo ran on > ran`
+	for name, script := range map[string]string{
+		"its output": `KEEP sh -c 'echo ready; exec 1>&-; ` + until + `' | (cat; touch done)`,
+		"both":       `KEEP sh -c 'echo ready; exec 1>&- 2>&-; ` + until + `' 2>&1 | (cat; touch done)`,
+		"its input":  `(trap '' PIPE; echo ready; while echo more 2>/dev/null; do sleep 0.05; done; touch done) | KEEP sh -c 'read x; echo $x; exec 0<&-; ` + until + `'`,
+		"a pipe":     `sh -c 'echo ready; exec 1>&-; ` + until + `' | PIPE (cat; touch done)`,
+	} {
+		for _, keep := range []string{"", Name} {
+			t.Run(name+" "+keep, func(t *testing.T) {
+				t.Parallel()
+				r := newTestRun(t)
+				pipe := ""
+				if keep != "" {
+					pipe = keep + " |"
+				}
+				out, errs, _ := r.bash(t, strings.Replace(strings.Replace(script, "KEEP", keep, 1), "PIPE (", pipe+" (", 1)+"; cat ran")
+				if out != "ready\nran on\n" {
+					t.Errorf("the script shows %q (%q)", out, errs)
+				}
+			})
+		}
+	}
+}
+
+// hotbed-keep goes on only once the run's record has what it said: a worker
+// that cannot save it is asked again.
+func TestRecordedBeforeItIsAnswered(t *testing.T) {
+	t.Parallel()
+	r := newTestRun(t)
+	r.failing.Store(2)
+	rec, err := record(r.endpoint, "make", time.Minute, time.Minute, func(string, ...any) {})
+	must(t, err)
+	if c := r.ended[1]; c.GetCommand() != "make" {
+		t.Fatalf("hotbed-keep went on with the record saying %v of its command", c)
+	}
+	_, _ = rec.Write([]byte("out\n"))
+	r.failing.Store(2)
+	exit := 3
+	must(t, rec.finish(&exit))
+	if c := r.ended[1]; c.GetExitCode() != 3 || !c.Ended {
+		t.Errorf("hotbed-keep ended with the record saying %v of its command", c)
+	}
+	if got, want := contents(t, r.log), "1$ make\n1| out\n1= exited 3\n"; got != want {
+		t.Errorf("log %q, want %q", got, want)
+	}
+	r.failing.Store(1 << 30)
+	if _, err := record(r.endpoint, "make", 300*time.Millisecond, time.Minute, func(string, ...any) {}); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Errorf("a command nothing records started: %v", err)
 	}
 }
 

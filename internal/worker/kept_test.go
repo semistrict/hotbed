@@ -41,7 +41,8 @@ func keeperOf(t *testing.T, e *Engine, id string) keeper {
 	return keeper{t, e.progress.HostURL(e.commands[id].rec.ProgressToken) + kept.Path}
 }
 
-func (k keeper) post(path, body string) string {
+// send posts body, and returns the answer, whatever it is.
+func (k keeper) send(path, body string) (status int, answer string) {
 	k.t.Helper()
 	resp, err := http.Post(k.url+path, "text/plain", strings.NewReader(body))
 	if err != nil {
@@ -49,16 +50,31 @@ func (k keeper) post(path, body string) string {
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode >= 300 {
-		k.t.Fatalf("POST %s: %s %s (%v)", path, resp.Status, b, err)
+	if err != nil {
+		k.t.Fatal(err)
 	}
-	return string(b)
+	return resp.StatusCode, string(b)
+}
+
+func (k keeper) post(path, body string) string {
+	k.t.Helper()
+	status, answer := k.send(path, body)
+	if status >= 300 {
+		k.t.Fatalf("POST %s: %d %s", path, status, answer)
+	}
+	return answer
 }
 
 func (k keeper) start(command string) int32 {
 	k.t.Helper()
+	return k.startAs(cmdprogress.NewToken(), command)
+}
+
+// startAs is start by a hotbed-keep that calls itself id.
+func (k keeper) startAs(id, command string) int32 {
+	k.t.Helper()
 	var ans struct{ Number int32 }
-	if err := json.Unmarshal([]byte(k.post("?id="+cmdprogress.NewToken(), command)), &ans); err != nil {
+	if err := json.Unmarshal([]byte(k.post("?id="+id, command)), &ans); err != nil {
 		k.t.Fatal(err)
 	}
 	return ans.Number
@@ -136,9 +152,9 @@ func TestEachCommandOfARunIsKeptWhateverItsFilter(t *testing.T) {
 		lines []string
 		of    *pb.KeptCommand
 	}{
-		"1": {[]string{" making", " made"}, &pb.KeptCommand{Number: 1, Command: "sh -c 'echo making; echo made'", ExitCode: new(int32)}},
+		"1": {[]string{" making", " made"}, &pb.KeptCommand{Number: 1, Command: "sh -c 'echo making; echo made'", ExitCode: new(int32), Ended: true}},
 		"2": {[]string{" round 1", " flush lost 3 pages", " log removed"}, got.Kept.GetCommands()[0]},
-		"3": {[]string{" 1", " 2", " 3", " 4", " 5"}, &pb.KeptCommand{Number: 3, Command: "(a pipe)"}},
+		"3": {[]string{" 1", " 2", " 3", " 4", " 5"}, &pb.KeptCommand{Number: 3, Command: "(a pipe)", Ended: true}},
 	} {
 		q := queryKept(t, e, &pb.QueryOutputRequest{Id: cmd.Id, Kept: which})
 		if out := texts(q); !slices.Equal(out, want.lines) {
@@ -233,7 +249,7 @@ func TestKeptOutputGoesOnAcrossAWorkerRestart(t *testing.T) {
 	startTestCommand(t, e1, "c-r")
 	k := keeperOf(t, e1, "c-r")
 	k.exited(k.start("false"), 1)
-	n := k.start("make test")
+	n := k.startAs("its-id", "make test")
 	k.wrote(n, 0, "ok 1\nok ")
 	if err := e1.Close(); err != nil {
 		t.Fatal(err)
@@ -244,9 +260,16 @@ func TestKeptOutputGoesOnAcrossAWorkerRestart(t *testing.T) {
 	if !ok || c.Kept.GetCount() != 2 || c.Kept.GetFailed() != 1 {
 		t.Fatalf("after the restart the run says it kept %v, want 2 commands, 1 failed", c.GetKept())
 	}
+	// What the first took, but could not say so of, comes again.
 	k = keeperOf(t, e2, "c-r")
+	if again := k.startAs("its-id", "make test"); again != n {
+		t.Errorf("sent again, the start of command %d makes it number %d", n, again)
+	}
+	k.wrote(n, 5, "ok ")
 	k.wrote(n, 8, "2\n")
 	k.exited(n, 2)
+	k.exited(n, 2)
+	k.exited(1, 1)
 	if third := k.start("make lint"); third != 3 {
 		t.Errorf("the next kept command is number %d, want 3", third)
 	}
@@ -254,8 +277,8 @@ func TestKeptOutputGoesOnAcrossAWorkerRestart(t *testing.T) {
 	if out := texts(q); q.KeptCommand.GetExitCode() != 2 || !slices.Equal(out, []string{" ok 1", " ok 2"}) {
 		t.Errorf("the command kept across the restart reads %q (%v)", out, q.KeptCommand)
 	}
-	if c, _ := e2.Command("c-r"); c.Kept.GetFailed() != 2 {
-		t.Errorf("the run says it kept %v, want 2 failed", c.Kept)
+	if c, _ := e2.Command("c-r"); c.Kept.GetFailed() != 2 || c.Kept.GetUnended() != 1 {
+		t.Errorf("the run says it kept %v, want 2 failed, and the last to end yet", c.Kept)
 	}
 }
 
@@ -277,8 +300,8 @@ func TestKeptOutputGoesOnAfterAWorkerDies(t *testing.T) {
 
 	e2 := newInterventionEngine(t, asIfDied(t, dir), store, units, nil, &now)
 	c, ok := e2.Command("c-d")
-	if !ok || c.Kept.GetCount() != 4 || c.Kept.GetFailed() != 1 {
-		t.Fatalf("after the crash the run says it kept %v, want 4 commands, 1 failed", c.GetKept())
+	if !ok || c.Kept.GetCount() != 4 || c.Kept.GetFailed() != 1 || c.Kept.GetUnended() != 2 {
+		t.Fatalf("after the crash the run says it kept %v, want 4 commands, 1 failed, 2 running", c.GetKept())
 	}
 	var named []int32
 	for _, kc := range c.Kept.Commands {
@@ -295,6 +318,83 @@ func TestKeptOutputGoesOnAfterAWorkerDies(t *testing.T) {
 	q := queryKept(t, e2, &pb.QueryOutputRequest{Id: "c-d", Kept: "3", Tail: 1})
 	if out := texts(q); !slices.Equal(out, []string{" cut short"}) {
 		t.Errorf("the command kept across the crash ends %q", out)
+	}
+}
+
+// hotbed-keep hears that its command has started, or ended, only once the
+// run's record says so, whatever becomes of this worker then: one that cannot
+// save it is asked again, and counts it once.
+func TestKeptIsOnRecordBeforeItIsAnswered(t *testing.T) {
+	t.Parallel()
+	e := jobEngine(t, "c-f", "")
+	k := keeperOf(t, e, "c-f")
+	k.exited(k.start("false"), 1)
+	onRecord := func() *pb.KeptOutput {
+		t.Helper()
+		var rec pb.CommandRecord
+		if err := e.db.all("command", func() proto.Message { return &pb.CommandRecord{} }, func(m proto.Message) {
+			proto.Merge(&rec, m)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Command.GetKept()
+	}
+	refused := func(what, path, body string) {
+		t.Helper()
+		before, _ := e.Command("c-f")
+		if _, err := e.db.sql.Exec(`PRAGMA query_only = ON`); err != nil {
+			t.Fatal(err)
+		}
+		status, answer := k.send(path, body)
+		if _, err := e.db.sql.Exec(`PRAGMA query_only = OFF`); err != nil {
+			t.Fatal(err)
+		}
+		if status != http.StatusServiceUnavailable {
+			t.Errorf("%s, with nowhere to save it: %d %s; want it told to come again", what, status, answer)
+		}
+		if after, _ := e.Command("c-f"); !proto.Equal(after.Kept, before.Kept) {
+			t.Errorf("%s, not saved, leaves the run saying it kept %v, not %v", what, after.Kept, before.Kept)
+		}
+	}
+	refused("a start", "?id=mine", "make")
+	n := k.startAs("mine", "make")
+	if got := onRecord(); n != 2 || got.GetCount() != 2 || got.GetUnended() != 1 {
+		t.Errorf("command %d started with %v on record, want 2 commands, 1 running", n, got)
+	}
+	refused("an end", "/2/end?exit=3", "")
+	k.exited(n, 3)
+	k.exited(n, 3)
+	if got := onRecord(); got.GetFailed() != 2 || got.GetUnended() != 0 {
+		t.Errorf("command %d ended with %v on record, want 2 failed", n, got)
+	}
+}
+
+// A hotbed-keep that is killed says nothing of its command's end: the run
+// says that there is one, though many more came after it, and reading it says
+// that some may be missing.
+func TestKeptCommandWithNoWordOfItsEnd(t *testing.T) {
+	t.Parallel()
+	e := jobEngine(t, "c-u", "")
+	k := keeperOf(t, e, "c-u")
+	n := k.start("make")
+	k.wrote(n, 0, "cc a.c\n")
+	for range maxKeptNamed + 5 {
+		k.exited(k.start("false"), 1)
+	}
+	if _, err := e.Stop(t.Context(), "c-u", "enough"); err != nil {
+		t.Fatal(err)
+	}
+	eventuallyTrue(t, "the run to end", func() bool {
+		e.step(t.Context())
+		return !api.Live(e.state("c-u"))
+	})
+	c, _ := e.Command("c-u")
+	if c.Kept.GetUnended() != 1 || len(c.Kept.Commands) != maxKeptNamed {
+		t.Errorf("the run says it kept %v, want 1 that did not end, and no more than %d named", c.Kept, maxKeptNamed)
+	}
+	q := queryKept(t, e, &pb.QueryOutputRequest{Id: "c-u", Kept: "1"})
+	if q.KeptCommand == nil || q.KeptCommand.Ended || q.KeptCommand.Lost != "" || !slices.Equal(texts(q), []string{" cc a.c"}) {
+		t.Errorf("its command reads %q, and as %v; want no end", texts(q), q.KeptCommand)
 	}
 }
 
@@ -377,7 +477,7 @@ func TestWhatARunKeptMovesWhole(t *testing.T) {
 	src, dst, _, _ := newMigrationEngines(t)
 	c, k := movingRun(t, src, "ws-keep", "c-keep")
 	line := strings.Repeat("x", 1023) + "\n"
-	n := k.start("make test")
+	n := k.startAs("id-1", "make test")
 	k.wrote(n, 0, "the first line\n")
 	for i := range 6 {
 		k.wrote(n, 15+i<<20, strings.Repeat(line, 1<<10))
@@ -412,7 +512,9 @@ func TestWhatARunKeptMovesWhole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src.keptStarted(c, second, "make lint")
+	if err := src.keptStarted(c, second, "id-2", "make lint"); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case f := <-freezing:
 		t.Fatalf("the freeze did not wait for a request it had let in: %v", f.err)
@@ -424,8 +526,8 @@ func TestWhatARunKeptMovesWhole(t *testing.T) {
 		t.Fatal(f.err)
 	}
 	payload := f.res.Payload
-	if len(payload.Commands) != 1 || payload.Commands[0].Command.Kept.GetCount() != 2 {
-		t.Fatalf("the move takes %v, want the run, with 2 kept commands", payload.Commands)
+	if len(payload.Commands) != 1 || payload.Commands[0].Command.Kept.GetCount() != 2 || payload.Commands[0].Command.Kept.GetUnended() != 2 {
+		t.Fatalf("the move takes %v, want the run, with 2 kept commands, both running", payload.Commands)
 	}
 
 	// Without the rest of the log the run is not taken.
@@ -437,7 +539,12 @@ func TestWhatARunKeptMovesWhole(t *testing.T) {
 	if _, err := dst.ImportWorkspaceMigration(ctx, take); err != nil {
 		t.Fatal(err)
 	}
+	// What src took, but could not say so of before it froze, comes again.
 	k2 := keeperOf(t, dst, "c-keep")
+	if again := k2.startAs("id-1", "make test"); again != n {
+		t.Errorf("sent again after the move, the start of command %d makes it number %d", n, again)
+	}
+	k2.wrote(n, 15+6<<20, "cut sh")
 	k2.wrote(n, 15+6<<20+6, "ort\n")
 	if third := k2.start("make docs"); third != 3 {
 		t.Errorf("after the move the next kept command is number %d, want 3", third)
@@ -457,7 +564,9 @@ func TestWhatARunKeptMovesWhole(t *testing.T) {
 		late()
 		t.Error("the worker it left lets a request in")
 	}
-	src.keptEnded(c, 2, new(int32), "")
+	if err := src.keptEnded(c, 2, new(int32), ""); !errors.Is(err, kept.ErrClosed) {
+		t.Errorf("the worker it left takes the end of a command: %v", err)
+	}
 	if err := src.db.all("command", func() proto.Message { return &pb.CommandRecord{} }, func(m proto.Message) {
 		t.Errorf("the worker it left has it on record again: %v", m)
 	}); err != nil {

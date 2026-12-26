@@ -126,9 +126,7 @@ type Selector struct {
 	open   bool
 	held   bool
 	heldAt int64
-	// ended says it saw the command's end.
-	ended bool
-	bytes int64
+	bytes  int64
 }
 
 type selecting int
@@ -252,7 +250,7 @@ func (s *Selector) endLine(out Out) error {
 		s.gap = []byte(lostMarker(text))
 		return s.passGap(out)
 	case markEnd:
-		s.ended = true
+		s.info.Ended = true
 		if code, ok := strings.CutPrefix(text, exitedPrefix); ok {
 			if v, err := strconv.ParseInt(code, 10, 32); err == nil {
 				c := int32(v)
@@ -267,7 +265,7 @@ func (s *Selector) endLine(out Out) error {
 // may have been the command's: the next line may lack its start.
 func (s *Selector) Dropped(marker []byte) {
 	s.pending = s.pending[:0]
-	if !s.ended {
+	if !s.info.GetEnded() {
 		s.gap = append(s.gap[:0], bytes.TrimSpace(marker)...)
 	}
 	s.state = skipping
@@ -293,7 +291,7 @@ func (s *Selector) Close(out Out) error {
 	if err := s.Settle(out); err != nil {
 		return err
 	}
-	if s.info == nil || s.ended {
+	if s.info == nil || s.info.Ended {
 		return nil
 	}
 	return s.passGap(out)

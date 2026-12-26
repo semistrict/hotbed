@@ -119,6 +119,8 @@ message CommandRecord {
   // Per-command random URL token scoping HOTBED_PROGRESS_URL updates to this
   // command across worker restarts and live migrations.
   string progress_token = 25;
+  // What hotbed-keep in it is answered by, beside Command.kept.
+  KeptState kept_state = 26;
 }
 
 // BaseBuildRecord is a project base build whose freshen runs in a VM of its

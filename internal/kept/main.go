@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"github.com/semistrict/hotbed/internal/cmdprogress"
@@ -115,7 +116,7 @@ func run(args []string) int {
 		// What stops the script's processes lets this one read the last words
 		// of the command it is for.
 		leaveGroup()
-		pass(os.Stdin, rec)
+		pass(os.Stdin, rec, sameFile(os.Stdout, os.Stderr))
 		finish(rec, nil)
 		return 0
 	}
@@ -131,9 +132,16 @@ func finish(rec *recorder, code *int) {
 }
 
 // pass copies from to stdout and to rec until it ends, or until stdout is
-// closed: then from is closed too, so whoever writes it learns so as it would
-// have from stdout.
-func pass(from *os.File, rec *recorder) {
+// closed. Whichever end closes, the other is let go of too, so who is there
+// learns so as it would have without hotbed-keep between them. errs says that
+// what from carries is stderr as well.
+func pass(from *os.File, rec *recorder, errs bool) {
+	defer func() {
+		letGo(os.Stdout)
+		if errs {
+			letGo(os.Stderr)
+		}
+	}()
 	defer from.Close()
 	buf := make([]byte, 64<<10)
 	for {
@@ -150,6 +158,22 @@ func pass(from *os.File, rec *recorder) {
 			return
 		}
 	}
+}
+
+// letGo closes f, one of hotbed-keep's own, if it is a pipe: who is at its
+// other end may be waiting for that, with the command still to run on, or
+// some of its output still to be sent.
+func letGo(f *os.File) {
+	if st, err := f.Stat(); err != nil || st.Mode()&(fs.ModeNamedPipe|fs.ModeSocket) == 0 {
+		return
+	}
+	// Not left closed: whatever is opened next would be f.
+	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer null.Close()
+	_ = unix.Dup2(int(null.Fd()), int(f.Fd()))
 }
 
 // runKept runs args, its output passed on and kept, and returns its exit
@@ -169,7 +193,8 @@ func runKept(args []string, rec *recorder) int {
 		return exitCannot
 	}
 	cmd := &exec.Cmd{Path: path, Args: args, Stdin: os.Stdin, Stdout: w, Stderr: os.Stderr}
-	if sameFile(os.Stdout, os.Stderr) {
+	errs := sameFile(os.Stdout, os.Stderr)
+	if errs {
 		cmd.Stderr = w // 2>&1: one pipe, so the order stays
 	}
 	signals, ignored := catchSignals()
@@ -192,12 +217,12 @@ func runKept(args []string, rec *recorder) int {
 		// has it (in the background, an interrupt), but may choose not to.
 		signal.Notify(signals, ignored...)
 	}
-	leaveGroup()
-	go passSignals(signals, cmd.Process)
+	letGo(os.Stdin)
+	go passSignals(signals, cmd.Process, leaveGroup())
 	passed := make(chan struct{})
 	go func() {
 		defer close(passed)
-		pass(out, rec)
+		pass(out, rec, errs)
 	}()
 	_ = cmd.Wait()
 	// One that comes from here on ends hotbed-keep, waiting for what the
@@ -271,22 +296,26 @@ func hasTerminal() bool {
 }
 
 // leaveGroup takes hotbed-keep, and not the command it started, out of the
-// process group its script gave them. A signal for the group (hotbed stop,
-// timeout, kill 0) then reaches the command once, as it would have alone, and
-// one that does reach hotbed-keep was meant for the command, and is passed on.
-// In a terminal it stays: a shell there tells its jobs apart by their groups.
-func leaveGroup() {
-	if !hasTerminal() {
-		_ = syscall.Setpgid(0, 0) // which the group's leader cannot
+// process group its script gave them, and says whether it did. A signal for
+// the group (hotbed stop, timeout, a terminal's interrupt) then reaches the
+// command once, as it would have alone, and one that does reach hotbed-keep
+// was meant for the command, and is passed on. It stays in a group that is not
+// its session's first in a terminal, though: that is a job of a shell someone
+// types in, which stops and goes on as one.
+func leaveGroup() bool {
+	if sid, err := unix.Getsid(0); err != nil || sid != unix.Getpgrp() && hasTerminal() {
+		return false
 	}
+	return unix.Setpgid(0, 0) == nil // which the group's leader cannot
 }
 
-// passSignals passes on to p what comes, but for a terminal's interrupts:
-// those go to the whole group, and p has them already.
-func passSignals(got <-chan os.Signal, p *os.Process) {
-	terminal := hasTerminal()
+// passSignals passes on to p what comes. left says that hotbed-keep is out of
+// p's group; else a terminal's interrupts, which go to the whole group, have
+// reached p already.
+func passSignals(got <-chan os.Signal, p *os.Process, left bool) {
+	had := !left && hasTerminal()
 	for sig := range got {
-		if !terminal || sig != syscall.SIGINT && sig != syscall.SIGQUIT {
+		if !had || sig != syscall.SIGINT && sig != syscall.SIGQUIT {
 			_ = p.Signal(sig)
 		}
 	}

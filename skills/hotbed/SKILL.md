@@ -267,6 +267,7 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   as any output), `--kept all` everything, each line marked with its command's number. When a kept
   command fails, the run says so as it ends and prints its last 20 lines on stderr. If its output
   could not all be kept, since its worker took none of it for 5 minutes, the run says `not whole`.
+  One killed with its `hotbed-keep` has `no word of its end`: its last words may be missing.
   **Never** write `cmd 2>&1 | grep FAIL` without it: what the pipe drops is gone, and with it why
   a rare failure failed. `hotbed run` warns when it sees a command piping its output through `grep`,
   `rg`, `head` or `tail`. `hotbed-keep` runs a program, not shell syntax: `hotbed-keep sh -c 'a && b'`,

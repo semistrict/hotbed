@@ -310,12 +310,13 @@ func (s *Server) resolveWorkDir(dir string) string {
 func (s *Server) Health(_ context.Context, _ *guestdv1.HealthRequest) (*guestdv1.HealthResponse, error) {
 	host, _ := os.Hostname()
 	return &guestdv1.HealthResponse{
-		Hostname: host,
-		Kernel:   kernelRelease(),
-		Arch:     runtime.GOARCH,
-		Pid1:     os.Getpid() == 1,
-		CgroupV2: hasCgroupV2(),
-		WorkDir:  s.workDir,
+		Hostname:   host,
+		Kernel:     kernelRelease(),
+		Arch:       runtime.GOARCH,
+		Pid1:       os.Getpid() == 1,
+		CgroupV2:   hasCgroupV2(),
+		WorkDir:    s.workDir,
+		HotbedKeep: s.hasKeep(),
 	}, nil
 }
 

@@ -48,6 +48,10 @@ func TestLossyPipes(t *testing.T) {
 		{bash(". ./env.sh 2>&1 | tail"), []pipe{{"tail", ". ./env.sh 2>&1 | hotbed-keep | tail"}}},
 		{bash("time make 2>&1 | tail"), []pipe{{"tail", "hotbed-keep make 2>&1 | tail"}}},
 		{bash("$CC x.c 2>&1 | tail"), []pipe{{"tail", "$CC x.c 2>&1 | hotbed-keep | tail"}}},
+		// To make, hotbed-keep is but a target; to timeout, what it runs.
+		{bash("make hotbed-keep 2>&1 | grep FAIL"), []pipe{{"grep", "hotbed-keep make hotbed-keep 2>&1 | grep FAIL"}}},
+		{bash("go build -o bin/hotbed-keep ./cmd/hotbed 2>&1 | tail -3"), []pipe{{"tail", "hotbed-keep go build -o bin/hotbed-keep ./cmd/hotbed 2>&1 | tail -3"}}},
+		{bash("make 2>&1 | ./install.sh hotbed-keep | grep x"), []pipe{{"grep", "hotbed-keep make 2>&1 | ./install.sh hotbed-keep | grep x"}}},
 		{bash("if true; then make 2>&1 | tail -n 20; fi"), []pipe{{"tail", "hotbed-keep make 2>&1 | tail -n 20"}}},
 
 		// Only what it prints: its errors still show.

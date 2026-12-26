@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -41,36 +42,43 @@ func (e *Engine) registerKept(c *command) {
 		return // no id a log could have
 	}
 	if c.kept == nil {
-		c.kept = kept.NewLog(cmdlog.KeptPath(path), e.cfg.LogLimit, c.cmd().GetKept().GetCount())
+		c.kept = kept.NewLog(cmdlog.KeptPath(path), e.cfg.LogLimit, c.cmd().GetKept().GetCount(), c.rec.KeptState)
 	}
 	e.progress.Mount(c.rec.ProgressToken, "kept", e.guardTransfer(&kept.Handler{
 		Log:     c.kept,
-		Started: func(n int32, command string) { e.keptStarted(c, n, command) },
-		Ended:   func(n int32, code *int32, lost string) { e.keptEnded(c, n, code, lost) },
+		Started: func(n int32, id, command string) error { return e.keptStarted(c, n, id, command) },
+		Ended:   func(n int32, code *int32, lost string) error { return e.keptEnded(c, n, code, lost) },
 		Admit:   func() (func(), error) { return e.admitKept(c) },
 	}))
 }
 
-// keptStarted records on c that hotbed-keep keeps command, its nth.
-func (e *Engine) keptStarted(c *command, n int32, command string) {
-	e.updateKept(c, func(k *pb.KeptOutput) {
+// keptStarted records on c that hotbed-keep, which calls itself id, keeps
+// command, its nth.
+func (e *Engine) keptStarted(c *command, n int32, id, command string) error {
+	return e.updateKept(c, func(k *pb.KeptOutput, st *pb.KeptState) bool {
+		if keptWriter(st, n) >= 0 {
+			return false
+		}
+		st.Open = append(st.Open, &pb.KeptWriter{Number: n, Id: id})
 		k.Count = max(k.Count, n)
 		k.Commands = append(k.Commands, &pb.KeptCommand{Number: n, Command: command})
 		if over := len(k.Commands) - maxKeptNamed; over > 0 {
 			k.Commands = slices.Delete(k.Commands, 0, over)
 		}
+		return true
 	})
 }
 
 // keptEnded records on c that its nth kept command ended, with code (nil for
 // a pipe), and why the rest of what it wrote is not kept (lost, "" when all of
 // it is). One that is kept whole and did not fail need not be named any more.
-func (e *Engine) keptEnded(c *command, n int32, code *int32, lost string) {
-	e.updateKept(c, func(k *pb.KeptOutput) {
-		i := slices.IndexFunc(k.Commands, func(kc *pb.KeptCommand) bool { return kc.Number == n })
-		if i >= 0 && (k.Commands[i].ExitCode != nil || k.Commands[i].Lost != "") {
-			return // told of it before, by a worker that did not live to say it was
+func (e *Engine) keptEnded(c *command, n int32, code *int32, lost string) error {
+	return e.updateKept(c, func(k *pb.KeptOutput, st *pb.KeptState) bool {
+		open := keptWriter(st, n)
+		if open < 0 {
+			return false
 		}
+		st.Open = slices.Delete(st.Open, open, open+1)
 		failed := code != nil && *code != 0
 		if failed {
 			k.Failed++
@@ -78,41 +86,62 @@ func (e *Engine) keptEnded(c *command, n int32, code *int32, lost string) {
 		if lost != "" {
 			k.Incomplete++
 		}
+		i := slices.IndexFunc(k.Commands, func(kc *pb.KeptCommand) bool { return kc.Number == n })
 		switch {
 		case i < 0:
 		case failed || lost != "":
-			k.Commands[i].ExitCode, k.Commands[i].Lost = code, lost
+			kc := k.Commands[i]
+			kc.ExitCode, kc.Lost, kc.Ended = code, lost, true
 		default:
 			k.Commands = slices.Delete(k.Commands, i, i+1)
 		}
+		return true
 	})
 }
 
-// updateKept changes c's record of what it kept, and saves it: hotbed-keep is
-// told only then, so a worker that dies gives no number out twice, nor forgets
-// a failure. The controller is told of many such changes at a time.
-func (e *Engine) updateKept(c *command, update func(*pb.KeptOutput)) {
+// keptWriter is where in st the kept command n is, not having ended: -1 when
+// it has.
+func keptWriter(st *pb.KeptState, n int32) int {
+	return slices.IndexFunc(st.Open, func(w *pb.KeptWriter) bool { return w.Number == n })
+}
+
+// updateKept changes what c's record says it kept, unless update finds that it
+// says so already, and saves it. It fails when it cannot, leaving the record as
+// it was: hotbed-keep is answered only once this holds, so a worker that dies
+// gives no number out twice, nor forgets a failure. The controller is told of
+// many such changes at a time.
+func (e *Engine) updateKept(c *command, update func(*pb.KeptOutput, *pb.KeptState) (changed bool)) error {
 	size := c.kept.Size()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	cmd := c.cmd()
 	if e.commands[cmd.Id] != c || !api.Live(cmd.State) {
-		return
+		return kept.ErrClosed
 	}
-	k := clone(cmd.Kept)
-	if k == nil {
-		k = &pb.KeptOutput{}
+	k, st := cmp.Or(clone(cmd.Kept), &pb.KeptOutput{}), cmp.Or(clone(c.rec.KeptState), &pb.KeptState{})
+	if !update(k, st) {
+		return nil
 	}
-	k.Bytes = max(k.Bytes, size)
-	update(k)
-	cmd.Kept = k
-	if e.saveProgressLocked(c) {
-		return
-	}
+	k.Bytes, k.Unended = max(k.Bytes, size), int32(len(st.Open))
+	wasKept, wasState := cmd.Kept, c.rec.KeptState
+	cmd.Kept, c.rec.KeptState = k, st
 	if err := e.db.keepCommand(cmd.Id, c.rec); err != nil {
-		slog.Error("save what a command kept", "command", cmd.Id, "err", err)
-		e.dirtyGen++
+		cmd.Kept, c.rec.KeptState = wasKept, wasState
+		return fmt.Errorf("save what the run kept: %w", err)
 	}
+	e.saveProgressLocked(c)
+	return nil
+}
+
+// noteKept notes on c's record how its kept log stands, for the worker that
+// goes on with it, once no request is let in any more (waitKept), and says
+// whether it has one. Call with e.mu held.
+func (c *command) noteKept() bool {
+	if c.kept == nil || c.cmd().Kept == nil || !api.Live(c.cmd().State) {
+		return false
+	}
+	c.rec.KeptState = c.kept.State()
+	return true
 }
 
 // closeKept ends c's kept log with c: what still runs of it is told so. Call

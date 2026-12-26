@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
@@ -16,7 +18,7 @@ var testLimit = cmdlog.Limit{Head: 1 << 20, Tail: 1 << 20}
 
 func newTestLog(t *testing.T, limit cmdlog.Limit) *Log {
 	t.Helper()
-	l := NewLog(filepath.Join(t.TempDir(), "c1.log.kept"), limit, 0)
+	l := NewLog(filepath.Join(t.TempDir(), "c1.log.kept"), limit, 0, nil)
 	t.Cleanup(func() { _ = l.Close() })
 	return l
 }
@@ -177,7 +179,7 @@ func TestLogGoesOnAfterRestart(t *testing.T) {
 		t.Error("a closed log started a command")
 	}
 
-	next := NewLog(l.path, testLimit, n)
+	next := NewLog(l.path, testLimit, n, l.State())
 	defer next.Close()
 	must(t, next.Append(n, 6, []byte("o\nthree\n")))
 	if got := start(t, next, "c"); got != 3 {
@@ -187,6 +189,69 @@ func TestLogGoesOnAfterRestart(t *testing.T) {
 	must(t, err)
 	if got, _ := read(t, l.path, n, 5); got != "one\ntwo\nthree\n" {
 		t.Errorf("command %d reads %q", n, got)
+	}
+}
+
+// Whatever hotbed-keep sends again, as the worker that took it could not say
+// so before the run went to another, that one knows; after one that died, whose
+// log is longer than its record says, it takes what comes for what is next.
+func TestSentAgainToTheNextWorkerIsKeptOnce(t *testing.T) {
+	l := newTestLog(t, testLimit)
+	n, _, err := l.Start("first", "a")
+	must(t, err)
+	must(t, l.Append(n, 0, []byte("one\ntwo\n")))
+	m, _, err := l.Start("second", "b")
+	must(t, err)
+	_, _, err = l.Start("third", "c")
+	must(t, err)
+	_, err = l.End(m, code(0), "")
+	must(t, err)
+	was := l.State()
+	must(t, l.Close())
+
+	next := NewLog(l.path, testLimit, 3, was)
+	if st := next.State(); !proto.Equal(st, was) {
+		t.Errorf("not written to yet, the log stands at %v, want %v", st, was)
+	}
+	must(t, next.Append(n, 4, []byte("two\n")))
+	if got, again, err := next.Start("third", "c"); got != 3 || !again || err != nil {
+		t.Errorf("the start of 3, sent again = %d, %v, %v", got, again, err)
+	}
+	if again, err := next.End(m, code(0), ""); !again || err != nil {
+		t.Errorf("the end of 2, sent again = %v, %v", again, err)
+	}
+	must(t, next.Append(n, 8, []byte("three\n")))
+	const want = "1$ a\n1| one\n1| two\n2$ b\n3$ c\n2= exited 0\n1| three\n"
+	if got := contents(t, next); got != want {
+		t.Errorf("log\n%s\nwant\n%s", got, want)
+	}
+	must(t, next.Close())
+
+	third := NewLog(l.path, testLimit, 3, was)
+	defer third.Close()
+	must(t, third.Append(n, 14, []byte("four\n")))
+	if got := contents(t, third); got != want+"1| four\n" {
+		t.Errorf("after a worker that died the log is\n%s", got)
+	}
+}
+
+// A line goes on where it was however long it is by then.
+func TestLongLineGoesOnAfterRestart(t *testing.T) {
+	for _, size := range []int{100, 256<<10 - 3, 256 << 10, 300 << 10, 600 << 10} {
+		l := newTestLog(t, testLimit)
+		start(t, l, "before")
+		n := start(t, l, "a")
+		x := strings.Repeat("x", size)
+		must(t, l.Append(n, 0, []byte(x)))
+		must(t, l.Close())
+		next := NewLog(l.path, testLimit, n, l.State())
+		defer next.Close()
+		must(t, next.Append(n, int64(size), []byte("y")))
+		_, err := next.End(n, code(0), "")
+		must(t, err)
+		if got, _ := read(t, l.path, n, 4096); got != x+"y" {
+			t.Errorf("a line of %d bytes and one more reads as %d, ending %q", size, len(got), got[len(got)-min(len(got), 5):])
+		}
 	}
 }
 

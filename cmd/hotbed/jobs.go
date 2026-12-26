@@ -364,8 +364,8 @@ func printKept(ctx context.Context, wk workerClients, c *pb.Command, stderr io.W
 		_, _ = stderr.Write(b.Bytes())
 	}
 	what := "all"
-	if k.Incomplete > 0 || slices.ContainsFunc(k.Commands, apicmd.KeptUnended) {
-		what = "what it got of all" // the last words of one that did not end may be missing
+	if k.Incomplete > 0 || k.Unended > 0 {
+		what = "what it got of all"
 	}
 	fmt.Fprintf(stderr, "[hotbed: kept %s that %s inside it wrote: hotbed output %s --kept N, or --kept all]\n", what, count(int(k.Count), "command"), c.Id)
 }

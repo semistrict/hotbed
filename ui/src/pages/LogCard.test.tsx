@@ -121,7 +121,7 @@ describe("What hotbed-keep kept of the commands inside a run", () => {
       count: 4,
       failed: 1,
       commands: [
-        { number: 2, command: "./bench.sh", exitCode: 4 },
+        { number: 2, command: "./bench.sh", exitCode: 4, ended: true },
         { number: 4, command: "make" },
       ],
     });
@@ -137,9 +137,9 @@ describe("What hotbed-keep kept of the commands inside a run", () => {
       count: 3,
       incomplete: 3,
       commands: [
-        { number: 1, command: "a", exitCode: 0, lost: "the worker did not take it" },
-        { number: 2, command: "b", exitCode: 1, lost: "the worker did not take it" },
-        { number: 3, command: "(a pipe)", lost: "the worker did not take it" },
+        { number: 1, command: "a", exitCode: 0, ended: true, lost: "the worker did not take it" },
+        { number: 2, command: "b", exitCode: 1, ended: true, lost: "the worker did not take it" },
+        { number: 3, command: "(a pipe)", ended: true, lost: "the worker did not take it" },
       ],
     });
     expect(keptChoices(lossy).map((c) => c.label)).toEqual([

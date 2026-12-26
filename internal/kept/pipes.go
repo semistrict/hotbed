@@ -336,9 +336,18 @@ func redirected(redirs []*syntax.Redirect, out, errs place) (place, place) {
 }
 
 // namesKeep says whether call runs its command with hotbed-keep: before it,
-// or after a program that runs it in turn (timeout 60 hotbed-keep make).
+// or after a program that runs it in turn (timeout 60 hotbed-keep make). To
+// any other, hotbed-keep is but a word (make hotbed-keep).
 func namesKeep(call *syntax.CallExpr) bool {
-	return slices.ContainsFunc(call.Args, func(w *syntax.Word) bool { return path.Base(w.Lit()) == Name })
+	isKeep := func(w *syntax.Word) bool { return path.Base(w.Lit()) == Name }
+	return isKeep(call.Args[0]) || runners[path.Base(call.Args[0].Lit())] && slices.ContainsFunc(call.Args, isKeep)
+}
+
+// runners are the programs whose arguments are, or end in, a command to run.
+var runners = map[string]bool{
+	"timeout": true, "env": true, "nice": true, "ionice": true, "nohup": true, "setsid": true, "stdbuf": true, "unbuffer": true,
+	"time": true, "command": true, "exec": true, "xargs": true, "sudo": true, "doas": true, "taskset": true, "numactl": true,
+	"chrt": true, "flock": true, "prlimit": true, "strace": true, "ltrace": true, "perf": true, "unshare": true, "nsenter": true,
 }
 
 // keepsInput says whether s, a command of a pipe, keeps all that comes down

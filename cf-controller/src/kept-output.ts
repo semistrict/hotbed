@@ -135,7 +135,6 @@ export class KeptSelector {
 	 * passed on: the command's own, unless the log's next line says it was cut.
 	 */
 	private heldAt: number | null = null;
-	private ended = false;
 	/** Where the next chunk passed on starts, in the command's own output. */
 	private offset = 0;
 
@@ -181,7 +180,7 @@ export class KeptSelector {
 	finish(): TimedOutputChunk[] {
 		const out: TimedOutputChunk[] = [];
 		this.settle(out);
-		if (this.command && !this.ended) this.passGap(out);
+		if (this.command && !this.command.ended) this.passGap(out);
 		return out;
 	}
 
@@ -242,7 +241,7 @@ export class KeptSelector {
 			this.gap = `[hotbed: the rest of its output was not kept: ${text}]`;
 			this.passGap(out);
 		} else {
-			this.ended = true;
+			this.command!.ended = true;
 			const code = /^exited (-?[0-9]+)$/.exec(text);
 			if (code) this.command!.exitCode = Number(code[1]);
 		}
@@ -250,7 +249,7 @@ export class KeptSelector {
 
 	private dropped(marker: Uint8Array): void {
 		this.pending = EMPTY;
-		if (!this.ended) this.gap = DECODER.decode(marker).trim();
+		if (!this.command?.ended) this.gap = DECODER.decode(marker).trim();
 		this.state = "skipping"; // the next line may lack its start
 	}
 }

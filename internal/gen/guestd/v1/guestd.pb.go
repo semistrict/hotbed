@@ -114,13 +114,16 @@ func (*HealthRequest) Descriptor() ([]byte, []int) {
 }
 
 type HealthResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Hostname      string                 `protobuf:"bytes,1,opt,name=hostname,proto3" json:"hostname,omitempty"`
-	Kernel        string                 `protobuf:"bytes,2,opt,name=kernel,proto3" json:"kernel,omitempty"`
-	Arch          string                 `protobuf:"bytes,3,opt,name=arch,proto3" json:"arch,omitempty"`
-	Pid1          bool                   `protobuf:"varint,4,opt,name=pid1,proto3" json:"pid1,omitempty"`
-	CgroupV2      bool                   `protobuf:"varint,5,opt,name=cgroup_v2,json=cgroupV2,proto3" json:"cgroup_v2,omitempty"`
-	WorkDir       string                 `protobuf:"bytes,6,opt,name=work_dir,json=workDir,proto3" json:"work_dir,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Hostname string                 `protobuf:"bytes,1,opt,name=hostname,proto3" json:"hostname,omitempty"`
+	Kernel   string                 `protobuf:"bytes,2,opt,name=kernel,proto3" json:"kernel,omitempty"`
+	Arch     string                 `protobuf:"bytes,3,opt,name=arch,proto3" json:"arch,omitempty"`
+	Pid1     bool                   `protobuf:"varint,4,opt,name=pid1,proto3" json:"pid1,omitempty"`
+	CgroupV2 bool                   `protobuf:"varint,5,opt,name=cgroup_v2,json=cgroupV2,proto3" json:"cgroup_v2,omitempty"`
+	WorkDir  string                 `protobuf:"bytes,6,opt,name=work_dir,json=workDir,proto3" json:"work_dir,omitempty"`
+	// Whether hotbed-keep is on the PATH of its commands: a guest booted from
+	// an older hotbed-guestd has none, until its worker puts it there.
+	HotbedKeep    bool `protobuf:"varint,7,opt,name=hotbed_keep,json=hotbedKeep,proto3" json:"hotbed_keep,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -195,6 +198,13 @@ func (x *HealthResponse) GetWorkDir() string {
 		return x.WorkDir
 	}
 	return ""
+}
+
+func (x *HealthResponse) GetHotbedKeep() bool {
+	if x != nil {
+		return x.HotbedKeep
+	}
+	return false
 }
 
 type StartCommandRequest struct {
@@ -2344,14 +2354,16 @@ var File_guestd_v1_guestd_proto protoreflect.FileDescriptor
 const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\n" +
 	"\x16guestd/v1/guestd.proto\x12\tguestd.v1\x1a\x16hotbed/v1/hotbed.proto\"\x0f\n" +
-	"\rHealthRequest\"\xa4\x01\n" +
+	"\rHealthRequest\"\xc5\x01\n" +
 	"\x0eHealthResponse\x12\x1a\n" +
 	"\bhostname\x18\x01 \x01(\tR\bhostname\x12\x16\n" +
 	"\x06kernel\x18\x02 \x01(\tR\x06kernel\x12\x12\n" +
 	"\x04arch\x18\x03 \x01(\tR\x04arch\x12\x12\n" +
 	"\x04pid1\x18\x04 \x01(\bR\x04pid1\x12\x1b\n" +
 	"\tcgroup_v2\x18\x05 \x01(\bR\bcgroupV2\x12\x19\n" +
-	"\bwork_dir\x18\x06 \x01(\tR\aworkDir\"\xe4\x02\n" +
+	"\bwork_dir\x18\x06 \x01(\tR\aworkDir\x12\x1f\n" +
+	"\vhotbed_keep\x18\a \x01(\bR\n" +
+	"hotbedKeep\"\xe4\x02\n" +
 	"\x13StartCommandRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04argv\x18\x02 \x03(\tR\x04argv\x12\x10\n" +

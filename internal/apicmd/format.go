@@ -327,22 +327,20 @@ func jsonMessage[M any, P interface {
 	return m
 }
 
-// KeptUnended says whether c is not known to have ended.
-func KeptUnended(c *pb.KeptCommand) bool { return c.ExitCode == nil && c.Lost == "" }
-
-// KeptHow says how c, a kept command that its run's record names, ended, and
-// what is not kept of it: "exit 1", "running" (of a live run), "did not end",
-// or "exit 0, not all kept (why)".
+// KeptHow says how c, a command that a run kept, ended, and what is not kept
+// of it: "exit 1", "ended" (a pipe), "running" (of a live run), "no word of its
+// end, so some of it may be missing", or "exit 0, not all kept (why)".
 func KeptHow(c *pb.KeptCommand, live bool) string {
 	var how []string
 	switch {
 	case c.ExitCode != nil:
 		how = append(how, fmt.Sprintf("exit %d", *c.ExitCode))
-	case !KeptUnended(c):
+	case c.Ended:
+		how = append(how, "ended")
 	case live:
 		how = append(how, "running")
 	default:
-		how = append(how, "did not end")
+		how = append(how, "no word of its end, so some of it may be missing")
 	}
 	if c.Lost != "" {
 		how = append(how, "not all kept ("+c.Lost+")")
@@ -355,11 +353,7 @@ func KeptHow(c *pb.KeptCommand, live bool) string {
 // failed, have not ended, or are not kept whole; empty when it kept nothing.
 func KeptNote(q *pb.OutputQuery) string {
 	if c := q.KeptCommand; c != nil {
-		s := fmt.Sprintf("kept command %d", c.Number)
-		if !KeptUnended(c) {
-			s += ", " + KeptHow(c, false)
-		}
-		return s + ": " + c.Command
+		return fmt.Sprintf("kept command %d, %s: %s", c.Number, KeptHow(c, api.Live(q.State)), c.Command)
 	}
 	k := q.Kept
 	if k.GetCount() == 0 {
@@ -374,6 +368,13 @@ func KeptNote(q *pb.OutputQuery) string {
 	}
 	if k.Incomplete > 0 {
 		s += fmt.Sprintf(", %d not whole", k.Incomplete)
+	}
+	switch {
+	case k.Unended == 0:
+	case api.Live(q.State):
+		s += fmt.Sprintf(", %d running", k.Unended)
+	default:
+		s += fmt.Sprintf(", %d with no word of their end", k.Unended)
 	}
 	for _, c := range k.Commands {
 		s += fmt.Sprintf("; %d, %s: %s", c.Number, KeptHow(c, api.Live(q.State)), Short(80, c.Command))

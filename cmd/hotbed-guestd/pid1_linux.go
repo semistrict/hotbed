@@ -725,7 +725,7 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 	_ = os.Unsetenv("HOTBED_VCPUS")
 	prepareGuestTmpDirs(log, "/", true)
 	ensureBootRuntimeDirs(log, "/etc/passwd", "/run")
-	ensureProfilePath(log, "/etc/profile.d/hotbed-path.sh")
+	ensureProfilePath(log, guestd.ProfilePath)
 	installKeep(log, kept.BinDir, guestdInGuest)
 	if hostname, err := os.Hostname(); err == nil {
 		ensureHostsEntry(log, "/etc/hosts", hostname)
@@ -921,17 +921,6 @@ func ensureHostsEntry(log *slog.Logger, hostsPath, hostname string) {
 	}
 }
 
-const guestProfilePathScript = `# Managed by hotbed-guestd: preserve workspace tool directories in login shells (bash -lc, sh -lc).
-case ":$PATH:" in
-  *:/work/.hotbed/bin:*) ;;
-  *) export PATH="/work/.hotbed/bin:/work/.hotbed/cargo/bin:/work/.hotbed/go/bin:/usr/lib/ccache:$PATH" ;;
-esac
-case ":$PATH:" in
-  *:` + kept.BinDir + `:*) ;;
-  *) export PATH="$PATH:` + kept.BinDir + `" ;;
-esac
-`
-
 // guestdInGuest is this binary once the workspace's root is the guest's
 // (pivotToWorkspaceRoot).
 const guestdInGuest = "/run/hotbed-tools/hotbed-guestd"
@@ -956,7 +945,7 @@ func installKeep(log *slog.Logger, dir, exe string) {
 // shells (bash -lc, sh -lc), which reset PATH in /etc/profile, keep Hotbed's
 // workspace tool directories (/work/.hotbed/bin, cargo/go bins, ccache).
 func ensureProfilePath(log *slog.Logger, profilePath string) {
-	if existing, err := os.ReadFile(profilePath); err == nil && string(existing) == guestProfilePathScript {
+	if existing, err := os.ReadFile(profilePath); err == nil && string(existing) == guestd.ProfileScript {
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(profilePath), 0o755); err != nil {
@@ -965,7 +954,7 @@ func ensureProfilePath(log *slog.Logger, profilePath string) {
 		}
 		return
 	}
-	if err := os.WriteFile(profilePath, []byte(guestProfilePathScript), 0o644); err != nil && log != nil {
+	if err := os.WriteFile(profilePath, []byte(guestd.ProfileScript), 0o644); err != nil && log != nil {
 		log.Warn("write profile.d path script failed", "path", profilePath, "err", err)
 	}
 }

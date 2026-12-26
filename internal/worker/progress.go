@@ -63,16 +63,15 @@ func (e *Engine) UpdateCommandProgress(cmdID string, upd cmdprogress.Update) (*p
 }
 
 // saveProgressLocked saves what c's own processes said of it over its
-// endpoint, now or, when it saved some just before, soon. It says which.
-// Call with e.mu held.
-func (e *Engine) saveProgressLocked(c *command) bool {
+// endpoint, now or, when it saved some just before, soon. Call with e.mu held.
+func (e *Engine) saveProgressLocked(c *command) {
 	now := e.now()
 	if c.lastProgressSave.IsZero() || now.Sub(c.lastProgressSave) >= progressSaveMinInterval {
 		c.stopProgressTimerLocked()
 		c.progressDirty = false
 		c.lastProgressSave = now
 		e.saveCommand(c, change{what: "progress"})
-		return true
+		return
 	}
 	c.progressDirty = true
 	if c.progressFlushTimer == nil {
@@ -85,7 +84,6 @@ func (e *Engine) saveProgressLocked(c *command) bool {
 			e.flushCommandProgress(id)
 		})
 	}
-	return false
 }
 
 func (e *Engine) flushCommandProgress(cmdID string) {

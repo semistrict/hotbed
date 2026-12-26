@@ -82,6 +82,7 @@ describe("what hotbed-keep kept, read from its stored log", () => {
 			const pipe = select(chunks, 3);
 			expect(pipe.text).toBe("1\n");
 			expect(pipe.selector.command?.exitCode).toBeUndefined();
+			expect(pipe.selector.command?.ended).toBe(true);
 			const none = select(chunks, 4);
 			expect(none.text).toBe("");
 			expect(none.selector.command).toBeUndefined();
@@ -121,6 +122,12 @@ describe("what hotbed-keep kept, read from its stored log", () => {
 		}
 	});
 
+	it("does not say that a command ended whose hotbed-keep gave no word of it", () => {
+		const { text, selector } = select(chunksOf("1$ make\n1| cc a.c\n2$ true\n2= exited 0\n", 5), 1);
+		expect(text).toBe("cc a.c\n");
+		expect(selector.command).toMatchObject({ command: "make", ended: false });
+	});
+
 	it("reads back whether a command's last line had a newline", () => {
 		expect(select(chunksOf("1$ a\n1| end\n1= exited 0\n", 3), 1).text).toBe("end\n");
 		expect(select(chunksOf("1$ a\n1| end\n1~ no newline\n1= exited 0\n", 3), 1).text).toBe("end");
@@ -134,7 +141,7 @@ describe("what hotbed-keep kept, read from its stored log", () => {
 		kept: create(KeptOutputSchema, {
 			count: 3,
 			failed: 1,
-			commands: [{ number: 1, command: "./bench.sh | tee x", exitCode: 3 }],
+			commands: [{ number: 1, command: "./bench.sh | tee x", exitCode: 3, ended: true }],
 		}),
 	});
 	const query = (req: Partial<QueryOutputRequest>, log = chunksOf(LOG, 64)) =>

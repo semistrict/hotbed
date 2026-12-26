@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 
 	"github.com/semistrict/hotbed/internal/cmdlog"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
 // Log is the kept log of one run, as the worker writes it (format.go). It is
@@ -20,22 +23,28 @@ type Log struct {
 	path  string
 	limit cmdlog.Limit
 
-	mu     sync.Mutex
-	f      *os.File
-	tw     *cmdlog.TimestampWriter
-	size   int64
-	last   int32 // the highest number given out
-	opened map[string]int32
-	// next is how much of each command's output the log has taken; one it
-	// does not know (its worker restarted) goes on from where its next
-	// piece says.
-	next  map[int32]int64
-	ended map[int32]bool
+	mu sync.Mutex
+	f  *os.File
+	tw *cmdlog.TimestampWriter
+	// size is the log's: until it is opened here, as it was noted before.
+	size int64
+	last int32 // the highest number given out
+	// open are the commands that have not ended, by number: any other
+	// number given out has.
+	open map[int32]*writer
 	// partial is the command whose line the log ends in, unended: 0 for
 	// none, -1 for one it cannot tell (its worker restarted).
 	partial   int32
 	compacted int64
 	closed    bool
+}
+
+// A writer is a command that the log is being sent the output of.
+type writer struct {
+	id string // its caller's own, for its start
+	// next is how much of its output the log has taken: -1 when it cannot
+	// tell, its worker having died, and the next piece says.
+	next int64
 }
 
 // ErrClosed is what a Log no longer written to answers.
@@ -48,15 +57,18 @@ type wrongError struct{ msg string }
 func (e *wrongError) Error() string { return e.msg }
 
 // NewLog is the kept log at path, which starts as its first command does, or
-// goes on where it was, last having been the highest number given out: its
-// run's record has that before hotbed-keep does (Handler.Started).
-func NewLog(path string, limit cmdlog.Limit, last int32) *Log {
-	return &Log{path: path, limit: limit, last: last,
-		opened: map[string]int32{}, next: map[int32]int64{}, ended: map[int32]bool{}}
+// goes on where it was: last is the highest number given out, and was how it
+// stood, as its run's record has them.
+func NewLog(path string, limit cmdlog.Limit, last int32, was *pb.KeptState) *Log {
+	l := &Log{path: path, limit: limit, last: last, open: map[int32]*writer{}, size: was.GetLogSize()}
+	for _, w := range was.GetOpen() {
+		l.open[w.Number] = &writer{id: w.Id, next: w.Next}
+	}
+	return l
 }
 
-// open opens the log's file. Call with l.mu held.
-func (l *Log) open() error {
+// openFile opens the log's file. Call with l.mu held.
+func (l *Log) openFile() error {
 	if l.closed {
 		return ErrClosed
 	}
@@ -75,32 +87,66 @@ func (l *Log) open() error {
 	return nil
 }
 
-// resume reads where a log written before stands: its size, and whose line
-// it ends in, unended.
+// resume reads where a log written before stands: its size, whether what is
+// known of how much it has taken is of this size, and whose line it ends in,
+// unended.
 func (l *Log) resume(f *os.File) error {
 	st, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	l.size = st.Size()
-	if l.size == 0 {
-		return nil
-	}
-	buf := make([]byte, min(l.size, 256<<10))
-	if _, err := f.ReadAt(buf, l.size-int64(len(buf))); err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	at := bytes.LastIndexByte(buf, '\n') + 1
-	if at == len(buf) {
-		return nil
-	}
-	l.partial = -1
-	if at > 0 || int64(len(buf)) == l.size {
-		if n, kind, _, _ := parseMark(buf[at:]); kind == markLine {
-			l.partial = n
+	if st.Size() != l.size {
+		// Written to since that was noted, by a worker that died.
+		for _, w := range l.open {
+			w.next = -1
 		}
 	}
+	l.size = st.Size()
+	dropped, err := cmdlog.ReadDropped(l.path)
+	if err != nil {
+		return err
+	}
+	at, err := lastLine(f, dropped.To, l.size)
+	if err != nil || at == l.size {
+		return err
+	}
+	l.partial = -1
+	start := make([]byte, min(maxMark, l.size-at))
+	if _, err := f.ReadAt(start, at); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if n, kind, _, _ := parseMark(start); kind == markLine {
+		l.partial = n
+	}
 	return nil
+}
+
+// lastLine is where the last line starts of what f has from from to size:
+// from when it is all one line, size when it ends in a newline.
+func lastLine(f io.ReaderAt, from, size int64) (int64, error) {
+	buf := make([]byte, 256<<10)
+	for end := size; end > from; {
+		b := buf[:min(int64(len(buf)), end-from)]
+		if _, err := f.ReadAt(b, end-int64(len(b))); err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		end -= int64(len(b))
+		if i := bytes.LastIndexByte(b, '\n'); i >= 0 {
+			return end + int64(i) + 1, nil
+		}
+	}
+	return from, nil
+}
+
+// State is how the log stands, for the worker that goes on with it.
+func (l *Log) State() *pb.KeptState {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	st := &pb.KeptState{LogSize: l.size}
+	for _, n := range slices.Sorted(maps.Keys(l.open)) {
+		st.Open = append(st.Open, &pb.KeptWriter{Number: n, Id: l.open[n].id, Next: l.open[n].next})
+	}
+	return st
 }
 
 // Start starts keeping command, and gives it its number. id is the caller's
@@ -108,17 +154,19 @@ func (l *Log) resume(f *os.File) error {
 func (l *Log) Start(id, command string) (n int32, again bool, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if n, ok := l.opened[id]; ok {
-		return n, true, nil
+	for n, w := range l.open {
+		if w.id == id {
+			return n, true, nil
+		}
 	}
-	if err := l.open(); err != nil {
+	if err := l.openFile(); err != nil {
 		return 0, false, err
 	}
 	n = l.last + 1
 	if err := l.write(n, note(n, markStart, Label(command)), false, false); err != nil {
 		return 0, false, err
 	}
-	l.last, l.opened[id], l.next[n] = n, n, 0
+	l.last, l.open[n] = n, &writer{id: id}
 	return n, false, nil
 }
 
@@ -130,18 +178,19 @@ func (l *Log) Append(n int32, off int64, p []byte) error {
 	if err := l.known(n); err != nil {
 		return err
 	}
-	if next, ok := l.next[n]; ok {
-		if off > next {
-			return &wrongError{fmt.Sprintf("kept command %d is at byte %d, not %d", n, next, off)}
+	w := l.open[n]
+	if w == nil {
+		return &wrongError{fmt.Sprintf("kept command %d has ended", n)}
+	}
+	if w.next >= 0 {
+		if off > w.next {
+			return &wrongError{fmt.Sprintf("kept command %d is at byte %d, not %d", n, w.next, off)}
 		}
-		if off+int64(len(p)) <= next {
+		if off+int64(len(p)) <= w.next {
 			return nil
 		}
-		p = p[next-off:]
-		off = next
-	}
-	if err := l.open(); err != nil {
-		return err
+		p = p[w.next-off:]
+		off = w.next
 	}
 	if len(p) > 0 {
 		// Marks and all, in one write: what comes with it has one time.
@@ -157,7 +206,7 @@ func (l *Log) Append(n int32, off int64, p []byte) error {
 			return err
 		}
 	}
-	l.next[n] = off + int64(len(p))
+	w.next = off + int64(len(p))
 	return nil
 }
 
@@ -170,11 +219,8 @@ func (l *Log) End(n int32, code *int32, lost string) (again bool, err error) {
 	if err := l.known(n); err != nil {
 		return false, err
 	}
-	if l.ended[n] {
+	if l.open[n] == nil {
 		return true, nil
-	}
-	if err := l.open(); err != nil {
-		return false, err
 	}
 	how := endedPipe
 	if code != nil {
@@ -187,16 +233,14 @@ func (l *Log) End(n int32, code *int32, lost string) (again bool, err error) {
 	if err := l.write(n, b, false, false); err != nil {
 		return false, err
 	}
-	l.ended[n] = true
+	delete(l.open, n)
 	return false, nil
 }
 
-// known says whether n is a number this log gave out. Call with l.mu held.
+// known opens the log, and says whether n is a number it gave out. Call with
+// l.mu held.
 func (l *Log) known(n int32) error {
-	if l.closed {
-		return ErrClosed
-	}
-	if err := l.open(); err != nil {
+	if err := l.openFile(); err != nil {
 		return err
 	}
 	if n <= 0 || n > l.last {
@@ -247,8 +291,7 @@ func (l *Log) write(by int32, b []byte, goesOn, partial bool) error {
 // compactEvery is how much a log grows between looks at its limit.
 const compactEvery = 1 << 20
 
-// Size is how many bytes the log has been given, marks included, once it has
-// been written to.
+// Size is how many bytes the log has been given, marks included.
 func (l *Log) Size() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()

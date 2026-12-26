@@ -371,6 +371,7 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 		if started(c.cmd().State) {
 			startedUnits = append(startedUnits, c.unitName())
 		}
+		c.noteKept()
 		cmds = append(cmds, &pb.MigratedCommand{
 			Command:            proto.Clone(c.cmd()).(*pb.Command),
 			RepoId:             c.rec.RepoId,
@@ -388,6 +389,7 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 			UncountedWaitMs:    c.rec.UncountedWaitMs,
 			UncountedWaitSince: c.rec.UncountedWaitSince,
 			ProgressToken:      c.rec.ProgressToken,
+			KeptState:          clone(c.rec.KeptState),
 		})
 	}
 	wsSnap := proto.Clone(w.ws()).(*pb.Workspace)
@@ -669,6 +671,7 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 				UncountedWaitMs:    mc.GetUncountedWaitMs(),
 				UncountedWaitSince: mc.GetUncountedWaitSince(),
 				ProgressToken:      mc.GetProgressToken(),
+				KeptState:          clone(mc.GetKeptState()),
 			},
 		}
 		if e.progress != nil && c.rec.ProgressToken != "" {

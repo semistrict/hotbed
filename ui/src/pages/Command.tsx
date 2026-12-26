@@ -485,7 +485,7 @@ const MAX_KEPT_CHOICES = 100;
 export function keptChoices(kept: KeptOutput): { value: string; label: string }[] {
   const named = kept.commands.toReversed().map((c) => ({
     value: String(c.number),
-    label: [c.number, c.exitCode !== undefined ? `exit ${c.exitCode}` : c.lost ? null : "not ended", c.lost ? "not all kept" : null, c.command]
+    label: [c.number, c.exitCode !== undefined ? `exit ${c.exitCode}` : c.ended ? null : "not ended", c.lost ? "not all kept" : null, c.command]
       .filter((s) => s !== null)
       .join(" · "),
   }));

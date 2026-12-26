@@ -1115,6 +1115,11 @@ func (e *Engine) Close() error {
 		if c.out != nil {
 			outs = append(outs, c.out)
 		}
+		if c.noteKept() {
+			if err := e.db.keepCommand(c.cmd().Id, c.rec); err != nil {
+				slog.Error("save how a run's kept log stands", "command", c.cmd().Id, "err", err)
+			}
+		}
 		if c.kept != nil {
 			keptLogs = append(keptLogs, c.kept)
 		}

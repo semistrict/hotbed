@@ -31,11 +31,13 @@ type started struct {
 // Handler answers a run's hotbed-keep, at Path, keeping what it sends in Log.
 type Handler struct {
 	Log *Log
-	// Started and Ended are told, once each and before hotbed-keep is, of a
-	// command kept, and how it ended: with no code for a pipe, and with why
-	// some of what it wrote is not kept, empty when all of it is.
-	Started func(n int32, command string)
-	Ended   func(n int32, code *int32, lost string)
+	// Started and Ended record a command kept, by its number and its caller's
+	// own id, and how it ended: with no code for a pipe, and with why some of
+	// what it wrote is not kept, empty when all of it is. hotbed-keep hears of
+	// neither before it is recorded: one that fails is told again, and so may
+	// be one whose answer was lost.
+	Started func(n int32, id, command string) error
+	Ended   func(n int32, code *int32, lost string) error
 	// Admit, when set, is asked before a request touches the log, once all of
 	// it has come. It refuses it for now, or returns what to call once the
 	// request is done with.
@@ -97,13 +99,13 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request, command string) 
 		http.Error(w, "id: want one of the caller's own", http.StatusBadRequest)
 		return
 	}
-	n, again, err := h.Log.Start(id, command)
+	n, _, err := h.Log.Start(id, command)
+	if err == nil {
+		err = h.Started(n, id, Label(command))
+	}
 	if err != nil {
 		refuse(w, err)
 		return
-	}
-	if !again && h.Started != nil {
-		h.Started(n, Label(command))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(started{Number: n})
@@ -121,15 +123,15 @@ func (h *Handler) end(w http.ResponseWriter, r *http.Request, n int32) {
 		code = &c
 	}
 	lost := Label(r.URL.Query().Get("lost"))
-	again, err := h.Log.End(n, code, lost)
-	if err != nil && (lost == "" || refusal(err) != http.StatusServiceUnavailable) {
+	_, err := h.Log.End(n, code, lost)
+	if err == nil || lost != "" && refusal(err) == http.StatusServiceUnavailable {
+		// A log that cannot be written may be why the rest was lost: the run's
+		// record is then what says so.
+		err = h.Ended(n, code, lost)
+	}
+	if err != nil {
 		refuse(w, err)
 		return
-	}
-	// A log that cannot be written may be why the rest was lost: the run's
-	// record is then what says so.
-	if !again && h.Ended != nil {
-		h.Ended(n, code, lost)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

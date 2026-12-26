@@ -2519,6 +2519,10 @@ message KeptOutput {
   repeated KeptCommand commands = 4;
   // How many of them it could not keep all of (KeptCommand.lost).
   int32 incomplete = 5;
+  // How many of them have not ended. Of a run that has, they were stopped
+  // with it, or hotbed-keep never reached its worker again to say how they
+  // ended: their last words may be missing.
+  int32 unended = 6;
 }
 
 // One command that hotbed-keep kept the output of.
@@ -2532,6 +2536,8 @@ message KeptCommand {
   // Why the rest of what it wrote is not kept, its worker having refused it
   // or been out of reach for minutes; empty when it is all there.
   string lost = 4;
+  // Whether hotbed-keep said that it ended.
+  bool ended = 5;
 }
 
 // Live status and completion progress reported by a running command via its
@@ -4548,6 +4554,29 @@ message MigratedCommand {
   // the target first (ReadKeptLog): unlike its output, which its VM holds and
   // streams again, the log is the worker's alone.
   int64 kept_log_size = 17;
+  // CommandRecord.kept_state.
+  KeptState kept_state = 18;
+}
+
+// Where a run's worker stands with what still runs of hotbed-keep in it. The
+// answer to its last request may have been lost, as the run moved or its
+// worker restarted: it then sends that again, and none is to be kept twice.
+message KeptState {
+  // The kept commands that have not ended: any other number given out has.
+  repeated KeptWriter open = 1;
+  // The size of the kept log as KeptWriter.next was noted: the worker letting
+  // go of the run notes it. Those of a log that is longer, its worker having
+  // died since, are out of date.
+  int64 log_size = 2;
+}
+
+message KeptWriter {
+  int32 number = 1;
+  // What hotbed-keep called itself as it asked for a number.
+  string id = 2;
+  // How much of the command's output the log has: -1 when its worker cannot
+  // tell, one before it having died, and the next piece says.
+  int64 next = 3;
 }
 
 // Full workspace + live/queued commands + optional live VM state moved between workers.

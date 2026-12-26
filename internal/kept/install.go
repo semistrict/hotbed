@@ -1,6 +1,7 @@
 package kept
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -31,4 +32,10 @@ func Install(dir, exe string) error {
 		return fmt.Errorf("install %s: %w", Name, err)
 	}
 	return nil
+}
+
+// In says whether the program exe holds is hotbed-keep when run by that name:
+// one from before it would do what it does by any other.
+func In(exe []byte) bool {
+	return bytes.Contains(exe, []byte(usage))
 }

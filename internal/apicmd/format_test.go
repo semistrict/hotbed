@@ -91,8 +91,8 @@ func TestOutputFilterNoteNamesTheFilterAndTheRuns(t *testing.T) {
 func TestKeptNoteNamesWhatFailed(t *testing.T) {
 	running, failed := pb.CommandState_COMMAND_STATE_RUNNING, pb.CommandState_COMMAND_STATE_FAILED
 	exit := func(code int32) *int32 { return &code }
-	three := &pb.KeptOutput{Count: 3, Failed: 1, Commands: []*pb.KeptCommand{{Number: 2, Command: "./bench.sh", ExitCode: exit(4)}, {Number: 3, Command: "make"}}}
-	lossy := &pb.KeptOutput{Count: 1, Incomplete: 1, Commands: []*pb.KeptCommand{{Number: 1, Command: "(a pipe)", Lost: "the disk is full"}}}
+	three := &pb.KeptOutput{Count: 3, Failed: 1, Unended: 1, Commands: []*pb.KeptCommand{{Number: 2, Command: "./bench.sh", ExitCode: exit(4), Ended: true}, {Number: 3, Command: "make"}}}
+	lossy := &pb.KeptOutput{Count: 1, Incomplete: 1, Commands: []*pb.KeptCommand{{Number: 1, Command: "(a pipe)", Lost: "the disk is full", Ended: true}}}
 	const how = " (--kept N reads one, --kept all reads all)"
 	for _, tc := range []struct {
 		q    *pb.OutputQuery
@@ -100,13 +100,15 @@ func TestKeptNoteNamesWhatFailed(t *testing.T) {
 	}{
 		{&pb.OutputQuery{}, ""},
 		{&pb.OutputQuery{Kept: &pb.KeptOutput{Count: 2}}, "kept the output of 2 commands inside it" + how},
-		{&pb.OutputQuery{State: running, Kept: three}, "kept the output of 3 commands inside it, 1 failed; 2, exit 4: ./bench.sh; 3, running: make" + how},
-		{&pb.OutputQuery{State: failed, Kept: three}, "kept the output of 3 commands inside it, 1 failed; 2, exit 4: ./bench.sh; 3, did not end: make" + how},
+		{&pb.OutputQuery{State: running, Kept: three}, "kept the output of 3 commands inside it, 1 failed, 1 running; 2, exit 4: ./bench.sh; 3, running: make" + how},
+		{&pb.OutputQuery{State: failed, Kept: three}, "kept the output of 3 commands inside it, 1 failed, 1 with no word of their end; 2, exit 4: ./bench.sh; 3, no word of its end, so some of it may be missing: make" + how},
 		{&pb.OutputQuery{Kept: three, KeptCommand: three.Commands[0]}, "kept command 2, exit 4: ./bench.sh"},
-		{&pb.OutputQuery{Kept: three, KeptCommand: three.Commands[1]}, "kept command 3: make"},
+		{&pb.OutputQuery{Kept: three, KeptCommand: three.Commands[1]}, "kept command 3, no word of its end, so some of it may be missing: make"},
+		{&pb.OutputQuery{State: running, Kept: three, KeptCommand: three.Commands[1]}, "kept command 3, running: make"},
+		{&pb.OutputQuery{Kept: three, KeptCommand: &pb.KeptCommand{Number: 1, Command: "(a pipe)", Ended: true}}, "kept command 1, ended: (a pipe)"},
 		// One whose output could not all be kept is never passed off as whole.
-		{&pb.OutputQuery{State: running, Kept: lossy}, "kept the output of 1 command inside it, 1 not whole; 1, not all kept (the disk is full): (a pipe)" + how},
-		{&pb.OutputQuery{Kept: lossy, KeptCommand: &pb.KeptCommand{Number: 1, Command: "make", ExitCode: exit(0), Lost: "the disk is full"}}, "kept command 1, exit 0, not all kept (the disk is full): make"},
+		{&pb.OutputQuery{State: running, Kept: lossy}, "kept the output of 1 command inside it, 1 not whole; 1, ended, not all kept (the disk is full): (a pipe)" + how},
+		{&pb.OutputQuery{Kept: lossy, KeptCommand: &pb.KeptCommand{Number: 1, Command: "make", ExitCode: exit(0), Lost: "the disk is full", Ended: true}}, "kept command 1, exit 0, not all kept (the disk is full): make"},
 	} {
 		if got := KeptNote(tc.q); got != tc.want {
 			t.Errorf("KeptNote(%v) = %q, want %q", tc.q, got, tc.want)

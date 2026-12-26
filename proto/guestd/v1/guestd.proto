@@ -126,6 +126,9 @@ message HealthResponse {
   bool pid1 = 4;
   bool cgroup_v2 = 5;
   string work_dir = 6;
+  // Whether hotbed-keep is on the PATH of its commands: a guest booted from
+  // an older hotbed-guestd has none, until its worker puts it there.
+  bool hotbed_keep = 7;
 }
 
 message StartCommandRequest {

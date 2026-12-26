@@ -291,6 +291,8 @@ type CommandRecord struct {
 	// Per-command random URL token scoping HOTBED_PROGRESS_URL updates to this
 	// command across worker restarts and live migrations.
 	ProgressToken string `protobuf:"bytes,25,opt,name=progress_token,json=progressToken,proto3" json:"progress_token,omitempty"`
+	// What hotbed-keep in it is answered by, beside Command.kept.
+	KeptState     *KeptState `protobuf:"bytes,26,opt,name=kept_state,json=keptState,proto3" json:"kept_state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -493,6 +495,13 @@ func (x *CommandRecord) GetProgressToken() string {
 	return ""
 }
 
+func (x *CommandRecord) GetKeptState() *KeptState {
+	if x != nil {
+		return x.KeptState
+	}
+	return nil
+}
+
 // BaseBuildRecord is a project base build whose freshen runs in a VM of its
 // own (base-<base_id>), kept from when its freshen command is queued until
 // the base is built and held, or given up: a worker that restarts carries the
@@ -693,7 +702,7 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a?\n" +
 	"\x11PrepareHeadsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb5\a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xea\a\n" +
 	"\rCommandRecord\x12,\n" +
 	"\acommand\x18\x01 \x01(\v2\x12.hotbed.v1.CommandR\acommand\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x18\n" +
@@ -720,7 +729,9 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x11uncounted_wait_ms\x18\x16 \x01(\x03R\x0funcountedWaitMs\x120\n" +
 	"\x14uncounted_wait_since\x18\x17 \x01(\x03R\x12uncountedWaitSince\x124\n" +
 	"\x16waited_out_measurement\x18\x18 \x01(\tR\x14waitedOutMeasurement\x12%\n" +
-	"\x0eprogress_token\x18\x19 \x01(\tR\rprogressToken\x1aB\n" +
+	"\x0eprogress_token\x18\x19 \x01(\tR\rprogressToken\x123\n" +
+	"\n" +
+	"kept_state\x18\x1a \x01(\v2\x14.hotbed.v1.KeptStateR\tkeptState\x1aB\n" +
 	"\x14SetupStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x15\x10\x16R\n" +
@@ -773,8 +784,9 @@ var file_hotbed_v1_worker_proto_goTypes = []any{
 	(*Workspace)(nil),              // 8: hotbed.v1.Workspace
 	(*CreateWorkspaceRequest)(nil), // 9: hotbed.v1.CreateWorkspaceRequest
 	(*Command)(nil),                // 10: hotbed.v1.Command
-	(*HostedProject)(nil),          // 11: hotbed.v1.HostedProject
-	(*CladefsCell)(nil),            // 12: hotbed.v1.CladefsCell
+	(*KeptState)(nil),              // 11: hotbed.v1.KeptState
+	(*HostedProject)(nil),          // 12: hotbed.v1.HostedProject
+	(*CladefsCell)(nil),            // 13: hotbed.v1.CladefsCell
 }
 var file_hotbed_v1_worker_proto_depIdxs = []int32{
 	8,  // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
@@ -784,14 +796,15 @@ var file_hotbed_v1_worker_proto_depIdxs = []int32{
 	5,  // 4: hotbed.v1.WorkspaceRecord.prepare_heads:type_name -> hotbed.v1.WorkspaceRecord.PrepareHeadsEntry
 	10, // 5: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
 	6,  // 6: hotbed.v1.CommandRecord.setup_step_hashes:type_name -> hotbed.v1.CommandRecord.SetupStepHashesEntry
-	11, // 7: hotbed.v1.BaseBuildRecord.project:type_name -> hotbed.v1.HostedProject
-	7,  // 8: hotbed.v1.BaseBuildRecord.heads:type_name -> hotbed.v1.BaseBuildRecord.HeadsEntry
-	12, // 9: hotbed.v1.BaseBuildRecord.cell:type_name -> hotbed.v1.CladefsCell
-	10, // [10:10] is the sub-list for method output_type
-	10, // [10:10] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	11, // 7: hotbed.v1.CommandRecord.kept_state:type_name -> hotbed.v1.KeptState
+	12, // 8: hotbed.v1.BaseBuildRecord.project:type_name -> hotbed.v1.HostedProject
+	7,  // 9: hotbed.v1.BaseBuildRecord.heads:type_name -> hotbed.v1.BaseBuildRecord.HeadsEntry
+	13, // 10: hotbed.v1.BaseBuildRecord.cell:type_name -> hotbed.v1.CladefsCell
+	11, // [11:11] is the sub-list for method output_type
+	11, // [11:11] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_hotbed_v1_worker_proto_init() }

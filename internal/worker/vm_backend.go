@@ -58,6 +58,9 @@ type VMBackend struct {
 	wsNormalized       map[string]uint64               // wsID -> cell ID whose /work ownership was normalized on clean StopVMForCapture (cleared on boot/normal stop/cell change)
 	wsCaptureRepoHeads map[string][]*guestdv1.RepoHead // wsID -> repo HEADs probed by guestd on clean StopVMForCapture (cleared alongside wsNormalized)
 	activeBuilds       map[string]struct{}             // in-flight base-* / prov-* VM IDs owned by this worker
+	// noKeep is the VMs that could not be given hotbed-keep (giveKeep), and
+	// when each booted.
+	noKeep map[string]time.Time
 	// writes is what the VMs wrote, for VolumeWrites.
 	writes vmWrites
 	// boots serializes EnsureVM per VM (ID -> *sync.Mutex): a VM is down
@@ -93,6 +96,7 @@ func newVMBackend(workerDir string, cfg statedir.VMConfig) *VMBackend {
 		wsNormalized:       map[string]uint64{},
 		wsCaptureRepoHeads: map[string][]*guestdv1.RepoHead{},
 		activeBuilds:       map[string]struct{}{},
+		noKeep:             map[string]time.Time{},
 	}
 	b.cladefsCore = newCladefsCore(vmFlavor, b, workerDir)
 	b.rt = runtime.NewGuestRuntime(b)
@@ -1840,6 +1844,7 @@ func (b *VMBackend) DeleteWorkspace(ctx context.Context, wsID string) error {
 	delete(b.wsPreserve, wsID)
 	delete(b.wsNormalized, wsID)
 	delete(b.wsCaptureRepoHeads, wsID)
+	delete(b.noKeep, wsID)
 	b.mu.Unlock()
 	if !ok || ref.Cell == 0 {
 		if b.mgr != nil {
@@ -1885,10 +1890,11 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 	defer boot.(*sync.Mutex).Unlock()
 	if c, err := b.mgr.ClientFor(wsID); err == nil {
 		st, serr := b.mgr.Status(ctx, wsID)
+		var health *guestdv1.HealthResponse
 		var healthErr error
 		if serr == nil && st.Running {
 			hctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_, healthErr = c.Health(hctx)
+			health, healthErr = c.Health(hctx)
 			cancel()
 		}
 		switch {
@@ -1916,6 +1922,9 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 			delete(b.wsNormalized, wsID)
 			delete(b.wsCaptureRepoHeads, wsID)
 			b.mu.Unlock()
+			if !want.NoWait && healthErr == nil && !health.GetHotbedKeep() {
+				b.giveKeep(ctx, b.mgr.Get(wsID))
+			}
 			return c, nil
 		}
 	}
