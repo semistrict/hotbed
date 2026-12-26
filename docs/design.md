@@ -403,9 +403,10 @@ while `host`-runtime workspaces run directly on macOS.
   The worker's own samples say how much CPU each VM used, and the profiler inside each says on what;
   `profiler.MergeNode` scales the second to the first and adds up by program across all VMs, so
   every sample counts once. A guest's own counts can't be added as they are: its clock runs on
-  while its vCPUs wait for a CPU. A VM stops as its command ends, so the worker reads its profile
-  just before (`vm.Manager.SetBeforeStop`) and keeps it as long as the node's 30-minute ring has
-  its time.
+  while its vCPUs wait for a CPU. A VM stops as its command ends, or is killed, and one whose
+  command takes all its CPU answers late, so the worker reads each VM's profile every two minutes
+  and just before it stops (`vm.Manager.SetBeforeStop`), and keeps the last one as long as the
+  node's 30-minute ring has its time.
 
 ## Getting code in
 

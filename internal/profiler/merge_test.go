@@ -282,12 +282,12 @@ func TestAdmitVMRefusesMadeUpProfiles(t *testing.T) {
 
 // Whether a VM ran in the time asked for does not change as it stops: its kept
 // profile counts by whole buckets, as its ring did.
-func TestStoppedVMRanWhenItsRingSaysSo(t *testing.T) {
+func TestKeptVMRanWhenItsRingSaysSo(t *testing.T) {
 	at := time.UnixMilli(bucketOf(mergeStart.UnixMilli())).Add(2 * time.Second)
 	s := NewStore(20)
 	recordTimes(s, 1, Sample{Timestamp: at, Comm: "a", Frames: native("fn")})
 	recordTimes(s, 1, Sample{Timestamp: at.Add(20 * time.Second), Comm: "a", Frames: native("fn")})
-	var kept StoppedVMs
+	var kept VMProfiles
 	if err := kept.Keep("vm", s.QueryNode("vm", &pb.GetProfileRequest{}, mergeStatus), at); err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +305,7 @@ func TestStoppedVMRanWhenItsRingSaysSo(t *testing.T) {
 		if live := s.QueryNode("vm", req, mergeStatus).TotalSamples > 0; live != tc.want {
 			t.Errorf("%s: in its ring %v, want %v", tc.name, live, tc.want)
 		}
-		ps, err := kept.Profiles("vm", req)
+		ps, err := kept.Profiles("vm", nil, req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -317,8 +317,8 @@ func TestStoppedVMRanWhenItsRingSaysSo(t *testing.T) {
 
 // A stopped VM's profile is kept as long as its node has its time, each boot's
 // where it falls in the time asked for, within a bound in all.
-func TestStoppedVMs(t *testing.T) {
-	var kept StoppedVMs
+func TestVMProfiles(t *testing.T) {
+	var kept VMProfiles
 	profileAt := func(at time.Time, fn string) *pb.CommandProfile {
 		s := NewStore(20)
 		recordTimes(s, 2, Sample{Timestamp: at, Comm: "a", Frames: native(fn)})
@@ -332,7 +332,7 @@ func TestStoppedVMs(t *testing.T) {
 	}
 	read := func(id string, req *pb.GetProfileRequest) []string {
 		t.Helper()
-		ps, err := kept.Profiles(id, req)
+		ps, err := kept.Profiles(id, nil, req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -354,8 +354,49 @@ func TestStoppedVMs(t *testing.T) {
 	if got, want := read("vm1", &pb.GetProfileRequest{Query: "first"}), []string{"a;first 2"}; !slices.Equal(got, want) {
 		t.Errorf("vm1's first = %q, want %q", got, want)
 	}
-	keep("vm3", "late", mergeStart.Add(keepStoppedVMs+5*time.Minute))
+	keep("vm3", "late", mergeStart.Add(keepVMs+5*time.Minute))
 	if got := append(read("vm2", &pb.GetProfileRequest{}), read("vm1", &pb.GetProfileRequest{})...); !slices.Equal(got, []string{"a;second 2"}) {
-		t.Errorf("after %v = %q, want only what stopped since", keepStoppedVMs, got)
+		t.Errorf("after %v = %q, want only what stopped since", keepVMs, got)
+	}
+}
+
+// A VM read again while it is up replaces what was kept of that boot, and what
+// it answers now stands for both; an earlier boot's stays beside it.
+func TestVMProfilesOneForEachBoot(t *testing.T) {
+	var kept VMProfiles
+	read := func(fn string, from, to time.Duration) *pb.CommandProfile {
+		s := NewStore(20)
+		for _, at := range []time.Duration{from, to} {
+			recordTimes(s, 1, Sample{Timestamp: mergeStart.Add(at), Comm: "a", Frames: native(fn)})
+		}
+		return s.QueryNode("vm", &pb.GetProfileRequest{}, mergeStatus)
+	}
+	profiles := func(live *pb.CommandProfile) []string {
+		t.Helper()
+		ps, err := kept.Profiles("vm", live, &pb.GetProfileRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, p := range ps {
+			out = append(out, folded(p)...)
+		}
+		return out
+	}
+	for _, p := range []*pb.CommandProfile{
+		read("first_boot", 0, time.Minute),
+		read("early", 3*time.Minute, 5*time.Minute),
+		// Its ring has let go of its first bucket since.
+		read("later", 4*time.Minute, 7*time.Minute),
+	} {
+		if err := kept.Keep("vm", p, mergeStart.Add(8*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := profiles(nil), []string{"a;first_boot 2", "a;later 2"}; !slices.Equal(got, want) {
+		t.Errorf("while it does not answer = %q, want %q", got, want)
+	}
+	if got, want := profiles(read("now", 4*time.Minute, 8*time.Minute)), []string{"a;first_boot 2", "a;now 2"}; !slices.Equal(got, want) {
+		t.Errorf("as it answers = %q, want %q", got, want)
 	}
 }

@@ -187,10 +187,14 @@ func (s *Store) QueryNode(node string, req *pb.GetProfileRequest, status *pb.Pro
 		StatusNote: status.GetError(),
 		SampleHz:   s.sampleHz,
 	}
-	stacks := flame.Stacks{}
 	types := map[string]bool{}
 	vms := map[string]int64{}
 	s.mu.RLock()
+	most := 0
+	for _, b := range s.nodeBuckets {
+		most += len(b.stacks)
+	}
+	stacks := make(flame.Stacks, most)
 	for _, b := range s.nodeBuckets {
 		if !inWindow(req, b.t, bucketDurationMs) {
 			continue
@@ -224,12 +228,11 @@ func (s *Store) QueryNode(node string, req *pb.GetProfileRequest, status *pb.Pro
 
 	slices.SortFunc(raw.Buckets, func(a, b *pb.ProfileBucket) int { return cmp.Compare(a.T, b.T) })
 	raw.FrameTypes = sortedKeys(types)
-	raw.Stacks = stacks.Folded()
 	for id, n := range vms {
 		raw.Vms = append(raw.Vms, &pb.ProfileVM{Id: id, Samples: n})
 	}
 	sortVMs(raw.Vms)
-	return selectNode(raw, req)
+	return selectNode(raw, stacks, req)
 }
 
 // sortVMs puts the VMs that used most first.
@@ -239,38 +242,32 @@ func sortVMs(vms []*pb.ProfileVM) {
 	})
 }
 
-// selectNode is raw, a node's profile, with only the stacks req's filters
-// take, and the functions in those.
-func selectNode(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandProfile {
+// selectNode is raw, a node's profile, with those of stacks, which name its
+// frames, that req's filters take, and the functions in those.
+func selectNode(raw *pb.CommandProfile, stacks flame.Stacks, req *pb.GetProfileRequest) *pb.CommandProfile {
 	filter := newStackFilter(raw.Frames, req)
 	out := nodeHeader(raw)
-	var taken []flame.Weighted
+	taken := make([]flame.Weighted, 0, len(stacks))
 	var fns flame.Functions
 	comms := map[string]float64{}
-	var key []byte
-	for _, st := range raw.Stacks {
-		// Every program is listed, also those the filters leave out, for the
-		// next query to pick from.
-		comms[st.Comm] += 0
-		if !filter.takes(st) {
+	var ids []uint32
+	for k, n := range stacks {
+		ids = ids[:0]
+		flame.ForEachID(k.Frames, func(id uint32) { ids = append(ids, id) })
+		if !filter.takes(ids, k.LeafType, k.Comm) {
+			// Listed all the same, for the next query to pick from.
+			comms[k.Comm] += 0
 			continue
 		}
-		comms[st.Comm] += float64(st.Samples)
-		out.MatchedSamples += st.Samples
-		if st.LeafType == "kernel" {
-			out.KernelSamples += st.Samples
+		comms[k.Comm] += float64(n)
+		out.MatchedSamples += n
+		if k.LeafType == "kernel" {
+			out.KernelSamples += n
 		} else {
-			out.UserSamples += st.Samples
+			out.UserSamples += n
 		}
-		fns.Add(st.Frames, st.Samples)
-		key = key[:0]
-		for _, id := range st.Frames {
-			key = flame.AppendID(key, id)
-		}
-		taken = append(taken, flame.Weighted{
-			StackKey: flame.StackKey{Frames: string(key), LeafType: st.LeafType, Comm: st.Comm},
-			Samples:  float64(st.Samples),
-		})
+		fns.Add(ids, n)
+		taken = append(taken, flame.Weighted{StackKey: k, Samples: float64(n)})
 	}
 	out.Comms = rankComms(comms)
 	return fillNode(out, raw.Frames, taken, fns.Top(raw.Frames, out.MatchedSamples), raw.Buckets, req)

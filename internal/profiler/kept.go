@@ -6,29 +6,31 @@ import (
 	"sync"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/flame"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
 const (
-	// A node's ring still has the time of a VM that stopped this long ago.
-	keepStoppedVMs = defaultMaxNodeBuckets * bucketDurationMs * time.Millisecond
-	// maxKeptVMBytes bounds what is kept of stopped VMs, encoded.
+	// A node's ring still has the time a VM used up to this long ago.
+	keepVMs = defaultMaxNodeBuckets * bucketDurationMs * time.Millisecond
+	// maxKeptVMBytes bounds what is kept of VMs, encoded.
 	maxKeptVMBytes = 32 << 20
 	// VMStacks is how many stacks to ask a VM's profile for, to merge it with
 	// others or keep it: enough that few are cut.
 	VMStacks = 2000
 )
 
-// StoppedVMs keeps the profiles of VMs that stopped for as long as their
-// node's ring has the time they used: a VM's profile is inside it, and it
-// stops as soon as its command ends. The zero StoppedVMs is ready to use.
-type StoppedVMs struct {
+// VMProfiles keeps the last profile read of each boot of a node's VMs, for as
+// long as the node's ring has the time they used. A VM's own is inside it: gone
+// once it stops or is killed, and slow to come while its command takes all its
+// CPU. The zero VMProfiles is ready to use.
+type VMProfiles struct {
 	mu    sync.Mutex
-	vms   []stoppedVM // the one that stopped first, first
+	vms   []keptVM // the one read first, first
 	bytes int
 }
 
-type stoppedVM struct {
+type keptVM struct {
 	id                 string
 	at                 time.Time
 	startedAt, endedAt int64  // when it was first and last sampled
@@ -37,13 +39,18 @@ type stoppedVM struct {
 
 // sampledIn reports whether the VM was sampled in the time req asks for, to the
 // bucket, as its own ring would judge while it was up.
-func (vm *stoppedVM) sampledIn(req *pb.GetProfileRequest) bool {
+func (vm *keptVM) sampledIn(req *pb.GetProfileRequest) bool {
 	first, last := bucketOf(vm.startedAt), bucketOf(vm.endedAt)
 	return inWindow(req, first, last-first+bucketDurationMs)
 }
 
-// Keep keeps p, all that VM id's profiler saw until it stopped just now.
-func (s *StoppedVMs) Keep(id string, p *pb.CommandProfile, now time.Time) error {
+// sameBoot reports whether p, read of the same VM later, is of the same boot:
+// a VM's profiler starts over with it.
+func (vm *keptVM) sameBoot(p *pb.CommandProfile) bool { return p.StartedAt <= vm.endedAt }
+
+// Keep keeps p, all that VM id's profiler has seen by now, in place of what was
+// kept of the same boot.
+func (s *VMProfiles) Keep(id string, p *pb.CommandProfile, now time.Time) error {
 	if p.GetTotalSamples() == 0 {
 		return nil
 	}
@@ -53,10 +60,14 @@ func (s *StoppedVMs) Keep(id string, p *pb.CommandProfile, now time.Time) error 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.vms = append(s.vms, stoppedVM{id: id, at: now, startedAt: p.StartedAt, endedAt: p.UpdatedAt, profile: enc})
-	s.bytes += len(enc)
+	s.vms = slices.DeleteFunc(s.vms, func(vm keptVM) bool { return vm.id == id && vm.sameBoot(p) })
+	s.vms = append(s.vms, keptVM{id: id, at: now, startedAt: p.StartedAt, endedAt: p.UpdatedAt, profile: enc})
+	s.bytes = 0
+	for _, vm := range s.vms {
+		s.bytes += len(vm.profile)
+	}
 	drop := 0
-	for drop < len(s.vms) && (now.Sub(s.vms[drop].at) > keepStoppedVMs || s.bytes > maxKeptVMBytes) {
+	for drop < len(s.vms) && (now.Sub(s.vms[drop].at) > keepVMs || s.bytes > maxKeptVMBytes) {
 		s.bytes -= len(s.vms[drop].profile)
 		drop++
 	}
@@ -64,14 +75,16 @@ func (s *StoppedVMs) Keep(id string, p *pb.CommandProfile, now time.Time) error 
 	return nil
 }
 
-// Profiles is what req asks of VM id's profiles, one for each time it ran and
-// stopped in the time req asks for. A profile does not say which stacks were
-// sampled when, so one that only partly falls in that time counts whole.
-func (s *StoppedVMs) Profiles(id string, req *pb.GetProfileRequest) ([]*pb.CommandProfile, error) {
+// Profiles is what req asks of VM id's profiles, one for each time it booted in
+// the time req asks for. live is what the VM itself just answered to req, nil if
+// it did not, and stands for its boot. A kept profile does not say which stacks
+// were sampled when, so one that only partly falls in that time counts whole.
+func (s *VMProfiles) Profiles(id string, live *pb.CommandProfile, req *pb.GetProfileRequest) ([]*pb.CommandProfile, error) {
+	answered := live.GetTotalSamples() > 0
 	s.mu.Lock()
 	var found [][]byte
 	for _, vm := range s.vms {
-		if vm.id == id && vm.sampledIn(req) {
+		if vm.id == id && vm.sampledIn(req) && !(answered && vm.sameBoot(live)) {
 			found = append(found, vm.profile)
 		}
 	}
@@ -83,9 +96,26 @@ func (s *StoppedVMs) Profiles(id string, req *pb.GetProfileRequest) ([]*pb.Comma
 			return nil, fmt.Errorf("read the kept profile of VM %s: %w", id, err)
 		}
 		if !newStackFilter(p.Frames, req).all() {
-			p = selectNode(p, req)
+			p = selectNode(p, keyed(p.Stacks), req)
 		}
 		out = append(out, p)
 	}
+	if answered {
+		out = append(out, live)
+	}
 	return out, nil
+}
+
+// keyed is stacks by what they are, naming the same frames.
+func keyed(stacks []*pb.FoldedStack) flame.Stacks {
+	out := make(flame.Stacks, len(stacks))
+	var key []byte
+	for _, st := range stacks {
+		key = key[:0]
+		for _, id := range st.Frames {
+			key = flame.AppendID(key, id)
+		}
+		out[flame.StackKey{Frames: string(key), LeafType: st.LeafType, Comm: st.Comm}] += st.Samples
+	}
+	return out
 }

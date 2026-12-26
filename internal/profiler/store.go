@@ -579,17 +579,19 @@ func newStackFilter(frames []*pb.ProfileFrame, req *pb.GetProfileRequest) *stack
 // all reports whether the filter takes every stack.
 func (f *stackFilter) all() bool { return f.query == "" && f.frameType == "" && f.comm == "" }
 
-func (f *stackFilter) takes(st *pb.FoldedStack) bool {
+// takes reports whether the request asks for the stack of these frames, root
+// first, sampled in comm with a leaf of leafType.
+func (f *stackFilter) takes(frames []uint32, leafType, comm string) bool {
 	anyFrame := func(take []bool) bool {
-		return slices.ContainsFunc(st.Frames, func(id uint32) bool { return int(id) < len(take) && take[id] })
+		return slices.ContainsFunc(frames, func(id uint32) bool { return int(id) < len(take) && take[id] })
 	}
-	if f.comm != "" && st.Comm != f.comm {
+	if f.comm != "" && comm != f.comm {
 		return false
 	}
-	if f.frameType != "" && strings.ToLower(st.LeafType) != f.frameType && !anyFrame(f.typed) {
+	if f.frameType != "" && strings.ToLower(leafType) != f.frameType && !anyFrame(f.typed) {
 		return false
 	}
-	return f.query == "" || anyFrame(f.queried) || strings.Contains(strings.ToLower(st.Comm), f.query)
+	return f.query == "" || anyFrame(f.queried) || strings.Contains(strings.ToLower(comm), f.query)
 }
 
 // summarize filters raw's stacks and buckets as req asks, ranks the stacks
@@ -665,7 +667,7 @@ func summarize(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandPro
 	var fns flame.Functions
 	for _, cand := range candidates {
 		st := cand.stack
-		if !filter.takes(st) {
+		if !filter.takes(st.Frames, st.LeafType, st.Comm) {
 			continue
 		}
 		matchedStacks = append(matchedStacks, cand)

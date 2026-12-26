@@ -1297,9 +1297,9 @@ func TestVMCommandInspectTraceSampleDiagnoseAndProfile(t *testing.T) {
 		t.Fatalf("NodeProfile(query=hot_loop) = %q, want %q", stacks, ranInVM)
 	}
 
-	// The VM's profile is inside it. Kept as the VM stops, it still says what
+	// The VM's profile is inside it. Kept while the VM is up, it still says what
 	// ran once the VM cannot be asked, and is not counted twice meanwhile.
-	eng.keepVMProfile(ctx, wsID)
+	eng.keepVMProfiles(ctx)
 	if _, stacks := nodeProfile(&pb.GetProfileRequest{Comm: "python3"}); !slices.Equal(stacks, []string{ranInVM}) {
 		t.Fatalf("NodeProfile with the VM's profile kept = %q, want %q", stacks, ranInVM)
 	}

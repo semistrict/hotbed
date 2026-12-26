@@ -35,7 +35,7 @@ func (s Stacks) Folded() []*pb.FoldedStack {
 // in (its total, a recursive function's counted once a stack) and those it
 // was the leaf of (its self). The zero Functions is empty and ready to use.
 type Functions struct {
-	byID    map[uint32]int
+	byID    []int32 // by frame index, one more than its entry's, 0 for none
 	entries []funcEntry
 	gen     uint64
 }
@@ -51,20 +51,18 @@ func (f *Functions) Add(ids []uint32, n int64) {
 	if len(ids) == 0 {
 		return
 	}
-	if f.byID == nil {
-		f.byID = make(map[uint32]int, len(ids))
+	if n := int(slices.Max(ids)) + 1; n > len(f.byID) {
+		f.byID = append(f.byID, make([]int32, n-len(f.byID))...)
 	}
 	f.gen++
 	gen := f.gen
 	last := len(ids) - 1
 	for i, id := range ids {
-		idx, ok := f.byID[id]
-		if !ok {
-			idx = len(f.entries)
-			f.byID[id] = idx
+		if f.byID[id] == 0 {
 			f.entries = append(f.entries, funcEntry{id: id})
+			f.byID[id] = int32(len(f.entries))
 		}
-		e := &f.entries[idx]
+		e := &f.entries[f.byID[id]-1]
 		if e.lastGen != gen {
 			e.lastGen = gen
 			e.total += n

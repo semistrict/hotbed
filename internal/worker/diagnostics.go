@@ -455,24 +455,24 @@ func (e *Engine) vmWorkspaceIDs() []string {
 	return ids
 }
 
+// vmProfileTimeout is how long NodeProfile waits for a VM's profiler, before it
+// takes what keepVMProfiles last read of it.
+const vmProfileTimeout = 2 * time.Second
+
 // vmProfile is what VM id's own profiler saw of what req asks for: the VM that
 // is up now, and those it had before.
 func (e *Engine) vmProfile(ctx context.Context, id string, req *pb.GetProfileRequest) profiler.VMProfile {
-	out := profiler.VMProfile{ID: id}
-	kept, err := e.stoppedVMs.Profiles(id, req)
-	if err != nil {
-		slog.Error("read a stopped VM's profile", "vm", id, "err", err)
-	}
-	out.Profiles = kept
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, vmProfileTimeout)
 	defer cancel()
+	out := profiler.VMProfile{ID: id}
 	live, err := e.queryVMProfile(ctx, id, req)
 	if err != nil {
 		out.Note = err.Error()
-		return out
+	} else {
+		out.Note = live.StatusNote
 	}
-	if out.Note = live.StatusNote; live.TotalSamples > 0 {
-		out.Profiles = append(out.Profiles, live)
+	if out.Profiles, err = e.vmProfiles.Profiles(id, live, req); err != nil {
+		slog.Error("read a VM's kept profile", "vm", id, "err", err)
 	}
 	return out
 }
@@ -495,13 +495,44 @@ func (e *Engine) queryVMProfile(ctx context.Context, id string, req *pb.GetProfi
 	return p, nil
 }
 
-// keepVMProfile keeps what ran in VM id, about to stop, for its node's profile.
-func (e *Engine) keepVMProfile(ctx context.Context, id string) {
+// keepVMProfile keeps what ran in VM id until now for its node's profile.
+func (e *Engine) keepVMProfile(ctx context.Context, id string) error {
 	p, err := e.queryVMProfile(ctx, id, &pb.GetProfileRequest{Limit: profiler.VMStacks})
-	if err == nil {
-		err = e.stoppedVMs.Keep(id, p, e.now())
-	}
 	if err != nil {
-		slog.Warn("a VM stops without its profile", "vm", id, "err", err)
+		return err
+	}
+	return e.vmProfiles.Keep(id, p, e.now())
+}
+
+// keepStoppingVMProfile keeps what ran in VM id, about to stop.
+func (e *Engine) keepStoppingVMProfile(ctx context.Context, id string) {
+	if err := e.keepVMProfile(ctx, id); err != nil {
+		slog.Warn("a VM stops without its last minutes' profile", "vm", id, "err", err)
+	}
+}
+
+// keepVMProfiles keeps what ran in each VM that is up, so that one too busy to
+// answer when asked, or killed, still says what it did. The node's own samples
+// say how long it ran, so what is kept may lag behind. A VM booted for a
+// measurement is left alone: reading its profile takes its CPU.
+func (e *Engine) keepVMProfiles(ctx context.Context) {
+	if !e.keepingVMs.TryLock() {
+		return
+	}
+	defer e.keepingVMs.Unlock()
+	for _, id := range e.vmWorkspaceIDs() {
+		if e.cfg.VM != nil && e.cfg.VM.MeasuredVM(id) {
+			continue
+		}
+		vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		err := e.keepVMProfile(vctx, id)
+		cancel()
+		if err != nil {
+			// Most often it has no VM up now.
+			slog.Debug("could not read a VM's profile", "vm", id, "err", err)
+		}
+		if ctx.Err() != nil {
+			return
+		}
 	}
 }

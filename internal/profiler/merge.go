@@ -157,7 +157,7 @@ func (m *nodeMerge) addUnknown(id string, samples float64) {
 		Stacks: []*pb.FoldedStack{{Frames: []uint32{0, 1}, Samples: 1, LeafType: "unknown", Comm: noProfile}},
 		Comms:  []string{noProfile},
 	}
-	if newStackFilter(p.Frames, m.req).takes(p.Stacks[0]) {
+	if st := p.Stacks[0]; newStackFilter(p.Frames, m.req).takes(st.Frames, st.LeafType, st.Comm) {
 		p.MatchedSamples = 1
 		p.TopFunctions = []*pb.ProfileFunction{{Frame: 0, TotalSamples: 1}, {Frame: 1, SelfSamples: 1, TotalSamples: 1}}
 	} else {
