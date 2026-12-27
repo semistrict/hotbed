@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeConsoleStream struct {
@@ -48,6 +49,9 @@ type fakeMachinedClient struct {
 	startErr     error
 	startErrFn   func(attempt int) error
 	vsockForName func(name string) string
+	// predatesPauseExits is a machined built before
+	// MachineSpec.disable_pause_exits, which drops it.
+	predatesPauseExits bool
 }
 
 func newFakeMachinedClient() *fakeMachinedClient {
@@ -62,9 +66,14 @@ func (f *fakeMachinedClient) CreateMachine(_ context.Context, req *machinedv1.Cr
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "CreateMachine:"+req.GetName())
 	f.createReqs = append(f.createReqs, req)
+	spec := req.GetSpec()
+	if f.predatesPauseExits {
+		spec = proto.CloneOf(spec)
+		spec.DisablePauseExits = false
+	}
 	m := &machinedv1.Machine{
 		Name:   req.GetName(),
-		Spec:   req.GetSpec(),
+		Spec:   spec,
 		Status: &machinedv1.MachineStatus{State: machinedv1.MachineState_MACHINE_STATE_CREATED},
 	}
 	f.machines[req.GetName()] = m
@@ -278,6 +287,40 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		}
 		if !fc.createReqs[0].GetSpec().GetNestedVirtualization() {
 			t.Fatal("native Linux VM lost requested KVM")
+		}
+	})
+	t.Run("a VM for nested guests boots without exits at PAUSE, or not at all", func(t *testing.T) {
+		boot := func(fc *fakeMachinedClient, id string, disable bool) error {
+			vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemMigrator{}, t.TempDir()))
+			dir := t.TempDir()
+			t.Cleanup(func() { vmm.stopConsole("hotbed-vm-" + id) })
+			_, err := vmm.Boot(ctx, Machine{ID: id, Unit: "hotbed-vm-" + id, Dir: dir, ConsoleLog: filepath.Join(dir, "console.log")},
+				LaunchSpec{ID: id, CellHostPath: "1/42", VCPUs: 2, MemMiB: 2048, DisablePauseExits: disable},
+				Config{KernelPath: kernelPath, GuestdBin: guestdPath, NestedKVM: true})
+			return err
+		}
+		for _, disable := range []bool{false, true} {
+			fc := newFakeMachinedClient()
+			if err := boot(fc, "ws-pause", disable); err != nil {
+				t.Fatal(err)
+			}
+			if got := fc.createReqs[0].GetSpec().GetDisablePauseExits(); got != disable {
+				t.Errorf("DisablePauseExits = %v, want %v", got, disable)
+			}
+		}
+		old := newFakeMachinedClient()
+		old.predatesPauseExits = true
+		if err := boot(old, "ws-old", false); err != nil {
+			t.Errorf("a VM that asks nothing new of an older machined: %v", err)
+		}
+		if err := boot(old, "ws-old-kvm", true); !errors.Is(err, ErrPauseExitsNotSupported) {
+			t.Errorf("an older machined: %v, want ErrPauseExitsNotSupported", err)
+		}
+		if len(old.startReqs) != 1 {
+			t.Errorf("%d machines started, want only the one that asked nothing", len(old.startReqs))
+		}
+		if _, left := old.machines["hotbed-vm-ws-old-kvm"]; left {
+			t.Error("the refused machine was left behind")
 		}
 	})
 	t.Run("linux disables nested virt, leaves DAX window 0, clamps vCPUs, stages external kernel", func(t *testing.T) {

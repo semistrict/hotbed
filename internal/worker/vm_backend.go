@@ -1966,6 +1966,8 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 		VCPUs:         want.VCPUs,
 		MemMiB:        want.MemMiB,
 		BenchCPUs:     want.BenchCPUs,
+
+		DisablePauseExits: want.DisablePauseExits,
 	})
 	if err != nil {
 		return nil, err
@@ -1994,14 +1996,23 @@ func (b *VMBackend) MeasuredVM(wsID string) bool {
 }
 
 // bootDiffers reports whether wsID's running VM booted otherwise than a
-// non-zero field of boot asks: another size, or not on its measurement CPUs.
+// non-zero field of boot asks: another size, not on its measurement CPUs, or
+// not for VMs of its own.
 func (b *VMBackend) bootDiffers(wsID string, boot unit.VMBoot) bool {
 	inst := b.mgr.Get(wsID)
 	if inst == nil {
 		return false
 	}
 	return (boot.VCPUs > 0 && inst.VCPUs != boot.VCPUs) || (boot.MemMiB > 0 && inst.MemMiB != boot.MemMiB) ||
-		(boot.BenchCPUs != "" && inst.BenchCPUs != boot.BenchCPUs)
+		(boot.BenchCPUs != "" && inst.BenchCPUs != boot.BenchCPUs) ||
+		(boot.DisablePauseExits && !inst.DisablePauseExits)
+}
+
+// disablePauseExits says whether the VM of a run placed as pl asks boots
+// without exits at its PAUSEs (vm.LaunchSpec): one that runs VMs of its own
+// (--kvm). Only amd64 has them.
+func disablePauseExits(pl *pb.Placement) bool {
+	return pl.GetKvm() && goruntime.GOARCH == "amd64"
 }
 
 // benchSuffix is how boot's measurement CPUs read after its size: "" for

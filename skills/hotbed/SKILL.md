@@ -384,6 +384,11 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
 - Use `hotbed run --kvm -- …` for nested guests. Placement requires a worker that
   exposes KVM in the workspace VM. On Linux amd64 this requires a worker configured
   with `vm.nestedKvm` and a compatible machined enforcing the 512 GiB DAX limit. Keep `--arch amd64` if the guest requires x86.
+  On amd64 the workspace VM of a `--kvm` run also boots with the host's exits at `PAUSE` turned off, so
+  that a guest of yours that asks to exit at every `PAUSE` (a deterministic simulator counting them) gets
+  every one: on AMD, a host kernel before Linux 7.1 loses some otherwise. Runs without `--kvm` keep those
+  exits, so they reach the nested guest unreliably, and going from one kind of run to the other in a
+  workspace reboots its VM.
 - `--bench` runs it as a **measurement**, for numbers you will compare (benchmarks, timings).
   Inside the command, including in a VM, `HOTBED_BENCH=1` marks a measurement. Ordinary commands leave it unset.
   A measurement waits for any other measurement on the node to end and for running work to fit beside it, then
