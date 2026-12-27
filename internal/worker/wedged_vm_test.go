@@ -373,7 +373,7 @@ func TestVMBackendEnsureVMRebootsWarmVMWhenGuestdUnreachable(t *testing.T) {
 		t.Fatalf("EnsureVM did not reboot wedged warm VM: firstBoot=%v second=%+v", firstBoot, secondInst)
 	}
 	b.mu.Lock()
-	gotCell := b.wsCells["ws-wedge"]
+	gotCell := b.disks["ws-wedge"].ref
 	b.mu.Unlock()
 	if gotCell.Cell != cell.GetCell() {
 		t.Fatalf("workspace disk cell changed across wedged VM reboot: got %d, want %d", gotCell.Cell, cell.GetCell())

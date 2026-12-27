@@ -418,10 +418,10 @@ func TestVMBackendPrepareWorkspaceIdempotentAndGuardsLiveVM(t *testing.T) {
 
 	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
 
-	// Seed a stale wsCells entry with NO live VM: PrepareWorkspace must delete it
+	// Seed a stale disk with NO live VM: PrepareWorkspace must delete it
 	// before forking a fresh cell.
 	api.cells[999] = true
-	b.wsCells["uhuvox5f"] = cladefs.CellRef{Tenant: 1, Cell: 999, HostPath: cladefs.FormatCellID(1, 999)}
+	b.disks["uhuvox5f"] = workspaceDisk{ref: cladefs.CellRef{Tenant: 1, Cell: 999, HostPath: cladefs.FormatCellID(1, 999)}}
 	cell, err := b.PrepareWorkspace(ctx, "uhuvox5f", baseRef, 1, false)
 	if err != nil {
 		t.Fatalf("PrepareWorkspace with stale cell failed: %v", err)
@@ -509,7 +509,7 @@ func TestEngineSweepOrphansAndPeriodicReconcileVMZombies(t *testing.T) {
 	fl.running["hotbed-vm-ws-released"] = true
 	fl.mu.Unlock()
 	api.cells[500] = true
-	vmb.wsCells["ws-released"] = cladefs.CellRef{Tenant: 1, Cell: 500, HostPath: cladefs.FormatCellID(1, 500)}
+	vmb.disks["ws-released"] = workspaceDisk{ref: cladefs.CellRef{Tenant: 1, Cell: 500, HostPath: cladefs.FormatCellID(1, 500)}}
 
 	// Restart engine with VMBackend: NewEngine runs sweepOrphans -> reconcileVMOrphans(startup=true).
 	e2, err := NewEngine(ctx, EngineConfig{
@@ -811,7 +811,7 @@ func TestVMBackendPrepareWorkspaceWithBootBoundsHungFork(t *testing.T) {
 func TestFileAccessDoesNotQueueForGuestMemory(t *testing.T) {
 	t.Parallel()
 	b, _ := newTestVMBackend(t, newStrictVMCladefsClient(), newFakeVMLauncher())
-	b.wsCells["idle"] = cladefs.CellRef{Tenant: 1, Cell: 999, HostPath: cladefs.FormatCellID(1, 999)}
+	b.disks["idle"] = workspaceDisk{ref: cladefs.CellRef{Tenant: 1, Cell: 999, HostPath: cladefs.FormatCellID(1, 999)}}
 	b.mgr.SetMemoryBudget(65536)
 	release, wait, _ := b.mgr.TryReserveBoot("busy", 65536)
 	if release == nil {

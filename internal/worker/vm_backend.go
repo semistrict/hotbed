@@ -50,14 +50,10 @@ type VMBackend struct {
 
 	mu           sync.Mutex
 	cfg          statedir.VMConfig
-	hostVCPUs    int                        // host-derived default vCPUs when cfg.VCPUs == 0
-	hostMemMiB   int                        // host-derived default guest RAM (MiB) when cfg.MemMiB == 0
-	wsCells      map[string]cladefs.CellRef // wsID -> forked cell ref
-	wsCapture    map[string]bool            // wsID -> true while cell is a bucket-backed uncaptured cell on cladefsd
-	wsPreserve         map[string]bool                 // wsID -> true when an uncaptured bucket cell must be dropped locally (never deleted from R2) on release
-	wsNormalized       map[string]uint64               // wsID -> cell ID whose /work ownership was normalized on clean StopVMForCapture (cleared on boot/normal stop/cell change)
-	wsCaptureRepoHeads map[string][]*guestdv1.RepoHead // wsID -> repo HEADs probed by guestd on clean StopVMForCapture (cleared alongside wsNormalized)
-	activeBuilds       map[string]struct{}             // in-flight base-* / prov-* VM IDs owned by this worker
+	hostVCPUs    int                      // host-derived default vCPUs when cfg.VCPUs == 0
+	hostMemMiB   int                      // host-derived default guest RAM (MiB) when cfg.MemMiB == 0
+	disks        map[string]workspaceDisk // by workspace ID (disk, setDisk)
+	activeBuilds map[string]struct{}      // in-flight base-* / prov-* VM IDs owned by this worker
 	// noKeep is the VMs that could not be given hotbed-keep (giveKeep), and
 	// when each booted.
 	noKeep map[string]time.Time
@@ -76,6 +72,62 @@ type VMBackend struct {
 	ensureOSBaseImage func(ctx context.Context, req *pb.EnsureOSBaseImageRequest) (*pb.CladefsCell, error)
 }
 
+// workspaceDisk is the cell a workspace's VM runs on.
+type workspaceDisk struct {
+	ref cladefs.CellRef
+	// bucket says the cell is kept in the bucket, not on this host only.
+	bucket bool
+	// preserve says the cell, one in the bucket not captured yet, is to stay
+	// there on release, to resume from: only its local copy is dropped.
+	preserve bool
+	// normalized says the VM's last stop, for a capture, gave /work's files
+	// their owner, and repoHeads what it found /work's repos at. A boot or any
+	// other stop ends both (b.unnormalize).
+	normalized bool
+	repoHeads  []*guestdv1.RepoHead
+}
+
+// disk is the disk recorded for workspace wsID, and whether there is one.
+func (b *VMBackend) disk(wsID string) (workspaceDisk, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d, ok := b.disks[wsID]
+	return d, ok && d.ref.Cell != 0
+}
+
+func (b *VMBackend) setDisk(wsID string, d workspaceDisk) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.disks == nil {
+		b.disks = map[string]workspaceDisk{}
+	}
+	b.disks[wsID] = d
+}
+
+// takeDisk forgets workspace wsID's disk, and returns it.
+func (b *VMBackend) takeDisk(wsID string) (workspaceDisk, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d, ok := b.disks[wsID]
+	delete(b.disks, wsID)
+	return d, ok && d.ref.Cell != 0
+}
+
+// updateDisk changes workspace wsID's disk, if it has one.
+func (b *VMBackend) updateDisk(wsID string, change func(*workspaceDisk)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if d, ok := b.disks[wsID]; ok {
+		change(&d)
+		b.disks[wsID] = d
+	}
+}
+
+// unnormalize notes that workspace wsID's VM may change /work again.
+func (b *VMBackend) unnormalize(wsID string) {
+	b.updateDisk(wsID, func(d *workspaceDisk) { d.normalized, d.repoHeads = false, nil })
+}
+
 // SetOSBaseImageFetcher wires the controller RPC used on non-Linux hosts
 // (macOS) to fetch or trigger Linux formatting of a raw XFS OS base image cell
 // in the shared cladefs bucket.
@@ -90,13 +142,9 @@ func (b *VMBackend) SetOSBaseImageFetcher(fn func(ctx context.Context, req *pb.E
 func newVMBackend(workerDir string, cfg statedir.VMConfig) *VMBackend {
 	b := &VMBackend{
 		cfg:          cfg,
-		wsCells:      map[string]cladefs.CellRef{},
-		wsCapture:    map[string]bool{},
-		wsPreserve:         map[string]bool{},
-		wsNormalized:       map[string]uint64{},
-		wsCaptureRepoHeads: map[string][]*guestdv1.RepoHead{},
-		activeBuilds:       map[string]struct{}{},
-		noKeep:             map[string]time.Time{},
+		disks:        map[string]workspaceDisk{},
+		activeBuilds: map[string]struct{}{},
+		noKeep:       map[string]time.Time{},
 	}
 	b.cladefsCore = newCladefsCore(vmFlavor, b, workerDir)
 	b.rt = runtime.NewGuestRuntime(b)
@@ -593,11 +641,8 @@ func (b *VMBackend) Manager() *vm.Manager { return b.mgr }
 // WorkspaceCell returns the recorded cladefs disk cell for wsID and whether it
 // is already bucket-backed (true) vs host-local ephemeral (false).
 func (b *VMBackend) WorkspaceCell(wsID string) (ref cladefs.CellRef, isBucket, ok bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	ref, ok = b.wsCells[wsID]
-	isBucket = b.wsCapture[wsID]
-	return ref, isBucket, ok
+	d, ok := b.disk(wsID)
+	return d.ref, d.bucket, ok
 }
 
 // DiskCapacityBytes returns the configured default Fxfs disk cell capacity.
@@ -619,12 +664,7 @@ func (b *VMBackend) PromoteWorkspaceDiskCell(ctx context.Context, wsID string, t
 		if _, err := b.promoteAfterStop(ctx, ref.Tenant, ref.Cell, token); err != nil {
 			return cladefs.CellRef{}, fmt.Errorf("promote ephemeral disk cell %d/%d: %w", ref.Tenant, ref.Cell, err)
 		}
-		b.mu.Lock()
-		if b.wsCapture == nil {
-			b.wsCapture = map[string]bool{}
-		}
-		b.wsCapture[wsID] = true
-		b.mu.Unlock()
+		b.updateDisk(wsID, func(d *workspaceDisk) { d.bucket = true })
 	}
 	if err := b.currentStore().SyncCell(ctx, ref.Tenant, ref.Cell); err != nil {
 		return cladefs.CellRef{}, fmt.Errorf("sync disk cell %d/%d: %w", ref.Tenant, ref.Cell, err)
@@ -657,15 +697,11 @@ func (b *VMBackend) AbortWorkspaceDiskPromotion(ctx context.Context, wsID string
 // DropWorkspaceCell drops only this host's local copy of wsID's bucket-backed
 // disk cell after a target node has taken ownership of it.
 func (b *VMBackend) DropWorkspaceCell(ctx context.Context, wsID string) error {
-	b.mu.Lock()
-	ref, ok := b.wsCells[wsID]
-	delete(b.wsCells, wsID)
-	delete(b.wsCapture, wsID)
-	b.mu.Unlock()
-	if !ok || ref.Cell == 0 {
+	d, ok := b.takeDisk(wsID)
+	if !ok {
 		return nil
 	}
-	return b.currentStore().DropCell(ctx, ref.Tenant, ref.Cell)
+	return b.currentStore().DropCell(ctx, d.ref.Tenant, d.ref.Cell)
 }
 
 // ImportWorkspaceCell takes an existing bucket-backed disk cell on this target
@@ -693,16 +729,7 @@ func (b *VMBackend) ImportWorkspaceCell(ctx context.Context, wsID string, tenant
 			return cladefs.CellRef{}, fmt.Errorf("place disk cell %d/%d at token %d: %w", ref.Tenant, ref.Cell, token, err)
 		}
 	}
-	b.mu.Lock()
-	if b.wsCells == nil {
-		b.wsCells = map[string]cladefs.CellRef{}
-	}
-	if b.wsCapture == nil {
-		b.wsCapture = map[string]bool{}
-	}
-	b.wsCells[wsID] = ref
-	b.wsCapture[wsID] = true
-	b.mu.Unlock()
+	b.setDisk(wsID, workspaceDisk{ref: ref, bucket: true})
 	return ref, nil
 }
 
@@ -1350,21 +1377,8 @@ func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, b
 			return nil, fmt.Errorf("prepare ephemeral cladefs workspace %s: %w: %v", wsID, storage.ErrBusy, err)
 		}
 	}
-	b.mu.Lock()
-	staleRef, hadStale := b.wsCells[wsID]
-	stalePreserve := b.wsPreserve[wsID]
-	if hadStale {
-		delete(b.wsCells, wsID)
-		delete(b.wsCapture, wsID)
-		delete(b.wsPreserve, wsID)
-	}
-	b.mu.Unlock()
-	if hadStale && staleRef.Cell > 0 {
-		if stalePreserve {
-			if err := b.dropPreservedCell(ctx, wsID, staleRef); err != nil {
-				return nil, fmt.Errorf("clear stale preserved cladefs workspace cell %s: %w", wsID, err)
-			}
-		} else if err := b.deleteWorkspaceCell(ctx, staleRef.Tenant, staleRef.Cell); err != nil {
+	if stale, ok := b.takeDisk(wsID); ok {
+		if err := b.discardDisk(ctx, wsID, stale); err != nil {
 			return nil, fmt.Errorf("clear stale cladefs workspace cell %s: %w", wsID, err)
 		}
 	}
@@ -1387,27 +1401,12 @@ func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, b
 			return nil, fmt.Errorf("open capture workspace cell %s: %w", wsID, err)
 		}
 	}
-	b.mu.Lock()
-	if b.wsCells == nil {
-		b.wsCells = map[string]cladefs.CellRef{}
-	}
-	if b.wsCapture == nil {
-		b.wsCapture = map[string]bool{}
-	}
-	b.wsCells[wsID] = wsRef
-	if captureBase {
-		b.wsCapture[wsID] = true
-	}
-	b.mu.Unlock()
+	b.setDisk(wsID, workspaceDisk{ref: wsRef, bucket: captureBase})
 
 	if !skipBoot {
 		if _, err := b.EnsureVM(ctx, wsID, initBoot); err != nil {
 			b.cleanupCell(ctx, wsRef.Tenant, wsRef.Cell)
-			b.mu.Lock()
-			delete(b.wsCells, wsID)
-			delete(b.wsCapture, wsID)
-			delete(b.wsPreserve, wsID)
-			b.mu.Unlock()
+			b.takeDisk(wsID)
 			return nil, err
 		}
 	}
@@ -1423,16 +1422,16 @@ func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, b
 // SetPreserveCaptureCell marks whether wsID's uncaptured bucket-backed cell
 // must be preserved in R2 (synced + dropped locally, never deleted) on release.
 func (b *VMBackend) SetPreserveCaptureCell(wsID string, preserve bool) {
-	b.mu.Lock()
-	if preserve {
-		if b.wsPreserve == nil {
-			b.wsPreserve = map[string]bool{}
-		}
-		b.wsPreserve[wsID] = true
-	} else {
-		delete(b.wsPreserve, wsID)
+	b.updateDisk(wsID, func(d *workspaceDisk) { d.preserve = preserve })
+}
+
+// discardDisk ends d, which workspace wsID ran on: deleted, unless it is
+// preserved.
+func (b *VMBackend) discardDisk(ctx context.Context, wsID string, d workspaceDisk) error {
+	if d.preserve {
+		return b.dropPreservedCell(ctx, wsID, d.ref)
 	}
-	b.mu.Unlock()
+	return b.deleteWorkspaceCell(ctx, d.ref.Tenant, d.ref.Cell)
 }
 
 // dropPreservedCell flushes any remaining local writes of a resumable capture
@@ -1499,20 +1498,7 @@ func (b *VMBackend) ResumeCaptureWorkspaceWithBoot(ctx context.Context, wsID str
 			return nil, fmt.Errorf("place capture cell %d/%d at token %d: %w", ref.Tenant, ref.Cell, fencingToken, err)
 		}
 	}
-	b.mu.Lock()
-	if b.wsCells == nil {
-		b.wsCells = map[string]cladefs.CellRef{}
-	}
-	if b.wsCapture == nil {
-		b.wsCapture = map[string]bool{}
-	}
-	if b.wsPreserve == nil {
-		b.wsPreserve = map[string]bool{}
-	}
-	b.wsCells[wsID] = ref
-	b.wsCapture[wsID] = true
-	b.wsPreserve[wsID] = true
-	b.mu.Unlock()
+	b.setDisk(wsID, workspaceDisk{ref: ref, bucket: true, preserve: true})
 
 	if !skipBoot {
 		if _, err := b.EnsureVM(ctx, wsID, initBoot); err != nil {
@@ -1520,11 +1506,7 @@ func (b *VMBackend) ResumeCaptureWorkspaceWithBoot(ctx context.Context, wsID str
 			dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			_ = st.DropCell(dctx, ref.Tenant, ref.Cell)
 			dcancel()
-			b.mu.Lock()
-			delete(b.wsCells, wsID)
-			delete(b.wsCapture, wsID)
-			delete(b.wsPreserve, wsID)
-			b.mu.Unlock()
+			b.takeDisk(wsID)
 			return nil, err
 		}
 	}
@@ -1542,16 +1524,9 @@ func (b *VMBackend) ResumeCaptureWorkspaceWithBoot(ctx context.Context, wsID str
 // swaps wsID onto an ephemeral fork of the new version so subsequent commands
 // in wsID incur zero bucket traffic.
 func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project string, fencingToken uint64, meta *projectBase) (*projectBase, *pb.CladefsCell, error) {
-	b.mu.Lock()
-	cellRef, ok := b.wsCells[wsID]
-	isBucket := b.wsCapture[wsID]
-	normalized := cellRef.Cell != 0 && b.wsNormalized[wsID] == cellRef.Cell
-	var probedHeads []*guestdv1.RepoHead
-	if normalized {
-		probedHeads = b.wsCaptureRepoHeads[wsID]
-	}
-	b.mu.Unlock()
-	if !ok || cellRef.Cell == 0 {
+	d, ok := b.disk(wsID)
+	cellRef, normalized, probedHeads := d.ref, d.normalized, d.repoHeads
+	if !ok {
 		return nil, nil, fmt.Errorf("capture workspace %s: no cladefs cell recorded", wsID)
 	}
 	if b.mgr != nil {
@@ -1573,26 +1548,18 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 			probedHeads = heads
 		}
 	}
-	b.mu.Lock()
-	delete(b.wsNormalized, wsID)
-	delete(b.wsCaptureRepoHeads, wsID)
-	b.mu.Unlock()
+	b.unnormalize(wsID)
 	if meta != nil && meta.RejectDirty {
 		if dirty := dirtyProbedRepos(probedHeads); len(dirty) > 0 {
 			return nil, nil, fmt.Errorf("%w: %s", errDirtyWorkspaceCapture, strings.Join(dirty, ", "))
 		}
 	}
-	if !isBucket {
+	if !d.bucket {
 		if _, err := b.promoteAfterStop(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
 			return nil, nil, fmt.Errorf("promote ephemeral cell %d/%d for workspace %s: %w", cellRef.Tenant, cellRef.Cell, wsID, err)
 		}
 		// Cell is now bucket-backed even if versionAndSync fails below.
-		b.mu.Lock()
-		if b.wsCapture == nil {
-			b.wsCapture = map[string]bool{}
-		}
-		b.wsCapture[wsID] = true
-		b.mu.Unlock()
+		b.updateDisk(wsID, func(d *workspaceDisk) { d.bucket = true })
 	}
 	ver, err := b.versionAndSync(ctx, cellRef)
 	if err != nil {
@@ -1618,20 +1585,12 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 	}
 	ephemRef, err := b.currentStore().ForkVersion(ctx, baseRef, true)
 	if err != nil {
-		b.mu.Lock()
-		delete(b.wsCapture, wsID)
-		delete(b.wsPreserve, wsID)
-		// Never leave wsCells[wsID] pointing at the held base cell, or
-		// DeleteWorkspace would delete the newly captured base on release.
-		delete(b.wsCells, wsID)
-		b.mu.Unlock()
+		// Never leave the workspace on the held base cell, or DeleteWorkspace
+		// would delete the newly captured base on release.
+		b.takeDisk(wsID)
 		return held, nil, fmt.Errorf("fork workspace %s after base capture: %w", wsID, err)
 	}
-	b.mu.Lock()
-	b.wsCells[wsID] = ephemRef
-	delete(b.wsCapture, wsID)
-	delete(b.wsPreserve, wsID)
-	b.mu.Unlock()
+	b.setDisk(wsID, workspaceDisk{ref: ephemRef})
 	return held, &pb.CladefsCell{
 		Tenant:  ephemRef.Tenant,
 		Cell:    ephemRef.Cell,
@@ -1643,11 +1602,8 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 // PrepareWorkspaceSnapshot pre-copies sealed extents of wsID's ephemeral cell
 // to its home bucket while the VM remains live.
 func (b *VMBackend) PrepareWorkspaceSnapshot(ctx context.Context, wsID string, fencingToken uint64) (uint64, uint64, error) {
-	b.mu.Lock()
-	cellRef, ok := b.wsCells[wsID]
-	isBucket := b.wsCapture[wsID]
-	b.mu.Unlock()
-	if !ok || cellRef.Cell == 0 {
+	cellRef, isBucket, ok := b.WorkspaceCell(wsID)
+	if !ok {
 		return 0, 0, fmt.Errorf("prepare snapshot for workspace %s: no cladefs cell recorded", wsID)
 	}
 	if !isBucket {
@@ -1663,11 +1619,8 @@ func (b *VMBackend) PrepareWorkspaceSnapshot(ctx context.Context, wsID string, f
 // syncs it durably (keepLast=0), drops the local bucket copy, and either
 // detaches wsID (release=true) or swaps wsID onto a fresh ephemeral child cell.
 func (b *VMBackend) SnapshotWorkspace(ctx context.Context, wsID string, fencingToken uint64, release bool) (*workspaceSnapshotResult, error) {
-	b.mu.Lock()
-	cellRef, ok := b.wsCells[wsID]
-	isBucket := b.wsCapture[wsID]
-	b.mu.Unlock()
-	if !ok || cellRef.Cell == 0 {
+	cellRef, isBucket, ok := b.WorkspaceCell(wsID)
+	if !ok {
 		return nil, fmt.Errorf("snapshot workspace %s: no cladefs cell recorded", wsID)
 	}
 	if b.mgr != nil && b.mgr.Get(wsID) != nil {
@@ -1687,12 +1640,7 @@ func (b *VMBackend) SnapshotWorkspace(ctx context.Context, wsID string, fencingT
 			res.BytesUploaded = promo.GetBytesUploaded()
 		}
 		// Cell is now bucket-backed even if versionAndSyncSnapshot fails below.
-		b.mu.Lock()
-		if b.wsCapture == nil {
-			b.wsCapture = map[string]bool{}
-		}
-		b.wsCapture[wsID] = true
-		b.mu.Unlock()
+		b.updateDisk(wsID, func(d *workspaceDisk) { d.bucket = true })
 	}
 	ver, err := b.versionAndSyncSnapshot(ctx, cellRef)
 	if err != nil {
@@ -1711,28 +1659,16 @@ func (b *VMBackend) SnapshotWorkspace(ctx context.Context, wsID string, fencingT
 		slog.Warn("drop local copy of workspace snapshot", "workspace", wsID, "cell", snapRef.Cell, "err", err)
 	}
 	if release {
-		b.mu.Lock()
-		delete(b.wsCells, wsID)
-		delete(b.wsCapture, wsID)
-		delete(b.wsPreserve, wsID)
-		b.mu.Unlock()
+		b.takeDisk(wsID)
 		return res, nil
 	}
 	ephemRef, err := b.currentStore().ForkVersion(ctx, snapRef, true)
 	if err != nil {
-		b.mu.Lock()
-		// Never leave wsCells[wsID] pointing at the durable snapshot cell.
-		delete(b.wsCells, wsID)
-		delete(b.wsCapture, wsID)
-		delete(b.wsPreserve, wsID)
-		b.mu.Unlock()
+		// Never leave the workspace on the durable snapshot cell.
+		b.takeDisk(wsID)
 		return res, fmt.Errorf("fork ephemeral child for workspace %s after snapshot: %w", wsID, err)
 	}
-	b.mu.Lock()
-	b.wsCells[wsID] = ephemRef
-	delete(b.wsCapture, wsID)
-	delete(b.wsPreserve, wsID)
-	b.mu.Unlock()
+	b.setDisk(wsID, workspaceDisk{ref: ephemRef})
 	res.NewCell = &pb.CladefsCell{
 		Tenant:  ephemRef.Tenant,
 		Cell:    ephemRef.Cell,
@@ -1744,31 +1680,21 @@ func (b *VMBackend) SnapshotWorkspace(ctx context.Context, wsID string, fencingT
 
 // RestoreWorkspaceCell records the cladefs cell a workspace's saved record
 // names, so a worker that restarted can boot that workspace's VM again. The
-// record is the lasting copy; wsCells only caches it for this incarnation.
+// record is the lasting copy; b.disks only caches it for this incarnation.
 func (b *VMBackend) RestoreWorkspaceCell(wsID string, cell *pb.CladefsCell, captureBase, preserveCapture bool) {
 	if cell.GetCell() == 0 {
 		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.wsCells[wsID] = cladefs.CellRef{
-		HostPath: cladefs.FormatCellID(cell.GetTenant(), cell.GetCell()),
-		Tenant:   cell.GetTenant(),
-		Cell:     cell.GetCell(),
-		Version:  cell.GetVersion(),
-	}
-	if captureBase {
-		if b.wsCapture == nil {
-			b.wsCapture = map[string]bool{}
-		}
-		b.wsCapture[wsID] = true
-	}
-	if preserveCapture {
-		if b.wsPreserve == nil {
-			b.wsPreserve = map[string]bool{}
-		}
-		b.wsPreserve[wsID] = true
-	}
+	b.setDisk(wsID, workspaceDisk{
+		ref: cladefs.CellRef{
+			HostPath: cladefs.FormatCellID(cell.GetTenant(), cell.GetCell()),
+			Tenant:   cell.GetTenant(),
+			Cell:     cell.GetCell(),
+			Version:  cell.GetVersion(),
+		},
+		bucket:   captureBase,
+		preserve: preserveCapture,
+	})
 }
 
 // ReconcileOrphans stops orphaned Firecracker VMs (including prior worker
@@ -1799,21 +1725,10 @@ func (b *VMBackend) ReconcileOrphans(ctx context.Context, liveWorkspaces map[str
 	handledCells := make(map[[2]uint64]bool)
 	for _, id := range reapedIDs {
 		if !vm.IsEphemeralBuildID(id) {
-			b.mu.Lock()
-			ref, ok := b.wsCells[id]
-			preserve := b.wsPreserve[id]
-			delete(b.wsCells, id)
-			delete(b.wsCapture, id)
-			delete(b.wsPreserve, id)
-			b.mu.Unlock()
-			if ok && ref.Cell > 0 {
-				handledCells[[2]uint64{ref.Tenant, ref.Cell}] = true
-				if preserve {
-					if err := b.dropPreservedCell(ctx, id, ref); err != nil {
-						slog.Warn("drop preserved cladefs capture cell for reaped orphan VM failed", "vm", id, "tenant", ref.Tenant, "cell", ref.Cell, "err", err)
-					}
-				} else if err := b.deleteWorkspaceCell(ctx, ref.Tenant, ref.Cell); err != nil {
-					slog.Warn("delete cladefs cell for reaped orphan VM failed", "vm", id, "tenant", ref.Tenant, "cell", ref.Cell, "err", err)
+			if d, ok := b.takeDisk(id); ok {
+				handledCells[[2]uint64{d.ref.Tenant, d.ref.Cell}] = true
+				if err := b.discardDisk(ctx, id, d); err != nil {
+					slog.Warn("discard cladefs cell for reaped orphan VM failed", "vm", id, "tenant", d.ref.Tenant, "cell", d.ref.Cell, "preserve", d.preserve, "err", err)
 				}
 			}
 		}
@@ -1841,32 +1756,21 @@ func (b *VMBackend) ReconcileOrphans(ctx context.Context, liveWorkspaces map[str
 // VM stops, or syncs & drops only the local copy when wsID holds a preserved
 // resumable capture cell.
 func (b *VMBackend) DeleteWorkspace(ctx context.Context, wsID string) error {
+	d, ok := b.takeDisk(wsID)
 	b.mu.Lock()
-	ref, ok := b.wsCells[wsID]
-	preserve := b.wsPreserve[wsID]
-	delete(b.wsCells, wsID)
-	delete(b.wsCapture, wsID)
-	delete(b.wsPreserve, wsID)
-	delete(b.wsNormalized, wsID)
-	delete(b.wsCaptureRepoHeads, wsID)
 	delete(b.noKeep, wsID)
 	b.mu.Unlock()
-	if !ok || ref.Cell == 0 {
-		if b.mgr != nil {
-			if inst := b.mgr.Get(wsID); inst != nil {
-				if t, c, parsed := cladefs.ParseCellID(inst.CellPath); parsed && c > 0 {
-					ref.Tenant, ref.Cell = t, c
-				}
+	if !ok && b.mgr != nil {
+		if inst := b.mgr.Get(wsID); inst != nil {
+			if t, c, parsed := cladefs.ParseCellID(inst.CellPath); parsed {
+				d.ref.Tenant, d.ref.Cell = t, c
 			}
 		}
 	}
-	if ref.Cell == 0 {
+	if d.ref.Cell == 0 {
 		return nil
 	}
-	if preserve {
-		return b.dropPreservedCell(ctx, wsID, ref)
-	}
-	return b.deleteWorkspaceCell(ctx, ref.Tenant, ref.Cell)
+	return b.discardDisk(ctx, wsID, d)
 }
 
 // errNoWorkspaceCell is EnsureVM's error for a workspace this node knows no
@@ -1923,24 +1827,17 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 				return nil, fmt.Errorf("stop VM %s to boot it at %d vCPUs, %d MiB%s: %w", wsID, want.VCPUs, want.MemMiB, benchSuffix(want), err)
 			}
 		default:
-			b.mu.Lock()
-			delete(b.wsNormalized, wsID)
-			delete(b.wsCaptureRepoHeads, wsID)
-			b.mu.Unlock()
+			b.unnormalize(wsID)
 			if !want.NoWait && healthErr == nil && !health.GetHotbedKeep() {
 				b.giveKeep(ctx, b.mgr.Get(wsID))
 			}
 			return c, nil
 		}
 	}
-	b.mu.Lock()
-	ref, ok := b.wsCells[wsID]
-	delete(b.wsNormalized, wsID)
-	delete(b.wsCaptureRepoHeads, wsID)
-	b.mu.Unlock()
+	b.unnormalize(wsID)
 	cellPath := ""
-	if ok {
-		cellPath = ref.CellID()
+	if d, ok := b.disk(wsID); ok {
+		cellPath = d.ref.CellID()
 	}
 	if cellPath == "" {
 		if inst := b.mgr.Get(wsID); inst != nil {
@@ -2038,36 +1935,26 @@ func (b *VMBackend) VMExit(ctx context.Context, wsID string) (unit.VMExit, bool)
 
 // StopVM implements runtime.GuestResolver.
 func (b *VMBackend) StopVM(ctx context.Context, wsID string) error {
-	b.mu.Lock()
-	delete(b.wsNormalized, wsID)
-	delete(b.wsCaptureRepoHeads, wsID)
-	b.mu.Unlock()
+	b.unnormalize(wsID)
 	return b.mgr.StopVM(ctx, wsID)
 }
 
 // StopVMNoSync kills wsID's Firecracker VM without waiting for guest SyncFS
 // while keeping its cladefs disk cell intact (used when guestd is wedged).
 func (b *VMBackend) StopVMNoSync(ctx context.Context, wsID string) error {
-	b.mu.Lock()
-	delete(b.wsNormalized, wsID)
-	delete(b.wsCaptureRepoHeads, wsID)
-	b.mu.Unlock()
+	b.unnormalize(wsID)
 	return b.mgr.Stop(ctx, wsID, false)
 }
 
 // StopVMForDiscard stops wsID's VM right before workspace deletion. For a
 // normal ephemeral workspace whose cell is about to be deleted, it skips guest
 // filesystem sync and graceful power-off so teardown does not flush throwaway
-// dirty pages. For a preserved resumable capture cell (wsPreserve[wsID]), it
+// dirty pages. For a preserved resumable capture cell (workspaceDisk.preserve), it
 // still performs a clean SyncFS stop so the preserved filesystem stays intact
 // in R2 for future resume.
 func (b *VMBackend) StopVMForDiscard(ctx context.Context, wsID string) error {
-	b.mu.Lock()
-	preserve := b.wsPreserve[wsID]
-	delete(b.wsNormalized, wsID)
-	delete(b.wsCaptureRepoHeads, wsID)
-	b.mu.Unlock()
-	if preserve {
+	b.unnormalize(wsID)
+	if d, _ := b.disk(wsID); d.preserve {
 		return b.mgr.StopVM(ctx, wsID)
 	}
 	return b.mgr.StopForDiscard(ctx, wsID)
@@ -2081,30 +1968,12 @@ func (b *VMBackend) StopVMForCapture(ctx context.Context, wsID string) error {
 	hadVM := b.mgr != nil && b.mgr.Get(wsID) != nil
 	heads, err := b.mgr.StopForCaptureWithRepos(ctx, wsID)
 	if err != nil {
-		b.mu.Lock()
-		delete(b.wsNormalized, wsID)
-		delete(b.wsCaptureRepoHeads, wsID)
-		b.mu.Unlock()
+		b.unnormalize(wsID)
 		return err
 	}
-	b.mu.Lock()
 	if hadVM {
-		if ref, ok := b.wsCells[wsID]; ok && ref.Cell != 0 {
-			if b.wsNormalized == nil {
-				b.wsNormalized = map[string]uint64{}
-			}
-			b.wsNormalized[wsID] = ref.Cell
-			if len(heads) > 0 {
-				if b.wsCaptureRepoHeads == nil {
-					b.wsCaptureRepoHeads = map[string][]*guestdv1.RepoHead{}
-				}
-				b.wsCaptureRepoHeads[wsID] = heads
-			} else {
-				delete(b.wsCaptureRepoHeads, wsID)
-			}
-		}
+		b.updateDisk(wsID, func(d *workspaceDisk) { d.normalized, d.repoHeads = true, heads })
 	}
-	b.mu.Unlock()
 	return nil
 }
 
@@ -2229,9 +2098,7 @@ func (b *VMBackend) StopAllForUpgrade(ctx context.Context) error {
 		b.mgr.ReconcileOrphans(ctx, nil)
 	}
 	b.mu.Lock()
-	b.wsCells = map[string]cladefs.CellRef{}
-	b.wsNormalized = map[string]uint64{}
-	b.wsCaptureRepoHeads = map[string][]*guestdv1.RepoHead{}
+	b.disks = map[string]workspaceDisk{}
 	b.mu.Unlock()
 	return firstErr
 }

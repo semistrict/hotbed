@@ -1226,7 +1226,7 @@ func TestVMBackendPreservedCaptureDropAndResume(t *testing.T) {
 	api.mu.Unlock()
 
 	// Completing CaptureWorkspaceBase publishes the base, swaps to an ephemeral child,
-	// and clears wsPreserve so subsequent DeleteWorkspace deletes only the ephemeral child.
+	// and clears preserve so subsequent DeleteWorkspace deletes only the ephemeral child.
 	_ = b.StopVM(ctx, "ws-cap2")
 	captured, ephemChild, err := b.CaptureWorkspaceBase(ctx, "ws-cap2", "hotbed", 20, &projectBase{
 		BaseKey: "base-key-1", SetupHash: "sh1", StepHashes: map[string]string{"deps": "hd"},
@@ -2016,7 +2016,7 @@ func TestVMBackendStopVMForDiscardRespectsPreservedCell(t *testing.T) {
 	b := newTestVMBackendAt(t, capi, fl, t.TempDir(), runDir, dialer)
 	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
 
-	// 1. Ephemeral workspace (wsPreserve=false): StopVMForDiscard skips guest
+	// 1. Ephemeral workspace (preserve=false): StopVMForDiscard skips guest
 	// Shutdown completely so releasing a workspace does not flush throwaway
 	// dirty pages to cladefs right before deleting the cell.
 	if _, err := b.PrepareWorkspace(ctx, "ws-ephem", baseRef, 1, false); err != nil {
@@ -2035,15 +2035,13 @@ func TestVMBackendStopVMForDiscardRespectsPreservedCell(t *testing.T) {
 		t.Fatalf("StopVMForDiscard on ephemeral workspace sent %d guest Shutdown RPCs, want 0", gotEphem)
 	}
 
-	// 2. Preserved resumable capture workspace (wsPreserve=true):
+	// 2. Preserved resumable capture workspace (preserve=true):
 	// StopVMForDiscard must still run guest Shutdown(SyncFs=true) so the
 	// preserved R2 cell stays clean for future resume.
 	if _, err := b.PrepareWorkspace(ctx, "ws-pres", baseRef, 2, true); err != nil {
 		t.Fatalf("PrepareWorkspace ws-pres: %v", err)
 	}
-	b.mu.Lock()
-	b.wsPreserve["ws-pres"] = true
-	b.mu.Unlock()
+	b.SetPreserveCaptureCell("ws-pres", true)
 	if _, err := b.EnsureVM(ctx, "ws-pres", unit.VMBoot{}); err != nil {
 		t.Fatalf("EnsureVM ws-pres: %v", err)
 	}
@@ -2677,7 +2675,7 @@ func TestAutoPromoteSameCommitRequiresLargerDeltaWithinHour(t *testing.T) {
 		eng.workspaces[id] = w
 		eng.mu.Unlock()
 		vmb.mu.Lock()
-		vmb.wsCells[id] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: cell, Version: 1}
+		vmb.disks[id] = workspaceDisk{ref: cladefs.CellRef{Tenant: vmb.tenantID(), Cell: cell, Version: 1}}
 		vmb.mu.Unlock()
 		return w
 	}
@@ -3104,12 +3102,11 @@ func TestDirtyWorkspaceExcludedFromAutoCaptureAndPromotion(t *testing.T) {
 
 	// 1. VMBackend.CaptureWorkspaceBase rejects dirty probed heads when RejectDirty is set.
 	b := &VMBackend{
-		wsCells:      map[string]cladefs.CellRef{"ws-dirty-guest": {Tenant: 1, Cell: 77, Version: 1}},
-		wsCapture:    map[string]bool{},
-		wsNormalized: map[string]uint64{"ws-dirty-guest": 77},
-		wsCaptureRepoHeads: map[string][]*guestdv1.RepoHead{
-			"ws-dirty-guest": {{Repo: "falsim", Head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Dirty: true}},
-		},
+		disks: map[string]workspaceDisk{"ws-dirty-guest": {
+			ref:        cladefs.CellRef{Tenant: 1, Cell: 77, Version: 1},
+			normalized: true,
+			repoHeads:  []*guestdv1.RepoHead{{Repo: "falsim", Head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Dirty: true}},
+		}},
 	}
 	_, _, err := b.CaptureWorkspaceBase(ctx, "ws-dirty-guest", "falsim", 1, &projectBase{RejectDirty: true})
 	if !errors.Is(err, errDirtyWorkspaceCapture) {
