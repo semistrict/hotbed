@@ -391,9 +391,6 @@ func TestWorkspacePutRmAndSnapshotsCLI(t *testing.T) {
 	if len(snaps.Snapshots) != 0 {
 		t.Fatalf("expected 0 snapshots initially, got %+v", snaps.Snapshots)
 	}
-	if _, e := c.fails("workspace", "prepare-snapshot", "-w", ws.Id); e.Code != api.CodePlatformNotSupported {
-		t.Fatalf("prepare-snapshot on non-cladefs worker = %+v, want PlatformNotSupported", e)
-	}
 	if _, e := c.fails("workspace", "snapshot", "-w", ws.Id, "--name", "test"); e.Code != api.CodePlatformNotSupported {
 		t.Fatalf("snapshot on non-cladefs worker = %+v, want PlatformNotSupported", e)
 	}
@@ -461,8 +458,8 @@ func TestCaptureResumeCommandFormattingAndHint(t *testing.T) {
 }
 
 // Regression test for #19597: long-running workspace unary RPCs
-// (CaptureWorkspaceBase, SnapshotWorkspace, PrepareSnapshot, MigrateWorkspace,
-// and VM-booting file RPCs) must use d.stream (no short ResponseHeaderTimeout)
+// (CaptureWorkspaceBase, SnapshotWorkspace, MigrateWorkspace, and
+// VM-booting file RPCs) must use d.stream (no short ResponseHeaderTimeout)
 // rather than d.http, otherwise slow R2 uploads or VM boots fail with
 // "http2: timeout awaiting response headers" even while the worker succeeds.
 func TestLongWorkspaceRPCsUseStreamClientNotShortHTTPTimeout(t *testing.T) {
@@ -530,8 +527,6 @@ func TestLongWorkspaceRPCsUseStreamClientNotShortHTTPTimeout(t *testing.T) {
 				Id: "snap-1", WorkspaceId: ws.Id, Project: ws.Project,
 				Cell: &pb.CladefsCell{Tenant: 0, Cell: 43, Version: 1},
 			})
-		case "/hotbed.v1.WorkspaceService/PrepareSnapshot":
-			writeProto(w, r, &pb.PrepareSnapshotResponse{WorkspaceId: ws.Id, Tenant: 0, Cell: 43})
 		case "/hotbed.v1.WorkspaceService/MigrateWorkspace":
 			writeProto(w, r, &pb.MigratedWorkspace{WorkspaceId: ws.Id, SourceNode: "vultr-ord-b92f", TargetNode: "ubu1"})
 		case "/hotbed.v1.WorkspaceService/ListFiles":
@@ -577,7 +572,6 @@ func TestLongWorkspaceRPCsUseStreamClientNotShortHTTPTimeout(t *testing.T) {
 	}{
 		{"capture", []string{"workspace", "capture", "-w", ws.Id}},
 		{"snapshot", []string{"workspace", "snapshot", "-w", ws.Id}},
-		{"prepare-snapshot", []string{"workspace", "prepare-snapshot", "-w", ws.Id}},
 		{"migrate", []string{"workspace", "migrate", ws.Id}},
 		{"files", []string{"workspace", "files", "-w", ws.Id}},
 		{"file", []string{"workspace", "file", "-w", ws.Id, "foo.txt"}},

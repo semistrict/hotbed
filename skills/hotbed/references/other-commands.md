@@ -41,12 +41,11 @@
 | `hotbed workspace download PATH... [-o DIR] [-w ID]` | Copies files and directories out of the workspace into `DIR` (default `.`), any size, with modes and symlinks: `REPO/path` below `/work`, or absolute |
 | `hotbed workspace put PATH [--text STR \| --file LOCAL \| --stdin] [--mode 0644] [--mkdir] [--append]` | Writes or appends text or binary bytes to a file in a live workspace (`REPO/path` below `/work`, or absolute) |
 | `hotbed workspace rm PATH [-r] [-f]` | Removes a file or directory (`-r`) in a live workspace (`-f` succeeds when missing) |
-| `hotbed workspace prepare-snapshot [-w ID]` | Pre-copies sealed extents of a live ephemeral workspace cell to object storage ahead of a snapshot |
 | `hotbed workspace snapshot [--name NAME] [--stop-commands] [--release] [-w ID]` | Quiesces a workspace and creates a durable CladeFS snapshot (`--release` also releases the workspace) |
 | `hotbed workspace snapshots [-p PROJECT] [-w ID] [--all]` | Lists durable workspace snapshots |
 | `hotbed workspace snapshot-show ID` | Shows one durable workspace snapshot and its CladeFS cell metadata |
 | `hotbed workspace snapshot-rm ID` | Deletes a durable workspace snapshot and its backing CladeFS bucket cell |
-| `hotbed workspace capture [--stop-commands] [-w ID]` | Promotes and captures a workspace's CladeFS disk (including `/work/.hotbed` compiler caches and build outputs) as the project's new shared warm base |
+| `hotbed workspace capture [--stop-commands] [-w ID]` | Captures a workspace's CladeFS disk (including `/work/.hotbed` compiler caches and build outputs) as the project's new shared warm base |
 | `hotbed workspace captures [-p PROJECT] [--all]` | Lists in-progress or interrupted persistent workspace captures (`--capture-base`) that can be resumed via `hotbed run --resume-capture ID` |
 | `hotbed workspace capture-rm ID` | Discards a resumable workspace capture and deletes its backing CladeFS bucket cell |
 | `hotbed workspace release` | Gives the workspace up; the session goes on, and its next run gets a new one |

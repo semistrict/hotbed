@@ -104,6 +104,12 @@ service GuestService {
     option idempotency_level = IDEMPOTENT;
   }
 
+  // CopyDisk makes one disk attached to the VM beside its root hold exactly
+  // what another does, both filesystems of a common origin and neither mounted
+  // (internal/disksync). It answers once the copy is unmounted, so complete on
+  // its disk.
+  rpc CopyDisk(CopyDiskRequest) returns (CopyDiskResponse);
+
   // Shutdown flushes filesystems and optionally stops commands and powers off the VM.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse) {
     option idempotency_level = IDEMPOTENT;
@@ -350,6 +356,23 @@ message ReconfigureNetworkRequest {
 }
 
 message ReconfigureNetworkResponse {}
+
+message CopyDiskRequest {
+  // The disks' tags (vm.Disk.Tag).
+  string from = 1;
+  string to = 2;
+}
+
+// What the copy did (disksync.Stats).
+message CopyDiskResponse {
+  // Entries of the source looked at, and those of them that differed.
+  int64 inodes = 1;
+  int64 changed = 2;
+  // Entries of the target the source has no more.
+  int64 removed = 3;
+  int64 bytes_read = 4;
+  int64 bytes_written = 5;
+}
 
 message ShutdownRequest {
   bool sync_fs = 1;

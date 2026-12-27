@@ -664,6 +664,13 @@ func (c *Client) ReconfigureNetwork(ctx context.Context, ip, netmask, gateway st
 	return err
 }
 
+// CopyDisk makes the VM's disk tagged to hold what the one tagged from does
+// (GuestdService.CopyDisk). It takes as long as ctx allows and is asked once:
+// asked again, it would find the disks still mounted by the first.
+func (c *Client) CopyDisk(ctx context.Context, from, to string) (*guestdv1.CopyDiskResponse, error) {
+	return c.rpc.CopyDisk(ctx, &guestdv1.CopyDiskRequest{From: from, To: to})
+}
+
 // Shutdown asks the guest agent to flush filesystems and optionally stop
 // commands / power off the VM.
 func (c *Client) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) error {

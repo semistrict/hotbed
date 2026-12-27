@@ -118,7 +118,7 @@ jobs:
           set -euo pipefail
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          for pkg in unit worker vm; do
+          for pkg in unit worker vm guestd disksync; do
             CGO_ENABLED=0 go test -tags systemdtest -c -o "$tmp/hotbed-${pkg}.test" "./internal/${pkg}"
             sudo install -m 0755 "$tmp/hotbed-${pkg}.test" "/usr/local/bin/hotbed-${pkg}.test"
           done
@@ -131,6 +131,11 @@ jobs:
       - name: Test vm (root)
         working-directory: internal/vm
         run: sudo env TMPDIR=/tmp /usr/local/bin/hotbed-vm.test -test.v -test.count=1 -test.run TestCheckGuestAddressSpace
+      - name: Test copying disks (root)
+        run: |
+          sudo apt-get install -y -q xfsprogs attr
+          sudo env TMPDIR=/tmp /usr/local/bin/hotbed-disksync.test -test.v -test.count=1
+          sudo env TMPDIR=/tmp /usr/local/bin/hotbed-guestd.test -test.v -test.count=1 -test.run TestCopyDisk
       - name: Cleanup root test binaries
         if: always()
         run: sudo rm -f /usr/local/bin/hotbed-*.test

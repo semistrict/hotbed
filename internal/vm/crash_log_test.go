@@ -127,7 +127,7 @@ func TestManagerStopPreservesLogsOnSignalDeath(t *testing.T) {
 	if _, err := mgr.Reconnect(ctx); err != nil {
 		t.Fatalf("Reconnect: %v", err)
 	}
-	reaped, _ := mgr.ReconcileOrphans(ctx, nil)
+	reaped := mgr.ReconcileOrphans(ctx, nil)
 	if len(reaped) != 0 {
 		t.Fatalf("ReconcileOrphans must ignore %s, reaped=%v", crashedDirName, reaped)
 	}

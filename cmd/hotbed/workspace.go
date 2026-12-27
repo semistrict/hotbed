@@ -38,23 +38,22 @@ func (f workspaceOfSession) longControllerClient(ctx context.Context, d deps, ti
 }
 
 type workspaceCmd struct {
-	Ls              workspaceLsCmd              `cmd:"" aliases:"list" help:"List a session's workspaces, or every session's."`
-	Show            workspaceShowCmd            `cmd:"" aliases:"get" help:"Show a session's workspace, as its worker has it now."`
-	Files           workspaceFilesCmd           `cmd:"" help:"List the files of every repo in a session's workspace (each path starts with its repo), and how each differs from its base."`
-	File            workspaceFileCmd            `cmd:"" help:"Print a file in a session's workspace, by its path below /work (hotbed/go.mod), with the lines it changed against its base."`
-	Put             workspacePutCmd             `cmd:"" aliases:"upload" help:"Write a file or upload a local file or directory into a live workspace, by its path below /work or absolute."`
-	Rm              workspaceRmCmd              `cmd:"" help:"Delete a file or directory in a live workspace, by its path below /work or absolute."`
-	Download        workspaceDownloadCmd        `cmd:"" help:"Copy files and directories out of a session's workspace into a local directory, any size, byte for byte, with their modes and symlinks."`
-	PrepareSnapshot workspacePrepareSnapshotCmd `cmd:"" name:"prepare-snapshot" help:"Pre-copy sealed extents of a live workspace's ephemeral cell to object storage ahead of a snapshot."`
-	Snapshot        workspaceSnapshotCmd        `cmd:"" help:"Create a durable CladeFS snapshot of a workspace that survives workspace release and session end."`
-	Snapshots       workspaceSnapshotsCmd       `cmd:"" aliases:"snapshot-ls" help:"List durable workspace snapshots."`
-	SnapshotShow    workspaceSnapshotShowCmd    `cmd:"" name:"snapshot-show" aliases:"snapshot-get" help:"Show one durable workspace snapshot."`
-	SnapshotRm      workspaceSnapshotRmCmd      `cmd:"" name:"snapshot-rm" help:"Delete a durable workspace snapshot and its backing CladeFS cell."`
-	Capture         workspaceCaptureCmd         `cmd:"" help:"Promote and capture a workspace's CladeFS disk (including /work/.hotbed compiler caches and build outputs) as the project's new shared warm base."`
-	Captures        workspaceCapturesCmd        `cmd:"" help:"List in-progress or interrupted resumable workspace captures (--capture-base)."`
-	CaptureRm       workspaceCaptureRmCmd       `cmd:"" name:"capture-rm" help:"Discard a resumable workspace capture and delete its backing CladeFS cell."`
-	Migrate         workspaceMigrateCmd         `cmd:"" help:"Live-migrate a workspace (including its running VM, jobs, and sandboxes) to another compatible node."`
-	Release         workspaceReleaseCmd         `cmd:"" help:"Release a session's workspace: stop its commands and delete it. The session goes on; its next run gets a new one."`
+	Ls           workspaceLsCmd           `cmd:"" aliases:"list" help:"List a session's workspaces, or every session's."`
+	Show         workspaceShowCmd         `cmd:"" aliases:"get" help:"Show a session's workspace, as its worker has it now."`
+	Files        workspaceFilesCmd        `cmd:"" help:"List the files of every repo in a session's workspace (each path starts with its repo), and how each differs from its base."`
+	File         workspaceFileCmd         `cmd:"" help:"Print a file in a session's workspace, by its path below /work (hotbed/go.mod), with the lines it changed against its base."`
+	Put          workspacePutCmd          `cmd:"" aliases:"upload" help:"Write a file or upload a local file or directory into a live workspace, by its path below /work or absolute."`
+	Rm           workspaceRmCmd           `cmd:"" help:"Delete a file or directory in a live workspace, by its path below /work or absolute."`
+	Download     workspaceDownloadCmd     `cmd:"" help:"Copy files and directories out of a session's workspace into a local directory, any size, byte for byte, with their modes and symlinks."`
+	Snapshot     workspaceSnapshotCmd     `cmd:"" help:"Create a durable CladeFS snapshot of a workspace that survives workspace release and session end."`
+	Snapshots    workspaceSnapshotsCmd    `cmd:"" aliases:"snapshot-ls" help:"List durable workspace snapshots."`
+	SnapshotShow workspaceSnapshotShowCmd `cmd:"" name:"snapshot-show" aliases:"snapshot-get" help:"Show one durable workspace snapshot."`
+	SnapshotRm   workspaceSnapshotRmCmd   `cmd:"" name:"snapshot-rm" help:"Delete a durable workspace snapshot and its backing CladeFS cell."`
+	Capture      workspaceCaptureCmd      `cmd:"" help:"Capture a workspace's CladeFS disk (including /work/.hotbed compiler caches and build outputs) as the project's new shared warm base."`
+	Captures     workspaceCapturesCmd     `cmd:"" help:"List in-progress or interrupted resumable workspace captures (--capture-base)."`
+	CaptureRm    workspaceCaptureRmCmd    `cmd:"" name:"capture-rm" help:"Discard a resumable workspace capture and delete its backing CladeFS cell."`
+	Migrate      workspaceMigrateCmd      `cmd:"" help:"Live-migrate a workspace (including its running VM, jobs, and sandboxes) to another compatible node."`
+	Release      workspaceReleaseCmd      `cmd:"" help:"Release a session's workspace: stop its commands and delete it. The session goes on; its next run gets a new one."`
 }
 
 type workspaceLsCmd struct {
@@ -513,21 +512,6 @@ func (c *workspaceRmCmd) Exec(ctx context.Context, d deps) (any, error) {
 		Recursive:   c.Recursive,
 		Force:       c.Force,
 	})
-}
-
-type workspacePrepareSnapshotCmd struct{ workspaceOfSession }
-
-func (c *workspacePrepareSnapshotCmd) Exec(ctx context.Context, d deps) (any, error) {
-	ws, _, err := c.locate(ctx, d)
-	if err != nil {
-		return nil, err
-	}
-	lctx, cancel, cl, err := c.longControllerClient(ctx, d, snapshotRPCTimeout)
-	if err != nil {
-		return nil, err
-	}
-	defer cancel()
-	return cl.workspaces.PrepareSnapshot(lctx, &pb.PrepareSnapshotRequest{WorkspaceId: ws.Id})
 }
 
 type workspaceSnapshotCmd struct {

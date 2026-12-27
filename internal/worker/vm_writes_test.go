@@ -45,7 +45,7 @@ func TestVolumeWritesByWorkspace(t *testing.T) {
 	}
 	b := newVMBackend("", statedir.VMConfig{})
 	b.store.Store(st)
-	b.wsCells["m"] = cladefs.CellRef{Tenant: 5, Cell: 40}
+	b.disks["m"] = workspaceDisk{ref: cladefs.CellRef{Tenant: 5, Cell: 40}}
 	api.vms = []*cladefsdv1.VmStats{vmStats(1, 5, 40, 100, true), vmStats(2, 5, 99, 30, true)}
 	if _, err := b.VolumeWrites(); err != nil {
 		t.Fatal(err)

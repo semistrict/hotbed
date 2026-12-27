@@ -170,14 +170,6 @@ func (s *Service) DeleteFile(ctx context.Context, req *pb.DeleteFileRequest) (*p
 	return s.E.DeleteFile(ctx, req)
 }
 
-func (s *Service) PrepareSnapshot(ctx context.Context, req *pb.PrepareSnapshotRequest) (*pb.PrepareSnapshotResponse, error) {
-	if err := validateID(req.WorkspaceId); err != nil {
-		return nil, err
-	}
-	s.E.usedWorkspace(req.WorkspaceId)
-	return s.E.PrepareSnapshot(ctx, req)
-}
-
 func (s *Service) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspaceRequest) (*pb.WorkspaceSnapshot, error) {
 	if err := validateID(req.WorkspaceId); err != nil {
 		return nil, err

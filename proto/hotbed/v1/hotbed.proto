@@ -546,13 +546,9 @@ service WorkspaceService {
   // DeleteFile removes a file or directory in a workspace (relative to /work,
   // or absolute inside the workspace rootfs).
   rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
-  // PrepareSnapshot starts background pre-copy of a workspace's ephemeral
-  // cladefs cell into the shared bucket while the workspace stays live, so a
-  // subsequent SnapshotWorkspace cutover uploads only the final delta.
-  rpc PrepareSnapshot(PrepareSnapshotRequest) returns (PrepareSnapshotResponse);
-  // SnapshotWorkspace quiesces a workspace's cladefs cell (stopping its VM
-  // when running), promotes it from ephemeral to bucket-backed if needed,
-  // versions and syncs it to the shared bucket, and records a durable
+  // SnapshotWorkspace quiesces a workspace (stopping its VM when running),
+  // copies what its disk changed onto a fork of what that was forked from,
+  // syncs the copy to the shared bucket, and records it as a durable
   // WorkspaceSnapshot that survives workspace release and session end.
   // Unless release is set, the workspace is switched onto a fresh ephemeral
   // fork of the snapshot so further work stays local-only.
@@ -568,9 +564,9 @@ service WorkspaceService {
   // DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
   // underlying cladefs bucket cell.
   rpc DeleteWorkspaceSnapshot(DeleteWorkspaceSnapshotRequest) returns (DeleteWorkspaceSnapshotResponse);
-  // CaptureWorkspaceBase quiesces a workspace's cladefs cell (stopping its VM
-  // when running), promotes it from ephemeral to bucket-backed if needed,
-  // versions and syncs it to the shared bucket, and publishes it as the
+  // CaptureWorkspaceBase quiesces a workspace (stopping its VM when running),
+  // copies what its disk changed onto a fork of what that was forked from,
+  // syncs the copy to the shared bucket, and publishes it as the
   // project's new warm shared base (carrying its /work/.hotbed compiler caches,
   // build artifacts, and checkouts). The workspace is then switched onto a
   // fresh ephemeral fork of the captured base so further work stays local-only.
@@ -816,6 +812,11 @@ message CladefsCell {
   string recipe = 8;
   // Runtime that built this shared base cell ("vm").
   string runtime = 9;
+  // Of a workspace's cell, the version it was forked from: a project base's,
+  // or a snapshot's. Its disk is kept by copying onto a new fork of that
+  // version what changed since, so the controller has no cell deleted while a
+  // workspace is forked from it.
+  CladefsCell forked_from = 10;
 }
 
 // The bucket a node's cladefs daemon keeps its cells in, and the secrets it
@@ -2204,26 +2205,13 @@ message WorkspaceSnapshot {
   string runtime = 8;
   CladefsCell cell = 9;
   int64 created_at = 10;
-  uint64 segments_uploaded = 11;
-  uint64 extents_uploaded = 12;
-  uint64 bytes_uploaded = 13;
+  // segments_uploaded, extents_uploaded and bytes_uploaded, of cladefs's
+  // promotion, which snapshots no longer use.
+  reserved 11, 12, 13;
   // Workspace setup/base metadata (completed step hashes, setup hash, repo
   // heads/trees) recorded when the snapshot was taken so workspaces forked via
   // --from-snapshot skip already-completed setup steps.
   WorkspaceCaptureMeta meta = 14;
-}
-
-message PrepareSnapshotRequest {
-  string workspace_id = 1;
-  // Set by the controller when forwarding to a worker: monotonic fencing token
-  // for cladefs promotion placement.
-  uint64 fencing_token = 2;
-}
-
-message PrepareSnapshotResponse {
-  string workspace_id = 1;
-  uint64 tenant = 2;
-  uint64 cell = 3;
 }
 
 message SnapshotWorkspaceRequest {

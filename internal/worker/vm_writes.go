@@ -157,8 +157,8 @@ func (b *VMBackend) cellVolumes() map[cellKey]string {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for id, ref := range b.wsCells {
-		out[cellKey{ref.Tenant, ref.Cell}] = wsVolume(id)
+	for id, d := range b.disks {
+		out[cellKey{d.ref.Tenant, d.ref.Cell}] = wsVolume(id)
 	}
 	return out
 }

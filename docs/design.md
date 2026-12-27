@@ -366,8 +366,9 @@ while `host`-runtime workspaces run directly on macOS.
   override a command's VM size, and admission goes by measured use.
 - **Auto-capture, snapshots, and live migration.** Routine workspaces run on ephemeral local cells
   with zero R2 uploads. When a project's shared R2 base is missing or stale (or a workspace writes
-  >= 64 MiB of build/cache output and passes its build), the worker promotes and publishes the disk
-  as the project's new shared base in the background (or on demand via `hotbed workspace capture` /
+  >= 64 MiB of build/cache output and passes its build), the worker copies what the disk
+  changed onto a fork of the base it came from (in a short-lived VM, `internal/disksync`), so only
+  that is uploaded, and publishes the copy as the project's new shared base in the background (or on demand via `hotbed workspace capture` /
   `--capture-base`). Workspaces also support durable CladeFS snapshots (`hotbed workspace snapshot`)
   and live VM migration across compatible nodes (`hotbed workspace migrate`, `hotbed node drain`).
 - **Shared base rootfs image (`internal/baseimage`).** Each worker pulls a minimal Debian OCI

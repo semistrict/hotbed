@@ -235,7 +235,7 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 	precopyStart := e.now()
 	if hasLiveVM {
 		// Start background disk pre-copy while the live guest continues running.
-		if _, _, err := b.PrepareWorkspaceSnapshot(ctx, wsID, req.GetFencingToken()); err != nil {
+		if err := b.PrepareWorkspaceDiskPromotion(ctx, wsID, req.GetFencingToken()); err != nil {
 			rollbackFlag()
 			return nil, fmt.Errorf("prepare disk pre-copy for workspace %s: %w", wsID, err)
 		}
@@ -649,9 +649,10 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 	ws.NodeId = e.cfg.NodeID
 	ws.Runtime = runtime.KindVM
 	ws.CladefsCell = &pb.CladefsCell{
-		Tenant: diskRef.Tenant,
-		Cell:   diskRef.Cell,
-		Arch:   e.resources.GetArch(),
+		Tenant:     diskRef.Tenant,
+		Cell:       diskRef.Cell,
+		Arch:       e.resources.GetArch(),
+		ForkedFrom: payload.GetWorkspace().GetCladefsCell().GetForkedFrom(),
 	}
 	ws.LastActiveAt = e.nowMs()
 

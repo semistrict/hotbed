@@ -1212,7 +1212,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	/**
 	 * Lists every live CladeFS cell ID (`<base32-tenant>/<base32-cell>`) referenced
 	 * by ControllerDO across `shared_bases`, `workspace_snapshots`, `workspace_captures`,
-	 * `node_state` (bases & workspaces), and OS base images in `kv_meta`.
+	 * `node_state` (bases, workspaces and what those are forked from), and OS base images in `kv_meta`.
 	 */
 	listLiveCladefsCells(): string[] {
 		const out = new Set<string>();
@@ -1254,6 +1254,15 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			   AND json_extract(doc, '$.cladefsCell.cell') IS NOT NULL`,
 		)) {
 			// Proto3 JSON omits default uint64 value 0, so cladefsCell.tenant is NULL for tenant 0.
+			add(r.tenant ?? 0, r.cell);
+		}
+		for (const r of sql.exec(
+			`SELECT json_extract(doc, '$.cladefsCell.forkedFrom.tenant') AS tenant,
+			        json_extract(doc, '$.cladefsCell.forkedFrom.cell') AS cell
+			 FROM node_state
+			 WHERE kind = 'workspace'
+			   AND json_extract(doc, '$.cladefsCell.forkedFrom.cell') IS NOT NULL`,
+		)) {
 			add(r.tenant ?? 0, r.cell);
 		}
 		// Use exact ASCII range bounds (`:` = 0x3a, `;` = 0x3b) instead of LIKE so

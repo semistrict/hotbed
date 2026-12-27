@@ -94,24 +94,19 @@ type cladefsBackend interface {
 	// SetPreserveCaptureCell marks whether wsID's uncaptured bucket-backed cell
 	// must be synced + dropped locally (never deleted from R2) on release.
 	SetPreserveCaptureCell(wsID string, preserve bool)
-	// CaptureWorkspaceBase quiesces wsID's VM/mount, promotes its ephemeral cell
-	// into its home bucket if needed, versions and syncs it as the project's new
-	// warm base, holds it for future forks, drops the bucket cell's local copy,
-	// and replaces wsID's backing cell with an ephemeral fork of the new version
-	// so subsequent commands stay local-only. meta says what the base is built
-	// for and from; its Ref and BaseID are the capture's to set.
+	// CaptureWorkspaceBase quiesces wsID's VM, keeps its disk in the bucket as
+	// project's new warm base, holds that for future forks, and moves wsID onto
+	// an ephemeral fork of it so subsequent commands stay local-only. meta says
+	// what the base is built for and from; its Ref and BaseID are the capture's
+	// to set. An error with a base says the base was kept, and wsID has no disk.
 	CaptureWorkspaceBase(ctx context.Context, wsID, project string, fencingToken uint64, meta *projectBase) (*projectBase, *pb.CladefsCell, error)
 	// CellOwnBytes returns the bytes of extents newly written by cell (excluding
 	// inherited base extents), used to detect substantial builds worth
 	// retroactively promoting as a warm base.
 	CellOwnBytes(ctx context.Context, cell *pb.CladefsCell) (uint64, error)
-	// PrepareWorkspaceSnapshot pre-copies sealed extents of wsID's ephemeral
-	// cell to its home bucket while the workspace continues running.
-	PrepareWorkspaceSnapshot(ctx context.Context, wsID string, fencingToken uint64) (tenant, cell uint64, err error)
-	// SnapshotWorkspace quiesces wsID's VM/mount, promotes its ephemeral cell
-	// into its home bucket if needed, versions and syncs it durably (keepLast=0),
-	// drops the local bucket copy, and either detaches wsID (release=true) or
-	// forks a fresh ephemeral child cell for wsID (release=false).
+	// SnapshotWorkspace quiesces wsID's VM, keeps its disk in the bucket as a
+	// snapshot, and either ends wsID's own (release=true) or moves wsID onto an
+	// ephemeral fork of the snapshot.
 	SnapshotWorkspace(ctx context.Context, wsID string, fencingToken uint64, release bool) (*workspaceSnapshotResult, error)
 	// DeleteSnapshotCell deletes a durable snapshot's bucket cell.
 	DeleteSnapshotCell(ctx context.Context, cell *pb.CladefsCell) error
@@ -521,8 +516,8 @@ func (c *cladefsCore) cleanupCell(ctx context.Context, tenant, cell uint64) {
 	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if err := c.currentStore().DeleteCell(cctx, tenant, cell); err != nil {
-		slog.Warn("delete a cladefs cell a failed build left", "tenant", tenant, "cell", cell, "err", err)
+	if err := c.deleteWorkspaceCell(cctx, tenant, cell); err != nil {
+		slog.Warn("delete a cladefs cell no longer needed", "tenant", tenant, "cell", cell, "err", err)
 	}
 }
 
@@ -554,9 +549,9 @@ const versionAndSyncBusyWait = 3 * time.Minute
 // session, a FUSE mount) asynchronously, so MakeVersion can fail with
 // EBUSY (storage.ErrBusy) right after it ended: that is retried rather
 // than discard a finished multi-minute build.
-func (c *cladefsCore) versionAndSync(ctx context.Context, ref cladefs.CellRef) (uint64, error) {
+func (c *cladefsCore) versionAndSync(ctx context.Context, ref cladefs.CellRef, keepLast uint32) (uint64, error) {
 	return makeVersionAndSyncAfterStop(ctx, func(ctx context.Context) (uint64, error) {
-		return c.currentStore().MakeVersionAndSync(ctx, ref.Tenant, ref.Cell, 2)
+		return c.currentStore().MakeVersionAndSync(ctx, ref.Tenant, ref.Cell, keepLast)
 	}, versionAndSyncBusyWait, 100*time.Millisecond)
 }
 
@@ -592,23 +587,12 @@ func makeVersionAndSyncAfterStop(
 
 // workspaceSnapshotResult is what a cladefsBackend's SnapshotWorkspace returns.
 type workspaceSnapshotResult struct {
-	SnapCell         *pb.CladefsCell
-	NewCell          *pb.CladefsCell
-	SegmentsUploaded uint64
-	ExtentsUploaded  uint64
-	BytesUploaded    uint64
-}
-
-// versionAndSyncSnapshot makes ref's next version with keepLast=0 and syncs it
-// to R2, retrying storage.ErrBusy right after a VM/mount stops.
-func (c *cladefsCore) versionAndSyncSnapshot(ctx context.Context, ref cladefs.CellRef) (uint64, error) {
-	return makeVersionAndSyncAfterStop(ctx, func(ctx context.Context) (uint64, error) {
-		return c.currentStore().MakeVersionAndSync(ctx, ref.Tenant, ref.Cell, 0)
-	}, versionAndSyncBusyWait, 100*time.Millisecond)
+	SnapCell *pb.CladefsCell
+	NewCell  *pb.CladefsCell // what the workspace is on now; nil once released
 }
 
 // prepareEphemeralPromotion starts background pre-copy of an ephemeral cell
-// into its home bucket, making repeat and concurrent PrepareSnapshot calls for
+// into its home bucket, making repeat and concurrent calls for
 // the same (tenant, cell) idempotent: cladefsd keeps running its precopy loop
 // until PromoteEphemeralCell or AbortEphemeralPromotion and rejects duplicate
 // PrepareEphemeralPromotion calls with EBUSY.
@@ -667,9 +651,6 @@ func (c *cladefsCore) takePreparedPromotion(tenant, cell uint64) bool {
 	return was
 }
 
-// deleteWorkspaceCell deletes a workspace's ephemeral cell, aborting any active
-// PrepareEphemeralPromotion first (cladefsd's guard_delete refuses DeleteCell
-// with EBUSY while an active promotion entry exists). If DeleteCell still hits
 // deleteWorkspaceCell deletes a workspace's ephemeral cladefs cell. It aborts
 // any prepared promotion first, and retries transient storage.ErrBusy (e.g.
 // while cladefsd finishes closing the VM's cell session right after stop, or if
@@ -896,7 +877,7 @@ func (c *cladefsCore) EnsureProvisionedBaseImage(ctx context.Context, spec basei
 	if err != nil {
 		return cladefs.CellRef{}, err
 	}
-	ver, err := c.versionAndSync(ctx, ref)
+	ver, err := c.versionAndSync(ctx, ref, 2)
 	if err != nil {
 		c.cleanupCell(ctx, ref.Tenant, ref.Cell)
 		return cladefs.CellRef{}, fmt.Errorf("version & sync %s base image %s to R2: %w", c.label, key, err)
@@ -1268,7 +1249,7 @@ func (c *cladefsCore) completeBaseBuild(ctx context.Context, b *baseBuild) (buil
 		handle.SetFinalizing("r2_sync")
 		syncStart := time.Now()
 		var err error
-		ver, err = c.versionAndSync(ctx, ref)
+		ver, err = c.versionAndSync(ctx, ref, 2)
 		syncSecs := time.Since(syncStart).Seconds()
 		finalizeSeconds += syncSecs
 		freshenRes.FinalizeSeconds = finalizeSeconds
@@ -2298,7 +2279,8 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 		return
 	}
 	cell := clone(ws.CladefsCell)
-	if cell.GetCell() == 0 {
+	// One from before origins were recorded cannot be kept (keepDisk).
+	if cell.GetCell() == 0 || cell.GetForkedFrom() == nil {
 		return
 	}
 	if reason := e.autoCaptureStaleReasonLocked(w, b, false); reason != "" {
@@ -2320,38 +2302,15 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 			minOwnBytes = autoPromoteSameCommitMinOwnBytes
 		}
 	}
-	wsID := ws.Id
 	w.promoteChecking = true
 	if !e.startBgLocked(func(bgCtx context.Context) {
 		own, err := b.CellOwnBytes(bgCtx, cell)
 		e.mu.Lock()
-		if err != nil || own < minOwnBytes {
-			w.promoteChecking = false
-			e.mu.Unlock()
-			return
-		}
-		ws := w.ws()
-		if w.releasing || w.capturing || w.snapshotting || w.capturePending || w.rec.NoCapture || ws.Throwaway ||
-			ws.State == released || ws.State == failedWS || ws.CladefsCell.GetCell() != cell.GetCell() {
-			w.promoteChecking = false
-			e.mu.Unlock()
-			return
-		}
-		e.mu.Unlock()
-
-		// Start background R2 pre-copy of sealed extents while the workspace
-		// stays warm/live so PromoteEphemeralCell finishes quickly once the VM
-		// retires instead of stalling a user's next Sync for minutes.
-		// Idempotent in cladefsCore; non-fatal if unsupported or transiently busy.
-		if _, _, perr := b.PrepareWorkspaceSnapshot(bgCtx, wsID, cell.GetFencingToken()); perr != nil {
-			slog.Debug("background ephemeral pre-copy before auto-promote failed", "workspace", wsID, "err", perr)
-		}
-
-		e.mu.Lock()
 		defer e.mu.Unlock()
 		w.promoteChecking = false
-		ws = w.ws()
-		if w.releasing || w.capturing || w.snapshotting || w.capturePending || w.rec.NoCapture || ws.Throwaway ||
+		ws := w.ws()
+		if err != nil || own < minOwnBytes ||
+			w.releasing || w.capturing || w.snapshotting || w.capturePending || w.rec.NoCapture || ws.Throwaway ||
 			ws.State == released || ws.State == failedWS || ws.CladefsCell.GetCell() != cell.GetCell() ||
 			e.acuteMemoryPressureOrUpgradeLocked() != "" {
 			return
@@ -2555,10 +2514,9 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 		"cell", captured.Ref.Cell, "version", captured.Ref.Version, "repos", maps.Clone(captured.Repos))
 }
 
-// CaptureWorkspaceBase explicitly quiesces a workspace (stopping its VM/mount),
-// promotes its ephemeral cell into its home bucket if needed, versions and
-// syncs it as the project's new warm shared base, and swaps the workspace onto
-// a fresh ephemeral fork of the captured base.
+// CaptureWorkspaceBase explicitly quiesces a workspace (stopping its VM),
+// keeps its disk in the shared bucket as the project's new warm base, and
+// moves the workspace onto a fresh ephemeral fork of that.
 func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorkspaceBaseRequest) (*pb.SharedBase, error) {
 	wsID := req.GetWorkspaceId()
 	if err := validateID(wsID); err != nil {
@@ -2752,76 +2710,9 @@ func (e *Engine) dropCladefsWorkspace(ctx context.Context, b cladefsBackend, id 
 	cancel()
 }
 
-// PrepareSnapshot pre-copies sealed extents of a live ephemeral workspace cell
-// to its home bucket while the workspace stays running.
-func (e *Engine) PrepareSnapshot(ctx context.Context, req *pb.PrepareSnapshotRequest) (*pb.PrepareSnapshotResponse, error) {
-	wsID := req.GetWorkspaceId()
-	if err := validateID(wsID); err != nil {
-		return nil, err
-	}
-	b := e.cladefs()
-	if b == nil {
-		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace snapshots require a cladefs backend")
-	}
-	e.mu.Lock()
-	if e.restarting {
-		e.mu.Unlock()
-		err := api.Errorf(api.CodeWorkerUnreachable, "worker is restarting; retry shortly")
-		err.Retryable = true
-		return nil, err
-	}
-	w, ok := e.workspaces[wsID]
-	if !ok || w.ws().State == released || w.releasing {
-		e.mu.Unlock()
-		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", wsID)
-	}
-	if w.ws().Runtime != b.Kind() {
-		e.mu.Unlock()
-		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace %s runtime %q does not support cladefs snapshots", wsID, w.ws().Runtime)
-	}
-	switch w.ws().State {
-	case preparing:
-		why := w.ws().Reason
-		e.mu.Unlock()
-		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is still preparing: " + why, Retryable: true}
-	case failedWS:
-		why := w.ws().Reason
-		e.mu.Unlock()
-		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", wsID, why)
-	}
-	if err := w.moving(); err != nil {
-		e.mu.Unlock()
-		return nil, err
-	}
-	if w.snapshotting {
-		e.mu.Unlock()
-		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is already being snapshotted", Retryable: true}
-	}
-	e.recordUserActivityLocked(e.now())
-	w.ws().LastActiveAt = e.nowMs()
-	e.mu.Unlock()
-
-	tenant, cell, err := b.PrepareWorkspaceSnapshot(ctx, wsID, req.GetFencingToken())
-	if err != nil {
-		if errors.Is(err, storage.ErrBusy) {
-			return nil, &api.Error{
-				Code:      api.CodeConflict,
-				Message:   fmt.Sprintf("prepare snapshot for workspace %s: %v", wsID, err),
-				Retryable: true,
-			}
-		}
-		return nil, fmt.Errorf("prepare snapshot for workspace %s: %w", wsID, err)
-	}
-	return &pb.PrepareSnapshotResponse{
-		WorkspaceId: wsID,
-		Tenant:      tenant,
-		Cell:        cell,
-	}, nil
-}
-
-// SnapshotWorkspace quiesces a workspace, promotes its ephemeral cell into its
-// home bucket if needed, versions and syncs it durably, and either releases
-// the workspace or swaps it onto a fresh ephemeral child cell.
+// SnapshotWorkspace quiesces a workspace, keeps its disk in the shared bucket
+// as a snapshot, and either releases the workspace or moves it onto a fresh
+// ephemeral fork of the snapshot.
 func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspaceRequest) (*pb.WorkspaceSnapshot, error) {
 	wsID := req.GetWorkspaceId()
 	if err := validateID(wsID); err != nil {
@@ -2991,20 +2882,17 @@ func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspac
 	e.mu.Unlock()
 
 	return &pb.WorkspaceSnapshot{
-		Id:               snapID,
-		Name:             req.GetName(),
-		Project:          project,
-		WorkspaceId:      wsID,
-		SessionId:        sessionID,
-		NodeId:           e.cfg.NodeID,
-		Arch:             res.SnapCell.Arch,
-		Runtime:          wsRuntime,
-		Cell:             res.SnapCell,
-		CreatedAt:        now,
-		SegmentsUploaded: res.SegmentsUploaded,
-		ExtentsUploaded:  res.ExtentsUploaded,
-		BytesUploaded:    res.BytesUploaded,
-		Meta:             snapMeta,
+		Id:          snapID,
+		Name:        req.GetName(),
+		Project:     project,
+		WorkspaceId: wsID,
+		SessionId:   sessionID,
+		NodeId:      e.cfg.NodeID,
+		Arch:        res.SnapCell.Arch,
+		Runtime:     wsRuntime,
+		Cell:        res.SnapCell,
+		CreatedAt:   now,
+		Meta:        snapMeta,
 	}, nil
 }
 

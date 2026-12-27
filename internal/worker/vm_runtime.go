@@ -283,9 +283,8 @@ func (e *Engine) warmDenyReasonLocked(w *workspace) string {
 	// Explicit --capture-base workspaces (capturePending && !captureEphemeral)
 	// retire immediately on exit 0 so the requested base publishes promptly.
 	// Speculative ephemeral auto-promote (captureEphemeral) keeps the VM warm
-	// while the user iterates (pre-copying sealed extents to R2 in the
-	// background via PrepareEphemeralPromotion) and captures once the VM
-	// retires on idle TTL or host RAM pressure.
+	// while the user iterates, and captures once the VM retires on idle TTL or
+	// host RAM pressure.
 	capturePending := w.capturePending
 	if capturePending {
 		if b := e.cladefs(); b != nil && e.autoCaptureIneligibleReasonLocked(w, b, w.rec.CaptureBase) != "" {
