@@ -80,7 +80,7 @@ function T3ThreadButton({ session }: { session: Session }) {
   const box = "flex items-center gap-2 rounded-md border border-border px-2 py-1.5 text-[12px]";
   return (
     <ThreadDestination id={id} url={session.t3codeThreadUrl}>
-      {({ name, url, mark }) => {
+      {({ name, url, mark, onClick }) => {
         const body = (
           <>
             {mark}
@@ -89,7 +89,7 @@ function T3ThreadButton({ session }: { session: Session }) {
           </>
         );
         return url ? (
-          <a href={url} target="_blank" rel="noreferrer" title={`Open ${name} thread ${id}`} className={`${box} text-foreground hover:border-primary/50 hover:text-primary`}>
+          <a href={url} onClick={onClick} target="_blank" rel="noreferrer" title={`Open ${name} thread ${id}`} className={`${box} text-foreground hover:border-primary/50 hover:text-primary`}>
             {body}
           </a>
         ) : (

@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, type MouseEventHandler, type ReactNode } from "react";
 import { clients } from "../api";
+import { openD7Thread, threadAddress } from "../lib/threadLinks";
 import { T3Mark } from "./T3Mark";
 
 export const ActiveD7Link = createContext("");
@@ -9,6 +10,7 @@ interface Destination {
   name: string;
   url?: string;
   mark: ReactNode;
+  onClick?: MouseEventHandler<HTMLAnchorElement>;
 }
 interface Props {
   id: string;
@@ -17,21 +19,11 @@ interface Props {
 }
 
 function stored(url: string | undefined, id: string) {
-  if (url) {
-    try {
-      const u = new URL(url);
-      const match = /^\/(?:threads\/)?([^/]+)\/([^/]+)\/?$/.exec(u.pathname);
-      const d7 = u.protocol === "https:" &&
-        (u.hostname === "d7.semistrict.com" || u.hostname.endsWith(".d7.semistrict.com"));
-      if (match && (d7 || u.origin === "https://app.t3.codes") && decodeURIComponent(match[2]!) === id) {
-        return { d7, env: decodeURIComponent(match[1]!) };
-      }
-    } catch { /* No usable environment hint. */ }
-  }
-  return { d7: false, env: "" };
+  const address = threadAddress(url);
+  return address?.id === id ? address : { d7: false, env: "" };
 }
 
-const d7 = { name: "D7", mark: <span className="font-mono font-semibold text-primary">D7</span> };
+const d7 = { onClick: openD7Thread, name: "D7", mark: <span className="font-mono font-semibold text-primary">D7</span> };
 const legacy = { name: "T3 Code", mark: <T3Mark /> };
 
 export function ThreadDestination(props: Props) {

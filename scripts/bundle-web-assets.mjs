@@ -58,8 +58,6 @@ const mobileOutDir = path.join(UI_DIST, "mobile");
 fs.mkdirSync(mobileOutDir, { recursive: true });
 if (fs.existsSync(MOBILE_ICON)) {
   fs.copyFileSync(MOBILE_ICON, path.join(mobileOutDir, "icon.png"));
-  // Desktop installation fetches the manifest and its icons without a session.
-  fs.copyFileSync(MOBILE_ICON, path.join(UI_DIST, "assets", "hotbed-icon.png"));
 }
 
 let html = fs.readFileSync(mobileIndex, "utf8");
