@@ -139,6 +139,8 @@ type VMBoot struct {
 	// the measurement's slice, a cpuset partition of these CPUs while it
 	// runs, never swapping, its vCPU i pinned to the i-th of them.
 	BenchCPUs string
+	// DisablePauseExits boots it for VMs of its own (vm.LaunchSpec).
+	DisablePauseExits bool
 }
 
 // VMExit is how a command's VM ended under it, as the host saw the VM's

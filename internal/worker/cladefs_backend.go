@@ -1426,6 +1426,8 @@ func workspaceInitVMBootFor(req *pb.CreateWorkspaceRequest, defaultMiB, maxMiB i
 	return unit.VMBoot{
 		VCPUs:  int(pl.GetVmCpus()),
 		MemMiB: scaledVMMemMiB(pl.GetVmMemoryBytes(), need, defaultMiB, maxMiB),
+
+		DisablePauseExits: disablePauseExits(pl),
 	}, false
 }
 

@@ -79,16 +79,6 @@ func TestLiveLinuxMachinedEndToEnd(t *testing.T) {
 		_ = store.DeleteCell(cctx, baseRef.Tenant, baseRef.Cell)
 	})
 
-	wsRef, err := store.ForkVersion(ctx, baseRef, false)
-	if err != nil {
-		t.Fatalf("ForkVersion: %v", err)
-	}
-	t.Cleanup(func() {
-		cctx, cc := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cc()
-		_ = store.DeleteCell(cctx, wsRef.Tenant, wsRef.Cell)
-	})
-
 	gaSockDir, err := os.MkdirTemp("/tmp", "hb-live-ga-")
 	if err != nil {
 		t.Fatal(err)
@@ -120,37 +110,61 @@ func TestLiveLinuxMachinedEndToEnd(t *testing.T) {
 		DefaultVCPUs:     2,
 		DefaultMemMiB:    512,
 		DefaultDiskBytes: 4 << 30,
-		GitAuthHostSock:  gaSock,
-		BootTimeout:      60 * time.Second,
-		ShutdownTimeout:  8 * time.Second,
+		// What a workspace's VM needs to go without exits at PAUSE, as on nodes
+		// that take --kvm runs.
+		NestedKVM:       true,
+		GitAuthHostSock: gaSock,
+		BootTimeout:     60 * time.Second,
+		ShutdownTimeout: 8 * time.Second,
 	}, vm.WithVMM(vmm))
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	inst, err := mgr.Start(ctx, vm.LaunchSpec{ID: "ws-live-1", CellHostPath: wsRef.CellID()})
-	if err != nil {
-		t.Fatalf("mgr.Start: %v", err)
-	}
-	t.Logf("VM booted in %s: unit=%s vsock=%s", inst.Boot, inst.UnitName, inst.VsockUDS)
+	// Only x86 has exits at PAUSE to turn off.
+	for id, noPauseExits := range map[string]bool{"ws-live-1": false, "ws-live-no-pause-exits": true} {
+		if noPauseExits && goruntime.GOARCH != "amd64" {
+			continue
+		}
+		t.Run(id, func(t *testing.T) {
+			wsRef, err := store.ForkVersion(ctx, baseRef, false)
+			if err != nil {
+				t.Fatalf("ForkVersion: %v", err)
+			}
+			t.Cleanup(func() {
+				cctx, cc := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cc()
+				_ = store.DeleteCell(cctx, wsRef.Tenant, wsRef.Cell)
+			})
 
-	rt := runtime.NewGuestRuntime(&liveResolver{mgr: mgr})
-	if err := rt.StartCommand(ctx, "ws-live-1", runtime.CommandSpec{
-		ID:   "live-check",
-		Argv: []string{"/bin/sh", "-c", "cat /proc/self/cgroup; test -x /run/hotbed-tools/hotbed-guestd && grep -q trixie /etc/os-release && echo LIVE_LINUX_MACHINED_OK"},
-		Dir:  "/work",
-	}); err != nil {
-		t.Fatalf("StartCommand: %v", err)
-	}
-	var out bytes.Buffer
-	if _, err := rt.StreamLogs(ctx, "ws-live-1", "live-check", 0, true, &out); err != nil {
-		t.Fatalf("StreamLogs: %v", err)
-	}
-	if !strings.Contains(out.String(), "0::/hotbed/live-check") || !strings.Contains(out.String(), "LIVE_LINUX_MACHINED_OK") {
-		t.Fatalf("command output:\n%s", out.String())
-	}
+			inst, err := mgr.Start(ctx, vm.LaunchSpec{ID: id, CellHostPath: wsRef.CellID(), DisablePauseExits: noPauseExits})
+			if err != nil {
+				t.Fatalf("mgr.Start: %v", err)
+			}
+			if inst.DisablePauseExits != noPauseExits {
+				t.Errorf("DisablePauseExits = %v, want %v", inst.DisablePauseExits, noPauseExits)
+			}
+			t.Logf("VM booted in %s: unit=%s vsock=%s", inst.Boot, inst.UnitName, inst.VsockUDS)
 
-	if err := mgr.Stop(ctx, "ws-live-1", true); err != nil {
-		t.Fatalf("Stop: %v", err)
+			rt := runtime.NewGuestRuntime(&liveResolver{mgr: mgr})
+			if err := rt.StartCommand(ctx, id, runtime.CommandSpec{
+				ID:   "live-check",
+				Argv: []string{"/bin/sh", "-c", "cat /proc/self/cgroup; test -x /run/hotbed-tools/hotbed-guestd && grep -q trixie /etc/os-release && echo LIVE_LINUX_MACHINED_OK"},
+				Dir:  "/work",
+			}); err != nil {
+				t.Fatalf("StartCommand: %v", err)
+			}
+			var out bytes.Buffer
+			if _, err := rt.StreamLogs(ctx, id, "live-check", 0, true, &out); err != nil {
+				t.Fatalf("StreamLogs: %v", err)
+			}
+			if !strings.Contains(out.String(), "0::/hotbed/live-check") || !strings.Contains(out.String(), "LIVE_LINUX_MACHINED_OK") {
+				t.Fatalf("command output:\n%s", out.String())
+			}
+
+			if err := mgr.Stop(ctx, id, true); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+		})
 	}
 }
