@@ -1,0 +1,15 @@
+{
+  "id": "/",
+  "name": "Hotbed",
+  "short_name": "Hotbed",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "launch_handler": { "client_mode": "navigate-new" },
+  "background_color": "#17120e",
+  "theme_color": "#17120e",
+  "icons": [
+    { "src": "/assets/hotbed-icon.png", "type": "image/png", "sizes": "1024x1024" },
+    { "src": "/favicon.svg", "type": "image/svg+xml", "sizes": "any" }
+  ]
+}
