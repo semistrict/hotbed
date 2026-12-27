@@ -86,6 +86,10 @@ const (
 // session's next run gets a fresh one instead of looping on the dead cell.
 var ErrCellBusy = errors.New("cladefs root cell busy (EBUSY)")
 
+// ErrPauseExitsNotSupported is a machined that does not know
+// LaunchSpec.DisablePauseExits.
+var ErrPauseExitsNotSupported = errors.New("this node's machined cannot turn a VM's exits at PAUSE off (--kvm): upgrade it (hotbed system upgrade)")
+
 // isStartMachineCellBusy reports whether StartMachine failed because the
 // workspace's cladefs cell is still transiently busy right after a prior VM
 // stopped (e.g. Firecracker HTTP 400 "Cannot open the cell ...: EBUSY (errno 16)").
@@ -294,6 +298,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		Balloon:            true,
 		// Linux needs a machined build supporting bounded nesting.
 		NestedVirtualization: cfg.requiresNestedVirtualization(goos, runtime.GOARCH),
+		DisablePauseExits:    spec.DisablePauseExits,
 	}
 	if goos == "linux" && cfg.CPUTemplate != "" {
 		machine.CpuTemplate = cfg.CPUTemplate
@@ -335,11 +340,20 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		}
 		attemptSpec := proto.CloneOf(machine)
 		attemptSpec.MemoryBackendSocket = memSock
-		if _, err := d.client.CreateMachine(ctx, &machinedv1.CreateMachineRequest{Name: m.Unit, Spec: attemptSpec}); err != nil {
+		created, err := d.client.CreateMachine(ctx, &machinedv1.CreateMachineRequest{Name: m.Unit, Spec: attemptSpec})
+		if err != nil {
 			freeMem()
 			return Booted{}, fmt.Errorf("vm %s: create machine: %w", m.ID, err)
 		}
-		var err error
+		// A machined built before the field drops it, and its nested guests
+		// would then lose steps now and then with nothing to show for it.
+		if spec.DisablePauseExits && !created.GetMachine().GetSpec().GetDisablePauseExits() {
+			if derr := d.Stop(context.WithoutCancel(ctx), m.Unit); derr != nil {
+				slog.Error("delete a machine that is not to start", "vm", m.ID, "err", derr)
+			}
+			freeMem()
+			return Booted{}, fmt.Errorf("vm %s: %w", m.ID, ErrPauseExitsNotSupported)
+		}
 		started, err = d.client.StartMachine(ctx, &machinedv1.StartMachineRequest{Name: m.Unit})
 		if err == nil {
 			break

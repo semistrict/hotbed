@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1578,6 +1579,45 @@ func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *te
 	eng.step(ctx)
 	if stops, boots := counts(); stops != 3 || boots != 3 {
 		t.Fatalf("after size change cmd-6: stops=%d boots=%d, want 3/3 (rebooted for default size)", stops, boots)
+	}
+}
+
+// A --kvm run's VM boots without exits at its PAUSEs, for the VMs it runs,
+// and no other command's does: one after the other in a workspace, each has
+// the VM booted anew, however warm.
+func TestOnlyKVMRunsBootWithoutPauseExits(t *testing.T) {
+	t.Parallel()
+	const hostRAM int64 = 128 << 30
+	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
+		c.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM - (32 << 30)}
+	})
+	eng.Sample()
+	seedTestVMWorkspace(t, eng, resolver, "ws-kvm", *now)
+	for i, kvm := range []bool{false, true, true, false} {
+		c, err := eng.Exec(t.Context(), &pb.RunCommandRequest{
+			Id: fmt.Sprintf("cmd-%d", i), WorkspaceId: "ws-kvm", Args: []string{"/bin/sh", "-c", "true"},
+			Placement: &pb.PlacementDecision{Request: &pb.Placement{Kvm: kvm}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.step(t.Context())
+		waitForCommandState(t, eng, c.Id, succeeded)
+		eng.step(t.Context())
+		resolver.mu.Lock()
+		got, boots := resolver.sizes["ws-kvm"], resolver.bootCount["ws-kvm"]
+		resolver.mu.Unlock()
+		if want := (unit.VMBoot{DisablePauseExits: kvm && goruntime.GOARCH == "amd64"}); got != want {
+			t.Errorf("command %d (kvm %v) ran in a VM booted as %+v, want %+v", i, kvm, got, want)
+		}
+		wantBoots := 0
+		if goruntime.GOARCH == "amd64" {
+			wantBoots = []int{0, 1, 1, 2}[i]
+		}
+		if boots != wantBoots {
+			t.Errorf("command %d (kvm %v): %d boots anew so far, want %d", i, kvm, boots, wantBoots)
+		}
+		*now = now.Add(5 * time.Second)
 	}
 }
 
