@@ -398,7 +398,7 @@ func (c *cladefsCore) ApplyHeartbeat(ctx context.Context, scopedPeers []*pb.Clad
 		return
 	}
 	s := c.peer.settings()
-	c.link.sync(ctx, st, s.peerAddr, s.peerSite, scopedPeers, legacyPeers, decommission)
+	c.link.sync(ctx, st, s.peerAddr, scopedPeers, legacyPeers, decommission)
 	now := time.Now()
 	c.held.retire(ctx, st, retire, now)
 	c.retirer.sweep(ctx, st, now)

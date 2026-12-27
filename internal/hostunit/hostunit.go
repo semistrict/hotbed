@@ -240,12 +240,18 @@ type CladefsTOMLOptions struct {
 	BucketURL        string
 	DataRoots        []string // default [/var/lib/cladefsd]
 	EphemeralJournal string   // default <DataRoots[0]>/ephemeral
-	PeerSite         string
 	PeerAddress      string
 	PeerTLS          string
 	Metrics          string // default 127.0.0.1:9184
 	DrainSecs        int    // default 60
 }
+
+// CladefsSite is the [peers].site of every node's cladefs, the same on all:
+// daemons of different sites refuse each other's calls, so could not hand a
+// cell over. Which nodes are near each other, and so are to fetch parts from
+// each other, is the worker config's cladefs_peer_site, by which the controller
+// picks each daemon's peers. cf-controller/src/cloud/bootstrap.ts has it too.
+const CladefsSite = "hotbed"
 
 // RenderCladefsTOML renders /etc/cladefs/cladefs.toml for machined's embedded
 // cladefs daemon.
@@ -279,19 +285,14 @@ func RenderCladefsTOML(opts CladefsTOMLOptions) (string, error) {
 		fmt.Fprintf(&b, "id = \"disk-%d\"\n", i)
 		fmt.Fprintf(&b, "path = %s\n\n", strconv.Quote(r))
 	}
-	if opts.PeerSite != "" || opts.PeerAddress != "" || opts.PeerTLS != "" {
-		b.WriteString("[peers]\n")
-		if opts.PeerSite != "" {
-			fmt.Fprintf(&b, "site = %s\n", strconv.Quote(opts.PeerSite))
-		}
-		if opts.PeerAddress != "" {
-			fmt.Fprintf(&b, "address = %s\n", strconv.Quote(opts.PeerAddress))
-		}
-		if opts.PeerTLS != "" {
-			fmt.Fprintf(&b, "tls_dir = %s\n", strconv.Quote(opts.PeerTLS))
-		}
-		b.WriteString("\n")
+	fmt.Fprintf(&b, "[peers]\nsite = %s\n", strconv.Quote(CladefsSite))
+	if opts.PeerAddress != "" {
+		fmt.Fprintf(&b, "address = %s\n", strconv.Quote(opts.PeerAddress))
 	}
+	if opts.PeerTLS != "" {
+		fmt.Fprintf(&b, "tls_dir = %s\n", strconv.Quote(opts.PeerTLS))
+	}
+	b.WriteString("\n")
 	b.WriteString("[telemetry]\n")
 	fmt.Fprintf(&b, "metrics = %s\n", strconv.Quote(metrics))
 	b.WriteString("log_format = \"json\"\n")

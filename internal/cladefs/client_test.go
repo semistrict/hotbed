@@ -168,7 +168,11 @@ func (f *fakeCladefs) DropCell(_ context.Context, req *cladefsdv1.DropCellReques
 func (f *fakeCladefs) SetScopedPeers(_ context.Context, req *cladefsdv1.SetScopedPeersRequest, _ ...grpc.CallOption) (*cladefsdv1.SetPeersResponse, error) {
 	f.peers = f.peers[:0]
 	for _, p := range req.GetPeers() {
-		f.peers = append(f.peers, p.GetSite()+"@"+p.GetAddress())
+		peer := p.GetAddress()
+		if p.Site != nil {
+			peer = p.GetSite() + "@" + peer
+		}
+		f.peers = append(f.peers, peer)
 	}
 	return &cladefsdv1.SetPeersResponse{}, nil
 }
@@ -265,10 +269,10 @@ func TestStoreLifecycleAndCellIDFormat(t *testing.T) {
 		t.Fatalf("idempotent DeleteCell: %v", err)
 	}
 
-	if err := st.SetScopedPeers(ctx, []PeerEndpoint{{Address: "100.73.156.10:9185", Site: "home-lan"}}); err != nil {
+	if err := st.SetScopedPeers(ctx, []string{"100.73.156.10:9185"}); err != nil {
 		t.Fatalf("SetScopedPeers: %v", err)
 	}
-	if len(api.peers) != 1 || api.peers[0] != "home-lan@100.73.156.10:9185" {
+	if len(api.peers) != 1 || api.peers[0] != "100.73.156.10:9185" {
 		t.Fatalf("scoped peers = %v", api.peers)
 	}
 	got, err := st.ShrinkMemory(ctx, 1<<30)

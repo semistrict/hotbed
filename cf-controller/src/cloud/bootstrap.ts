@@ -38,12 +38,12 @@ export interface BootstrapSpec {
 	/**
 	 * Whether the cluster has cladefs peer credentials, which
 	 * TakeCloudBootSecrets then gives (CladefsSecrets.peer_tls): the node
-	 * joins the intra-DC peer mesh for peerSite, and its first boot fails
-	 * without them. When false, the node runs standalone zero-ingress with
-	 * `[peers].site = peerSite` and no `:9185` listener.
+	 * serves peers, those of its peerSite fetching parts from it, and its
+	 * first boot fails without them. When false, the node has no `:9185`
+	 * listener, and takes and hands over no cells.
 	 */
 	peerMesh: boolean;
-	/** DC/site label for cladefs.toml `[peers].site` (e.g. "vultr-cdg"). */
+	/** Label of the nodes near this one, its cladefs's peers (e.g. "vultr-cdg"). */
 	peerSite?: string;
 	/** The kernel to install, 6.9 or newer: it reboots into it if it runs an older one. */
 	kernelPackage: string;
@@ -58,6 +58,8 @@ export interface BootstrapSpec {
 
 /** The port a cladefs daemon serves its peers on, as the fleet's hand-set hosts do. */
 export const CLADEFS_PEER_PORT = 9185;
+/** Every node's cladefs [peers].site: hostunit.CladefsSite, which says why. */
+export const CLADEFS_SITE = "hotbed";
 /** Where a node keeps the peer credentials ([peers].tls_dir). */
 export const CLADEFS_PEER_TLS_DIR = "/etc/cladefs/peer-tls";
 
@@ -311,7 +313,7 @@ install -m 0640 -o root -g cladefsd /dev/null /etc/cladefs/cladefs.toml
 # The secrets go from the controller's answer to their files, never to the log.
 # Also emit /etc/cladefs/cladefs.toml with [bucket].url from cladefsd.env,
 # every mounted NVMe root as a [[disks]] entry, and [peers] in the peer mesh.
-call TakeCloudBootSecrets "{\\"hostname\\":$(json "$HOST")}" | PEER_ADDR=$PEER_ADDR PEER_SITE=$PEER_SITE PEER_TLS_DIR=$PEER_TLS_DIR python3 -Ic '
+call TakeCloudBootSecrets "{\\"hostname\\":$(json "$HOST")}" | PEER_ADDR=$PEER_ADDR PEER_TLS_DIR=$PEER_TLS_DIR python3 -Ic '
 import grp, json, os, pwd, sys
 s = json.load(sys.stdin)
 env, key = s.get("cladefsdEnv", ""), s.get("masterKey", "")
@@ -321,7 +323,7 @@ with open("/etc/cladefs/cladefsd.env", "w") as f:
     f.write(env if env.endswith("\\n") else env + "\\n")
 with open("/etc/cladefs/master-key", "w") as f:
     f.write(key)
-peer_addr, peer_site, tls_dir = os.environ["PEER_ADDR"], os.environ["PEER_SITE"], os.environ["PEER_TLS_DIR"]
+peer_addr, tls_dir = os.environ["PEER_ADDR"], os.environ["PEER_TLS_DIR"]
 if peer_addr:
     tls = s.get("peerTls") or {}
     files = {"ca.crt": tls.get("caCrt", ""), "peer.crt": tls.get("peerCrt", ""), "peer.key": tls.get("peerKey", "")}
@@ -375,16 +377,13 @@ for i, r in enumerate(roots):
         f"path = {json.dumps(r)}",
         "",
     ])
-if peer_addr or peer_site:
-    lines.append("[peers]")
-    if peer_site:
-        lines.append(f"site = {json.dumps(peer_site)}")
-    if peer_addr:
-        lines.extend([
-            f"address = {json.dumps(peer_addr)}",
-            f"tls_dir = {json.dumps(tls_dir)}",
-        ])
-    lines.append("")
+lines.extend(["[peers]", "site = \\"${CLADEFS_SITE}\\""])
+if peer_addr:
+    lines.extend([
+        f"address = {json.dumps(peer_addr)}",
+        f"tls_dir = {json.dumps(tls_dir)}",
+    ])
+lines.append("")
 lines.extend([
     "[telemetry]",
     "metrics = \\"127.0.0.1:9184\\"",

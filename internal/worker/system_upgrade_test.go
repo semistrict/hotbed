@@ -53,6 +53,30 @@ func TestSetCladefsTOMLPeerSite(t *testing.T) {
 	}
 }
 
+// Whatever a node's label of the nodes near it, its cladefs gets the one site
+// all daemons have, without which none hands it a cell.
+func TestSyncCladefsTOMLGivesEveryNodeOneSite(t *testing.T) {
+	t.Parallel()
+	for _, peers := range []string{"", "[peers]\nsite = \"home-lan\"\n", "[peers]\nsite = \"vultr-ord\"\naddress = \"10.0.0.1:9185\"\n"} {
+		path := filepath.Join(t.TempDir(), "cladefs.toml")
+		if err := os.WriteFile(path, []byte("[bucket]\nurl = \"s3://cells\"\n\n"+peers), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		for i, want := range []bool{true, false} {
+			if changed, err := syncCladefsTOML(path, true); err != nil || changed != want {
+				t.Fatalf("sync %d of %q = %v, %v; want changed %v", i+1, peers, changed, err, want)
+			}
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(string(got), "site = "); n != 1 || !strings.Contains(string(got), "[peers]\nsite = \"hotbed\"\n") {
+			t.Errorf("synced %q to:\n%s", peers, got)
+		}
+	}
+}
+
 func newTestUpgradeServer(t *testing.T, files map[string][]byte) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

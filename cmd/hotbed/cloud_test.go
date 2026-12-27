@@ -22,6 +22,7 @@ import (
 	"github.com/semistrict/hotbed/internal/cladefsconf"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"github.com/semistrict/hotbed/internal/hostunit"
 	"github.com/semistrict/hotbed/internal/httpx"
 	"github.com/semistrict/hotbed/internal/worker"
 )
@@ -608,7 +609,7 @@ func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 		`PEER_RULE="tcp dport $PEER_PORT accept"`,
 		`${PEER_RULE:+iifname "$PUB" $PEER_RULE}`,
 		`"[peers]"`,
-		`site = {json.dumps(peer_site)}`,
+		`"site = \"` + hostunit.CladefsSite + `\""`,
 		`report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$PEER_SITE"`,
 	} {
 		if !strings.Contains(script, want) {

@@ -27,7 +27,7 @@ type fakeLinkCladefsd struct {
 	down            bool
 	probe           func(*cladefsdv1.GetCellDiskUsageRequest) error
 	decommissionErr error
-	setScopedPeers  [][]cladefs.PeerEndpoint
+	setScopedPeers  [][]string
 	decommission    []uint64
 }
 
@@ -49,11 +49,16 @@ func (f *fakeLinkCladefsd) SetScopedPeers(_ context.Context, req *cladefsdv1.Set
 	if f.down {
 		return nil, status.Error(codes.Unavailable, "connection refused")
 	}
-	eps := make([]cladefs.PeerEndpoint, 0, len(req.GetPeers()))
+	var addresses []string
 	for _, p := range req.GetPeers() {
-		eps = append(eps, cladefs.PeerEndpoint{Address: p.GetAddress(), Site: p.GetSite()})
+		// The real daemon drops a peer of another site than its own, which
+		// hotbed's label of the node is not.
+		if p.Site != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "peer %s names site %q", p.GetAddress(), p.GetSite())
+		}
+		addresses = append(addresses, p.GetAddress())
 	}
-	f.setScopedPeers = append(f.setScopedPeers, eps)
+	f.setScopedPeers = append(f.setScopedPeers, addresses)
 	return &cladefsdv1.SetPeersResponse{}, nil
 }
 
@@ -90,11 +95,8 @@ func TestCladefsdLinkFollowsARestartedDaemon(t *testing.T) {
 
 	b.ApplyHeartbeat(ctx, scoped, nil, []uint64{3}, nil)
 	b.ApplyHeartbeat(ctx, scoped, nil, []uint64{3}, nil)
-	want := [][]cladefs.PeerEndpoint{{
-		{Address: me, Site: site},
-		{Address: "10.0.0.2:9185", Site: site},
-	}}
-	if !slices.EqualFunc(api.setScopedPeers, want, slices.Equal) || !slices.Equal(api.decommission, []uint64{3}) {
+	want := [][]string{{me, "10.0.0.2:9185"}}
+	if !slices.EqualFunc(api.setScopedPeers, want, slices.Equal[[]string]) || !slices.Equal(api.decommission, []uint64{3}) {
 		t.Fatalf("before the restart: SetScopedPeers %v, DecommissionHost %v; want %v once and [3] once", api.setScopedPeers, api.decommission, want)
 	}
 
@@ -111,7 +113,7 @@ func TestCladefsdLinkFollowsARestartedDaemon(t *testing.T) {
 		t.Fatalf("incarnation after the restart = %d, want 8", inc)
 	}
 	want = append(want, want[0])
-	if !slices.EqualFunc(api.setScopedPeers, want, slices.Equal) || !slices.Equal(api.decommission, []uint64{3, 3}) {
+	if !slices.EqualFunc(api.setScopedPeers, want, slices.Equal[[]string]) || !slices.Equal(api.decommission, []uint64{3, 3}) {
 		t.Fatalf("after the restart: SetScopedPeers %v, DecommissionHost %v; want %v and [3 3]", api.setScopedPeers, api.decommission, want)
 	}
 	if got := b.link.Peers(); !slices.Equal(got, []string{me, "10.0.0.2:9185"}) {
@@ -211,7 +213,7 @@ func TestCladefsdLinkProbesDiskUsage(t *testing.T) {
 	}
 	now := time.Now()
 	l := cladefsdLink{now: func() time.Time { return now }}
-	beat := func() { l.sync(ctx, st, "", "", nil, nil, nil) }
+	beat := func() { l.sync(ctx, st, "", nil, nil, nil) }
 	check := func(code codes.Code, want bool) {
 		t.Helper()
 		beat()
