@@ -116,6 +116,7 @@ describe("OrganizationPage RBAC gating", () => {
     mockRole = "member";
     const html = renderOrgPage();
 
+    expect(html).not.toContain("D7 Cloud");
     expect(html.includes("teammate@company.com")).toBe(false);
     expect(html.includes(">Remove<")).toBe(false);
     expect(html.includes(">Revoke<")).toBe(false);
@@ -134,6 +135,7 @@ describe("OrganizationPage RBAC gating", () => {
     mockRole = "admin";
     const html = renderOrgPage();
 
+    expect(html).toContain("D7 Cloud");
     expect(html.includes("teammate@company.com")).toBe(true);
     expect(html.includes(">Remove<")).toBe(true);
     expect(html.includes(">Revoke<")).toBe(true);

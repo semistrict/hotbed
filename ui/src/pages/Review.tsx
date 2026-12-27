@@ -1,3 +1,4 @@
+import { useReviewSubmission } from "../lib/reviewSubmission";
 import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, FileCode2, Flag, Sparkles } from "lucide-react";
@@ -885,8 +886,9 @@ function Thread({ events, now }: { events: ReviewEvent[]; now: number }) {
 function Respond({ reviewId, findingId, latest = QuickResponse.UNSPECIFIED }: { reviewId: number; findingId: number | null; latest?: QuickResponse }) {
   const qc = useQueryClient();
   const [text, setText] = useState("");
+  const sendDraft = useReviewSubmission();
   const send = useMutation({
-    mutationFn: (quick: QuickResponse) => clients.reviews.respond({ reviewId, findingId: findingId ?? 0, quick, text, actorKind: ActorKind.USER }),
+    mutationFn: (quick: QuickResponse) => sendDraft({ reviewId, findingId: findingId ?? 0, quick, text, actorKind: ActorKind.USER }, (request) => clients.reviews.respond(request)),
     onSuccess: () => setText(""),
     onSettled: () => Promise.all([qc.invalidateQueries({ queryKey: ["review", reviewId] }), qc.invalidateQueries({ queryKey: ["reviews"] })]),
   });

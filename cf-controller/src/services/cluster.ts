@@ -1,3 +1,4 @@
+import type { D7 } from "../d7.ts";
 import { ConnectError, type ServiceImpl } from "@connectrpc/connect";
 import { clone, create, toBinary } from "@bufbuild/protobuf";
 import {
@@ -386,6 +387,7 @@ export function createClusterService(
 	schedules: ScheduleRunner,
 	workspaces: WorkspaceHelpers,
 	gcBucket?: R2Bucket,
+	d7?: D7,
 ): ServiceImpl<typeof ClusterService> {
 	function checkClusterId(callerHost: string, clusterId: string): void {
 		if (clusterId !== ctrl.clusterId) {
@@ -477,6 +479,10 @@ export function createClusterService(
 	}
 
 	return {
+		connectD7: (_, ctx) => d7!.connect(getCaller(ctx.values)),
+		getD7Link: (req, ctx) => d7!.status(getCaller(ctx.values), req.checkWorkload),
+		disconnectD7: (_, ctx) => d7!.disconnect(getCaller(ctx.values)),
+		resolveD7Thread: (req) => d7!.resolve(req.threadId, req.environmentId),
 		async join(_req, ctx) {
 			const caller = getCaller(ctx.values);
 			const nowMs = ctrl.now();
@@ -1490,7 +1496,9 @@ export function createClusterService(
 			const openBoardTasks = projects.reduce((sum, p) => sum + p.openBoardTasks, 0);
 			const blockedBoardTasks = projects.reduce((sum, p) => sum + p.blockedBoardTasks, 0);
 
+			const link = ctrl.store.d7.link();
 			return create(SnapshotSchema, {
+				d7LinkId: link.status === "active" ? link.id : "",
 				clusterId: ctrl.clusterId,
 				controller: ctrl.controllerName,
 				now: BigInt(nowMs),

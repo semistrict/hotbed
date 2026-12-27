@@ -7,7 +7,7 @@ import { useSession } from "../lib/data";
 import { ago } from "../lib/format";
 import { sessionState, type SessionState } from "../lib/sessions";
 import { ProjectTag } from "./ProjectTag";
-import { T3Mark } from "./T3Mark";
+import { ThreadDestination } from "./ThreadDestination";
 
 /**
  * A session's name as a badge opening its page, wherever the cockpit names a
@@ -74,34 +74,29 @@ export function SessionPreview({ id }: { id: string }) {
   );
 }
 
-/** Opens the session's T3 Code thread; names it unlinked when T3 Code gave no link. */
 function T3ThreadButton({ session }: { session: Session }) {
-  if (!session.t3codeThreadId) return null;
-  const body = (
-    <>
-      <T3Mark className="text-[15px]" />
-      <span className="min-w-0 flex-1 truncate">{session.t3codeThreadUrl ? "Open in T3 Code" : `T3 Code thread ${session.t3codeThreadId.slice(-8)}`}</span>
-      {session.t3codeThreadUrl && <span aria-hidden="true">↗</span>}
-    </>
-  );
+  const id = session.t3codeThreadId;
+  if (!id) return null;
   const box = "flex items-center gap-2 rounded-md border border-border px-2 py-1.5 text-[12px]";
-  if (!session.t3codeThreadUrl) {
-    return (
-      <div className={`${box} text-muted-foreground`} title={`T3 Code thread ${session.t3codeThreadId}`}>
-        {body}
-      </div>
-    );
-  }
   return (
-    <a
-      href={session.t3codeThreadUrl}
-      target="_blank"
-      rel="noreferrer"
-      title={`Open T3 Code thread ${session.t3codeThreadId}`}
-      className={`${box} text-foreground hover:border-primary/50 hover:text-primary`}
-    >
-      {body}
-    </a>
+    <ThreadDestination id={id} url={session.t3codeThreadUrl}>
+      {({ name, url, mark }) => {
+        const body = (
+          <>
+            {mark}
+            <span className="min-w-0 flex-1 truncate">{url ? `Open in ${name}` : `${name} thread ${id.slice(-8)}`}</span>
+            {url && <span aria-hidden="true">↗</span>}
+          </>
+        );
+        return url ? (
+          <a href={url} target="_blank" rel="noreferrer" title={`Open ${name} thread ${id}`} className={`${box} text-foreground hover:border-primary/50 hover:text-primary`}>
+            {body}
+          </a>
+        ) : (
+          <div className={`${box} text-muted-foreground`} title={`${name} thread ${id}`}>{body}</div>
+        );
+      }}
+    </ThreadDestination>
   );
 }
 

@@ -41,6 +41,10 @@ service ClusterService {
     name: "samples"
     help: "List and inspect saved command activity samples."
   };
+  option (group) = {
+    name: "d7"
+    help: "Manage D7 Cloud review delivery and resolve thread links."
+  };
   // Join admits the calling node, which its join token names, as a worker.
   rpc Join(JoinRequest) returns (JoinResponse);
   // PushEvents delivers a worker's events, in order, from after what the
@@ -83,6 +87,24 @@ service ClusterService {
       read_only: true
       format: "{{range .nodes}}{{pad 16 .hostname}}  {{with .resources}}{{pad 6 .arch}}  {{.cpus}} cpus{{else}}-       - cpus{{end}}{{if .online}}  online{{else}}  offline{{end}}{{if .draining}}  draining{{end}}{{with .cladefsStore}}{{if .mismatch}}  not on the cluster's cladefs bucket{{end}}{{end}}\n{{end}}"
     };
+  }
+  // Start organization linking. An administrator must approve the link in D7.
+  rpc ConnectD7(ConnectD7Request) returns (D7Link) {
+    option (command) = {name: "d7 connect"};
+  }
+  // Inspect the organization's D7 link and recent delivery problems.
+  rpc GetD7Link(GetD7LinkRequest) returns (D7Link) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {name: "d7 status" read_only: true};
+  }
+  // Stop forwarding reviews and revoke the organization's D7 link.
+  rpc DisconnectD7(DisconnectD7Request) returns (D7Link) {
+    option (command) = {name: "d7 disconnect" destructive: true};
+  }
+  // Resolve a thread under the organization's active D7 link.
+  rpc ResolveD7Thread(ResolveD7ThreadRequest) returns (D7Thread) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {name: "d7 thread" read_only: true};
   }
   // GetBuild is the build the controller runs, for a platform: what a node
   // or client on it installs to run the controller's build.
@@ -4462,6 +4484,8 @@ message Snapshot {
   // Open and blocked board tasks across all projects (BoardService).
   int32 open_board_tasks = 27;
   int32 blocked_board_tasks = 28;
+  // Non-secret active D7 link, for scoping cockpit thread lookups.
+  string d7_link_id = 29;
 }
 
 // Where the controller put a session's workspace, and why: every node it
@@ -7312,6 +7336,8 @@ message RespondRequest {
   int32 start_line = 15 [(param) = {name: "line"}];
   // Optional 1-based inclusive end line on line_side (defaults to start_line).
   int32 end_line = 16;
+  // Reuse on retry of one submission. A different submission needs a new ID.
+  string submission_id = 17;
 }
 
 message ListResponsesRequest {
@@ -7631,6 +7657,8 @@ message SubmitReviewCommentsRequest {
     hidden: true
     default: "env:T3CODE_THREAD_ID"
   }];
+  // Reuse on retry of one submission. A different submission needs a new ID.
+  string submission_id = 11;
 }
 
 // ---- git authentication -----------------------------------------------------
@@ -13125,4 +13153,30 @@ message CIMergeSpec {
   CIMergeGroup group = 1;
   map<string, Bundle> bundles = 2;
   string job_spec_base64 = 3;
+}
+
+message ConnectD7Request {}
+message GetD7LinkRequest {
+  // Verify Bouncer can issue a proof for this organization without creating a link or returning credentials.
+  bool check_workload = 1;
+}
+message DisconnectD7Request {}
+message D7Link {
+  string id = 1;
+  string status = 2;
+  string approval_url = 3;
+  string organization_id = 4;
+  string last_error = 5;
+  bool workload_verified = 6;
+}
+message ResolveD7ThreadRequest {
+  string thread_id = 1 [(param) = {positional: true}];
+  string environment_id = 2;
+}
+message D7Thread {
+  string id = 1;
+  string environment_id = 2;
+  string url = 3;
+  // legacy, d7 or unresolved. Only confirmed threads receive a D7 URL.
+  string provider = 4;
 }

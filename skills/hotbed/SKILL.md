@@ -27,6 +27,12 @@ the rest; a session start lists them, and `hotbed skills get NAME` reads one:
 | `hotbed-benchmarks` | Recording, inspecting, or comparing benchmark and profiling measurements |
 | `hotbed-ci` | Running or debugging CI, and before a PR or push: what CI runs, let it run |
 
+## D7 Cloud review delivery
+
+An organization admin can run `hotbed d7 status --check-workload` to verify D7 accepts the Bouncer workload identity without creating a link. Start pairing with `hotbed d7 connect` or **Organization → D7 Cloud → Connect D7**. Open the private, one-use approval URL in D7 as a destination admin. Never share or log the URL. Check `hotbed d7 status` for activation and delivery errors. Use `hotbed d7 thread THREAD-ID [--environment-id ID]` for the authorized conversation URL.
+
+Review submissions and standalone user comments can wake the linked owner's agent. Offline messages wait in D7. Desktop acceptance does not indicate completion. Retry a submission with the same `--submission-id` and unchanged inputs. `hotbed d7 disconnect` stops new submissions and requests cancellation of unaccepted deliveries. If status says revoking, Hotbed is still waiting for confirmation from D7. Other bridge events and legacy threads still use the daemon.
+
 ## The loop
 
 ```sh

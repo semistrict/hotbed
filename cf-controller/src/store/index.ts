@@ -27,6 +27,7 @@ import { NodeStateStore } from "./node-state.ts";
 import { ProjectStore } from "./projects.ts";
 import { renameProjectTx, type RenameProjectInput } from "./project-rename.ts";
 import { QuestionStore } from "./questions.ts";
+import { D7Store } from "./d7.ts";
 import { ReviewStore } from "./reviews.ts";
 import { ScheduleStore } from "./schedules.ts";
 import { SessionStore } from "./sessions.ts";
@@ -69,6 +70,7 @@ export class ControllerStore {
 	readonly schedules: ScheduleStore;
 	readonly questions: QuestionStore;
 	readonly reviews: ReviewStore;
+	readonly d7: D7Store;
 	readonly memories: MemoryStore;
 	readonly skills: SkillStore;
 	readonly agents: AgentStore;
@@ -123,7 +125,8 @@ export class ControllerStore {
 			this.sessions.invalidateRecent();
 		});
 		this.questions = new QuestionStore(sql, this.projects, this.sessions);
-		this.reviews = new ReviewStore(sql, this.projects, this.sessions);
+		this.d7 = new D7Store(sql, this.meta);
+		this.reviews = new ReviewStore(sql, this.projects, this.sessions, this.d7);
 		this.memories = new MemoryStore(sql, this.projects);
 		this.projects.setOnRepoFingerprintChanged(() => {
 			this.memories.invalidateCaches();

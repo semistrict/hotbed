@@ -1,3 +1,4 @@
+import { useReviewSubmission } from "../lib/reviewSubmission";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
@@ -135,7 +136,7 @@ export function SubmittedReviewBanner({
         </span>
         <span className="font-mono text-[11px] opacity-85">
           {batch.t3codeThreadId
-            ? "Sent directly to the agent's T3 Code thread & hotbed poll."
+            ? "Recorded for thread delivery and hotbed poll."
             : "Delivered to hotbed poll."}
         </span>
       </div>
@@ -183,9 +184,10 @@ export function FinishReviewDialog({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
+  const sendDraft = useReviewSubmission();
   const submit = useMutation({
     mutationFn: () =>
-      clients.reviews.submitReviewComments({
+      sendDraft({
         reviewId: review.id,
         verdict,
         body: body.trim(),
@@ -201,7 +203,7 @@ export function FinishReviewDialog({
           startLine: c.startLine,
           endLine: c.endLine,
         })),
-      }),
+      }, (request) => clients.reviews.submitReviewComments(request)),
     onSuccess: (batch) => {
       setBody("");
       setVerdict(ReviewVerdict.COMMENT);
@@ -246,7 +248,7 @@ export function FinishReviewDialog({
               <span>·</span>
               {owningThreadId ? (
                 <span className="inline-flex items-center gap-1.5">
-                  <span>Wakes T3 thread</span>
+                  <span>Notify thread</span>
                   <T3ThreadTag id={owningThreadId} />
                   <span>&amp; hotbed poll</span>
                 </span>

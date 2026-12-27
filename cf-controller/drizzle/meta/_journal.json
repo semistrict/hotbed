@@ -547,6 +547,13 @@
 			"when": 1798315234825,
 			"tag": "0077_pale_wild_child",
 			"breakpoints": true
+		},
+		{
+			"idx": 78,
+			"version": "6",
+			"when": 1798363244761,
+			"tag": "0078_classy_skullbuster",
+			"breakpoints": true
 		}
 	]
 }

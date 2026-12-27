@@ -1,3 +1,4 @@
+import { useReviewSubmission } from "../lib/reviewSubmission";
 import type { DiffLineAnnotation, SelectedLineRange } from "@pierre/diffs";
 import { FileDiff } from "@pierre/diffs/react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -375,7 +376,7 @@ export function DiffHunkView({
                 Comment on <strong className="font-semibold text-primary">{rangeLabel}</strong>
                 {draft.side === "deletions" ? " (old)" : ""}
                 <span className="ml-2 text-[10px] text-faint">
-                  {onAddPending ? "staged until Finish review" : "wakes T3 thread & hotbed poll"}
+                  {onAddPending ? "staged until Finish review" : "notify the thread and hotbed poll"}
                 </span>
               </span>
               <button
@@ -794,9 +795,10 @@ export function InlineCommentComposer({
 }) {
   const qc = useQueryClient();
   const [text, setText] = useState("");
+  const sendDraft = useReviewSubmission();
   const send = useMutation({
     mutationFn: () =>
-      clients.reviews.respond({
+      sendDraft({
         reviewId,
         findingId: 0,
         quick: QuickResponse.UNSPECIFIED,
@@ -808,7 +810,7 @@ export function InlineCommentComposer({
         lineSide,
         startLine,
         endLine,
-      }),
+      }, (request) => clients.reviews.respond(request)),
     onSuccess: () => {
       setText("");
       onSubmitted?.();
@@ -872,7 +874,7 @@ export function InlineCommentComposer({
             disabled={text.trim() === "" || send.isPending}
             onClick={() => send.mutate()}
             className="h-7 text-[11.5px]"
-            title="Send immediately as a standalone comment (wakes T3 thread right away)"
+            title="Send as a standalone comment and notify the agent"
           >
             {send.isPending ? "Posting…" : "Post single comment"}
           </Button>

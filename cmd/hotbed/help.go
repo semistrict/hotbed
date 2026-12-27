@@ -42,7 +42,7 @@ var topLevelSections = []commandSection{
 	},
 	{
 		title:    "Account, auth & admin",
-		commands: []string{"login", "logout", "whoami", "token", "org", "auth", "admin", "api", "ui"},
+		commands: []string{"login", "logout", "whoami", "token", "org", "d7", "auth", "admin", "api", "ui"},
 	},
 	{
 		title:    "Local host & CLI",

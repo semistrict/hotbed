@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { ArrowLeftRight, ChevronRight, Cpu, ExternalLink, FileCode2, GitBranch, GitCommitHorizontal, ShieldCheck, Terminal } from "lucide-react";
+import { ArrowLeftRight, ChevronRight, Cpu, FileCode2, GitBranch, GitCommitHorizontal, ShieldCheck, Terminal } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -22,7 +22,7 @@ import { PageTitle } from "../components/PageTitle";
 import { Card, Empty, MetricTile } from "../components/Panel";
 import { ProjectTag } from "../components/ProjectTag";
 import { SessionLink } from "../components/SessionLink";
-import { T3Mark } from "../components/T3Mark";
+import { T3ThreadTag } from "../components/T3ThreadTag";
 import {
   computeSampleStats,
   directionArrow,
@@ -338,24 +338,8 @@ function SessionProvenanceCard({ run, now }: { run: BenchmarkRun; now: number })
             </ProvRow>
           )}
           {sess.t3codeThreadId && (
-            <ProvRow label="T3 thread">
-              {sess.t3codeThreadUrl ? (
-                <a
-                  href={sess.t3codeThreadUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-frost hover:underline"
-                >
-                  <T3Mark className="text-[13px]" />
-                  <span className="truncate">{sess.t3codeThreadId}</span>
-                  <ExternalLink className="size-3 shrink-0" />
-                </a>
-              ) : (
-                <span className="inline-flex items-center gap-1 text-muted-foreground">
-                  <T3Mark className="text-[13px]" />
-                  <span className="truncate">{sess.t3codeThreadId}</span>
-                </span>
-              )}
+            <ProvRow label="Thread">
+              <T3ThreadTag id={sess.t3codeThreadId} url={sess.t3codeThreadUrl} />
             </ProvRow>
           )}
           {sess.startedAt > 0n && (

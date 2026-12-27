@@ -1,7 +1,11 @@
+import { sha256Hex, type CallerIdentity } from "../auth.ts";
+import { marshal } from "../store/kernel.ts";
 import type { ServiceImpl } from "@connectrpc/connect";
 import { clone, create, fromJsonString } from "@bufbuild/protobuf";
 import {
 	ActorKind,
+	RespondRequestSchema,
+	SubmitReviewCommentsRequestSchema,
 	AddFindingsRequestSchema,
 	AddFindingsResponseSchema,
 	DecideFindingsResponseSchema,
@@ -459,6 +463,15 @@ function deferredFindingLabels(r: Review, f: Finding): Record<string, string> {
 		labels.category = category;
 	}
 	return labels;
+}
+
+async function submission(caller: CallerIdentity, id: string, method: string, body: string) {
+	if (id.length > 128)
+		throw hotbedError(ErrorCode.InvalidArgs, "Submission ID exceeds 128 characters");
+	return {
+		key: JSON.stringify([caller.userId || caller.login, method, id]),
+		request: await sha256Hex(body),
+	};
 }
 
 export function createReviewService(
@@ -1107,7 +1120,15 @@ export function createReviewService(
 			});
 		},
 
-		respond(req, ctx) {
+		async respond(req, ctx) {
+			const attempt = req.submissionId
+				? await submission(
+						getCaller(ctx.values),
+						req.submissionId,
+						"respond",
+						marshal(RespondRequestSchema, req),
+					)
+				: undefined;
 			if (req.quick === QuickResponse.UNSPECIFIED && !req.text.trim()) {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
@@ -1164,24 +1185,30 @@ export function createReviewService(
 				event: saved,
 				notifiedSessions,
 				bridgeNotice,
-			} = ctrl.store.reviews.addResponse(ev, req.after, publicOrigin, (r, f) => {
-				inProject("review", r.id, r.project, project, by);
-				if (f?.decision === FindingDecision.FIXED) {
-					throw hotbedError(
-						ErrorCode.Conflict,
-						`finding ${f.id} is fixed, in ${f.fix?.commit ?? ""}: it is handled, and takes no more responses`,
-					).withSuggestion(
-						`hotbed review reopen ${r.id} ${f.id}, if the fix did not hold; or respond to the review as a whole`,
-					);
-				}
-				if (f?.decision === FindingDecision.DEFERRED && f.boardTaskId > 0n) {
-					throw hotbedError(
-						ErrorCode.Conflict,
-						`finding ${f.id} was filed as board issue #${f.boardTaskId}: comment on the board issue instead`,
-					).withSuggestion(`hotbed board reply ${f.boardTaskId} "..."`);
-				}
-				ev.by = enrichImplementerStamp(r, by);
-			});
+			} = ctrl.store.reviews.addResponse(
+				ev,
+				req.after,
+				publicOrigin,
+				(r, f) => {
+					inProject("review", r.id, r.project, project, by);
+					if (f?.decision === FindingDecision.FIXED) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`finding ${f.id} is fixed, in ${f.fix?.commit ?? ""}: it is handled, and takes no more responses`,
+						).withSuggestion(
+							`hotbed review reopen ${r.id} ${f.id}, if the fix did not hold; or respond to the review as a whole`,
+						);
+					}
+					if (f?.decision === FindingDecision.DEFERRED && f.boardTaskId > 0n) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`finding ${f.id} was filed as board issue #${f.boardTaskId}: comment on the board issue instead`,
+						).withSuggestion(`hotbed board reply ${f.boardTaskId} "..."`);
+					}
+					ev.by = enrichImplementerStamp(r, by);
+				},
+				attempt,
+			);
 			for (const sid of notifiedSessions) {
 				ctrl.sessionWakes.wake(sid);
 			}
@@ -1258,7 +1285,15 @@ export function createReviewService(
 			return ctrl.store.reviews.getWalkthrough(req.reviewId);
 		},
 
-		submitReviewComments(req, ctx) {
+		async submitReviewComments(req, ctx) {
+			const attempt = req.submissionId
+				? await submission(
+						getCaller(ctx.values),
+						req.submissionId,
+						"submitReviewComments",
+						marshal(SubmitReviewCommentsRequestSchema, req),
+					)
+				: undefined;
 			const verdict =
 				req.verdict === ReviewVerdict.UNSPECIFIED ? ReviewVerdict.COMMENT : req.verdict;
 			const body = req.body.trim();
@@ -1347,11 +1382,12 @@ export function createReviewService(
 					}
 					return enrichImplementerStamp(r, by);
 				},
+				attempt,
 			);
 			for (const sid of notifiedSessions) {
 				ctrl.sessionWakes.wake(sid);
 			}
-			ctrl.questionBridge?.broadcastReview(notice);
+			if (notice) ctrl.questionBridge?.broadcastReview(notice);
 			return batch;
 		},
 	};

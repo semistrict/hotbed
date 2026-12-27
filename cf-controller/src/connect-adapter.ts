@@ -77,6 +77,7 @@ const WORKER_ALLOWED_PROCEDURES = new Set([
 
 export const VIEWER_ALLOWED_PROCEDURES = new Set([
 	// ClusterService (read-only)
+	"/hotbed.v1.ClusterService/ResolveD7Thread",
 	"/hotbed.v1.ClusterService/ListNodes",
 	"/hotbed.v1.ClusterService/GetBuild",
 	"/hotbed.v1.ClusterService/ListRepos",

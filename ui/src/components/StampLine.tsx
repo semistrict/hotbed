@@ -1,3 +1,4 @@
+import { T3ThreadTag } from "./T3ThreadTag";
 import type { AskedFrom, Stamp } from "../api";
 import { ago, shortSha } from "../lib/format";
 import { isUserActor } from "../lib/stamps";
@@ -27,7 +28,7 @@ export function StampLine({
 }) {
   const user = isUserActor(st);
   const title = [new Date(Number(st.at)).toLocaleString()];
-  if (st.t3codeThreadId) title.push(`T3 thread: ${st.t3codeThreadId}`);
+  if (st.t3codeThreadId) title.push(`thread: ${st.t3codeThreadId}`);
   if (st.subagent) title.push(`subagent: ${st.subagent}`);
   if (st.model) title.push(`model: ${st.model}`);
   return (
@@ -43,6 +44,7 @@ export function StampLine({
       {user && <span className="text-foreground">{st.user || "you"}</span>}
       {user && st.session && " in "}
       <SessionLink id={st.session} empty={user ? null : undefined} />
+      {!st.session && st.t3codeThreadId && <T3ThreadTag id={st.t3codeThreadId} className="ml-1 text-faint" />}
       {actor && !user && !hideModel && st.model && (
         <> <span className="rounded bg-muted px-1 py-px font-mono text-[10.5px] text-foreground">{st.model}</span></>
       )}

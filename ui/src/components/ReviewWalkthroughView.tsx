@@ -797,7 +797,7 @@ export function ReviewWalkthroughView({
 
                 {/* Step-level discussion (compact on continuous page: shown when comments exist or composer toggled open) */}
                 {(stepCommentTotal > 0 || commentComposerOpen) && (
-                  <Card title={`Comments on Step ${step.index}`} sub="Wakes the agent's T3 thread & hotbed poll">
+                  <Card title={`Comments on Step ${step.index}`} sub="Notify the agent’s thread and hotbed poll">
                     <div className="space-y-3">
                       {stepCommentEvents.length > 0 && (
                         <ol className="space-y-2 border-l-2 border-border pl-3">

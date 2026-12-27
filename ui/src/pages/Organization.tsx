@@ -1,3 +1,4 @@
+import { D7Integration } from "../components/D7Integration";
 import { Link } from "@tanstack/react-router";
 import { useState, type FormEvent } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -154,6 +155,8 @@ export function OrganizationPage() {
           </Link>
         }
       />
+
+      {orgsEnabled && activeOrg && orgAdmin && <D7Integration key={activeOrg.id} orgId={activeOrg.id} />}
 
       {orgsEnabled && (
         <div className="grid gap-6 lg:grid-cols-2">

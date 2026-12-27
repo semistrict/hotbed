@@ -75,6 +75,16 @@ const (
 	ClusterServiceEnsureOSBaseImageProcedure = "/hotbed.v1.ClusterService/EnsureOSBaseImage"
 	// ClusterServiceListNodesProcedure is the procedure name of the ClusterService's ListNodes RPC.
 	ClusterServiceListNodesProcedure = "/hotbed.v1.ClusterService/ListNodes"
+	// ClusterServiceConnectD7Procedure is the procedure name of the ClusterService's ConnectD7 RPC.
+	ClusterServiceConnectD7Procedure = "/hotbed.v1.ClusterService/ConnectD7"
+	// ClusterServiceGetD7LinkProcedure is the procedure name of the ClusterService's GetD7Link RPC.
+	ClusterServiceGetD7LinkProcedure = "/hotbed.v1.ClusterService/GetD7Link"
+	// ClusterServiceDisconnectD7Procedure is the procedure name of the ClusterService's DisconnectD7
+	// RPC.
+	ClusterServiceDisconnectD7Procedure = "/hotbed.v1.ClusterService/DisconnectD7"
+	// ClusterServiceResolveD7ThreadProcedure is the procedure name of the ClusterService's
+	// ResolveD7Thread RPC.
+	ClusterServiceResolveD7ThreadProcedure = "/hotbed.v1.ClusterService/ResolveD7Thread"
 	// ClusterServiceGetBuildProcedure is the procedure name of the ClusterService's GetBuild RPC.
 	ClusterServiceGetBuildProcedure = "/hotbed.v1.ClusterService/GetBuild"
 	// ClusterServiceListReposProcedure is the procedure name of the ClusterService's ListRepos RPC.
@@ -790,6 +800,36 @@ var (
 			IdempotencyLevel: connect.IdempotencyIdempotent,
 		}
 	})
+	clusterServiceConnectD7Spec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("ConnectD7"),
+			Procedure:  ClusterServiceConnectD7Procedure,
+		}
+	})
+	clusterServiceGetD7LinkSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("GetD7Link"),
+			Procedure:        ClusterServiceGetD7LinkProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	clusterServiceDisconnectD7Spec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("DisconnectD7"),
+			Procedure:  ClusterServiceDisconnectD7Procedure,
+		}
+	})
+	clusterServiceResolveD7ThreadSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("ResolveD7Thread"),
+			Procedure:        ClusterServiceResolveD7ThreadProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
 	clusterServiceGetBuildSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -1088,6 +1128,14 @@ type ClusterServiceClient interface {
 	EnsureOSBaseImage(context.Context, *v1.EnsureOSBaseImageRequest) (*v1.EnsureOSBaseImageResponse, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)
+	// Start organization linking. An administrator must approve the link in D7.
+	ConnectD7(context.Context, *v1.ConnectD7Request) (*v1.D7Link, error)
+	// Inspect the organization's D7 link and recent delivery problems.
+	GetD7Link(context.Context, *v1.GetD7LinkRequest) (*v1.D7Link, error)
+	// Stop forwarding reviews and revoke the organization's D7 link.
+	DisconnectD7(context.Context, *v1.DisconnectD7Request) (*v1.D7Link, error)
+	// Resolve a thread under the organization's active D7 link.
+	ResolveD7Thread(context.Context, *v1.ResolveD7ThreadRequest) (*v1.D7Thread, error)
 	// GetBuild is the build the controller runs, for a platform: what a node
 	// or client on it installs to run the controller's build.
 	GetBuild(context.Context, *v1.GetBuildRequest) (*v1.Build, error)
@@ -1244,6 +1292,14 @@ type ClusterServiceHandler interface {
 	EnsureOSBaseImage(context.Context, *v1.EnsureOSBaseImageRequest) (*v1.EnsureOSBaseImageResponse, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)
+	// Start organization linking. An administrator must approve the link in D7.
+	ConnectD7(context.Context, *v1.ConnectD7Request) (*v1.D7Link, error)
+	// Inspect the organization's D7 link and recent delivery problems.
+	GetD7Link(context.Context, *v1.GetD7LinkRequest) (*v1.D7Link, error)
+	// Stop forwarding reviews and revoke the organization's D7 link.
+	DisconnectD7(context.Context, *v1.DisconnectD7Request) (*v1.D7Link, error)
+	// Resolve a thread under the organization's active D7 link.
+	ResolveD7Thread(context.Context, *v1.ResolveD7ThreadRequest) (*v1.D7Thread, error)
 	// GetBuild is the build the controller runs, for a platform: what a node
 	// or client on it installs to run the controller's build.
 	GetBuild(context.Context, *v1.GetBuildRequest) (*v1.Build, error)
@@ -1372,6 +1428,10 @@ func RegisterClusterServiceHandler(server *connect.Server, svc ClusterServiceHan
 		connect.Method{Spec: clusterServiceGetCladefsSecretsSpec(), Handler: adapter.getCladefsSecrets},
 		connect.Method{Spec: clusterServiceEnsureOSBaseImageSpec(), Handler: adapter.ensureOSBaseImage},
 		connect.Method{Spec: clusterServiceListNodesSpec(), Handler: adapter.listNodes},
+		connect.Method{Spec: clusterServiceConnectD7Spec(), Handler: adapter.connectD7},
+		connect.Method{Spec: clusterServiceGetD7LinkSpec(), Handler: adapter.getD7Link},
+		connect.Method{Spec: clusterServiceDisconnectD7Spec(), Handler: adapter.disconnectD7},
+		connect.Method{Spec: clusterServiceResolveD7ThreadSpec(), Handler: adapter.resolveD7Thread},
 		connect.Method{Spec: clusterServiceGetBuildSpec(), Handler: adapter.getBuild},
 		connect.Method{Spec: clusterServiceListReposSpec(), Handler: adapter.listRepos},
 		connect.Method{Spec: clusterServicePutRepoSpec(), Handler: adapter.putRepo},
@@ -1435,6 +1495,22 @@ func (UnimplementedClusterServiceHandler) EnsureOSBaseImage(context.Context, *v1
 
 func (UnimplementedClusterServiceHandler) ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.ListNodes is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) ConnectD7(context.Context, *v1.ConnectD7Request) (*v1.D7Link, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.ConnectD7 is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) GetD7Link(context.Context, *v1.GetD7LinkRequest) (*v1.D7Link, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.GetD7Link is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) DisconnectD7(context.Context, *v1.DisconnectD7Request) (*v1.D7Link, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.DisconnectD7 is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) ResolveD7Thread(context.Context, *v1.ResolveD7ThreadRequest) (*v1.D7Thread, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.ResolveD7Thread is not implemented")
 }
 
 func (UnimplementedClusterServiceHandler) GetBuild(context.Context, *v1.GetBuildRequest) (*v1.Build, error) {
@@ -1624,6 +1700,38 @@ func (c *clusterServiceClient) EnsureOSBaseImage(ctx context.Context, req *v1.En
 func (c *clusterServiceClient) ListNodes(ctx context.Context, req *v1.ListNodesRequest) (*v1.ListNodesResponse, error) {
 	var res v1.ListNodesResponse
 	if err := c.client.CallUnary(ctx, clusterServiceListNodesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) ConnectD7(ctx context.Context, req *v1.ConnectD7Request) (*v1.D7Link, error) {
+	var res v1.D7Link
+	if err := c.client.CallUnary(ctx, clusterServiceConnectD7Spec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) GetD7Link(ctx context.Context, req *v1.GetD7LinkRequest) (*v1.D7Link, error) {
+	var res v1.D7Link
+	if err := c.client.CallUnary(ctx, clusterServiceGetD7LinkSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) DisconnectD7(ctx context.Context, req *v1.DisconnectD7Request) (*v1.D7Link, error) {
+	var res v1.D7Link
+	if err := c.client.CallUnary(ctx, clusterServiceDisconnectD7Spec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) ResolveD7Thread(ctx context.Context, req *v1.ResolveD7ThreadRequest) (*v1.D7Thread, error) {
+	var res v1.D7Thread
+	if err := c.client.CallUnary(ctx, clusterServiceResolveD7ThreadSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -1977,6 +2085,54 @@ func (h clusterServiceHandler) listNodes(ctx context.Context, _ connect.Spec, st
 		return err
 	}
 	res, err := h.svc.ListNodes(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) connectD7(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ConnectD7Request
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ConnectD7(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) getD7Link(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetD7LinkRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetD7Link(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) disconnectD7(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DisconnectD7Request
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DisconnectD7(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) resolveD7Thread(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ResolveD7ThreadRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ResolveD7Thread(ctx, &req)
 	if err != nil {
 		return err
 	}

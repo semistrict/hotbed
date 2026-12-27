@@ -242,13 +242,9 @@ function AskedFromLine({ q }: { q: Question }) {
         <ChevronRightIcon className="size-3 text-faint transition-transform group-data-panel-open:rotate-90" />
         <span>
           <FromLine f={f} />
-          {q.t3codeThreadId && (
-            <span className="text-faint">
-              {" "}· <T3ThreadTag id={q.t3codeThreadId} />
-            </span>
-          )}
         </span>
       </CollapsibleTrigger>
+      {q.t3codeThreadId && <T3ThreadTag id={q.t3codeThreadId} className="ml-2 text-faint" />}
       <CollapsibleContent>
         <div className="mt-2 space-y-1 break-all rounded-lg border border-border bg-muted/50 px-3 py-2 font-mono text-[10.5px]">
           <div>{f.dir}</div>

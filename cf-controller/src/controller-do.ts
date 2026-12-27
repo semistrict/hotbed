@@ -1,3 +1,6 @@
+import { canonicalOrgId } from "./orgs.ts";
+import { D7 } from "./d7.ts";
+import { d7Api } from "./d7-api.ts";
 import type { CellUsageResult, CollectorBindings } from "./collector.ts";
 import { DurableObject } from "cloudflare:workers";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
@@ -284,6 +287,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private store!: ControllerStore;
 	private tunnel!: WorkerTunnelClient;
 	private readonly connectedTunnels = new Map<string, string>();
+	private d7!: D7;
 	private questionBridge!: QuestionBridgeHub;
 	private builds!: BuildDistributor;
 	private ctrl!: ControllerContext;
@@ -447,6 +451,13 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.ctrl.placementWaitCapMs = this.test.placementWaitCapMs;
 		}
 
+		this.d7 = new D7(
+			this.store.d7,
+			d7Api(this.env),
+			() => canonicalOrgId(this.ctrl.orgId, this.env),
+			() => this.ctrl.now(),
+			(notice) => this.questionBridge.broadcastReview(notice),
+		);
 		this.store.failureWatches.setOnQueued((host) => {
 			this.questionBridge.broadcastThreadLaunch(host);
 		});
@@ -492,7 +503,13 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		});
 		this.cfAuthSvc = createCloudflareAuthService(this.ctrl);
 		const services = {
-			cluster: createClusterService(this.ctrl, schedSvc.runner, wsSvc.helpers, this.env.GC_BUCKET),
+			cluster: createClusterService(
+				this.ctrl,
+				schedSvc.runner,
+				wsSvc.helpers,
+				this.env.GC_BUCKET,
+				this.d7,
+			),
 			session: createSessionService(this.ctrl),
 			question: createQuestionService(this.ctrl),
 			memory: createMemoryService(this.ctrl),
@@ -529,6 +546,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	private desiredAlarmDelayMs(): number | null {
 		const hasActiveWork =
+			this.store.d7.hasWork() ||
 			this.store.schedules.hasActive() ||
 			this.store.sessions.hasLive() ||
 			this.boardSvc.store.hasPendingWork(this.ctrl.now()) ||
@@ -676,7 +694,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	override async alarm(): Promise<void> {
 		this.scheduledAlarmAt = null;
 		try {
-			if (!this.test.maintenancePaused) await this.runMaintenance();
+			if (!this.test.maintenancePaused) await Promise.all([this.runMaintenance(), this.d7.drain()]);
 		} finally {
 			const delay = this.desiredAlarmDelayMs();
 			if (delay !== null) {

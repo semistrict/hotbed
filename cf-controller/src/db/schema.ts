@@ -1517,3 +1517,44 @@ export const threadLaunches = sqliteTable(
 			.where(sql`${t.state} IN (1, 2)`),
 	],
 );
+
+// A submitted review and its per-recipient routing decisions commit together.
+// A null deadline means terminal. Keep receipts across restarts and reconnects.
+export const d7Deliveries = sqliteTable(
+	"d7_deliveries",
+	{
+		id: integer("id").primaryKey({ autoIncrement: true }),
+		batchId: integer("batch_id").notNull(),
+		thread: text("thread").notNull(),
+		destination: text("destination").notNull().default(""),
+		environment: text("environment").notNull(),
+		link: text("link").notNull(),
+		org: text("org").notNull(),
+		message: text("message").notNull(),
+		status: text("status").notNull(),
+		receipt: text("receipt").notNull().default(""),
+		reason: text("reason").notNull().default(""),
+		attempts: integer("attempts").notNull().default(0),
+		due: integer("due"),
+	},
+	(t) => [
+		uniqueIndex("d7_batch_thread").on(t.batchId, t.thread),
+		index("d7_due").on(t.due, t.id),
+		index("d7_fifo")
+			.on(t.thread, t.id)
+			.where(sql`due IS NOT NULL`),
+		index("d7_status").on(t.status, t.id),
+	],
+);
+
+export const d7Bindings = sqliteTable("d7_bindings", {
+	thread: text("thread").primaryKey(),
+	link: text("link").notNull(),
+	environment: text("environment").notNull(),
+});
+
+export const reviewSubmissions = sqliteTable("review_submissions", {
+	key: text("key").primaryKey(),
+	request: text("request").notNull(),
+	response: text("response").notNull(),
+});

@@ -1,3 +1,4 @@
+import { ActiveD7Link } from "./ThreadDestination";
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   Activity,
@@ -366,7 +367,7 @@ function ShellFrame({
                   </AlertDescription>
                 </Alert>
               )}
-              <Outlet />
+              <ActiveD7Link.Provider value={whole?.d7LinkId ?? ""}><Outlet /></ActiveD7Link.Provider>
             </>
           ) : isError ? (
             <Alert variant="destructive" className="rounded-xl border-critical/40 bg-card p-6 font-mono text-[12px] text-critical">

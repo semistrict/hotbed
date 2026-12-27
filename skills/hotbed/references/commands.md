@@ -23,6 +23,43 @@ List the cluster's workers.
 
 *MCP tool: `node_ls`*
 
+## `d7`
+
+Manage D7 Cloud review delivery and resolve thread links.
+
+### `hotbed d7 connect`
+
+Start organization linking. An administrator must approve the link in D7.
+
+*MCP tool: `d7_connect`*
+
+### `hotbed d7 status`
+
+Inspect the organization's D7 link and recent delivery problems.
+
+*MCP tool: `d7_status`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--check-workload` |  | Verify Bouncer can issue a proof for this organization without creating a link or returning credentials. |
+
+### `hotbed d7 disconnect`
+
+Stop forwarding reviews and revoke the organization's D7 link.
+
+*MCP tool: `d7_disconnect`*
+
+### `hotbed d7 thread THREAD-ID`
+
+Resolve a thread under the organization's active D7 link.
+
+*MCP tool: `d7_thread`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `THREAD-ID` |  |  |
+| `--environment-id` |  |  |
+
 ## `repo`
 
 Register, list, or remove cluster repositories.
@@ -1024,6 +1061,7 @@ Respond to a finding, or the review as a whole: a quick response, a comment, or 
 | `--side` |  | Optional diff side ("additions" or "deletions") when line-anchored. |
 | `--line` |  | Optional 1-based start line on line_side when line-anchored. |
 | `--end-line` |  | Optional 1-based inclusive end line on line_side (defaults to start_line). |
+| `--submission-id` |  | Reuse on retry of one submission. A different submission needs a new ID. |
 
 ### `hotbed review responses ID`
 
@@ -1079,6 +1117,7 @@ Submit a batched PR review (optional verdict, optional overall comment, and any 
 | `--as-user` |  | Explicitly mark USER vs AGENT; --as-user records the review as the human user's. |
 | `--model` | `HOTBED_MODEL` |  |
 | `--subagent` |  |  |
+| `--submission-id` |  | Reuse on retry of one submission. A different submission needs a new ID. |
 
 ## `auth`
 

@@ -34,6 +34,7 @@ import { firstLine } from "../encoding.ts";
 import { create, clone } from "@bufbuild/protobuf";
 import { idChunks, marshal, unmarshal, type SqlKernel } from "./kernel.ts";
 import type { ProjectStore } from "./projects.ts";
+import type { D7Store } from "./d7.ts";
 import type { SessionStore } from "./sessions.ts";
 
 const stateName = (s: ReviewState): string => enumName(ReviewStateSchema, s);
@@ -117,6 +118,11 @@ function responseTargetLabel(r: Review, f: Finding | null, e: ReviewEvent): stri
 	return `review ${r.id}`;
 }
 
+interface Submission {
+	key: string;
+	request: string;
+}
+
 /** Code reviews, their findings and their event log, telling the requesting session of changes. */
 export class ReviewStore {
 	private countsCache: { active: Map<string, number>; toDecide: Map<string, number> } | null = null;
@@ -125,6 +131,7 @@ export class ReviewStore {
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
 		private readonly sessions: SessionStore,
+		private readonly d7: D7Store,
 	) {
 		this.sql.onRollback(() => {
 			this.countsCache = null;
@@ -264,6 +271,7 @@ export class ReviewStore {
 			at,
 		);
 		batch.id = BigInt(batchId);
+		notice.targetT3codeThreadIds = this.d7.route(batch, threadIds);
 		this.sql.exec(
 			"UPDATE review_batches SET doc = ? WHERE id = ?",
 			marshal(ReviewBridgeNoticeSchema, notice),
@@ -720,13 +728,37 @@ export class ReviewStore {
 		});
 	}
 
+	private replay(submission?: Submission) {
+		if (!submission) return;
+		const prior = this.sql.first(
+			"SELECT request,response FROM review_submissions WHERE key=?",
+			submission.key,
+		);
+		if (!prior) return;
+		if (prior.request !== submission.request)
+			throw hotbedError(ErrorCode.Conflict, "Submission ID already used with different content");
+		return str(prior.response);
+	}
+	private record(submission: Submission | undefined, response: string) {
+		if (submission)
+			this.sql.exec(
+				"INSERT INTO review_submissions(key,request,response) VALUES (?,?,?)",
+				submission.key,
+				submission.request,
+				response,
+			);
+	}
+
 	addResponse(
 		e: ReviewEvent,
 		afterSeq: bigint,
 		publicOrigin: string,
 		check: (r: Review, f: Finding | null) => void,
+		submission?: Submission,
 	): { event: ReviewEvent; notifiedSessions: string[]; bridgeNotice?: ReviewBridgeNotice } {
 		return this.sql.tx(() => {
+			const prior = this.replay(submission);
+			if (prior) return { event: unmarshal(ReviewEventSchema, prior), notifiedSessions: [] };
 			const r = this.get(e.reviewId, false);
 			const f = e.findingId !== 0 ? this.getFinding(r.id, e.findingId) : null;
 			check(r, f);
@@ -777,6 +809,7 @@ export class ReviewStore {
 			for (const sid of notifiedSessions) {
 				this.tellRequester(sid, e.by?.at ?? 0n, ReviewUpdate_What.RESPONDED, r.id, detail, e);
 			}
+			if (submission) this.record(submission, marshal(ReviewEventSchema, e));
 			return { event: e, notifiedSessions, bridgeNotice };
 		});
 	}
@@ -789,8 +822,11 @@ export class ReviewStore {
 		by: Stamp,
 		publicOrigin: string,
 		check: (r: Review, getFinding: (id: number) => Finding) => Stamp,
-	): { batch: ReviewBatch; notice: ReviewBridgeNotice; notifiedSessions: string[] } {
+		submission?: Submission,
+	): { batch: ReviewBatch; notice?: ReviewBridgeNotice; notifiedSessions: string[] } {
 		return this.sql.tx(() => {
+			const prior = this.replay(submission);
+			if (prior) return { batch: unmarshal(ReviewBatchSchema, prior), notifiedSessions: [] };
 			const r = this.get(reviewId, false);
 			const stamp = check(r, (fid) => this.getFinding(r.id, fid));
 			const at = stamp.at;
@@ -870,6 +906,7 @@ export class ReviewStore {
 			for (const sid of notifiedSessions) {
 				this.tellRequester(sid, at, ReviewUpdate_What.RESPONDED, r.id, detail, undefined, batch);
 			}
+			if (submission) this.record(submission, marshal(ReviewBatchSchema, batch));
 			return { batch, notice, notifiedSessions };
 		});
 	}
