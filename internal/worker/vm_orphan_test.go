@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -645,6 +646,10 @@ func TestVMBackendPrepareWorkspaceWithBootAvoidsDoubleBoot(t *testing.T) {
 	})
 	if gotSkip || gotBoot != (unit.VMBoot{VCPUs: 2, MemMiB: 1024}) {
 		t.Fatalf("workspaceInitVMBoot(custom) = (%+v, %v), want ({2 1024}, false)", gotBoot, gotSkip)
+	}
+	gotBoot, _ = workspaceInitVMBoot(&pb.CreateWorkspaceRequest{Placement: &pb.Placement{Kvm: true}})
+	if want := (unit.VMBoot{DisablePauseExits: goruntime.GOARCH == "amd64"}); gotBoot != want {
+		t.Fatalf("workspaceInitVMBoot(kvm) = %+v, want %+v: a --kvm run boots once, as it needs", gotBoot, want)
 	}
 	_, gotSkip = workspaceInitVMBoot(&pb.CreateWorkspaceRequest{
 		Placement: &pb.Placement{Bench: true},

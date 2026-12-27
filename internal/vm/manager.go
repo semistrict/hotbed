@@ -63,6 +63,8 @@ type Instance struct {
 	// BenchCPUs is the measurement CPUs it booted pinned to, "" for none
 	// (LaunchSpec.BenchCPUs).
 	BenchCPUs string
+	// DisablePauseExits is LaunchSpec's, as it booted.
+	DisablePauseExits bool
 	// Boot is how long each step of its boot took; zero for a VM
 	// reconnected after a worker restart.
 	Boot BootTimes
@@ -113,6 +115,7 @@ type vmMeta struct {
 	NestedKVM         bool      `json:"nestedKvm,omitempty"`
 	CPUTemplate       string    `json:"cpuTemplate,omitempty"`
 	BenchCPUs         string    `json:"benchCPUs,omitempty"`
+	DisablePauseExits bool      `json:"disablePauseExits,omitempty"`
 }
 
 const (
@@ -385,15 +388,16 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 
 	now := time.Now().UTC()
 	meta := vmMeta{
-		NestedKVM:     nested,
-		ID:            spec.ID,
-		UnitName:      mach.Unit,
-		CellPath:      spec.CellHostPath,
-		CladefsVMSock: spec.CladefsVMSock,
-		ConsoleLog:    mach.ConsoleLog,
-		GuestCID:      cid,
-		StartedAt:     now,
-		BenchCPUs:     spec.BenchCPUs,
+		NestedKVM:         nested,
+		ID:                spec.ID,
+		UnitName:          mach.Unit,
+		CellPath:          spec.CellHostPath,
+		CladefsVMSock:     spec.CladefsVMSock,
+		ConsoleLog:        mach.ConsoleLog,
+		GuestCID:          cid,
+		StartedAt:         now,
+		BenchCPUs:         spec.BenchCPUs,
+		DisablePauseExits: spec.DisablePauseExits,
 	}
 	// Written before the boot too, so a worker that dies during it leaves
 	// the orphan reaper what to stop.
@@ -515,6 +519,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		MemMiB:            b.MemMiB,
 		CPUTemplate:       b.CPUTemplate,
 		BenchCPUs:         spec.BenchCPUs,
+		DisablePauseExits: spec.DisablePauseExits,
 		Boot:              boot,
 		gitAuth:           gaBridge,
 		cfAuth:            cfAuthBridge,
@@ -837,6 +842,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			MemMiB:            meta.MemMiB,
 			CPUTemplate:       meta.CPUTemplate,
 			BenchCPUs:         meta.BenchCPUs,
+			DisablePauseExits: meta.DisablePauseExits,
 			gitAuth:           gaBridge,
 			cfAuth:            cfAuthBridge,
 			progress:          progressBridge,

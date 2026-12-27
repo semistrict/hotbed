@@ -373,7 +373,7 @@ func (e *Engine) vmBoot(c *command) unit.VMBoot {
 	cmd := c.cmd()
 	need := max(cmd.GetEstimate().GetMemoryBytes(), cmd.GetLimits().GetMemoryLowBytes())
 	memMiB := scaledVMMemMiB(cmd.VmMemoryBytes, need, e.defaultVMMemMiBLocked(), e.hostVMMemoryMaxMiBLocked())
-	b := unit.VMBoot{VCPUs: int(cmd.VmCpus), MemMiB: memMiB}
+	b := unit.VMBoot{VCPUs: int(cmd.VmCpus), MemMiB: memMiB, DisablePauseExits: disablePauseExits(cmd.GetPlacement().GetRequest())}
 	if cmd.Bench && e.cfg.Bench != nil {
 		cpus := e.cfg.Bench.CPUs()
 		b.BenchCPUs = cpus.String()

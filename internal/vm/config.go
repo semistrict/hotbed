@@ -142,6 +142,13 @@ type LaunchSpec struct {
 	// BenchCPUs, a cpulist, boots a measurement's VM (unit.VMBoot): moved into
 	// Config.BenchSlice with MemorySwapMax=0, its vCPU i pinned to the i-th CPU.
 	BenchCPUs string
+	// DisablePauseExits stops the host's KVM from exiting at the VM's PAUSEs
+	// (Linux amd64). On AMD, KVM before Linux 7.1 otherwise lifts some of the
+	// exits a VM inside this one asked for at its own PAUSEs, which a
+	// deterministic simulator counts as steps. It is not every VM's: on a busy
+	// host those exits let another vCPU run where one spins on a lock whose
+	// holder is not running.
+	DisablePauseExits bool
 }
 
 // size is the vCPUs and memory (MiB) a VM for spec boots with: what spec
