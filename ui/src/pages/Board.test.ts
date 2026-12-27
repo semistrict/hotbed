@@ -1,7 +1,10 @@
+import { create } from "@bufbuild/protobuf";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { BoardTaskState } from "../api";
+import { BoardMessageSchema, BoardTaskState } from "../api";
 import { isNavActive, routeParent, routeTitle } from "../components/Shell";
-import { emojiDisplay, parseLabelInput, taskStateMeta } from "./Board";
+import { emojiDisplay, FixedBy, parseLabelInput, taskStateMeta } from "./Board";
 
 describe("Board UI helpers & routing", () => {
   it("normalizes emoji display and label inputs", () => {
@@ -21,6 +24,19 @@ describe("Board UI helpers & routing", () => {
     expect(taskStateMeta(BoardTaskState.COMPLETED).label).toBe("completed");
     expect(taskStateMeta(BoardTaskState.FAILED).label).toBe("failed");
     expect(taskStateMeta(BoardTaskState.CANCELED).label).toBe("canceled");
+  });
+
+  it("links the pull request an open task waits for", () => {
+    const pr = "https://github.com/semistrict/cladefs/pull/457";
+    const html = (fixedBy: string) =>
+      renderToStaticMarkup(
+        createElement(FixedBy, {
+          msg: create(BoardMessageSchema, { labels: { "fixed-by": fixedBy }, task: { state: BoardTaskState.READY } }),
+        }),
+      );
+    expect(html(pr)).toContain("close once merged");
+    expect(html(pr)).toMatch(new RegExp(`<a href="${pr}"[^>]*>semistrict/cladefs#457</a>`));
+    expect(html("41f2cce2")).not.toContain("<a");
   });
 
   it("registers /board and /tasks in Shell navigation", () => {

@@ -8,6 +8,7 @@ import {
   BoardTaskState,
   DEFAULT_TASKS_TAB,
   TASKS_TABS,
+  taskFix,
   taskStateInfo,
   useBoardViewModel,
   useTasksViewModel,
@@ -200,6 +201,7 @@ export default function BoardTabScreen() {
             if (!m || !m.task) return null;
             const t = m.task;
             const meta = taskStateInfo(t.state);
+            const fix = taskFix(m);
             const title = m.text.split("\n")[0] || `Task #${String(m.id)}`;
             return (
               <Card onPress={() => router.push(`/board/${String(m.id)}`)}>
@@ -214,9 +216,10 @@ export default function BoardTabScreen() {
                 <Text style={[styles.cardTitle, { color: palette.foreground }]} numberOfLines={3}>
                   {title}
                 </Text>
-                {t.claim?.actor || t.forActor || t.reason ? (
+                {fix || t.claim?.actor || t.forActor || t.reason ? (
                   <Text style={[styles.metaText, { color: palette.mutedForeground }]} numberOfLines={2}>
                     {[
+                      fix ? `${fix.label}: ${fix.name}` : "",
                       t.claim?.actor ? `claimed by ${t.claim.actor}` : "",
                       t.forActor ? `for ${t.forActor}` : "",
                       t.reason ? t.reason : "",

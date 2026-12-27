@@ -73,6 +73,12 @@ export const LABEL_KEY_MAX = 64;
 export const LABEL_VALUE_MAX = 256;
 export const RESERVED_LABEL_PREFIX = "board.";
 export const TASK_LABEL = "board.task";
+/**
+ * The label that names the pull request or commit that fixes a task, which is to be completed
+ * once that has merged (`hotbed board task fixed-by`). It is an ordinary label, so it outlives
+ * claims and anyone may set or clear it; only claimNextReadyTask acts on it.
+ */
+export const FIXED_BY_LABEL = "fixed-by";
 export const TASK_NEEDS_MAX = 20;
 export const TASK_BATCH_MAX = 100;
 export const TASK_KEY_MAX = 64;
@@ -3370,6 +3376,14 @@ export class BoardStore {
 					);
 					baseVals.push(lf.key, ...lf.values);
 				}
+			}
+			// A task marked fixed has no work left to hand out. Handed out anyway, it would go to
+			// its claimer again after every release, and hold up every task younger than it.
+			if (!opts.labels.some((lf) => lf.key === FIXED_BY_LABEL)) {
+				baseWhere.push(
+					"NOT EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = r.id AND t.term = ?)",
+				);
+				baseVals.push(FIXED_BY_LABEL);
 			}
 
 			const allowedOwners =

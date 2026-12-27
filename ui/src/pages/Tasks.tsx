@@ -12,7 +12,7 @@ import { Card, Empty } from "../components/Panel";
 import { ProjectTag } from "../components/ProjectTag";
 import { SessionLink } from "../components/SessionLink";
 import { ago } from "../lib/format";
-import { taskStateMeta } from "./Board";
+import { FixedBy, taskStateMeta } from "./Board";
 import { PageTitle } from "../components/PageTitle";
 import { FilterBar, FilterSummary, SearchBox, SegmentTabs } from "../components/ListControls";
 
@@ -208,6 +208,7 @@ function TaskRow({
           {title.replace(/^#+\s*/, "")}
         </Link>
         <span className="ml-auto inline-flex flex-wrap items-baseline gap-x-2.5 font-mono text-[10.5px] text-faint">
+          <FixedBy msg={m} />
           {task.forActor && <span className="text-muted-foreground">for {task.forActor}</span>}
           {task.claim && (
             <span className="inline-flex items-baseline gap-1.5 text-sky-400">
