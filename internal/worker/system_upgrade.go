@@ -21,6 +21,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/hostunit"
 )
 
 const (
@@ -150,10 +151,6 @@ func (e *Engine) isSystemUpgrading() bool {
 // setCladefsTOMLPeerSite ensures [peers].site = "<site>" is present in a
 // cladefs.toml document, returning the updated text and whether it changed.
 func setCladefsTOMLPeerSite(raw, site string) (string, bool) {
-	site = strings.TrimSpace(site)
-	if site == "" {
-		return raw, false
-	}
 	wantLine := "site = " + strconv.Quote(site)
 	lines := strings.Split(raw, "\n")
 	inPeers := false
@@ -412,9 +409,9 @@ func wipeLocalCladefsDirs(tomlPath string) error {
 }
 
 // syncCladefsTOML checks (and when apply is true, atomically updates) path to
-// strip removed config sections/keys and ensure [peers].site matches site,
+// strip removed config sections/keys and set [peers].site (hostunit.CladefsSite),
 // preserving file mode and ownership.
-func syncCladefsTOML(path, site string, apply bool) (bool, error) {
+func syncCladefsTOML(path string, apply bool) (bool, error) {
 	if strings.TrimSpace(path) == "" {
 		return false, nil
 	}
@@ -430,7 +427,7 @@ func syncCladefsTOML(path, site string, apply bool) (bool, error) {
 		return false, err
 	}
 	updated, stripped := stripRemovedCladefsTOML(string(raw))
-	updated, siteChanged := setCladefsTOMLPeerSite(updated, site)
+	updated, siteChanged := setCladefsTOMLPeerSite(updated, hostunit.CladefsSite)
 	changed := stripped || siteChanged
 	if !changed || !apply {
 		return changed, nil
@@ -577,11 +574,7 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.CladefsTOML != "" {
 		cladefsTOML = e.cfg.SystemUpgradeOps.CladefsTOML
 	}
-	wantPeerSite := ""
-	if backend != nil {
-		wantPeerSite = strings.TrimSpace(backend.PeerSite())
-	}
-	tomlChanged, err := syncCladefsTOML(cladefsTOML, wantPeerSite, false)
+	tomlChanged, err := syncCladefsTOML(cladefsTOML, false)
 	if err != nil {
 		slog.Warn("inspect cladefs.toml", "path", cladefsTOML, "err", err)
 	}
@@ -642,7 +635,7 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 			res.KernelUpdated = true
 		}
 		if tomlChanged {
-			if _, err := syncCladefsTOML(cladefsTOML, wantPeerSite, true); err != nil {
+			if _, err := syncCladefsTOML(cladefsTOML, true); err != nil {
 				return fmt.Errorf("reconcile %s: %w", cladefsTOML, err)
 			}
 		}

@@ -1074,7 +1074,7 @@ export type ObjectStoreStats = Message<"hotbed.v1.ObjectStoreStats"> & {
 
 	/**
 	 * This host's peer address (HOST:PORT), empty if it serves no peers, its
-	 * DC/site label ([peers].site), and the peer list it last applied
+	 * cladefs_peer_site, and the peer list it last applied
 	 * (SetScopedPeers), sorted, itself included.
 	 *
 	 * @generated from field: string peer_address = 50;
@@ -1605,9 +1605,10 @@ export type WorkerVMConfig = Message<"hotbed.v1.WorkerVMConfig"> & {
 	nofile?: bigint | undefined;
 
 	/**
-	 * DC/site label matching cladefs.toml [peers].site (1..=64 ASCII
-	 * [A-Za-z0-9._-]+). Scopes intra-DC peer mesh membership and lets standalone
-	 * zero-ingress nodes omit cladefs_peer_addr while ignoring bucket-global peers.
+	 * Label of the nodes near each other (1..=64 ASCII [A-Za-z0-9._-]+), such as
+	 * those of one datacenter: a node's cladefs fetches parts from the nodes of
+	 * its label that serve peers, and moves between labels cost more. It is not
+	 * cladefs.toml's [peers].site, which is the same on every node.
 	 *
 	 * @generated from field: optional string cladefs_peer_site = 26;
 	 */
@@ -11206,7 +11207,7 @@ export type HeartbeatRequest = Message<"hotbed.v1.HeartbeatRequest"> & {
 	activity?: NodeActivity | undefined;
 
 	/**
-	 * This worker's cladefsd peer site label ([peers].site, e.g. "home-lan", "vultr-cdg").
+	 * This worker's config's cladefs_peer_site (e.g. "home-lan", "vultr-cdg").
 	 *
 	 * @generated from field: string cladefs_peer_site = 27;
 	 */
@@ -27085,7 +27086,7 @@ export type ReportCloudBootRequest = Message<"hotbed.v1.ReportCloudBootRequest">
 	cladefsPeerAddr: string;
 
 	/**
-	 * With cell_root: the node's DC/site label ([peers].site, e.g. "vultr-cdg").
+	 * With cell_root: the label of the nodes near it (e.g. "vultr-cdg").
 	 * Becomes the node's VM config's cladefs_peer_site.
 	 *
 	 * @generated from field: string cladefs_peer_site = 7;

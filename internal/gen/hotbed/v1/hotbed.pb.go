@@ -4263,7 +4263,7 @@ type ObjectStoreStats struct {
 	// Where the parts this host read, or served to peers, were found.
 	PartFetches *PartFetches `protobuf:"bytes,56,opt,name=part_fetches,json=partFetches,proto3" json:"part_fetches,omitempty"`
 	// This host's peer address (HOST:PORT), empty if it serves no peers, its
-	// DC/site label ([peers].site), and the peer list it last applied
+	// cladefs_peer_site, and the peer list it last applied
 	// (SetScopedPeers), sorted, itself included.
 	PeerAddress string   `protobuf:"bytes,50,opt,name=peer_address,json=peerAddress,proto3" json:"peer_address,omitempty"`
 	Peers       []string `protobuf:"bytes,51,rep,name=peers,proto3" json:"peers,omitempty"`
@@ -5364,9 +5364,10 @@ type WorkerVMConfig struct {
 	Guestd map[string]*ManagedArtifact `protobuf:"bytes,23,rep,name=guestd,proto3" json:"guestd,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Default RLIMIT_NOFILE soft and hard limit inside guest VMs (0 = hotbed-guestd default 65536).
 	Nofile *uint64 `protobuf:"varint,24,opt,name=nofile,proto3,oneof" json:"nofile,omitempty"`
-	// DC/site label matching cladefs.toml [peers].site (1..=64 ASCII
-	// [A-Za-z0-9._-]+). Scopes intra-DC peer mesh membership and lets standalone
-	// zero-ingress nodes omit cladefs_peer_addr while ignoring bucket-global peers.
+	// Label of the nodes near each other (1..=64 ASCII [A-Za-z0-9._-]+), such as
+	// those of one datacenter: a node's cladefs fetches parts from the nodes of
+	// its label that serve peers, and moves between labels cost more. It is not
+	// cladefs.toml's [peers].site, which is the same on every node.
 	CladefsPeerSite *string `protobuf:"bytes,26,opt,name=cladefs_peer_site,json=cladefsPeerSite,proto3,oneof" json:"cladefs_peer_site,omitempty"`
 	// Opt in only after Linux amd64 machined supports bounded nested KVM.
 	NestedKvm     *bool `protobuf:"varint,27,opt,name=nested_kvm,json=nestedKvm,proto3,oneof" json:"nested_kvm,omitempty"`
@@ -21633,7 +21634,7 @@ type HeartbeatRequest struct {
 	// node's server, beside the commands, workspaces and bases the controller
 	// knows of. Unset from a worker built before it.
 	Activity *NodeActivity `protobuf:"bytes,25,opt,name=activity,proto3" json:"activity,omitempty"`
-	// This worker's cladefsd peer site label ([peers].site, e.g. "home-lan", "vultr-cdg").
+	// This worker's config's cladefs_peer_site (e.g. "home-lan", "vultr-cdg").
 	CladefsPeerSite string `protobuf:"bytes,27,opt,name=cladefs_peer_site,json=cladefsPeerSite,proto3" json:"cladefs_peer_site,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
@@ -50065,7 +50066,7 @@ type ReportCloudBootRequest struct {
 	// becomes the node's VM config's cladefs_peer_addr, which its worker
 	// reports in heartbeats so the fleet's daemons add it as a peer.
 	CladefsPeerAddr string `protobuf:"bytes,5,opt,name=cladefs_peer_addr,json=cladefsPeerAddr,proto3" json:"cladefs_peer_addr,omitempty"`
-	// With cell_root: the node's DC/site label ([peers].site, e.g. "vultr-cdg").
+	// With cell_root: the label of the nodes near it (e.g. "vultr-cdg").
 	// Becomes the node's VM config's cladefs_peer_site.
 	CladefsPeerSite string `protobuf:"bytes,7,opt,name=cladefs_peer_site,json=cladefsPeerSite,proto3" json:"cladefs_peer_site,omitempty"`
 	unknownFields   protoimpl.UnknownFields

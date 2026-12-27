@@ -827,23 +827,13 @@ func (s *Store) ShrinkMemory(ctx context.Context, targetBytes uint64) (uint64, e
 	return resp.GetBytes(), nil
 }
 
-// PeerEndpoint is a topology-aware cladefsd peer endpoint (HOST:PORT + DC/site).
-type PeerEndpoint struct {
-	Address string
-	Site    string
-}
-
-// SetScopedPeers updates cladefsd's topology-aware peer list without writing
-// to the bucket-global unscoped events object. Daemons keep only entries whose
-// site matches their own [peers].site.
-func (s *Store) SetScopedPeers(ctx context.Context, peers []PeerEndpoint) error {
-	eps := make([]*cladefsdv1.PeerEndpoint, 0, len(peers))
-	for _, p := range peers {
-		site := p.Site
-		eps = append(eps, &cladefsdv1.PeerEndpoint{
-			Address: p.Address,
-			Site:    &site,
-		})
+// SetScopedPeers has the daemon fetch parts from, and back its log up to, the
+// peers at addresses (HOST:PORT), and no others. They are named without a
+// site, so as of the daemon's own: cladefs drops those of another.
+func (s *Store) SetScopedPeers(ctx context.Context, addresses []string) error {
+	eps := make([]*cladefsdv1.PeerEndpoint, 0, len(addresses))
+	for _, a := range addresses {
+		eps = append(eps, &cladefsdv1.PeerEndpoint{Address: a})
 	}
 	_, err := s.api.SetScopedPeers(ctx, &cladefsdv1.SetScopedPeersRequest{Peers: eps})
 	return mapErr("set scoped peers", err)

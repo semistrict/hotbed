@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"cmp"
 	"context"
 	"log/slog"
 	"slices"
@@ -43,7 +42,7 @@ type cladefsdLink struct {
 	mu                  sync.Mutex
 	incarnation         uint64
 	diskProbe           diskUsageProbe
-	peers               []cladefs.PeerEndpoint // as last applied (SetScopedPeers), sorted
+	peers               []string // as last applied (SetScopedPeers), sorted
 	decommissioned      map[uint64]bool
 	decommissionBackoff map[uint64]decommissionRetry
 	incarnationWarn     daemonlog.RepeatLimiter
@@ -67,20 +66,6 @@ func (l *cladefsdLink) Incarnation() uint64 {
 func (l *cladefsdLink) Peers() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.peers) == 0 {
-		return nil
-	}
-	out := make([]string, len(l.peers))
-	for i, p := range l.peers {
-		out[i] = p.Address
-	}
-	slices.Sort(out)
-	return out
-}
-
-func (l *cladefsdLink) scopedPeers() []cladefs.PeerEndpoint {
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	return slices.Clone(l.peers)
 }
 
@@ -100,51 +85,31 @@ func (l *cladefsdLink) restarted(incarnation uint64) {
 	l.decommissionBackoff = nil
 }
 
-func normalizeScopedPeers(scoped []*pb.CladefsPeerEndpoint, legacy []string, fallbackSite string) []cladefs.PeerEndpoint {
-	var out []cladefs.PeerEndpoint
+// peerAddresses is the addresses a heartbeat names as peers, sorted: those of
+// scoped, or of legacy from a controller that sends no others.
+func peerAddresses(scoped []*pb.CladefsPeerEndpoint, legacy []string) []string {
+	addresses := legacy
 	if len(scoped) > 0 {
-		out = make([]cladefs.PeerEndpoint, 0, len(scoped))
+		addresses = make([]string, 0, len(scoped))
 		for _, p := range scoped {
-			addr := strings.TrimSpace(p.GetAddress())
-			if addr == "" {
-				continue
-			}
-			out = append(out, cladefs.PeerEndpoint{
-				Address: addr,
-				Site:    strings.TrimSpace(p.GetSite()),
-			})
-		}
-	} else if len(legacy) > 0 {
-		site := strings.TrimSpace(fallbackSite)
-		out = make([]cladefs.PeerEndpoint, 0, len(legacy))
-		for _, raw := range legacy {
-			addr := strings.TrimSpace(raw)
-			if addr == "" {
-				continue
-			}
-			out = append(out, cladefs.PeerEndpoint{
-				Address: addr,
-				Site:    site,
-			})
+			addresses = append(addresses, p.GetAddress())
 		}
 	}
-	if len(out) == 0 {
-		return nil
-	}
-	slices.SortFunc(out, func(a, b cladefs.PeerEndpoint) int {
-		if c := cmp.Compare(a.Site, b.Site); c != 0 {
-			return c
+	var out []string
+	for _, a := range addresses {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
 		}
-		return cmp.Compare(a.Address, b.Address)
-	})
+	}
+	slices.Sort(out)
 	return slices.Compact(out)
 }
 
-// sync follows the daemon's incarnation, applies the controller's topology-aware
-// peer mesh via SetScopedPeers (only when this host has a local [peers].address
+// sync follows the daemon's incarnation, applies the peer mesh the controller
+// chose for this node, those near it, via SetScopedPeers (only when this host has a local [peers].address
 // listener; standalone zero-ingress nodes omit peerAddr and need no call), and
 // decommissions the retired hosts not yet done.
-func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr, peerSite string, scopedPeers []*pb.CladefsPeerEndpoint, legacyPeers []string, decommission []uint64) {
+func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr string, scopedPeers []*pb.CladefsPeerEndpoint, legacyPeers []string, decommission []uint64) {
 	inc, err := st.Incarnation(ctx)
 	if err != nil {
 		l.mu.Lock()
@@ -157,15 +122,15 @@ func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr, pe
 	l.restarted(inc)
 	l.probeDiskUsage(st, inc)
 	if strings.TrimSpace(peerAddr) != "" {
-		desired := normalizeScopedPeers(scopedPeers, legacyPeers, peerSite)
-		if len(desired) > 0 && !slices.Equal(l.scopedPeers(), desired) {
+		desired := peerAddresses(scopedPeers, legacyPeers)
+		if len(desired) > 0 && !slices.Equal(l.Peers(), desired) {
 			if err := st.SetScopedPeers(ctx, desired); err != nil {
 				slog.Warn("cladefsd SetScopedPeers failed", "peers", desired, "err", err)
 			} else {
 				l.mu.Lock()
 				l.peers = desired
 				l.mu.Unlock()
-				slog.Info("updated cladefsd scoped peer mesh", "site", peerSite, "peers", desired)
+				slog.Info("updated cladefsd scoped peer mesh", "peers", desired)
 			}
 		}
 	}
