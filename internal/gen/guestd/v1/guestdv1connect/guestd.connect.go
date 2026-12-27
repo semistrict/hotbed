@@ -72,6 +72,8 @@ const (
 	// GuestServiceReconfigureNetworkProcedure is the procedure name of the GuestService's
 	// ReconfigureNetwork RPC.
 	GuestServiceReconfigureNetworkProcedure = "/guestd.v1.GuestService/ReconfigureNetwork"
+	// GuestServiceCopyDiskProcedure is the procedure name of the GuestService's CopyDisk RPC.
+	GuestServiceCopyDiskProcedure = "/guestd.v1.GuestService/CopyDisk"
 	// GuestServiceShutdownProcedure is the procedure name of the GuestService's Shutdown RPC.
 	GuestServiceShutdownProcedure = "/guestd.v1.GuestService/Shutdown"
 )
@@ -238,6 +240,13 @@ var (
 			IdempotencyLevel: connect.IdempotencyIdempotent,
 		}
 	})
+	guestServiceCopyDiskSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_guestd_v1_guestd_proto.Services().ByName("GuestService").Methods().ByName("CopyDisk"),
+			Procedure:  GuestServiceCopyDiskProcedure,
+		}
+	})
 	guestServiceShutdownSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -296,6 +305,11 @@ type GuestServiceClient interface {
 	// ReconfigureNetwork updates eth0's IPv4 address and default route inside the
 	// guest after a live migration onto a host where the VM's previous IP collided.
 	ReconfigureNetwork(context.Context, *v1.ReconfigureNetworkRequest) (*v1.ReconfigureNetworkResponse, error)
+	// CopyDisk makes one disk attached to the VM beside its root hold exactly
+	// what another does, both filesystems of a common origin and neither mounted
+	// (internal/disksync). It answers once the copy is unmounted, so complete on
+	// its disk.
+	CopyDisk(context.Context, *v1.CopyDiskRequest) (*v1.CopyDiskResponse, error)
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -466,6 +480,11 @@ type GuestServiceHandler interface {
 	// ReconfigureNetwork updates eth0's IPv4 address and default route inside the
 	// guest after a live migration onto a host where the VM's previous IP collided.
 	ReconfigureNetwork(context.Context, *v1.ReconfigureNetworkRequest) (*v1.ReconfigureNetworkResponse, error)
+	// CopyDisk makes one disk attached to the VM beside its root hold exactly
+	// what another does, both filesystems of a common origin and neither mounted
+	// (internal/disksync). It answers once the copy is unmounted, so complete on
+	// its disk.
+	CopyDisk(context.Context, *v1.CopyDiskRequest) (*v1.CopyDiskResponse, error)
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -495,6 +514,7 @@ func RegisterGuestServiceHandler(server *connect.Server, svc GuestServiceHandler
 		connect.Method{Spec: guestServicePutFileSpec(), Handler: adapter.putFile},
 		connect.Method{Spec: guestServiceDeleteFileSpec(), Handler: adapter.deleteFile},
 		connect.Method{Spec: guestServiceReconfigureNetworkSpec(), Handler: adapter.reconfigureNetwork},
+		connect.Method{Spec: guestServiceCopyDiskSpec(), Handler: adapter.copyDisk},
 		connect.Method{Spec: guestServiceShutdownSpec(), Handler: adapter.shutdown},
 	)
 }
@@ -661,6 +681,10 @@ func (UnimplementedGuestServiceHandler) DeleteFile(context.Context, *v1.DeleteFi
 
 func (UnimplementedGuestServiceHandler) ReconfigureNetwork(context.Context, *v1.ReconfigureNetworkRequest) (*v1.ReconfigureNetworkResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.ReconfigureNetwork is not implemented")
+}
+
+func (UnimplementedGuestServiceHandler) CopyDisk(context.Context, *v1.CopyDiskRequest) (*v1.CopyDiskResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.CopyDisk is not implemented")
 }
 
 func (UnimplementedGuestServiceHandler) Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error) {
@@ -834,6 +858,14 @@ func (c *guestServiceClient) DeleteFile(ctx context.Context, req *v1.DeleteFileR
 func (c *guestServiceClient) ReconfigureNetwork(ctx context.Context, req *v1.ReconfigureNetworkRequest) (*v1.ReconfigureNetworkResponse, error) {
 	var res v1.ReconfigureNetworkResponse
 	if err := c.client.CallUnary(ctx, guestServiceReconfigureNetworkSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *guestServiceClient) CopyDisk(ctx context.Context, req *v1.CopyDiskRequest) (*v1.CopyDiskResponse, error) {
+	var res v1.CopyDiskResponse
+	if err := c.client.CallUnary(ctx, guestServiceCopyDiskSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -1075,6 +1107,18 @@ func (h guestServiceHandler) reconfigureNetwork(ctx context.Context, _ connect.S
 		return err
 	}
 	res, err := h.svc.ReconfigureNetwork(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h guestServiceHandler) copyDisk(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CopyDiskRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CopyDisk(ctx, &req)
 	if err != nil {
 		return err
 	}

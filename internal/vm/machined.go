@@ -217,6 +217,14 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 	if !ok {
 		return Booted{}, fmt.Errorf("vm %s: %q is no cell ID (TENANT/CELL)", m.ID, spec.CellHostPath)
 	}
+	disks := make([]*machinedv1.ExtraDisk, 0, len(spec.Disks))
+	for _, disk := range spec.Disks {
+		t, c, ok := cladefs.ParseCellID(disk.CellHostPath)
+		if !ok {
+			return Booted{}, fmt.Errorf("vm %s: disk %s: %q is no cell ID (TENANT/CELL)", m.ID, disk.Tag, disk.CellHostPath)
+		}
+		disks = append(disks, &machinedv1.ExtraDisk{Cell: &machinedv1.Cell{Tenant: t, Cell: c}, Tag: disk.Tag, ReadOnly: disk.ReadOnly})
+	}
 	kernel, err := d.ensureImage(cfg.KernelPath)
 	if err != nil {
 		return Booted{}, fmt.Errorf("vm %s: kernel: %w", m.ID, err)
@@ -279,6 +287,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 			CommandLine: strings.Join(machinedBootArgsForOS(cfg, spec, goos, vcpus), " "),
 		},
 		Root:               &machinedv1.Cell{Tenant: tenant, Cell: cell},
+		ExtraDisks:         disks,
 		VsockListenPorts:   guestd.HostBridgePorts(),
 		Labels:             map[string]string{"hotbed-vm": m.ID},
 		RootDaxWindowBytes: daxWindow,

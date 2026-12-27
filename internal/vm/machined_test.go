@@ -15,11 +15,13 @@ import (
 	"time"
 
 	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
+	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/storage"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeConsoleStream struct {
@@ -248,6 +250,46 @@ func TestMachinedBootArgsSayItsVCPUs(t *testing.T) {
 	}
 	if args := machinedBootArgs(cfg, LaunchSpec{VCPUs: 3}); !slices.Contains(args, "HOTBED_VCPUS=3") {
 		t.Fatalf("3-vCPU machine's boot args = %q, want HOTBED_VCPUS=3", args)
+	}
+}
+
+func TestMachinedBootAttachesDisks(t *testing.T) {
+	images, extDir, dir := t.TempDir(), t.TempDir(), t.TempDir()
+	cfg := Config{KernelPath: filepath.Join(extDir, "vmlinux"), GuestdBin: filepath.Join(extDir, "hotbed-guestd")}
+	for _, p := range []string{cfg.KernelPath, cfg.GuestdBin} {
+		if err := os.WriteFile(p, []byte("fake"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fc := newFakeMachinedClient()
+	vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemMigrator{}, t.TempDir()))
+	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-copy") })
+	mach := Machine{ID: "copy", Unit: "hotbed-vm-copy", Dir: dir, ConsoleLog: filepath.Join(dir, "console.log")}
+	spec := LaunchSpec{ID: "copy", CellHostPath: "1/42", VCPUs: 2, MemMiB: 2048, Disks: []Disk{
+		{Tag: "from", CellHostPath: "1/43", ReadOnly: true},
+		{Tag: "to", CellHostPath: "1/44"},
+	}}
+	if _, err := vmm.Boot(t.Context(), mach, spec, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cell := func(id string) *machinedv1.Cell {
+		tenant, cell, ok := cladefs.ParseCellID(id)
+		if !ok {
+			t.Fatalf("%q is no cell ID", id)
+		}
+		return &machinedv1.Cell{Tenant: tenant, Cell: cell}
+	}
+	want := &machinedv1.MachineSpec{ExtraDisks: []*machinedv1.ExtraDisk{
+		{Cell: cell("1/43"), Tag: "from", ReadOnly: true},
+		{Cell: cell("1/44"), Tag: "to"},
+	}}
+	if got := (&machinedv1.MachineSpec{ExtraDisks: fc.createReqs[0].GetSpec().GetExtraDisks()}); !proto.Equal(got, want) {
+		t.Errorf("the machine's disks = %v, want %v", got, want)
+	}
+
+	spec.Disks[1].CellHostPath = "nonsense"
+	if _, err := vmm.Boot(t.Context(), mach, spec, cfg); err == nil || !strings.Contains(err.Error(), "disk to") {
+		t.Errorf("boot with a disk of no cell: %v", err)
 	}
 }
 

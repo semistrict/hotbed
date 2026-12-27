@@ -139,9 +139,18 @@ type LaunchSpec struct {
 	DiskBytes     uint64 // 0 -> Config.DefaultDiskBytes
 	ExtraBootArgs string // optional extra kernel cmdline tokens
 	DisableNet    bool   // omit guest network device for this VM
+	// Disks are attached beside the root cell, for the guest to mount.
+	Disks []Disk
 	// BenchCPUs, a cpulist, boots a measurement's VM (unit.VMBoot): moved into
 	// Config.BenchSlice with MemorySwapMax=0, its vCPU i pinned to the i-th CPU.
 	BenchCPUs string
+}
+
+// Disk is a cell attached to a VM beside its root.
+type Disk struct {
+	Tag          string // the guest's name for it, in /sys/block/vextN/tag
+	CellHostPath string // TENANT/CELL, of the root cell's tenant
+	ReadOnly     bool
 }
 
 // size is the vCPUs and memory (MiB) a VM for spec boots with: what spec
