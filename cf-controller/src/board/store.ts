@@ -3379,11 +3379,12 @@ export class BoardStore {
 			}
 			// A task marked fixed has no work left to hand out. Handed out anyway, it would go to
 			// its claimer again after every release, and hold up every task younger than it.
+			// The label is written into the SQL: bound, it would take one of the 100 parameters
+			// that label filters may need.
 			if (!opts.labels.some((lf) => lf.key === FIXED_BY_LABEL)) {
 				baseWhere.push(
-					"NOT EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = r.id AND t.term = ?)",
+					`NOT EXISTS (SELECT 1 FROM board_terms t WHERE t.message_id = r.id AND t.term = '${FIXED_BY_LABEL}')`,
 				);
-				baseVals.push(FIXED_BY_LABEL);
 			}
 
 			const allowedOwners =

@@ -962,7 +962,7 @@ describe("BoardService", () => {
 		const fix = "https://github.com/semistrict/cladefs/pull/457";
 		const board = <T>(method: string, body: Record<string, unknown>) =>
 			rpc<T>(doName, `/hotbed.v1.BoardService/${method}`, body, ramon);
-		const claimReady = async (labels: { key: string }[] = []) => {
+		const claimReady = async (labels: { key: string; values?: string[] }[] = []) => {
 			const res = await board<{ outcome: string; task?: { id: string } }>("ClaimBoardTask", {
 				project: "cladefs",
 				ready: true,
@@ -999,6 +999,11 @@ describe("BoardService", () => {
 		}>("GetBoardThread", { id: fixed });
 		expect(lapsed.data.message.task.state).toBe("BOARD_TASK_STATE_READY");
 		expect(lapsed.data.message.labels["fixed-by"]).toBe(fix);
+
+		// Passing over marked tasks takes none of the 100 parameters a statement may bind: with the
+		// project, key, lease cutoff and actor, 96 label values use them all.
+		const values = Array.from({ length: 96 }, (_, i) => `v${i}`);
+		expect(await claimReady([{ key: "area", values }])).toBe("nothing_ready");
 
 		// Asked for by its label, it is claimed, and a release keeps the mark.
 		expect(await claimReady([{ key: "fixed-by" }])).toBe(fixed);

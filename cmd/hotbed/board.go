@@ -1515,6 +1515,10 @@ func (c *boardTaskRunCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		return exitError, false, err
 	}
 	res := rawRes.(*pb.BoardTaskResult)
+	if res.Outcome == "nothing_ready" || res.Outcome == "timeout" {
+		return exitError, false, api.Errorf(api.CodeNotFound, "no ready task to run").
+			WithSuggestion("--wait DURATION waits for one; tasks marked fixed-by are passed over (hotbed board task ls -l fixed-by)")
+	}
 	if res.Task == nil || res.Claim == nil {
 		return exitError, false, api.Errorf(api.CodeInternal, "claim returned no task or claim")
 	}

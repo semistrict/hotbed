@@ -283,6 +283,9 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 	if next := cliJSON("board", "task", "claim", "--ready", "-p", "cladefs"); next["outcome"] != "nothing_ready" {
 		t.Fatalf("claim --ready = %v, want the marked task passed over", next)
 	}
+	if out := cliFail("board", "task", "run", "--ready", "-p", "cladefs", "--", "true"); !strings.Contains(out, "no ready task to run") {
+		t.Fatalf("run --ready with only a marked task: want no ready task, got:\n%s", out)
+	}
 	runCode, runOut, runErr = c.hotbed("board", "task", "run", t3ID, "--", "sh", "-c", "echo \"$HOTBED_BOARD_TASK\"")
 	if runCode != exitOK || !strings.Contains(runOut, `"fixedBy":"`+fixURL+`"`) || !strings.Contains(runErr, "marked fixed by "+fixURL) {
 		t.Fatalf("run of a marked task does not say so: code=%d out=%s err=%s", runCode, runOut, runErr)
