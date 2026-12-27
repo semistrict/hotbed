@@ -3140,8 +3140,41 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			expect(await beat(b, [base(2n)])).toEqual([]);
 			expect(await beat(a, [base(2n)])).toEqual([1n]);
 
+			// While a workspace, on whatever node, is forked from it, it stays:
+			// its disk is kept by copying onto a new fork of it.
+			const forked = (state: WorkspaceState) =>
+				runInDurableObject(stub, async (instance) => {
+					// eslint-disable-next-line @typescript-eslint/no-explicit-any
+					const { nodeState } = (instance as any).store;
+					nodeState.putState(
+						"node-elsewhere",
+						"workspace",
+						"ws-forked",
+						WorkspaceSchema,
+						create(WorkspaceSchema, {
+							id: "ws-forked",
+							state,
+							cladefsCell: { cell: 70n, forkedFrom: { cell: 1n, version: 1n } },
+						}),
+					);
+				});
+			await forked(WorkspaceState.IDLE);
+			expect(await beat(a, [base(2n)])).toEqual([]);
+			expect(
+				await runInDurableObject(stub, async (instance) =>
+					// eslint-disable-next-line @typescript-eslint/no-explicit-any
+					(instance as any).listLiveCladefsCells(),
+				),
+			).toContain("0/1");
+			await forked(WorkspaceState.RELEASED);
+			expect(await beat(a, [base(2n)])).toEqual([1n]);
+
 			// a retired it, and is asked no more.
 			await beat(a, [base(2n)], [1n]);
+			await runInDurableObject(stub, async (instance) => {
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any
+				(instance as any).store.nodeState.dropState("node-elsewhere", "workspace", "ws-forked");
+			});
 			expect(await beat(a, [base(2n)])).toEqual([]);
 
 			// The newest base stays, held or not.

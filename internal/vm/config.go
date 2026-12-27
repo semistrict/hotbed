@@ -148,9 +148,9 @@ type LaunchSpec struct {
 
 // Disk is a cell attached to a VM beside its root.
 type Disk struct {
-	Tag          string // the guest's name for it, in /sys/block/vextN/tag
-	CellHostPath string // TENANT/CELL, of the root cell's tenant
-	ReadOnly     bool
+	Tag          string `json:"tag"`  // the guest's name for it, in /sys/block/vextN/tag
+	CellHostPath string `json:"cell"` // TENANT/CELL, of the root cell's tenant
+	ReadOnly     bool   `json:"readOnly,omitempty"`
 }
 
 // size is the vCPUs and memory (MiB) a VM for spec boots with: what spec

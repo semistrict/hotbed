@@ -96,9 +96,9 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   15s), and once its next successful command exits and its VM stops, the worker versions and
   publishes that disk as the project's new shared base in the background, then swaps the workspace to
   a local-only ephemeral fork for all subsequent commands. Even routine ephemeral workspaces that
-  write substantial build/cache data (>= 64 MiB) automatically promote and capture after a
+  write substantial build/cache data (>= 64 MiB) are captured automatically after a
   successful build (respecting a 15m per-project cooldown), and `hotbed workspace capture`
-  explicitly promotes and captures any existing workspace right away. Both `ccache` (C/C++,
+  captures any existing workspace right away. Both `ccache` (C/C++,
   `/work/.hotbed/ccache`, `/usr/lib/ccache` on `PATH`; override with `CCACHE_DISABLE=1`) and
   `sccache` (Rust, `/work/.hotbed/sccache`, configured in `/work/.hotbed/cargo/config.toml`;
   override with `RUSTC_WRAPPER=""`) are pre-installed in the base image so captured bases share
@@ -461,11 +461,9 @@ base64 -d | tar x`): a run's output is for reading, and is cut at `--max-output`
   retrying an append to avoid duplicating bytes.
 - `hotbed workspace rm PATH [-r] [-f]` deletes a file or directory (`-r`) in a live workspace (`-f`
   succeeds if missing).
-- `hotbed workspace prepare-snapshot` pre-copies sealed extents of a live ephemeral workspace cell
-  to object storage in the background before a snapshot cutover.
 - `hotbed workspace snapshot [--name LABEL] [--stop-commands] [--release]` quiesces the workspace,
-  promotes its ephemeral cell if needed, versions and syncs a durable CladeFS snapshot that survives
-  `workspace release` and `session end`, and either releases the workspace (`--release`) or swaps it
+  copies what its disk changed into a durable CladeFS snapshot that survives `workspace release` and
+  `session end`, and either releases the workspace (`--release`) or swaps it
   onto a fresh ephemeral child cell. Fork a new workspace from any snapshot with
   `hotbed run --from-snapshot SNAP_ID`.
 - `hotbed workspace snapshots [-p PROJECT] [-w ID] [--all]`, `hotbed workspace snapshot-show ID`,

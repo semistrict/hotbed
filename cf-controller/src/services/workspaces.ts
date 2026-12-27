@@ -52,8 +52,6 @@ import {
 	PauseCommandRequestSchema,
 	PlacementDecisionSchema,
 	PlacementSchema,
-	PrepareSnapshotRequestSchema,
-	PrepareSnapshotResponseSchema,
 	PutFileRequestSchema,
 	PutFileResponseSchema,
 	RebuiltSchema,
@@ -109,6 +107,7 @@ import {
 	type ControllerContext,
 } from "../context.ts";
 import { parseDurationMs } from "../durations.ts";
+import { cellKey } from "../store/cladefs.ts";
 import { waitAtMost } from "../waits.ts";
 import { ErrorCode, codeOf, fromWorkerError, hotbedError, type HotbedError } from "../errors.ts";
 import { SAFE_SYNC_BUNDLE_ID_RE, syncBundleR2Key } from "../sync-bundles-route.ts";
@@ -3058,32 +3057,6 @@ export function createWorkspaceService(
 			);
 		},
 
-		async prepareSnapshot(req) {
-			const { host, row } = workspaceOf(req.workspaceId);
-			requireCapability(row.node, host, "snapshots", "workspace snapshots");
-			const fwd = create(PrepareSnapshotRequestSchema, {
-				workspaceId: req.workspaceId,
-				fencingToken: ctrl.store.cladefs.nextFencingToken(),
-			});
-			const endSave = ctrl.beginWorkspaceSave(row.id);
-			try {
-				return await ctrl.tunnel.callUnary(
-					row.node,
-					host,
-					"/hotbed.v1.WorkspaceService/PrepareSnapshot",
-					PrepareSnapshotRequestSchema,
-					fwd,
-					PrepareSnapshotResponseSchema,
-					SNAPSHOT_RPC_TIMEOUT_MS,
-				);
-			} catch (err) {
-				throw fromWorkerError(host, err);
-			} finally {
-				endSave();
-				ctrl.store.sessions.touch(row.session, ctrl.now());
-			}
-		},
-
 		async snapshotWorkspace(req) {
 			const { host, row } = workspaceOf(req.workspaceId);
 			requireCapability(row.node, host, "snapshots", "workspace snapshots");
@@ -3179,7 +3152,11 @@ export function createWorkspaceService(
 				return 0;
 			});
 			let deletedImmediately = false;
-			if (snap.cell && candidates.length > 0) {
+			// While a workspace is forked from it, its cell stays: a heartbeat
+			// retires it once none is.
+			const forkedFrom =
+				snap.cell !== undefined && ctrl.store.nodeState.workspaceOrigins().has(cellKey(snap.cell));
+			if (snap.cell && !forkedFrom && candidates.length > 0) {
 				const target = candidates[0];
 				const deleteCell = clone(CladefsCellSchema, snap.cell);
 				const currentToken = ctrl.store.cladefs.currentFencingToken();

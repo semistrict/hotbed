@@ -20,7 +20,6 @@ import {
 	DeleteWorkspaceSnapshotResponseSchema,
 	GetWorkspaceRequestSchema,
 	HeartbeatRequestSchema,
-	PrepareSnapshotResponseSchema,
 	PushEventsRequestSchema,
 	PutFileRequestSchema,
 	PutFileResponseSchema,
@@ -271,23 +270,6 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 						});
 						return;
 					}
-					if (msg.procedure === "/hotbed.v1.WorkspaceService/PrepareSnapshot") {
-						send({
-							type: "rpc_msg",
-							id: msg.id,
-							body: encodeBase64(
-								toBinary(
-									PrepareSnapshotResponseSchema,
-									create(PrepareSnapshotResponseSchema, {
-										workspaceId: "ws",
-										tenant: 1n,
-										cell: 42n,
-									}),
-								),
-							),
-						});
-						return;
-					}
 					if (msg.procedure === "/hotbed.v1.WorkspaceService/SnapshotWorkspace") {
 						const snap = create(WorkspaceSnapshotSchema, {
 							id: "",
@@ -303,9 +285,6 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 								version: 3n,
 								arch: "amd64",
 							}),
-							segmentsUploaded: 2n,
-							extentsUploaded: 5n,
-							bytesUploaded: 8192n,
 						});
 						send({
 							type: "rpc_msg",
@@ -559,10 +538,7 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			expect(captured.cell?.version).toBe(2n);
 			expect((captured.cell?.fencingToken ?? 0n) > 0n).toBe(true);
 
-			// 5. PrepareSnapshot + SnapshotWorkspace(release=true) + List/Get + CreateWorkspace(fromSnapshot).
-			const prep = await clients.workspaces.prepareSnapshot({ workspaceId: ws.id });
-			expect(prep.cell).toBe(42n);
-
+			// 5. SnapshotWorkspace(release=true) + List/Get + CreateWorkspace(fromSnapshot).
 			const snap = await clients.workspaces.snapshotWorkspace({
 				workspaceId: ws.id,
 				name: "before-sleep",
@@ -795,6 +771,7 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 
 		const liveWorkspaces = new Map<string, ReturnType<typeof create<typeof WorkspaceSchema>>>();
 		const liveCommands = new Map<string, ReturnType<typeof create<typeof CommandSchema>>>();
+		const deletedSnapshots: string[] = [];
 		const releasedWS: string[] = [];
 
 		const w1 = await joinAndConnectWorker("snap-coexist-worker", {
@@ -821,6 +798,7 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 							cell: 900n,
 							version: 0n,
 							arch: "amd64",
+							forkedFrom: req.fromSnapshotCell,
 						}),
 					});
 					liveWorkspaces.set(ws.id, ws);
@@ -851,7 +829,6 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 								project,
 								name: "pair",
 								cell: create(CladefsCellSchema, {
-									tenant: 1n,
 									cell: 901n,
 									version: 1n,
 									arch: "amd64",
@@ -880,6 +857,9 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 					liveWorkspaces.delete(req.id);
 					ok(toBinary(ReleaseWorkspaceResponseSchema, create(ReleaseWorkspaceResponseSchema, {})));
 					return;
+				}
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/DeleteWorkspaceSnapshot") {
+					deletedSnapshots.push(fromBinary(DeleteWorkspaceSnapshotRequestSchema, body).id);
 				}
 				ok(new Uint8Array(0));
 			},
@@ -978,6 +958,23 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			expect(wsFresh2.id).not.toBe(ws1.id);
 			expect(releasedWS).not.toContain(ws1.id);
 			expect(releasedWS).toContain(wsFresh1.id);
+
+			// 6. A snapshot deleted while a workspace is forked from it is gone from the
+			// list, but its cell goes only once the workspace has: the workspace's disk is
+			// kept by copying onto a new fork of it.
+			const ws4 = await clients.workspaces.createWorkspace({
+				sessionId: sess.id,
+				fromSnapshot: snap.id,
+			});
+			await sendState();
+			await clients.workspaces.deleteWorkspaceSnapshot({ id: snap.id });
+			await expect(clients.workspaces.getWorkspaceSnapshot({ id: snap.id })).rejects.toThrow();
+			expect(deletedSnapshots).toEqual([]);
+			const retires = async () => (await w1.heartbeat()).retireBases.map((c) => c.cell);
+			expect(await retires()).not.toContain(901n);
+			await clients.workspaces.releaseWorkspace({ id: ws4.id });
+			await sendState();
+			expect(await retires()).toContain(901n);
 		} finally {
 			await closeSocket(w1.ws);
 		}

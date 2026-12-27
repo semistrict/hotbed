@@ -245,7 +245,7 @@ export class ControllerContext {
 	readonly capturingBase = new Map<string, { wsId: string; since: number }>();
 	/**
 	 * Ref-counted workspaces currently executing an explicit save/capture RPC
-	 * (CaptureWorkspaceBase, SnapshotWorkspace, PrepareSnapshot). While > 0,
+	 * (CaptureWorkspaceBase, SnapshotWorkspace). While > 0,
 	 * reapIdle will not abandon the owning session.
 	 */
 	private readonly activeWorkspaceSaves = new Map<string, number>();

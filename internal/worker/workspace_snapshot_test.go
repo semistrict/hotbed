@@ -3,7 +3,6 @@ package worker
 import (
 	"bytes"
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,95 +23,6 @@ import (
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/unit"
 )
-
-func TestVMBackendSnapshotPrepareKeepAndRelease(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	capi := newStrictVMCladefsClient()
-	fl := newFakeVMLauncher()
-	b, _ := newTestVMBackend(t, capi, fl)
-
-	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
-	ephemCell, err := b.PrepareWorkspace(ctx, "ws-snap", baseRef, 1, false)
-	if err != nil {
-		t.Fatalf("PrepareWorkspace: %v", err)
-	}
-
-	// 1. PrepareWorkspaceSnapshot calls PrepareEphemeralPromotion while live.
-	tenant, cell, err := b.PrepareWorkspaceSnapshot(ctx, "ws-snap", 42)
-	if err != nil {
-		t.Fatalf("PrepareWorkspaceSnapshot: %v", err)
-	}
-	if tenant != 1 || cell != ephemCell.GetCell() {
-		t.Fatalf("PrepareWorkspaceSnapshot = (%d, %d), want (1, %d)", tenant, cell, ephemCell.GetCell())
-	}
-	capi.mu.Lock()
-	if len(capi.preparePromoReq) != 1 || capi.preparePromoReq[0].GetToken() != 42 {
-		t.Fatalf("preparePromoReq = %+v, want 1 call with token 42", capi.preparePromoReq)
-	}
-	capi.mu.Unlock()
-
-	// 2. SnapshotWorkspace(release=false) promotes ephemeral cell, versions with
-	// keepLast=0, drops local copy, and swaps workspace onto a fresh ephemeral child.
-	res1, err := b.SnapshotWorkspace(ctx, "ws-snap", 43, false)
-	if err != nil {
-		t.Fatalf("SnapshotWorkspace keep: %v", err)
-	}
-	if res1.SnapCell == nil || res1.SnapCell.GetCell() != ephemCell.GetCell() || res1.SnapCell.GetVersion() == 0 {
-		t.Fatalf("SnapCell = %+v, want cell %d with version > 0", res1.SnapCell, ephemCell.GetCell())
-	}
-	if res1.SegmentsUploaded != 3 || res1.ExtentsUploaded != 7 || res1.BytesUploaded != 4096 {
-		t.Fatalf("upload counters = (%d, %d, %d), want (3, 7, 4096)", res1.SegmentsUploaded, res1.ExtentsUploaded, res1.BytesUploaded)
-	}
-	if res1.NewCell == nil || res1.NewCell.GetCell() == ephemCell.GetCell() {
-		t.Fatalf("NewCell = %+v, want fresh ephemeral child cell != %d", res1.NewCell, ephemCell.GetCell())
-	}
-	capi.mu.Lock()
-	if len(capi.promoteReqs) != 1 || capi.promoteReqs[0].GetToken() != 43 {
-		t.Fatalf("promoteReqs = %+v, want 1 call with token 43", capi.promoteReqs)
-	}
-	if len(capi.versionReqs) != 1 || capi.versionReqs[0].GetKeepLast() != 0 {
-		t.Fatalf("versionReqs = %+v, want KeepLast=0", capi.versionReqs)
-	}
-	capi.mu.Unlock()
-
-	// 3. SnapshotWorkspace(release=true) promotes the child cell, drops local copy,
-	// and detaches ws-snap without forking another child or deleting the snapshot.
-	res2, err := b.SnapshotWorkspace(ctx, "ws-snap", 44, true)
-	if err != nil {
-		t.Fatalf("SnapshotWorkspace release: %v", err)
-	}
-	if res2.SnapCell == nil || res2.SnapCell.GetCell() != res1.NewCell.GetCell() || res2.NewCell != nil {
-		t.Fatalf("release snapshot = %+v, want SnapCell=%d and NewCell=nil", res2, res1.NewCell.GetCell())
-	}
-	// DeleteWorkspace after release must be a no-op (never delete snapshot cell).
-	if err := b.DeleteWorkspace(ctx, "ws-snap"); err != nil {
-		t.Fatalf("DeleteWorkspace after release snapshot: %v", err)
-	}
-	capi.mu.Lock()
-	for _, id := range capi.deleted {
-		if id == res1.SnapCell.GetCell() || id == res2.SnapCell.GetCell() {
-			t.Fatalf("DeleteWorkspace deleted snapshot cell %d!", id)
-		}
-	}
-	capi.mu.Unlock()
-
-	// 4. DeleteSnapshotCell takes and deletes the bucket cell.
-	if err := b.DeleteSnapshotCell(ctx, res1.SnapCell); err != nil {
-		t.Fatalf("DeleteSnapshotCell: %v", err)
-	}
-	capi.mu.Lock()
-	foundDel := false
-	for _, id := range capi.deleted {
-		if id == res1.SnapCell.GetCell() {
-			foundDel = true
-		}
-	}
-	capi.mu.Unlock()
-	if !foundDel {
-		t.Fatalf("deleted = %+v, want %d", capi.deleted, res1.SnapCell.GetCell())
-	}
-}
 
 func TestEngineSnapshotFromSnapshotAndScratchWorkspace(t *testing.T) {
 	t.Parallel()
@@ -445,119 +355,63 @@ func TestConcurrentExecBesideLiveServerVM(t *testing.T) {
 	eng.mu.Unlock()
 }
 
-func TestPrepareSnapshotIdempotentAndDeleteAbortsPromotion(t *testing.T) {
+// A migration prepares a cell's promotion once however often it is asked, and
+// deleting the workspace aborts it first, as cladefsd refuses to delete a cell
+// while it is being promoted, whether this worker started that or one before.
+func TestDeleteWorkspaceAbortsPreparedPromotion(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
-	fl := newFakeVMLauncher()
-	b, _ := newTestVMBackend(t, capi, fl)
-
+	b, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
 	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
-	ephemCell, err := b.PrepareWorkspace(ctx, "ws-repeat", baseRef, 1, false)
-	if err != nil {
-		t.Fatalf("PrepareWorkspace: %v", err)
-	}
-
-	// 1. Sequential and concurrent repeat PrepareWorkspaceSnapshot calls on the
-	// same ephemeral cell must be idempotent and hit cladefsd only once.
-	var wg sync.WaitGroup
-	errs := make(chan error, 4)
-	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _, err := b.PrepareWorkspaceSnapshot(ctx, "ws-repeat", 50)
-			errs <- err
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("concurrent PrepareWorkspaceSnapshot failed: %v", err)
+	deleted := func(wsID string, cell uint64) {
+		t.Helper()
+		if err := b.DeleteWorkspace(ctx, wsID); err != nil {
+			t.Fatalf("DeleteWorkspace %s with an active promotion: %v", wsID, err)
+		}
+		capi.mu.Lock()
+		defer capi.mu.Unlock()
+		if n := len(capi.abortPromoReqs); n == 0 || capi.abortPromoReqs[n-1].GetCell() != cell {
+			t.Fatalf("aborted %+v, want last cell %d", capi.abortPromoReqs, cell)
+		}
+		if capi.cells[cell] {
+			t.Fatalf("cell %d of %s is still there", cell, wsID)
 		}
 	}
-	if _, _, err := b.PrepareWorkspaceSnapshot(ctx, "ws-repeat", 51); err != nil {
-		t.Fatalf("repeat PrepareWorkspaceSnapshot failed: %v", err)
-	}
-	capi.mu.Lock()
-	if len(capi.preparePromoReq) != 1 {
-		t.Fatalf("PrepareEphemeralPromotion RPC count = %d, want 1", len(capi.preparePromoReq))
-	}
-	capi.mu.Unlock()
 
-	// 2. Deleting a workspace with an active promotion must abort the promotion
-	// before DeleteCell (otherwise cladefsd guard_delete refuses with EBUSY).
-	if err := b.DeleteWorkspace(ctx, "ws-repeat"); err != nil {
-		t.Fatalf("DeleteWorkspace with active promotion: %v", err)
-	}
-	capi.mu.Lock()
-	if len(capi.abortPromoReqs) != 1 || capi.abortPromoReqs[0].GetCell() != ephemCell.GetCell() {
-		t.Fatalf("abortPromoReqs = %+v, want 1 abort for cell %d", capi.abortPromoReqs, ephemCell.GetCell())
-	}
-	if len(capi.deleted) != 1 || capi.deleted[0] != ephemCell.GetCell() {
-		t.Fatalf("deleted = %+v, want [%d]", capi.deleted, ephemCell.GetCell())
-	}
-	capi.mu.Unlock()
-
-	// 3. After worker restart (cladefsd still holds an active promotion that a
-	// fresh backend didn't record): Engine.PrepareSnapshot maps EBUSY to a
-	// retryable CodeConflict (not INTERNAL), and DeleteWorkspace recovers by
-	// aborting the promotion and retrying DeleteCell.
-	b2, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
-	b2.imagesMu.Lock()
-	b2.baseImages[b2.baseKeyFor(baseimage.Spec{})] = baseRef
-	b2.imagesMu.Unlock()
-
-	store := &fake.Store{Root: t.TempDir()}
-	units := &fake.Units{}
-	t.Cleanup(units.Close)
-	eng, err := NewEngine(ctx, EngineConfig{
-		Dir:              t.TempDir(),
-		NodeID:           "n-restart",
-		Host:             "vm-restart",
-		ControllerNodeID: "ctrl-1",
-		Store:            store,
-		VM:               b2,
-		Units:            units,
-		System:           fake.NewSystem(),
-	})
+	cell, err := b.PrepareWorkspace(ctx, "ws-repeat", baseRef, 1, false)
 	if err != nil {
-		t.Fatalf("NewEngine: %v", err)
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { eng.Close() })
+	errs := make(chan error, 4)
+	var wg sync.WaitGroup
+	for range cap(errs) {
+		wg.Go(func() { errs <- b.PrepareWorkspaceDiskPromotion(ctx, "ws-repeat", 50) })
+	}
+	wg.Wait()
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Errorf("concurrent PrepareWorkspaceDiskPromotion: %v", err)
+		}
+	}
+	if err := b.PrepareWorkspaceDiskPromotion(ctx, "ws-repeat", 51); err != nil {
+		t.Errorf("repeated PrepareWorkspaceDiskPromotion: %v", err)
+	}
+	capi.mu.Lock()
+	if n := len(capi.preparePromoReq); n != 1 {
+		t.Errorf("prepared the promotion %d times, want 1", n)
+	}
+	capi.mu.Unlock()
+	deleted("ws-repeat", cell.GetCell())
 
-	ephem2, err := b2.PrepareWorkspace(ctx, "ws-restarted", baseRef, 2, false)
+	cell, err = b.PrepareWorkspace(ctx, "ws-restarted", baseRef, 2, false)
 	if err != nil {
-		t.Fatalf("PrepareWorkspace ws-restarted: %v", err)
-	}
-	// Simulate cladefsd already having an active promotion from before restart.
-	capi.mu.Lock()
-	capi.activePromos[ephem2.GetCell()] = true
-	capi.mu.Unlock()
-
-	eng.mu.Lock()
-	eng.workspaces["ws-restarted"] = &workspace{
-		rec: &pb.WorkspaceRecord{
-			Workspace: &pb.Workspace{Id: "ws-restarted", Runtime: runtime.KindVM, State: pb.WorkspaceState_WORKSPACE_STATE_IDLE},
-		},
-	}
-	eng.mu.Unlock()
-
-	_, err = eng.PrepareSnapshot(ctx, &pb.PrepareSnapshotRequest{WorkspaceId: "ws-restarted", FencingToken: 99})
-	var ae *api.Error
-	if !errors.As(err, &ae) || ae.Code != api.CodeConflict || !ae.Retryable {
-		t.Fatalf("PrepareSnapshot on pre-existing cladefsd EBUSY = %v, want retryable CodeConflict", err)
-	}
-
-	if err := b2.DeleteWorkspace(ctx, "ws-restarted"); err != nil {
-		t.Fatalf("DeleteWorkspace recovery after restart with active promotion: %v", err)
+		t.Fatal(err)
 	}
 	capi.mu.Lock()
-	if len(capi.abortPromoReqs) != 2 || capi.abortPromoReqs[1].GetCell() != ephem2.GetCell() {
-		t.Fatalf("abortPromoReqs after restart delete = %+v, want abort for cell %d", capi.abortPromoReqs, ephem2.GetCell())
-	}
+	capi.activePromos[cell.GetCell()] = true
 	capi.mu.Unlock()
+	deleted("ws-restarted", cell.GetCell())
 }
 
 // TestSnapshotPreservesSetupStepHashesAndRepoTrees verifies that taking a

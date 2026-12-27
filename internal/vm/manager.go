@@ -25,12 +25,20 @@ import (
 // (e.g. preparing or deleting its backing cell) while the VM is still alive.
 var ErrVMRunning = errors.New("vm is still running")
 
-// IsEphemeralBuildID reports whether id belongs to a base image provisioning
-// or project base build VM, which runs on a cell of its own rather than a
-// workspace's.
+// IsEphemeralBuildID reports whether id belongs to a base image provisioning,
+// project base build or disk copy VM, which runs on a cell of its own rather
+// than a workspace's.
 func IsEphemeralBuildID(id string) bool {
-	return strings.HasPrefix(id, "base-") || IsProvisioningID(id)
+	return strings.HasPrefix(id, "base-") || IsProvisioningID(id) || IsCopyID(id)
 }
+
+// CopyID is the ID of the VM that copies workspace wsID's disk.
+func CopyID(wsID string) string { return "copy-" + wsID }
+
+// IsCopyID reports whether id belongs to a VM that copies a workspace's disk.
+// One is of no use to a worker but the one that started it: Reconnect leaves
+// it to ReconcileOrphans, which says what cells it had.
+func IsCopyID(id string) bool { return strings.HasPrefix(id, "copy-") }
 
 // IsProvisioningID reports whether id belongs to a base image provisioning
 // VM: the worker runs its provisioning itself, so one never outlives the
@@ -47,6 +55,7 @@ type Instance struct {
 	UnitName          string
 	Dir               string
 	CellPath          string
+	Disks             []Disk // beside its root cell
 	CladefsVMSock     string
 	VsockUDS          string
 	ConsoleLog        string
@@ -101,6 +110,7 @@ type vmMeta struct {
 	ID                string    `json:"id"`
 	UnitName          string    `json:"unitName"`
 	CellPath          string    `json:"cellPath"`
+	Disks             []Disk    `json:"disks,omitempty"`
 	CladefsVMSock     string    `json:"cladefsVMSock,omitempty"`
 	VsockUDS          string    `json:"vsockUDS"`
 	ConsoleLog        string    `json:"consoleLog"`
@@ -389,6 +399,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		ID:            spec.ID,
 		UnitName:      mach.Unit,
 		CellPath:      spec.CellHostPath,
+		Disks:         spec.Disks,
 		CladefsVMSock: spec.CladefsVMSock,
 		ConsoleLog:    mach.ConsoleLog,
 		GuestCID:      cid,
@@ -503,6 +514,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		UnitName:          mach.Unit,
 		Dir:               mach.Dir,
 		CellPath:          spec.CellHostPath,
+		Disks:             spec.Disks,
 		CladefsVMSock:     spec.CladefsVMSock,
 		VsockUDS:          b.VsockUDS,
 		ConsoleLog:        mach.ConsoleLog,
@@ -742,6 +754,9 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			}
 			continue
 		}
+		if IsCopyID(meta.ID) {
+			continue
+		}
 		mach, booted := meta.machine(vmDir), meta.booted()
 		st, err := m.vmm.Status(ctx, meta.UnitName)
 		if IsProvisioningID(meta.ID) {
@@ -825,6 +840,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			UnitName:          meta.UnitName,
 			Dir:               vmDir,
 			CellPath:          meta.CellPath,
+			Disks:             meta.Disks,
 			CladefsVMSock:     meta.CladefsVMSock,
 			VsockUDS:          meta.VsockUDS,
 			ConsoleLog:        meta.ConsoleLog,
@@ -1159,12 +1175,19 @@ func (m *Manager) EnsureNotRunning(ctx context.Context, id string) error {
 	return nil
 }
 
+// ReapedVM is an orphan ReconcileOrphans stopped, and the cells it had: its
+// root's path is empty when unknown.
+type ReapedVM struct {
+	ID       string
+	CellPath string
+	Disks    []Disk
+}
+
 // ReconcileOrphans discovers every hotbed-vm-* unit its VMM runs, every
 // tracked instance, and every RunDir entry not in ownedIDs (or currently
 // starting), force-stops it, releases its TAP (even when RunDir/meta.json was
 // already deleted), removes its RunDir, and sweeps orphaned TAPs on the bridge.
-// Returns the reaped VM IDs and any recovered backing cell paths.
-func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool) (reapedIDs []string, reapedCellPaths []string) {
+func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool) (reaped []ReapedVM) {
 	cfg := m.configSnapshot()
 	candidates := map[string]struct{}{}
 
@@ -1231,11 +1254,11 @@ func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool
 
 		vmDir := filepath.Join(cfg.RunDir, id)
 		meta, metaErr := readMeta(vmDir)
-		cellPath := ""
+		gone := ReapedVM{ID: id}
 		if inst != nil && inst.CellPath != "" {
-			cellPath = inst.CellPath
-		} else if metaErr == nil && meta.CellPath != "" {
-			cellPath = meta.CellPath
+			gone.CellPath, gone.Disks = inst.CellPath, inst.Disks
+		} else if metaErr == nil {
+			gone.CellPath, gone.Disks = meta.CellPath, meta.Disks
 		}
 
 		if inst != nil {
@@ -1266,10 +1289,7 @@ func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool
 			_ = os.RemoveAll(vmDir)
 		}
 
-		reapedIDs = append(reapedIDs, id)
-		if cellPath != "" {
-			reapedCellPaths = append(reapedCellPaths, cellPath)
-		}
+		reaped = append(reaped, gone)
 		slog.Info("reaped orphan VM", "vm", id, "unit", unitName(id))
 	}
 
@@ -1292,7 +1312,7 @@ func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool
 	}
 	m.mu.Unlock()
 	m.vmm.Sweep(ctx, liveIDs)
-	return reapedIDs, reapedCellPaths
+	return reaped
 }
 
 // SetGitAuthHostSock sets the host Unix socket path for git-auth vsock

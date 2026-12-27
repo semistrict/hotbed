@@ -105,6 +105,7 @@ import { canonicalRemote, validateRepoURL } from "../gitops.ts";
 import { parseBuildNumber } from "../version.ts";
 import { stepHash } from "../ids.ts";
 import { isCommandLive } from "../wakeups.ts";
+import { cellKey } from "../store/cladefs.ts";
 import { KEEP_PLACEMENTS_MS, type ForkRow } from "../store/index.ts";
 import { combineSeries, dayHours, hourOf, SAMPLE_SECONDS, type R2Totals } from "../series.ts";
 import { applyOrgCladefsTenant, assertNoTenantOverride } from "../worker-config.ts";
@@ -713,7 +714,7 @@ export function createClusterService(
 					s.holding &&
 					(s.name === "cladefs-memory" || s.name === "cladefsd" || s.name === "memory-pressure"),
 			);
-			const retireBases =
+			const retirable =
 				holdsBases && !retireBlockedByAdmission
 					? [
 							...ctrl.store.cladefs.basesToRetire(
@@ -726,6 +727,11 @@ export function createClusterService(
 							...ctrl.store.cladefs.orphanRetiresToDrain(ctrl.cladefsTenantId, 50),
 						]
 					: [];
+			// A workspace's disk is kept by copying onto a new fork of the version it
+			// is of (CladefsCell.forked_from): that cell stays while it is there.
+			const forkedFrom =
+				retirable.length > 0 ? ctrl.store.nodeState.workspaceOrigins() : new Set<string>();
+			const retireBases = retirable.filter((c) => !forkedFrom.has(cellKey(c)));
 			if (retireBases.length > 0) {
 				const currentToken = ctrl.store.cladefs.currentFencingToken();
 				for (const c of retireBases) {

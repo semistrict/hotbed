@@ -32,6 +32,7 @@ import { ErrorCode, hotbedError } from "../errors.ts";
 import { isCommandLive } from "../wakeups.ts";
 import { create, clone, type DescMessage, type MessageShape } from "@bufbuild/protobuf";
 import { idChunks, marshal, truncateUtf8, unmarshal, type SqlKernel } from "./kernel.ts";
+import { cellKey } from "./cladefs.ts";
 import type { CaptureStore } from "./captures.ts";
 import { historyOfCommand, historyOfLostCommand, type CommandStore } from "./commands.ts";
 import type { FreshenStore } from "./freshens.ts";
@@ -1028,6 +1029,21 @@ export class NodeStateStore {
 				this.commands.add(c.id, c.sessionId, toNodeId, c.workspaceId, Number(c.queuedAt) || nowMs);
 			}
 		});
+	}
+
+	/**
+	 * The cells (cellKey) the workspaces of every node are forked from
+	 * (CladefsCell.forked_from), but for the released ones.
+	 */
+	workspaceOrigins(): Set<string> {
+		const out = new Set<string>();
+		for (const v of this.allViewsReadonly().values()) {
+			for (const w of v.workspaces) {
+				const from = w.cladefsCell?.forkedFrom;
+				if (from && w.state !== WorkspaceState.RELEASED) out.add(cellKey(from));
+			}
+		}
+		return out;
 	}
 
 	toRelease(nodeId: string): string[] {

@@ -75,6 +75,9 @@ type VMBackend struct {
 // workspaceDisk is the cell a workspace's VM runs on.
 type workspaceDisk struct {
 	ref cladefs.CellRef
+	// origin is the version the cell was forked from: what keepDisk copies the
+	// disk onto a new fork of. Zero if unknown.
+	origin cladefs.CellRef
 	// bucket says the cell is kept in the bucket, not on this host only.
 	bucket bool
 	// preserve says the cell, one in the bucket not captured yet, is to stay
@@ -85,6 +88,21 @@ type workspaceDisk struct {
 	// other stop ends both (b.unnormalize).
 	normalized bool
 	repoHeads  []*guestdv1.RepoHead
+}
+
+// cell is d as the workspace's record and the controller know it.
+func (d workspaceDisk) cell(fencingToken uint64) *pb.CladefsCell {
+	c := &pb.CladefsCell{
+		Tenant:       d.ref.Tenant,
+		Cell:         d.ref.Cell,
+		Version:      d.ref.Version,
+		FencingToken: fencingToken,
+		Arch:         goruntime.GOARCH,
+	}
+	if d.origin.Cell != 0 {
+		c.ForkedFrom = &pb.CladefsCell{Tenant: d.origin.Tenant, Cell: d.origin.Cell, Version: d.origin.Version}
+	}
+	return c
 }
 
 // disk is the disk recorded for workspace wsID, and whether there is one.
@@ -672,6 +690,19 @@ func (b *VMBackend) PromoteWorkspaceDiskCell(ctx context.Context, wsID string, t
 	return ref, nil
 }
 
+// PrepareWorkspaceDiskPromotion starts copying wsID's ephemeral disk cell to
+// the bucket while its VM runs, for PromoteWorkspaceDiskCell to finish.
+func (b *VMBackend) PrepareWorkspaceDiskPromotion(ctx context.Context, wsID string, token uint64) error {
+	d, ok := b.disk(wsID)
+	if !ok {
+		return fmt.Errorf("workspace %s: no cladefs cell recorded", wsID)
+	}
+	if d.bucket {
+		return nil
+	}
+	return b.prepareEphemeralPromotion(ctx, d.ref.Tenant, d.ref.Cell, token)
+}
+
 // AbortWorkspaceDiskPromotion cancels an in-progress PrepareEphemeralPromotion
 // on wsID's disk cell if it is still ephemeral, and optionally re-fences a
 // bucket-backed disk cell with token before reopening it on the source VM.
@@ -880,6 +911,16 @@ func (b *VMBackend) takeWithUploadInterval(ctx context.Context, cell cladefs.Cel
 	return taken, nil
 }
 
+// openInBucket has cell, just forked in the bucket, upload what is written to
+// it as it goes. It deletes the cell should that fail.
+func (b *VMBackend) openInBucket(ctx context.Context, cell cladefs.CellRef, fencingToken uint64) (cladefs.CellRef, error) {
+	if err := b.currentStore().SyncCell(ctx, cell.Tenant, cell.Cell); err != nil {
+		b.cleanupCell(ctx, cell.Tenant, cell.Cell)
+		return cladefs.CellRef{}, fmt.Errorf("sync cell %d: %w", cell.Cell, err)
+	}
+	return b.takeWithUploadInterval(ctx, cell, fencingToken, captureUploadInterval)
+}
+
 func (b *VMBackend) takeForBuild(ctx context.Context, cell cladefs.CellRef) (cladefs.CellRef, error) {
 	return b.takeWithUploadInterval(ctx, cell, 0, baseBuildUploadInterval)
 }
@@ -977,7 +1018,7 @@ func (b *VMBackend) ImportOSBaseImage(ctx context.Context, req *pb.ImportOSBaseI
 	}
 	ver := ref.Version
 	if ver == 0 {
-		ver, err = b.versionAndSync(ctx, ref)
+		ver, err = b.versionAndSync(ctx, ref, 2)
 		if err != nil {
 			b.cleanupCell(ctx, ref.Tenant, ref.Cell)
 			return nil, fmt.Errorf("version & sync raw OS base image %s to R2: %w", key, err)
@@ -1392,16 +1433,12 @@ func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, b
 		return nil, &workspaceForkError{fmt.Errorf("fork cladefs workspace %s: %w", wsID, err)}
 	}
 	if captureBase {
-		if err := b.currentStore().SyncCell(ctx, wsRef.Tenant, wsRef.Cell); err != nil {
-			b.cleanupCell(ctx, wsRef.Tenant, wsRef.Cell)
-			return nil, fmt.Errorf("sync capture workspace cell %s: %w", wsID, err)
-		}
-		wsRef, err = b.takeWithUploadInterval(ctx, wsRef, fencingToken, captureUploadInterval)
-		if err != nil {
+		if wsRef, err = b.openInBucket(ctx, wsRef, fencingToken); err != nil {
 			return nil, fmt.Errorf("open capture workspace cell %s: %w", wsID, err)
 		}
 	}
-	b.setDisk(wsID, workspaceDisk{ref: wsRef, bucket: captureBase})
+	d := workspaceDisk{ref: wsRef, origin: baseRef, bucket: captureBase}
+	b.setDisk(wsID, d)
 
 	if !skipBoot {
 		if _, err := b.EnsureVM(ctx, wsID, initBoot); err != nil {
@@ -1410,13 +1447,7 @@ func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, b
 			return nil, err
 		}
 	}
-	return &pb.CladefsCell{
-		Tenant:       wsRef.Tenant,
-		Cell:         wsRef.Cell,
-		Version:      wsRef.Version,
-		FencingToken: fencingToken,
-		Arch:         goruntime.GOARCH,
-	}, nil
+	return d.cell(fencingToken), nil
 }
 
 // SetPreserveCaptureCell marks whether wsID's uncaptured bucket-backed cell
@@ -1498,7 +1529,8 @@ func (b *VMBackend) ResumeCaptureWorkspaceWithBoot(ctx context.Context, wsID str
 			return nil, fmt.Errorf("place capture cell %d/%d at token %d: %w", ref.Tenant, ref.Cell, fencingToken, err)
 		}
 	}
-	b.setDisk(wsID, workspaceDisk{ref: ref, bucket: true, preserve: true})
+	d := workspaceDisk{ref: ref, bucket: true, preserve: true}
+	b.setDisk(wsID, d)
 
 	if !skipBoot {
 		if _, err := b.EnsureVM(ctx, wsID, initBoot); err != nil {
@@ -1510,24 +1542,21 @@ func (b *VMBackend) ResumeCaptureWorkspaceWithBoot(ctx context.Context, wsID str
 			return nil, err
 		}
 	}
-	return &pb.CladefsCell{
-		Tenant:       ref.Tenant,
-		Cell:         ref.Cell,
-		FencingToken: fencingToken,
-		Arch:         goruntime.GOARCH,
-	}, nil
+	return d.cell(fencingToken), nil
 }
 
-// CaptureWorkspaceBase quiesces wsID's VM (if running), promotes its ephemeral
-// cell into its home bucket if needed, versions and syncs it as project's new
-// warm base, holds it on this node, drops the local bucket-backed copy, and
-// swaps wsID onto an ephemeral fork of the new version so subsequent commands
-// in wsID incur zero bucket traffic.
+// CaptureWorkspaceBase quiesces wsID's VM (if running), keeps its disk as
+// project's new warm base, holds that on this node, and moves wsID onto an
+// ephemeral fork of it, so subsequent commands in wsID incur zero bucket
+// traffic.
 func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project string, fencingToken uint64, meta *projectBase) (*projectBase, *pb.CladefsCell, error) {
 	d, ok := b.disk(wsID)
-	cellRef, normalized, probedHeads := d.ref, d.normalized, d.repoHeads
+	normalized, probedHeads := d.normalized, d.repoHeads
 	if !ok {
 		return nil, nil, fmt.Errorf("capture workspace %s: no cladefs cell recorded", wsID)
+	}
+	if err := d.keepable(); err != nil {
+		return nil, nil, fmt.Errorf("capture workspace %s: %w", wsID, err)
 	}
 	if b.mgr != nil {
 		if b.mgr.Get(wsID) == nil && !normalized {
@@ -1554,19 +1583,10 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 			return nil, nil, fmt.Errorf("%w: %s", errDirtyWorkspaceCapture, strings.Join(dirty, ", "))
 		}
 	}
-	if !d.bucket {
-		if _, err := b.promoteAfterStop(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
-			return nil, nil, fmt.Errorf("promote ephemeral cell %d/%d for workspace %s: %w", cellRef.Tenant, cellRef.Cell, wsID, err)
-		}
-		// Cell is now bucket-backed even if versionAndSync fails below.
-		b.updateDisk(wsID, func(d *workspaceDisk) { d.bucket = true })
-	}
-	ver, err := b.versionAndSync(ctx, cellRef)
+	baseRef, err := b.keepDisk(ctx, wsID, d, fencingToken, 2)
 	if err != nil {
-		return nil, nil, fmt.Errorf("version & sync workspace %s: %w", wsID, err)
+		return nil, nil, fmt.Errorf("keep the disk of workspace %s: %w", wsID, err)
 	}
-	baseRef := cellRef
-	baseRef.Version = ver
 	baseID := fmt.Sprintf("%s-%s-cap-%s", project, b.baseIDTag, wsID)
 	capt := meta.clone()
 	applyCaptureRepoHeads(capt, probedHeads)
@@ -1576,106 +1596,41 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 	}
 	held := b.heldBases().hold(project, capt, true, true)
 
-	// Free the local bucket-backed copy now that its version is durable in
-	// the bucket, and fork wsID onto an ephemeral child cell so subsequent
-	// commands in wsID upload nothing and releasing wsID later deletes only
-	// its child cell, never the held base cell.
-	if err := b.currentStore().DropCell(ctx, baseRef.Tenant, baseRef.Cell); err != nil {
-		slog.Warn("drop local copy of captured workspace base", "workspace", wsID, "cell", baseRef.Cell, "err", err)
-	}
-	ephemRef, err := b.currentStore().ForkVersion(ctx, baseRef, true)
-	if err != nil {
-		// Never leave the workspace on the held base cell, or DeleteWorkspace
-		// would delete the newly captured base on release.
-		b.takeDisk(wsID)
-		return held, nil, fmt.Errorf("fork workspace %s after base capture: %w", wsID, err)
-	}
-	b.setDisk(wsID, workspaceDisk{ref: ephemRef})
-	return held, &pb.CladefsCell{
-		Tenant:  ephemRef.Tenant,
-		Cell:    ephemRef.Cell,
-		Version: ephemRef.Version,
-		Arch:    goruntime.GOARCH,
-	}, nil
-}
-
-// PrepareWorkspaceSnapshot pre-copies sealed extents of wsID's ephemeral cell
-// to its home bucket while the VM remains live.
-func (b *VMBackend) PrepareWorkspaceSnapshot(ctx context.Context, wsID string, fencingToken uint64) (uint64, uint64, error) {
-	cellRef, isBucket, ok := b.WorkspaceCell(wsID)
-	if !ok {
-		return 0, 0, fmt.Errorf("prepare snapshot for workspace %s: no cladefs cell recorded", wsID)
-	}
-	if !isBucket {
-		if err := b.prepareEphemeralPromotion(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
-			return 0, 0, err
-		}
-	}
-	return cellRef.Tenant, cellRef.Cell, nil
+	newCell, err := b.moveOnto(ctx, wsID, d, baseRef)
+	return held, newCell, err
 }
 
 // SnapshotWorkspace stops wsID's VM cleanly (syncing its guest filesystem),
-// promotes its ephemeral cell into its home bucket if needed, versions and
-// syncs it durably (keepLast=0), drops the local bucket copy, and either
-// detaches wsID (release=true) or swaps wsID onto a fresh ephemeral child cell.
+// keeps its disk as the snapshot, and either deletes that of wsID
+// (release=true) or moves wsID onto an ephemeral fork of the snapshot.
 func (b *VMBackend) SnapshotWorkspace(ctx context.Context, wsID string, fencingToken uint64, release bool) (*workspaceSnapshotResult, error) {
-	cellRef, isBucket, ok := b.WorkspaceCell(wsID)
+	d, ok := b.disk(wsID)
 	if !ok {
 		return nil, fmt.Errorf("snapshot workspace %s: no cladefs cell recorded", wsID)
+	}
+	if err := d.keepable(); err != nil {
+		return nil, fmt.Errorf("snapshot workspace %s: %w", wsID, err)
 	}
 	if b.mgr != nil && b.mgr.Get(wsID) != nil {
 		if err := b.mgr.Stop(ctx, wsID, true); err != nil {
 			return nil, fmt.Errorf("stop VM %s before snapshot: %w", wsID, err)
 		}
 	}
-	res := &workspaceSnapshotResult{}
-	if !isBucket {
-		promo, err := b.promoteAfterStop(ctx, cellRef.Tenant, cellRef.Cell, fencingToken)
-		if err != nil {
-			return nil, fmt.Errorf("promote ephemeral cell %d/%d for workspace %s: %w", cellRef.Tenant, cellRef.Cell, wsID, err)
-		}
-		if promo != nil {
-			res.SegmentsUploaded = promo.GetSegmentsUploaded()
-			res.ExtentsUploaded = promo.GetExtentsUploaded()
-			res.BytesUploaded = promo.GetBytesUploaded()
-		}
-		// Cell is now bucket-backed even if versionAndSyncSnapshot fails below.
-		b.updateDisk(wsID, func(d *workspaceDisk) { d.bucket = true })
-	}
-	ver, err := b.versionAndSyncSnapshot(ctx, cellRef)
+	b.unnormalize(wsID)
+	snapRef, err := b.keepDisk(ctx, wsID, d, fencingToken, 0)
 	if err != nil {
-		return nil, fmt.Errorf("version & sync snapshot for workspace %s: %w", wsID, err)
+		return nil, fmt.Errorf("keep the disk of workspace %s: %w", wsID, err)
 	}
-	snapRef := cellRef
-	snapRef.Version = ver
-	res.SnapCell = &pb.CladefsCell{
-		Tenant:       snapRef.Tenant,
-		Cell:         snapRef.Cell,
-		Version:      snapRef.Version,
-		FencingToken: fencingToken,
-		Arch:         goruntime.GOARCH,
-	}
-	if err := b.currentStore().DropCell(ctx, snapRef.Tenant, snapRef.Cell); err != nil {
-		slog.Warn("drop local copy of workspace snapshot", "workspace", wsID, "cell", snapRef.Cell, "err", err)
-	}
+	res := &workspaceSnapshotResult{SnapCell: workspaceDisk{ref: snapRef}.cell(fencingToken)}
 	if release {
 		b.takeDisk(wsID)
+		if !d.bucket {
+			b.cleanupCell(ctx, d.ref.Tenant, d.ref.Cell)
+		}
 		return res, nil
 	}
-	ephemRef, err := b.currentStore().ForkVersion(ctx, snapRef, true)
-	if err != nil {
-		// Never leave the workspace on the durable snapshot cell.
-		b.takeDisk(wsID)
-		return res, fmt.Errorf("fork ephemeral child for workspace %s after snapshot: %w", wsID, err)
-	}
-	b.setDisk(wsID, workspaceDisk{ref: ephemRef})
-	res.NewCell = &pb.CladefsCell{
-		Tenant:  ephemRef.Tenant,
-		Cell:    ephemRef.Cell,
-		Version: ephemRef.Version,
-		Arch:    goruntime.GOARCH,
-	}
-	return res, nil
+	res.NewCell, err = b.moveOnto(ctx, wsID, d, snapRef)
+	return res, err
 }
 
 // RestoreWorkspaceCell records the cladefs cell a workspace's saved record
@@ -1691,6 +1646,11 @@ func (b *VMBackend) RestoreWorkspaceCell(wsID string, cell *pb.CladefsCell, capt
 			Tenant:   cell.GetTenant(),
 			Cell:     cell.GetCell(),
 			Version:  cell.GetVersion(),
+		},
+		origin: cladefs.CellRef{
+			Tenant:  cell.GetForkedFrom().GetTenant(),
+			Cell:    cell.GetForkedFrom().GetCell(),
+			Version: cell.GetForkedFrom().GetVersion(),
 		},
 		bucket:   captureBase,
 		preserve: preserveCapture,
@@ -1716,37 +1676,36 @@ func (b *VMBackend) ReconcileOrphans(ctx context.Context, liveWorkspaces map[str
 		b.mu.Unlock()
 	}
 
-	reapedIDs, reapedCellPaths := b.mgr.ReconcileOrphans(ctx, owned)
+	reaped := b.mgr.ReconcileOrphans(ctx, owned)
 	st := b.currentStore()
 	if st == nil {
 		return
 	}
 
-	handledCells := make(map[[2]uint64]bool)
-	for _, id := range reapedIDs {
-		if !vm.IsEphemeralBuildID(id) {
-			if d, ok := b.takeDisk(id); ok {
-				handledCells[[2]uint64{d.ref.Tenant, d.ref.Cell}] = true
-				if err := b.discardDisk(ctx, id, d); err != nil {
-					slog.Warn("discard cladefs cell for reaped orphan VM failed", "vm", id, "tenant", d.ref.Tenant, "cell", d.ref.Cell, "preserve", d.preserve, "err", err)
+	for _, r := range reaped {
+		if vm.IsCopyID(r.ID) {
+			b.dropCopy(ctx, r)
+			continue
+		}
+		if !vm.IsEphemeralBuildID(r.ID) {
+			if d, ok := b.takeDisk(r.ID); ok {
+				if err := b.discardDisk(ctx, r.ID, d); err != nil {
+					slog.Warn("discard cladefs cell for reaped orphan VM failed", "vm", r.ID, "tenant", d.ref.Tenant, "cell", d.ref.Cell, "preserve", d.preserve, "err", err)
+				}
+				if d.ref.CellID() == r.CellPath {
+					continue
 				}
 			}
 		}
-	}
-	for _, cellPath := range reapedCellPaths {
-		if cellPath == "" {
+		tenant, cell, ok := cladefs.ParseCellID(r.CellPath)
+		if !ok || cell == 0 {
 			continue
 		}
-		tenant, cell, ok := cladefs.ParseCellID(cellPath)
-		if !ok || cell == 0 || handledCells[[2]uint64{tenant, cell}] {
-			continue
-		}
-		handledCells[[2]uint64{tenant, cell}] = true
 		// Drop local state (safe for both interrupted base builds and bucket cells);
 		// for host-local ephemeral cells where DropCell is unsupported, delete them.
 		if err := st.DropCell(ctx, tenant, cell); err != nil {
 			if derr := b.deleteWorkspaceCell(ctx, tenant, cell); derr != nil {
-				slog.Warn("clean up cladefs cell for reaped orphan VM failed", "cell", cellPath, "dropErr", err, "deleteErr", derr)
+				slog.Warn("clean up cladefs cell for reaped orphan VM failed", "cell", r.CellPath, "dropErr", err, "deleteErr", derr)
 			}
 		}
 	}

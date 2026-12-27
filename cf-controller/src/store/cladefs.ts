@@ -11,6 +11,11 @@ import type { MetaStore } from "./meta.ts";
 
 const ORPHAN_RETIRES_META_KEY = "cladefs_orphan_retires";
 
+/** A cell as the keys of this store's sets name it. */
+export function cellKey(c: { tenant: bigint; cell: bigint }): string {
+	return `${c.tenant}\0${c.cell}`;
+}
+
 export interface RecordedSharedBaseKey {
 	project: string;
 	arch: string;

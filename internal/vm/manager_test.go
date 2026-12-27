@@ -899,6 +899,13 @@ func TestManagerReconnectAdoptsBaseBuildVMsAndReapsProvisioningVMs(t *testing.T)
 	}
 }
 
+func reapedIDs(reaped []ReapedVM) (ids []string) {
+	for _, r := range reaped {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
 func TestManagerReconcileOrphansReapsDirlessZombiesAndPreservesOwnedAndStarting(t *testing.T) {
 	ctx := context.Background()
 	runDir := shortSockDir(t)
@@ -942,10 +949,10 @@ func TestManagerReconcileOrphansReapsDirlessZombiesAndPreservesOwnedAndStarting(
 	mgr.starting["ws-booting"] = DefaultMemMiB
 	mgr.mu.Unlock()
 
-	reaped, _ := mgr.ReconcileOrphans(ctx, map[string]bool{"ws-owned": true})
+	reaped := mgr.ReconcileOrphans(ctx, map[string]bool{"ws-owned": true})
 	wantReaped := []string{"base-cladefs-vm-b470a516", "base-cladefs-vm-cba75ac3", "ws-zombie"}
-	if !slices.Equal(reaped, wantReaped) {
-		t.Fatalf("reaped = %q, want %q", reaped, wantReaped)
+	if got := reapedIDs(reaped); !slices.Equal(got, wantReaped) {
+		t.Fatalf("reaped = %q, want %q", got, wantReaped)
 	}
 	for _, id := range wantReaped {
 		if st, _ := fv.Status(ctx, "hotbed-vm-"+id); st.Alive() {
@@ -1037,8 +1044,8 @@ func TestManagerConcurrentStopJoinsInFlightStop(t *testing.T) {
 	if err := mgr.EnsureNotRunning(ctx, "ws-race"); !errors.Is(err, ErrVMRunning) {
 		t.Fatalf("EnsureNotRunning while stopping = %v, want ErrVMRunning", err)
 	}
-	if reaped, _ := mgr.ReconcileOrphans(ctx, nil); len(reaped) != 0 {
-		t.Fatalf("ReconcileOrphans while stopping reaped %q, want none", reaped)
+	if reaped := mgr.ReconcileOrphans(ctx, nil); len(reaped) != 0 {
+		t.Fatalf("ReconcileOrphans while stopping reaped %+v, want none", reaped)
 	}
 
 	err2 := make(chan error, 1)
@@ -1793,8 +1800,8 @@ func TestManagerFreeGetsFreshDeadlineAfterSlowStop(t *testing.T) {
 		vmm.running[unitName("ws-orphan")] = true
 		vmm.mu.Unlock()
 
-		reaped, _ := mgr.ReconcileOrphans(cancelledCtx, map[string]bool{})
-		if !slices.Equal(reaped, []string{"ws-orphan"}) {
+		reaped := mgr.ReconcileOrphans(cancelledCtx, map[string]bool{})
+		if !slices.Equal(reapedIDs(reaped), []string{"ws-orphan"}) {
 			t.Fatalf("ReconcileOrphans reaped = %v, want [ws-orphan]", reaped)
 		}
 

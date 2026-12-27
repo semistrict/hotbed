@@ -999,39 +999,6 @@ func TestCompilerCacheEnvAndPath(t *testing.T) {
 	}
 }
 
-func TestVMBackendCaptureWorkspaceBasePromotesEphemeralCell(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	api := newStrictVMCladefsClient()
-	fl := newFakeVMLauncher()
-	b, _ := newTestVMBackend(t, api, fl)
-
-	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
-	ephemCell, err := b.PrepareWorkspace(ctx, "ws-ephem-cap", baseRef, 1, false)
-	if err != nil {
-		t.Fatalf("PrepareWorkspace ephemeral: %v", err)
-	}
-
-	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-ephem-cap", "browsish", 99, &projectBase{
-		BaseKey:    "base-key-1",
-		CapturedAt: 1700000500000,
-	})
-	if err != nil {
-		t.Fatalf("CaptureWorkspaceBase ephemeral: %v", err)
-	}
-	if captured.Ref.Cell != ephemCell.GetCell() || captured.Ref.Version == 0 || captured.FencingToken != 99 {
-		t.Fatalf("captured = %+v, want cell %d with non-zero version and fencingToken 99", captured, ephemCell.GetCell())
-	}
-	if newWsCell == nil || newWsCell.GetCell() == ephemCell.GetCell() {
-		t.Fatalf("expected swapped ephemeral child cell, got %+v (old %d)", newWsCell, ephemCell.GetCell())
-	}
-	api.mu.Lock()
-	defer api.mu.Unlock()
-	if len(api.promoteReqs) != 1 || api.promoteReqs[0].GetCell() != ephemCell.GetCell() || api.promoteReqs[0].GetToken() != 99 {
-		t.Fatalf("promoteReqs = %+v, want 1 promote for cell %d token 99", api.promoteReqs, ephemCell.GetCell())
-	}
-}
-
 func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -1082,9 +1049,10 @@ func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 	if ws.CaptureBase {
 		t.Fatal("routine workspace should start ephemeral (captureBase=false)")
 	}
+	ws = waitForWorkspaceIdle(t, eng, ws) // it has its cell only then
 	origCell := ws.CladefsCell.GetCell()
 
-	// 2. Small build (own < 64 MiB): stays strictly ephemeral, zero promotions.
+	// 2. Small build (own < 64 MiB): stays strictly ephemeral, no capture.
 	smallCmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
 		WorkspaceId: ws.Id,
 		Args:        []string{"sh", "-c", "true"},
@@ -1102,11 +1070,11 @@ func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 	eng.retireVMs(ctx)
 	time.Sleep(50 * time.Millisecond)
 	if held, _ := vmb.heldBases().get("browsish"); held != nil {
-		t.Fatalf("small ephemeral build unexpectedly promoted: %+v", held)
+		t.Fatalf("small ephemeral build unexpectedly captured: %+v", held)
 	}
 
 	// 3. Large build writing >= 64 MiB (e.g. warmed ccache/sccache): automatically
-	// promotes and captures as the project's new warm base.
+	// captured as the project's new warm base.
 	capi.mu.Lock()
 	if capi.cellOwn == nil {
 		capi.cellOwn = map[uint64]uint64{}
@@ -1144,7 +1112,7 @@ func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 	eng.retireVMs(ctx)
 	eventuallyTrue(t, "ephemeral workspace auto-promoted as warm base", func() bool {
 		held, fresh := vmb.heldBases().get("browsish")
-		if !fresh || held == nil || !held.AutoCaptured || held.Ref.Cell != origCell {
+		if !fresh || held == nil || !held.AutoCaptured || held.Ref.Cell == origCell {
 			return false
 		}
 		eng.mu.Lock()
@@ -1153,7 +1121,7 @@ func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 		return w != nil && !w.capturing && w.ws().CladefsCell.GetCell() != origCell
 	})
 
-	// 4. Explicit CaptureWorkspaceBase RPC promotes the swapped ephemeral child
+	// 4. Explicit CaptureWorkspaceBase RPC captures the swapped ephemeral child
 	// on demand, even within the automatic cooldown window, and forwards fencingToken.
 	afterAuto, err := eng.Workspace(ws.Id)
 	if err != nil {
@@ -1170,12 +1138,12 @@ func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("explicit CaptureWorkspaceBase: %v", err)
 	}
-	if shared.GetCell().GetCell() != secondCell || shared.GetCell().GetVersion() == 0 || shared.GetCell().GetFencingToken() != 123 {
-		t.Fatalf("explicit CaptureWorkspaceBase = %+v, want cell %d token 123", shared, secondCell)
+	if shared.GetCell().GetCell() == secondCell || shared.GetCell().GetVersion() == 0 || shared.GetCell().GetFencingToken() != 123 {
+		t.Fatalf("explicit CaptureWorkspaceBase = %+v, want a copy of cell %d, token 123", shared, secondCell)
 	}
 	held, _ := vmb.heldBases().get("browsish")
-	if held == nil || held.Ref.Cell != secondCell || held.FencingToken != 123 {
-		t.Fatalf("held base after explicit capture = %+v, want cell %d token 123", held, secondCell)
+	if held == nil || held.Ref.Cell != shared.GetCell().GetCell() || held.FencingToken != 123 {
+		t.Fatalf("held base after explicit capture = %+v, want cell %d token 123", held, shared.GetCell().GetCell())
 	}
 }
 
@@ -1601,7 +1569,7 @@ func TestAutoCaptureRefusesStaleEpochOrBaseKey(t *testing.T) {
 				Project:     "cladefs",
 				Runtime:     "vm",
 				State:       idle,
-				CladefsCell: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 902},
+				CladefsCell: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 902, ForkedFrom: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 900, Version: 1}},
 			},
 		},
 	}
@@ -1799,6 +1767,9 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 		b, _ := proto.Marshal(&resp)
 		w.Header().Set("Content-Type", "application/proto")
 		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/guestd.v1.GuestService/CopyDisk", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/proto")
 	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
@@ -2183,12 +2154,11 @@ func TestRetireVMsSkipsAutoCaptureWhenTeardownForCaptureFails(t *testing.T) {
 	}
 }
 
-// Ephemeral auto-promote on an abundant-RAM host must start PrepareEphemeralPromotion
-// pre-copying in the background while keeping the VM warm for active iteration
-// (zero captureWait stall between consecutive commands), cancel deferred promote
+// Ephemeral auto-promote on an abundant-RAM host must keep the VM warm for
+// active iteration (zero captureWait stall between consecutive commands), cancel deferred promote
 // if a subsequent command fails, and finalize capture once warmVMIdleTTL elapses.
 // Explicit --capture-base workspaces must still retire and capture immediately.
-func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
+func TestEphemeralAutoPromoteKeepsWarmVMUntilIdle(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	capi := newStrictVMCladefsClient()
@@ -2250,13 +2220,14 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkspace: %v", err)
 	}
+	ws = waitForWorkspaceIdle(t, eng, ws) // it has its cell only then
 	origCell := ws.CladefsCell.GetCell()
 	capi.mu.Lock()
 	capi.cellOwn = map[uint64]uint64{origCell: 128 << 20}
 	capi.mu.Unlock()
 
-	// 1. Big build succeeds: schedules deferred ephemeral auto-promote and starts
-	// PrepareEphemeralPromotion in the background, while keeping the VM warm!
+	// 1. Big build succeeds: schedules deferred ephemeral auto-promote, while
+	// keeping the VM warm!
 	c1, err := eng.Exec(ctx, &pb.RunCommandRequest{
 		WorkspaceId: ws.Id,
 		Args:        []string{"sh", "-c", "true"},
@@ -2273,14 +2244,6 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 		w := eng.workspaces[ws.Id]
 		return w != nil && w.capturePending && w.captureEphemeral && !w.promoteChecking
 	})
-
-	// Background pre-copy must have been initiated before VM retirement.
-	capi.mu.Lock()
-	preCopyCount := len(capi.preparePromoReq)
-	capi.mu.Unlock()
-	if preCopyCount != 1 {
-		t.Fatalf("PrepareEphemeralPromotion count = %d, want 1", preCopyCount)
-	}
 
 	// On an abundant-RAM host, retireVMs must keep the warm VM alive (no stall!).
 	eng.retireVMs(ctx)
@@ -2316,9 +2279,8 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 		t.Fatalf("deferred ephemeral auto-promote should clear after failing command")
 	}
 
-	// 3. Another succeeding command re-arms deferred auto-promote (pre-copy is
-	// idempotent, so still 1 RPC); once warmVMIdleTTL elapses, retireVMs stops
-	// the VM and completes capture cleanly.
+	// 3. Another succeeding command re-arms deferred auto-promote; once
+	// warmVMIdleTTL elapses, retireVMs stops the VM and completes capture cleanly.
 	advance(30 * time.Second)
 	c3, err := eng.Exec(ctx, &pb.RunCommandRequest{
 		WorkspaceId: ws.Id,
@@ -2338,9 +2300,12 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 
 	advance(ephemeralAutoPromoteIdleGrace + time.Second)
 	eng.retireVMs(ctx)
-	eventuallyTrue(t, "ephemeral workspace captured after ephemeralAutoPromoteIdleGrace", func() bool {
+	capturedFrom := func(wsID string) bool {
 		held, fresh := vmb.heldBases().get("cladefs")
-		return fresh && held != nil && held.Ref.Cell == origCell
+		return fresh && held != nil && strings.HasSuffix(held.BaseID, "-cap-"+wsID)
+	}
+	eventuallyTrue(t, "ephemeral workspace captured after ephemeralAutoPromoteIdleGrace", func() bool {
+		return capturedFrom(ws.Id)
 	})
 
 	// 3b. Once the project already has a fresh held warm base, a subsequent
@@ -2357,6 +2322,7 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkspace ws2: %v", err)
 	}
+	ws2 = waitForWorkspaceIdle(t, eng, ws2)
 	secondCell := ws2.CladefsCell.GetCell()
 	capi.mu.Lock()
 	capi.cellOwn[secondCell] = 640 << 20
@@ -2389,8 +2355,7 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 	advance(warmVMIdleTTL - ephemeralAutoPromoteIdleGrace)
 	eng.retireVMs(ctx)
 	eventuallyTrue(t, "second ephemeral capture completed after warmVMIdleTTL", func() bool {
-		held, fresh := vmb.heldBases().get("cladefs")
-		return fresh && held != nil && held.Ref.Cell == secondCell
+		return capturedFrom(ws2.Id)
 	})
 
 	// 4. Explicit --capture-base workspace must STILL retire immediately on exit 0
@@ -2405,6 +2370,7 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkspace explicit: %v", err)
 	}
+	wsExplicit = waitForWorkspaceIdle(t, eng, wsExplicit)
 	explicitCell := wsExplicit.CladefsCell.GetCell()
 	c4, err := eng.Exec(ctx, &pb.RunCommandRequest{
 		WorkspaceId: wsExplicit.Id,
@@ -2458,7 +2424,7 @@ func TestAutoPromoteSkipsNearlyFullWorkDisk(t *testing.T) {
 	e.cfg.VM = vmb
 	w := e.workspaces["a"]
 	w.ws().Runtime = vmb.Kind()
-	w.ws().CladefsCell = &pb.CladefsCell{Tenant: 0, Cell: 999}
+	w.ws().CladefsCell = &pb.CladefsCell{Tenant: 0, Cell: 999, ForkedFrom: &pb.CladefsCell{Cell: 1, Version: 1}}
 	w.workDiskTotalBytes = 256 << 30
 	w.workDiskAvailBytes = 18 << 30 // 238/256 GiB used (93%)
 	e.maybePromoteCaptureLocked(w)
@@ -2652,16 +2618,19 @@ func TestAutoPromoteSameCommitRequiresLargerDeltaWithinHour(t *testing.T) {
 		AutoCaptured:   true,
 	}, true, true)
 
+	origin := &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 500, Version: 2}
 	newWS := func(id string, cell uint64, commit string, commitTime int64) *workspace {
+		// Its VM is up, so a capture that is scheduled waits for it to stop.
+		eng.vmWorkspaces.Store(id, struct{}{})
 		w := &workspace{
-			vmUsed: true, // keep deferred capturePending latched rather than immediately retiring
+			vmUsed: true,
 			rec: &pb.WorkspaceRecord{
 				Workspace: &pb.Workspace{
 					Id:          id,
 					Project:     "cladefs",
 					Runtime:     runtime.KindVM,
 					State:       pb.WorkspaceState_WORKSPACE_STATE_IDLE,
-					CladefsCell: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: cell, Version: 1},
+					CladefsCell: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: cell, Version: 1, ForkedFrom: origin},
 					Repos: []*pb.WorkspaceRepo{{
 						Repo:           "cladefs",
 						AnchorCommit:   commit,
@@ -2674,9 +2643,7 @@ func TestAutoPromoteSameCommitRequiresLargerDeltaWithinHour(t *testing.T) {
 		eng.mu.Lock()
 		eng.workspaces[id] = w
 		eng.mu.Unlock()
-		vmb.mu.Lock()
-		vmb.disks[id] = workspaceDisk{ref: cladefs.CellRef{Tenant: vmb.tenantID(), Cell: cell, Version: 1}}
-		vmb.mu.Unlock()
+		vmb.RestoreWorkspaceCell(id, w.ws().CladefsCell, false, false)
 		return w
 	}
 
@@ -2959,7 +2926,7 @@ func TestRetireVMsSkipsSpeculativeCaptureUnderPressureAndSerializesCaptureTeardo
 					State:        idle,
 					CaptureBase:  captureBase,
 					LastActiveAt: lastActive.UnixMilli(),
-					CladefsCell:  &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: cell, Version: 1},
+					CladefsCell:  &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: cell, Version: 1, ForkedFrom: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 900, Version: 1}},
 				},
 			},
 		}
@@ -3104,6 +3071,7 @@ func TestDirtyWorkspaceExcludedFromAutoCaptureAndPromotion(t *testing.T) {
 	b := &VMBackend{
 		disks: map[string]workspaceDisk{"ws-dirty-guest": {
 			ref:        cladefs.CellRef{Tenant: 1, Cell: 77, Version: 1},
+			origin:     cladefs.CellRef{Tenant: 1, Cell: 7, Version: 1},
 			normalized: true,
 			repoHeads:  []*guestdv1.RepoHead{{Repo: "falsim", Head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Dirty: true}},
 		}},

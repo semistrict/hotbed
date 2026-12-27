@@ -20,6 +20,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
+	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/runtime"
@@ -154,11 +155,7 @@ func (c *strictVMCladefsClient) PromoteEphemeralCell(_ context.Context, req *cla
 		tok = c.daemonToken
 	}
 	c.cellTokens[req.GetCell()] = tok
-	return &cladefsdv1.PromoteEphemeralCellResponse{
-		SegmentsUploaded: 3,
-		ExtentsUploaded:  7,
-		BytesUploaded:    4096,
-	}, nil
+	return &cladefsdv1.PromoteEphemeralCellResponse{}, nil
 }
 
 func (c *strictVMCladefsClient) AbortEphemeralPromotion(_ context.Context, req *cladefsdv1.AbortEphemeralPromotionRequest, _ ...grpc.CallOption) (*cladefsdv1.AbortEphemeralPromotionResponse, error) {
@@ -246,6 +243,7 @@ type fakeVMLauncher struct {
 	mu      sync.Mutex
 	running map[string]bool
 	stopped []string
+	booted  []vm.LaunchSpec
 	// starting, when set, is told of each Boot, which then waits for gate.
 	starting chan string
 	gate     chan struct{}
@@ -269,6 +267,7 @@ func (l *fakeVMLauncher) Boot(_ context.Context, m vm.Machine, spec vm.LaunchSpe
 	}
 	l.mu.Lock()
 	l.running[m.Unit] = true
+	l.booted = append(l.booted, spec)
 	l.mu.Unlock()
 	return vm.Booted{
 		VsockUDS: filepath.Join(m.Dir, "vsock.sock"),
@@ -319,6 +318,15 @@ func (l *fakeVMLauncher) Sweep(context.Context, map[string]bool)      {}
 
 func startFakeGuestdDialer(t *testing.T) func(string) guestd.DialFunc {
 	t.Helper()
+	return startFakeGuestdCopying(t, func(context.Context, *guestdv1.CopyDiskRequest) (*guestdv1.CopyDiskResponse, error) {
+		return &guestdv1.CopyDiskResponse{}, nil
+	})
+}
+
+// startFakeGuestdCopying is startFakeGuestdDialer with a guest that copies its
+// disks, which a fake VM has none of, by copyDisk.
+func startFakeGuestdCopying(t *testing.T, copyDisk guestd.CopyDiskFunc) func(string) guestd.DialFunc {
+	t.Helper()
 	// Use a 0755 base under /tmp (and chown workDir when running as root) so
 	// guestd's unprivileged command user can chdir into WorkDir under sudo
 	// test runs (test-linux-root), while keeping socket paths <104 bytes.
@@ -352,6 +360,7 @@ func startFakeGuestdDialer(t *testing.T) func(string) guestd.DialFunc {
 		WorkDir:  guestWork,
 		StateDir: guestState,
 		RunDir:   guestRun,
+		CopyDisk: copyDisk,
 	})
 	if err != nil {
 		t.Fatal(err)
