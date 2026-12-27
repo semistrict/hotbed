@@ -63,6 +63,7 @@ type ServerConfig struct {
 	AllowPowerOff  bool
 	PowerOff       func() error                                          // optional override for powerOffGuest (tests)
 	QuiesceFS      func() func()                                         // optional override for quiesceRootFS (tests)
+	CopyDisk       CopyDiskFunc                                          // optional override for copyAttachedDisk (tests)
 	BeforeSync     func(context.Context)                                 // optional hook run during Shutdown before syncFilesystems (e.g. stop dockerd)
 	ReconfigureNet func(ctx context.Context, cidr, gateway string) error // optional override for eth0 IP reconfiguration (tests)
 
@@ -78,6 +79,9 @@ type ServerConfig struct {
 	MemorySampleInterval time.Duration
 }
 
+// CopyDiskFunc makes one disk attached to a VM hold what another does.
+type CopyDiskFunc func(context.Context, *guestdv1.CopyDiskRequest) (*guestdv1.CopyDiskResponse, error)
+
 // Server runs inside a workspace VM and handles requests from hotbed-worker.
 type Server struct {
 	workDir       string
@@ -92,6 +96,7 @@ type Server struct {
 	powerOff      func() error
 	customPower   bool
 	quiesceFS     func() func()
+	copyDisk      CopyDiskFunc
 	beforeSync    func(context.Context)
 
 	fileCacheThreshold     int64
@@ -208,6 +213,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if quiesceFn == nil {
 		quiesceFn = quiesceRootFS
 	}
+	copyDiskFn := cfg.CopyDisk
+	if copyDiskFn == nil {
+		copyDiskFn = copyAttachedDisk
+	}
 	return &Server{
 		workDir:                cfg.WorkDir,
 		stateDir:               cfg.StateDir,
@@ -221,6 +230,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		powerOff:               powerOffFn,
 		customPower:            customPower,
 		quiesceFS:              quiesceFn,
+		copyDisk:               copyDiskFn,
 		beforeSync:             cfg.BeforeSync,
 		reconfigureNet:         cfg.ReconfigureNet,
 		fileCacheThreshold:     cfg.FileCacheThreshold,
@@ -246,24 +256,21 @@ func (s *Server) acquireSync(ctx context.Context) (func(), error) {
 	}
 }
 
-// guestErrorInterceptor converts *api.Error values into Connect errors carrying
-// hotbed.v1.ErrorInfo details so structured error codes and suggestions survive
-// unary and streaming RPC boundaries.
+// guestErrorInterceptor sends every error with its message, and those of
+// hotbed's own (api.Error) with their code and suggestion too. Connect would
+// tell the worker only "unknown" of an error that is not one of its own.
 func guestErrorInterceptor(next connect.ServerFunc) connect.ServerFunc {
 	return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
 		err := next(ctx, spec, stream)
-		if err == nil {
-			return nil
-		}
 		var ce *connect.Error
-		if errors.As(err, &ce) {
-			return ce
+		if err == nil || errors.As(err, &ce) {
+			return err
 		}
 		var ae *api.Error
-		if errors.As(err, &ae) {
-			return api.ToConnect(ae)
+		if !errors.As(err, &ae) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return err // Connect has codes for these
 		}
-		return err
+		return api.ToConnect(err)
 	}
 }
 

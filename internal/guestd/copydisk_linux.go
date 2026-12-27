@@ -15,9 +15,10 @@ import (
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 )
 
-// CopyDisk implements GuestdService.CopyDisk. Both disks are forks of what the
-// VM's root is one of too, so are of its filesystem and mounted as it is.
-func (s *Server) CopyDisk(ctx context.Context, req *guestdv1.CopyDiskRequest) (*guestdv1.CopyDiskResponse, error) {
+// copyAttachedDisk makes one disk attached to this VM hold what another does.
+// Both are forks of what the VM's root is one of too, so are of its filesystem
+// and mounted as it is.
+func copyAttachedDisk(ctx context.Context, req *guestdv1.CopyDiskRequest) (*guestdv1.CopyDiskResponse, error) {
 	from, err := diskDevice("/sys/block", req.GetFrom())
 	if err != nil {
 		return nil, err
