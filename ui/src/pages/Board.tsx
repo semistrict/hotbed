@@ -24,7 +24,7 @@ import { ago } from "../lib/format";
 import { useProject } from "../lib/project";
 import { PageTitle } from "../components/PageTitle";
 
-import { emojiDisplay, parseLabelFilters, parseLabelInput, QUICK_REACTIONS } from "@hotbed/core/lib/board";
+import { emojiDisplay, parseLabelFilters, parseLabelInput, QUICK_REACTIONS, taskFix } from "@hotbed/core/lib/board";
 
 export { emojiDisplay, parseLabelInput };
 
@@ -79,6 +79,24 @@ function LabelBadges({ labels }: { labels: Record<string, string> }) {
           {k}={v}
         </Badge>
       ))}
+    </span>
+  );
+}
+
+/** The pull request or commit a task is marked as fixed by; nothing for one that is not. */
+export function FixedBy({ msg }: { msg: BoardMessage }) {
+  const fix = taskFix(msg);
+  if (!fix) return null;
+  return (
+    <span className="font-mono text-[11px] text-emerald-400">
+      {fix.label}:{" "}
+      {fix.href ? (
+        <a href={fix.href} target="_blank" rel="noreferrer" className="underline-offset-2 hover:underline">
+          {fix.name}
+        </a>
+      ) : (
+        fix.name
+      )}
     </span>
   );
 }
@@ -580,6 +598,7 @@ export function BoardThreadPage() {
 
       {root?.task && (
         <TaskBanner
+          msg={root}
           task={root.task}
           now={now}
           blockReason={blockReason}
@@ -683,6 +702,7 @@ export function BoardThreadPage() {
 }
 
 function TaskBanner({
+  msg,
   task,
   now,
   blockReason,
@@ -695,6 +715,7 @@ function TaskBanner({
   onCancel,
   error,
 }: {
+  msg: BoardMessage;
   task: BoardTask;
   now: number;
   blockReason: string;
@@ -743,6 +764,7 @@ function TaskBanner({
             ))}
           </span>
         )}
+        <FixedBy msg={msg} />
       </div>
 
       {task.blocked && (

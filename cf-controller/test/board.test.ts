@@ -955,6 +955,68 @@ describe("BoardService", () => {
 		expect(expiredView.data.message.task.state).toBe("BOARD_TASK_STATE_READY");
 	});
 
+	it("keeps a task's fixed-by mark past its claim, and claims the next ready task past marked ones", async () => {
+		const doName = "board-fixed-by-test";
+		await seedProject(doName, "cladefs");
+		const ramon = ownerCaller("ramon@echophase.com");
+		const fix = "https://github.com/semistrict/cladefs/pull/457";
+		const board = <T>(method: string, body: Record<string, unknown>) =>
+			rpc<T>(doName, `/hotbed.v1.BoardService/${method}`, body, ramon);
+		const claimReady = async (labels: { key: string; values?: string[] }[] = []) => {
+			const res = await board<{ outcome: string; task?: { id: string } }>("ClaimBoardTask", {
+				project: "cladefs",
+				ready: true,
+				leaseSeconds: 60,
+				labels,
+			});
+			expect(res.status).toBe(200);
+			return res.data.task?.id ?? res.data.outcome;
+		};
+		const create = async (text: string, claim: boolean) => {
+			const res = await board<{ task: { id: string } }>("CreateBoardTask", {
+				project: "cladefs",
+				text,
+				claim,
+				leaseSeconds: claim ? 60 : 0,
+			});
+			expect(res.status).toBe(200);
+			return res.data.task.id;
+		};
+
+		const fixed = await create("Fixed in a pull request", true);
+		const next = await create("Still to do", false);
+		expect((await board("LabelBoardMessage", { id: fixed, set: { "fixed-by": fix } })).status).toBe(
+			200,
+		);
+
+		// The lease runs out, first only in effect (its row still says claimed), then swept.
+		await advanceClock(doName, 61_000);
+		expect(await claimReady()).toBe(next);
+		await tickBoard(doName);
+		expect(await claimReady()).toBe("nothing_ready");
+		const lapsed = await board<{
+			message: { task: { state: string }; labels: Record<string, string> };
+		}>("GetBoardThread", { id: fixed });
+		expect(lapsed.data.message.task.state).toBe("BOARD_TASK_STATE_READY");
+		expect(lapsed.data.message.labels["fixed-by"]).toBe(fix);
+
+		// Passing over marked tasks takes none of the 100 parameters a statement may bind: with the
+		// project, key, lease cutoff and actor, 96 label values use them all.
+		const values = Array.from({ length: 96 }, (_, i) => `v${i}`);
+		expect(await claimReady([{ key: "area", values }])).toBe("nothing_ready");
+
+		// Asked for by its label, it is claimed, and a release keeps the mark.
+		expect(await claimReady([{ key: "fixed-by" }])).toBe(fixed);
+		const released = await board<{ labels: Record<string, string> }>("ReleaseBoardTask", {
+			id: fixed,
+		});
+		expect(released.data.labels["fixed-by"]).toBe(fix);
+
+		// Cleared, it is handed out like any other.
+		expect((await board("LabelBoardMessage", { id: fixed, unset: ["fixed-by"] })).status).toBe(200);
+		expect(await claimReady()).toBe(fixed);
+	});
+
 	it("wakes active persistent agents mentioned by @slug on board posts, tasks, and issues (skipping self-mentions and replays)", async () => {
 		const doName = "board-agent-mentions-test";
 		await seedProject(doName, "hotbed");

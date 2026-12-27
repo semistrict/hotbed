@@ -25115,6 +25115,9 @@ export const ListBoardTasksResponseSchema: GenMessage<ListBoardTasksResponse> = 
 export type ClaimBoardTaskRequest = Message<"hotbed.v1.ClaimBoardTaskRequest"> & {
   /**
    * Claim a specific task ID, or set ready=true to claim the oldest ready task in project.
+   * ready passes over a task labelled fixed-by (its work is done, and it is to be
+   * completed once the pull request or commit the label names has merged), unless
+   * labels has a filter on fixed-by.
    *
    * @generated from field: int64 id = 1;
    */

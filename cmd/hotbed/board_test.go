@@ -260,6 +260,47 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 	_ = cliJSON("board", "task", "needs", t2ID, t3ID)
 	_ = cliJSON("board", "task", "cancel", t2ID, "--reason", "superseded")
 
+	// Mark t3 as fixed by a pull request: seen in ls, show and the claim, passed over by
+	// claim --ready, kept through a release, and cleared.
+	const fixURL = "https://github.com/semistrict/cladefs/pull/457"
+	cliFail("board", "task", "fixed-by", t3ID)
+	cliFail("board", "task", "fixed-by", t3ID, fixURL, "--clear")
+	if out := cliFail("board", "task", "fixed-by", msgID, fixURL); !strings.Contains(out, "isn't a task") {
+		t.Fatalf("fixed-by on a plain thread: want a refusal, got:\n%s", out)
+	}
+	marked := cliJSON("board", "task", "fixed-by", t3ID, fixURL)
+	if got := marked["labels"].(map[string]any)["fixed-by"]; got != fixURL {
+		t.Fatalf("fixed-by label = %v, want %s", got, fixURL)
+	}
+	for _, args := range [][]string{
+		{"board", "task", "ls", "-p", "cladefs", "-l", "fixed-by"},
+		{"board", "task", "show", t3ID},
+	} {
+		if code, out, errOut := c.hotbed(args...); code != exitOK || !strings.Contains(out, "fixed-by="+fixURL) {
+			t.Fatalf("%q does not show the mark: code=%d out=%s err=%s", args, code, out, errOut)
+		}
+	}
+	if next := cliJSON("board", "task", "claim", "--ready", "-p", "cladefs"); next["outcome"] != "nothing_ready" {
+		t.Fatalf("claim --ready = %v, want the marked task passed over", next)
+	}
+	if out := cliFail("board", "task", "run", "--ready", "-p", "cladefs", "--", "true"); !strings.Contains(out, "no ready task to run") {
+		t.Fatalf("run --ready with only a marked task: want no ready task, got:\n%s", out)
+	}
+	runCode, runOut, runErr = c.hotbed("board", "task", "run", t3ID, "--", "sh", "-c", "echo \"$HOTBED_BOARD_TASK\"")
+	if runCode != exitOK || !strings.Contains(runOut, `"fixedBy":"`+fixURL+`"`) || !strings.Contains(runErr, "marked fixed by "+fixURL) {
+		t.Fatalf("run of a marked task does not say so: code=%d out=%s err=%s", runCode, runOut, runErr)
+	}
+	_ = cliJSON("board", "task", "release", t3ID)
+	released := cliJSON("board", "task", "ls", "-p", "cladefs", "-l", "fixed-by="+fixURL)
+	if ts, _ := released["tasks"].([]any); len(ts) != 1 {
+		t.Fatalf("marked tasks after a release = %v, want t3", released)
+	}
+	_ = cliJSON("board", "task", "fixed-by", t3ID, "--clear")
+	unmarked := cliJSON("board", "task", "ls", "-p", "cladefs", "-l", "fixed-by")
+	if ts, _ := unmarked["tasks"].([]any); len(ts) != 0 {
+		t.Fatalf("marked tasks after --clear = %v, want none", unmarked)
+	}
+
 	// Verify natural CLI aliases: board show/thread, board task list/add.
 	shown := cliJSON("board", "show", t2ID)
 	if msg, _ := shown["message"].(map[string]any); fmt.Sprintf("%v", msg["id"]) != t2ID {

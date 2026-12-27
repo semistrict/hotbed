@@ -73,6 +73,11 @@ func parseBoardLabels(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
+// boardFixedByLabel is the label that names the pull request or commit that fixes a
+// task, which is to be completed once that has merged. It is only a marker: the one
+// thing hotbed does with it is that claiming the next ready task passes over it.
+const boardFixedByLabel = "fixed-by"
+
 func parseBoardLabelFilters(items []string) ([]*pb.BoardLabelFilter, error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -1157,6 +1162,7 @@ type boardTaskCmd struct {
 	Reopen   boardTaskReopenCmd   `cmd:"" help:"Reopen a failed task back to ready."`
 	Assign   boardTaskAssignCmd   `cmd:"" help:"Assign a task to an actor/profile (or --unassign back to the pool)."`
 	Needs    boardTaskNeedsCmd    `cmd:"" help:"Replace a task's prerequisite task IDs (with cycle detection)."`
+	FixedBy  boardTaskFixedByCmd  `cmd:"" name:"fixed-by" help:"Mark a task as fixed by a pull request or commit, to be completed once that has merged (its fixed-by label; list the open ones with ls -l fixed-by)."`
 	Cancel   boardTaskCancelCmd   `cmd:"" help:"Cancel a non-completed task with a reason."`
 }
 
@@ -1167,7 +1173,7 @@ type boardTaskLsCmd struct {
 	AllProjects bool     `name:"all-projects" help:"List tasks across all projects."`
 	State       []string `help:"Filter by state (waiting, ready, claimed, blocked, completed, failed, canceled, open, closed, or all). Repeatable."`
 	All         bool     `short:"a" name:"all" help:"Include completed, failed, and canceled tasks."`
-	Label       []string `short:"l" name:"label" help:"Filter by label. Repeatable."`
+	Label       []string `short:"l" name:"label" help:"Filter by label (key or key=value; fixed-by: those to complete once their fix has merged). Repeatable."`
 	By          string   `help:"Filter by author."`
 	Owner       string   `help:"Filter by task owner."`
 	For         string   `help:"Filter by assignee ('me', handle, or actor ID)."`
@@ -1387,7 +1393,7 @@ type boardTaskClaimCmd struct {
 	boardActorFlags
 	projectFlag
 	ID          int64    `arg:"" optional:"" help:"Specific task ID to claim (omit with --ready to claim oldest ready task)."`
-	Ready       bool     `help:"Claim the oldest ready task matching filters."`
+	Ready       bool     `help:"Claim the oldest ready task matching filters. One marked fixed-by is passed over, unless -l fixed-by asks for it."`
 	AllProjects bool     `name:"all-projects" help:"Claim from ready tasks across all projects."`
 	Label       []string `short:"l" name:"label" help:"Filter ready tasks by label. Repeatable."`
 	From        []string `help:"Filter ready tasks by owner(s). Repeatable."`
@@ -1446,7 +1452,14 @@ func (c *boardTaskClaimCmd) Exec(ctx context.Context, d deps) (any, error) {
 			req.Scope = &pb.ClaimBoardTaskRequest_Project{Project: sc.project}
 		}
 	}
-	return cl.board.ClaimBoardTask(ctx, req)
+	res, err := cl.board.ClaimBoardTask(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if fix := res.Task.GetLabels()[boardFixedByLabel]; fix != "" {
+		fmt.Fprintf(d.stderr, "hotbed: #%d is marked fixed by %s: if that has merged, complete the task instead of doing its work again\n", res.Task.Id, fix)
+	}
+	return res, nil
 }
 
 type boardTaskRunCmd struct {
@@ -1454,7 +1467,7 @@ type boardTaskRunCmd struct {
 	boardActorFlags
 	projectFlag
 	ID          int64    `arg:"" optional:"" help:"Specific task ID to claim and run (omit with --ready to claim oldest ready task)."`
-	Ready       bool     `help:"Claim the oldest ready task matching filters."`
+	Ready       bool     `help:"Claim the oldest ready task matching filters. One marked fixed-by is passed over, unless -l fixed-by asks for it."`
 	AllProjects bool     `name:"all-projects" help:"Claim from ready tasks across all projects."`
 	Label       []string `short:"l" name:"label" help:"Filter ready tasks by label. Repeatable."`
 	From        []string `help:"Filter ready tasks by owner(s). Repeatable."`
@@ -1502,6 +1515,10 @@ func (c *boardTaskRunCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		return exitError, false, err
 	}
 	res := rawRes.(*pb.BoardTaskResult)
+	if res.Outcome == "nothing_ready" || res.Outcome == "timeout" {
+		return exitError, false, api.Errorf(api.CodeNotFound, "no ready task to run").
+			WithSuggestion("--wait DURATION waits for one; tasks marked fixed-by are passed over (hotbed board task ls -l fixed-by)")
+	}
 	if res.Task == nil || res.Claim == nil {
 		return exitError, false, api.Errorf(api.CodeInternal, "claim returned no task or claim")
 	}
@@ -1513,13 +1530,17 @@ func (c *boardTaskRunCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}
 	renewEvery := time.Duration(max(leaseSec/3, 10)) * time.Second
 
-	envPayload, _ := json.Marshal(map[string]any{
+	envTask := map[string]any{
 		"id":      taskID,
 		"project": res.Task.Project,
 		"text":    res.Task.Text,
 		"epoch":   epoch,
 		"until":   res.Claim.Until,
-	})
+	}
+	if fix := res.Task.Labels[boardFixedByLabel]; fix != "" {
+		envTask["fixedBy"] = fix
+	}
+	envPayload, _ := json.Marshal(envTask)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1866,6 +1887,44 @@ func (c *boardTaskNeedsCmd) Exec(ctx context.Context, d deps) (any, error) {
 	})
 }
 
+type boardTaskFixedByCmd struct {
+	controllerClient
+	boardActorFlags
+	ID    int64  `arg:"" help:"Task ID to mark."`
+	Fix   string `arg:"" optional:"" help:"The pull request (its URL) or commit that fixes the task. Replaces the one it has."`
+	Clear bool   `help:"Remove the mark, as when the pull request was closed without merging."`
+}
+
+func (c *boardTaskFixedByCmd) Exec(ctx context.Context, d deps) (any, error) {
+	fix := strings.TrimSpace(c.Fix)
+	if (fix != "") == c.Clear {
+		return nil, api.Errorf(api.CodeInvalidArgs, "give the pull request or commit that fixes the task, or --clear")
+	}
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := c.resolveSession(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	// Any message takes labels, but on one that is no task the mark would never be seen.
+	thread, err := cl.board.GetBoardThread(ctx, &pb.GetBoardThreadRequest{Id: c.ID})
+	if err != nil {
+		return nil, err
+	}
+	if root := thread.Message; root.GetId() != c.ID || root.GetTask() == nil {
+		return nil, api.Errorf(api.CodeInvalidArgs, "#%d isn't a task", c.ID)
+	}
+	req := &pb.LabelBoardMessageRequest{Id: c.ID, SessionId: sess, AsProfile: c.As}
+	if c.Clear {
+		req.Unset = []string{boardFixedByLabel}
+	} else {
+		req.Set = map[string]string{boardFixedByLabel: fix}
+	}
+	return cl.board.LabelBoardMessage(ctx, req)
+}
+
 type boardTaskCancelCmd struct {
 	controllerClient
 	boardActorFlags
@@ -2050,6 +2109,9 @@ func formatBoardTasksReport(res *pb.ListBoardTasksResponse) string {
 		}
 		if m.Task.Blocked != nil && m.Task.Blocked.Reason != "" {
 			extra += "  blocked=" + boardFirstLine(m.Task.Blocked.Reason, 40)
+		}
+		if fix := m.Labels[boardFixedByLabel]; fix != "" {
+			extra += "  fixed-by=" + fix
 		}
 		fmt.Fprintf(&b, "#%-6d  %-9s  %-14s  %s%s\n",
 			m.Id, boardTaskStateLabel(m.Task.State), m.Project, boardFirstLine(m.Text, 72), extra)

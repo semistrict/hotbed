@@ -1,6 +1,6 @@
 // Shared Board & Tasks domain logic used by both web and mobile.
 
-import { BoardTaskState, type BoardThreadSummary } from "../api";
+import { BoardTaskState, type BoardMessage, type BoardThreadSummary } from "../api";
 
 export const EMOJI_GLYPHS: Record<string, string> = {
   thumbs_up: "👍",
@@ -44,6 +44,31 @@ export function taskStateInfo(state: BoardTaskState): { label: string; tone: Tas
     default:
       return { label: "unknown", tone: "muted" };
   }
+}
+
+/** The label that names the pull request or commit that fixes a task (`hotbed board task fixed-by`). */
+export const FIXED_BY_LABEL = "fixed-by";
+
+export interface TaskFix {
+  /** What the fix means for the task: to be closed once it has merged, or, on a finished task, what fixed it. */
+  readonly label: "close once merged" | "fixed by";
+  /** The fix, a GitHub URL shortened: owner/repo#12, owner/repo@1a2b3c4. */
+  readonly name: string;
+  /** Where it links to, when it is a web address. */
+  readonly href?: string;
+}
+
+/** The fix a task is marked with, or null. */
+export function taskFix(msg: BoardMessage): TaskFix | null {
+  const fix = msg.labels[FIXED_BY_LABEL];
+  if (!fix || !msg.task) return null;
+  const open = [BoardTaskState.WAITING, BoardTaskState.READY, BoardTaskState.CLAIMED, BoardTaskState.BLOCKED].includes(msg.task.state);
+  const github = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/(pull|commit)\/(\w+)/.exec(fix);
+  return {
+    label: open ? "close once merged" : "fixed by",
+    name: github ? `${github[1]}${github[2] === "pull" ? `#${github[3]}` : `@${github[3]!.slice(0, 7)}`}` : fix,
+    href: /^https?:\/\//.test(fix) ? fix : undefined,
+  };
 }
 
 export function parseLabelInput(raw: string): Record<string, string> {

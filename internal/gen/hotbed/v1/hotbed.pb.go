@@ -47518,6 +47518,9 @@ func (x *ListBoardTasksResponse) GetCursor() int64 {
 type ClaimBoardTaskRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Claim a specific task ID, or set ready=true to claim the oldest ready task in project.
+	// ready passes over a task labelled fixed-by (its work is done, and it is to be
+	// completed once the pull request or commit the label names has merged), unless
+	// labels has a filter on fixed-by.
 	Id    int64 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
 	Ready bool  `protobuf:"varint,2,opt,name=ready,proto3" json:"ready,omitempty"`
 	// Types that are valid to be assigned to Scope:

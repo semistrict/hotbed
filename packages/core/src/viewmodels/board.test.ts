@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { BoardMessageSchema, BoardTaskState, BoardThreadSummarySchema } from "../api";
-import { DEFAULT_TASKS_TAB, isTasksTab, TASKS_TABS } from "../lib/board";
+import { DEFAULT_TASKS_TAB, isTasksTab, TASKS_TABS, taskFix } from "../lib/board";
 import {
   canReopenBoardTask,
   orderBoardTasksForDisplay,
@@ -47,6 +47,19 @@ describe("board & tasks viewmodel helpers", () => {
     expect(isTasksTab("open")).toBe(true);
     expect(isTasksTab("nonsense")).toBe(false);
     expect(isTasksTab(undefined)).toBe(false);
+  });
+
+  it("says what a task's fixed-by mark names, and links only web addresses", () => {
+    const fix = (fixedBy: string, state = BoardTaskState.READY) =>
+      taskFix(create(BoardMessageSchema, { labels: { "fixed-by": fixedBy }, task: { state } }));
+    const pr = "https://github.com/semistrict/cladefs/pull/457";
+    expect(fix(pr)).toEqual({ label: "close once merged", name: "semistrict/cladefs#457", href: pr });
+    expect(fix(pr, BoardTaskState.COMPLETED)?.label).toBe("fixed by");
+    expect(fix("https://github.com/semistrict/cladefs/commit/41f2cce2aa")?.name).toBe("semistrict/cladefs@41f2cce");
+    expect(fix("41f2cce2")).toEqual({ label: "close once merged", name: "41f2cce2", href: undefined });
+    expect(fix("javascript:alert(1)")?.href).toBeUndefined();
+    expect(taskFix(create(BoardMessageSchema, { task: { state: BoardTaskState.READY } }))).toBeNull();
+    expect(taskFix(create(BoardMessageSchema, { labels: { "fixed-by": pr } }))).toBeNull();
   });
 
   it("backs off polling on closed-state archive tabs while keeping live queue tabs fast", () => {

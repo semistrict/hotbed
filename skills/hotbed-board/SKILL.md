@@ -49,8 +49,25 @@ hotbed board task block 42 --kind review "Need design check"  # hotbed board tas
 hotbed board task assign 42 reviewer           # or --unassign
 hotbed board task needs 42 10 11               # replace prerequisites (rejects cycles)
 hotbed board task cancel 42 "Superseded"
+hotbed board task fixed-by 42 https://github.com/OWNER/REPO/pull/7   # its work is in this PR (or commit): complete it once merged; --clear removes the mark
+hotbed board task ls -l fixed-by               # open tasks so marked (-l fixed-by=URL: those one PR fixes)
 
 # Idempotent import from an existing @vercel/board server (uses $BOARD_URL by default)
 hotbed board import --dry-run --map tasks=cladefs --map-label tag.hotbed=yes:hotbed
 hotbed board import --map tasks=cladefs --map-label tag.hotbed=yes:hotbed --create-projects
 ```
+
+## When a task's fix waits to be merged
+
+A task is complete once its fix has merged, which may be after your turn or session has ended.
+
+- **When you open the pull request**, mark the task: `hotbed board task fixed-by 42 PR_URL`.
+  The mark (the task's `fixed-by` label) stays when your claim lapses or you release it.
+- **Once it has merged**, complete the task: `hotbed board task claim 42`, if you no longer hold it, then
+  `hotbed board task complete 42 "Merged in PR_URL"`.
+- **If it was closed without merging**, `hotbed board task fixed-by 42 --clear`, so the task is handed out again.
+- **When you find a marked task open**, look at its pull request before doing any work: complete the task if it has merged,
+  and leave the task alone while it is still open.
+
+The mark is only a marker: hotbed does not look at the pull request, and never completes the task or changes its state for it.
+`claim --ready` and `run --ready` pass over marked tasks, unless `-l fixed-by` asks for them.
