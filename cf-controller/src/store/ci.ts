@@ -36,6 +36,23 @@ export interface CIJobOverrides {
 }
 
 export class CIStore {
+	currentFailure(f: import("./d7-events.ts").FailureRef) {
+		const row = this.sql.first(
+			`SELECT w.github_host,r.github_repo,r.github_pr_number FROM ci_jobs j
+ JOIN ci_runs r ON r.id=j.run_id JOIN ci_github_webhooks w ON w.id=r.webhook_id
+ WHERE j.id=? AND j.run_id=? AND j.attempt=? AND j.status='completed' AND j.conclusion='failure'
+ AND r.sha=? AND r.conclusion!='cancelled' AND r.github_pr_number>0`,
+			f.jobId,
+			f.runId,
+			f.attempt,
+			f.headSha,
+		);
+		return (
+			!!row &&
+			f.url ===
+				`https://${str(row.github_host) || "github.com"}/${str(row.github_repo)}/pull/${num(row.github_pr_number)}`
+		);
+	}
 	/**
 	 * Cached active-work indicators so `ensureAlarm()`, `tickCI()`, and
 	 * `resumeStatusReports()` execute zero SQLite reads when idle or between

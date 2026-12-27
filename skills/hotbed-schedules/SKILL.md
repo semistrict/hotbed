@@ -42,18 +42,19 @@ hotbed schedule run nightly                 # a run now; prints its session, for
 
 ## A thread for each failure
 
-`hotbed on-failure` starts a T3 Code thread whenever a scheduled command or a registered CI workflow
+`hotbed on-failure` starts a D7 or T3 Code thread whenever a scheduled command or a registered CI workflow
 fails:
 
 ```sh
 hotbed on-failure add fix-nightly --schedule nightly --prompt "Fix it and open a PR."
+hotbed on-failure add fix-d7 --schedule nightly --d7-thread THREAD --d7-environment ENV
 hotbed on-failure add fix-ci-nightly --workflow nightly -p app --dir ~/src/app
 hotbed on-failure ls                        # the watches, and each one's latest failure and thread
 hotbed on-failure show fix-nightly          # every failure it recorded, and the thread each got
 hotbed on-failure launch fix-nightly        # a thread now for the latest failed run: to try it, or again
 ```
 
-- **Where.** Threads start in the T3 Code project at `--dir` (default: this checkout) on this machine,
+- **T3 Code.** Threads start in the T3 Code project at `--dir` (default: this checkout) on this machine,
   each in a new worktree of `--base` (default: `origin/` and the repo's branch). `hotbed daemon` starts
   them there. A failure while the machine sleeps or T3 Code is closed waits for both. Of several that
   waited, the newest gets the thread, which is told of the others.
@@ -63,4 +64,5 @@ hotbed on-failure launch fix-nightly        # a thread now for the latest failed
 - **What the thread is told.** The run, why it failed, its failed jobs, how to look into it, the threads
   of earlier failures, and to hand over to a thread already on them, then `--prompt` (or `--prompt-file`). `--provider`, `--model` and `--option
   effort=high` pick the agent.
+- D7 requires explicit launch permission on the organization link. Use `--d7-thread` to inherit the authorized source thread's project and settings. Supply `--d7-environment` for ambiguous IDs. Omit host, directory and model options. A newer failure supersedes an unaccepted launch. Recreate the watch after relinking.
 - `on-failure add` with an existing name replaces it. `pause`, `resume`, `rm`.

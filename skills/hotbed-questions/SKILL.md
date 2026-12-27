@@ -72,6 +72,8 @@ hotbed question ack 12           # you read it and acted on it: it is handled
 
 ## Answer notifications in D7
 
+With D7 Cloud notifications enabled, Hotbed queues answers and dismissals for the asking D7 thread even after its session ends. The desktop waits for idle. Handling, reopening or deleting the question cancels pending notices. A suppressed answer does not wake the thread. Use `hotbed question outbox` to recover older answers sent before approval and `hotbed question ack ID` after acting. Avoid a second watch on the asking thread.
+
 An active, independent D7 thread can watch **one question ID** from any asking client in its
 Hotbed organization. The asking session can end. Enable the MCP gateway in D7 Settings → Labs and use the same
 server as for tools and skills. With `hotbed mcp` over stdio, your existing Hotbed sign-in
@@ -83,10 +85,10 @@ Call D7's `t3_mcp_events` with `{"action":"discover","server":"hotbed"}` and che
 `question.answered` before switching delivery. Substitute your configured server name below.
 
 For a new question the same thread will watch, ask with `hotbed question add --no-answer-wake`
-or pass `"no_answer_wake": true` to the `question_add` tool. This turns off the daemon's
+or pass `"no_answer_wake": true` to the `question_add` tool. This turns off Hotbed's
 automatic answer notification for that question, including reconnects. It preserves dismissals,
 the outbox and session poll. It does **not** create a subscription. With the default settings,
-the daemon continues waking the original thread. For existing questions already routed there,
+Hotbed wakes the original thread through D7 or the legacy daemon. For existing questions already routed there,
 avoid adding a second watch in that thread. A different thread can watch either kind.
 
 Pass the returned numeric ID to `t3_mcp_events` in the receiving thread, once per question.

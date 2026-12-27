@@ -1132,7 +1132,7 @@ type ClusterServiceClient interface {
 	ConnectD7(context.Context, *v1.ConnectD7Request) (*v1.D7Link, error)
 	// Inspect the organization's D7 link and recent delivery problems.
 	GetD7Link(context.Context, *v1.GetD7LinkRequest) (*v1.D7Link, error)
-	// Stop forwarding reviews and revoke the organization's D7 link.
+	// Stop forwarding events and revoke the organization's D7 link.
 	DisconnectD7(context.Context, *v1.DisconnectD7Request) (*v1.D7Link, error)
 	// Resolve a thread under the organization's active D7 link.
 	ResolveD7Thread(context.Context, *v1.ResolveD7ThreadRequest) (*v1.D7Thread, error)
@@ -1296,7 +1296,7 @@ type ClusterServiceHandler interface {
 	ConnectD7(context.Context, *v1.ConnectD7Request) (*v1.D7Link, error)
 	// Inspect the organization's D7 link and recent delivery problems.
 	GetD7Link(context.Context, *v1.GetD7LinkRequest) (*v1.D7Link, error)
-	// Stop forwarding reviews and revoke the organization's D7 link.
+	// Stop forwarding events and revoke the organization's D7 link.
 	DisconnectD7(context.Context, *v1.DisconnectD7Request) (*v1.D7Link, error)
 	// Resolve a thread under the organization's active D7 link.
 	ResolveD7Thread(context.Context, *v1.ResolveD7ThreadRequest) (*v1.D7Thread, error)
@@ -11476,7 +11476,7 @@ var (
 
 // FailureWatchServiceClient is a client for the hotbed.v1.FailureWatchService service.
 type FailureWatchServiceClient interface {
-	// Start a T3 Code thread whenever a job fails, or replace the watch of that
+	// Start a D7 or T3 Code thread whenever a job fails, or replace the watch of that
 	// name. Each failed run gets one thread, in a new git worktree of the T3
 	// project; rerunning a CI run's jobs starts no other. A run cancelled,
 	// skipped or missed is no failure; one that could not start is.
@@ -11508,7 +11508,7 @@ func NewFailureWatchServiceClient(client *connect.Client) FailureWatchServiceCli
 
 // FailureWatchServiceHandler is an implementation of the hotbed.v1.FailureWatchService service.
 type FailureWatchServiceHandler interface {
-	// Start a T3 Code thread whenever a job fails, or replace the watch of that
+	// Start a D7 or T3 Code thread whenever a job fails, or replace the watch of that
 	// name. Each failed run gets one thread, in a new git worktree of the T3
 	// project; rerunning a CI run's jobs starts no other. A run cancelled,
 	// skipped or missed is no failure; one that could not start is.

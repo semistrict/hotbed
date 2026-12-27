@@ -91,8 +91,9 @@ vi.mock("../lib/data", () => ({
 
 import { OrganizationPage } from "./Organization";
 
-function renderOrgPage() {
+function renderOrgPage(link?: object) {
   const qc = new QueryClient();
+  if (link) qc.setQueryData(["d7-link", "org_acme"], link);
   return renderToStaticMarkup(
     <QueryClientProvider client={qc}>
       <OrganizationPage />
@@ -139,6 +140,16 @@ describe("OrganizationPage RBAC gating", () => {
     expect(html.includes("teammate@company.com")).toBe(true);
     expect(html.includes(">Remove<")).toBe(true);
     expect(html.includes(">Revoke<")).toBe(true);
+  });
+
+  it("links a review-only grant to its D7 workspace for an explicit upgrade", () => {
+    mockRole = "admin";
+    const managementUrl = "https://acme.d7.semistrict.com/api/v1/links/link/approve";
+    const link = { status: "active", organizationId: "dest", managementUrl };
+    const html = renderOrgPage(link);
+    expect(html).toContain("Notifications off");
+    expect(html).toContain(managementUrl);
+    expect(renderOrgPage({ ...link, notifications: true, launches: true })).not.toContain(managementUrl);
   });
 
   it("hides join token mint and revoke controls for viewers", () => {

@@ -627,6 +627,7 @@ export interface GitHubWebhookDeliveryResult {
 }
 
 export interface CIRunner {
+	openHead(f: import("../store/d7-events.ts").FailureRef): Promise<boolean>;
 	tickCI(): Promise<void>;
 	resumeStatusReports(): void;
 	settleCI(): Promise<void>;
@@ -1404,7 +1405,11 @@ export function createCIService(
 	}
 
 	function notifyFailure(filter: { jobId: string } | { runId: string }): void {
-		if (!ctrl.questionBridge?.connectedCount()) return;
+		if (
+			!ctrl.questionBridge ||
+			(!ctrl.questionBridge.connectedCount() && !ctrl.store.d7.events.enabled())
+		)
+			return;
 		for (const failure of ctrl.store.ci.failuresForBridge(filter)) {
 			ctrl.questionBridge.broadcastCIFailure(failure);
 		}
@@ -7284,6 +7289,18 @@ export function createCIService(
 			onSessionPriorityChanged,
 			hasActiveWork: () => ctrl.store.ci.hasActiveWork(),
 			handleGitHubWebhook,
+			async openHead(f) {
+				const run = ctrl.store.ci.tryGetRun(f.runId);
+				const hook = run && ctrl.store.ci.tryGetWebhook(run.webhookId);
+				if (!hook || !run.githubPrNumber) return false;
+				const pr = await githubRepoJson<{
+					state: string;
+					head?: { sha: string };
+					html_url: string;
+				}>(hook, "pulls/" + run.githubPrNumber);
+				if (!pr) throw new Error("GitHub unavailable");
+				return pr.state === "open" && pr.head?.sha === f.headSha && pr.html_url === f.url;
+			},
 		},
 	};
 }

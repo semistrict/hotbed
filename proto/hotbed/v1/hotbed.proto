@@ -97,7 +97,7 @@ service ClusterService {
     option idempotency_level = IDEMPOTENT;
     option (command) = {name: "d7 status" read_only: true};
   }
-  // Stop forwarding reviews and revoke the organization's D7 link.
+  // Stop forwarding events and revoke the organization's D7 link.
   rpc DisconnectD7(DisconnectD7Request) returns (D7Link) {
     option (command) = {name: "d7 disconnect" destructive: true};
   }
@@ -12713,7 +12713,7 @@ service FailureWatchService {
     name: "on-failure"
     help: "Start a T3 Code thread whenever a scheduled command or CI workflow fails."
   };
-  // Start a T3 Code thread whenever a job fails, or replace the watch of that
+  // Start a D7 or T3 Code thread whenever a job fails, or replace the watch of that
   // name. Each failed run gets one thread, in a new git worktree of the T3
   // project; rerunning a CI run's jobs starts no other. A run cancelled,
   // skipped or missed is no failure; one that could not start is.
@@ -12726,9 +12726,10 @@ service FailureWatchService {
         "watch.created_at",
         "watch.updated_at",
         "watch.launches",
+        "watch.d7_link_id",
         "dir_remote"
       ]
-      format: "{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}\nthreads start on {{.host}} in {{.dir}}, from {{.base}}"
+      format: "{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}\nthreads start {{if .d7Thread}}in D7 from {{.d7Thread}}{{else}}on {{.host}} in {{.dir}}{{end}}, from {{.base}}"
     };
   }
   // The failure watches, and each one's latest launch.
@@ -12737,7 +12738,7 @@ service FailureWatchService {
     option (command) = {
       name: "on-failure ls"
       read_only: true
-      format: "{{range .watches}}{{pad 24 .name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}{{with .launches}}{{with index . 0}}  last={{with .failure}}{{.runId}}{{end}} {{state .state}}{{with .threadUrl}} {{.}}{{end}}{{end}}{{end}}\n{{end}}"
+      format: "{{range .watches}}{{pad 24 .name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{with .d7Thread}}  D7 {{.}}{{end}}{{if .paused}}  paused{{end}}{{with .launches}}{{with index . 0}}  last={{with .failure}}{{.runId}}{{end}} {{state .state}}{{with .threadUrl}} {{.}}{{end}}{{end}}{{end}}\n{{end}}"
     };
   }
   // A failure watch and its launches: the failures, and the thread each got.
@@ -12746,7 +12747,7 @@ service FailureWatchService {
     option (command) = {
       name: "on-failure show"
       read_only: true
-      format: "{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}  {{if .paused}}paused{{else}}active{{end}}\nproject  {{.project}}{{if .events}}  events={{join \",\" .events}}{{end}}\ntarget   {{.host}}:{{.dir}}{{if .base}}  base={{.base}}{{end}}{{if .provider}}\nmodel    {{.provider}}{{if .model}}/{{.model}}{{end}}{{if .options}} ({{join \", \" .options}}){{end}}{{end}}{{if .prompt}}\nprompt   {{.prompt}}{{end}}{{if .launches}}\nlaunches ({{len .launches}}):{{range .launches}}\n  #{{pad 4 .id}}  {{pad 10 (state .state)}}  {{ts .createdAt}}{{with .failure}}  {{.runId}}{{end}}{{if .threadUrl}}  {{.threadUrl}}{{else if .threadId}}  t3={{.threadId}}{{end}}{{if .error}}  {{.error}}{{end}}{{end}}{{else}}\n(no launches yet){{end}}"
+      format: "{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}  {{if .paused}}paused{{else}}active{{end}}\nproject  {{.project}}{{if .events}}  events={{join \",\" .events}}{{end}}\ntarget   {{if .d7Thread}}D7 {{.d7Thread}}{{with .d7Environment}} ({{.}}){{end}}{{else}}{{.host}}:{{.dir}}{{end}}{{if .base}}  base={{.base}}{{end}}{{if .provider}}\nmodel    {{.provider}}{{if .model}}/{{.model}}{{end}}{{if .options}} ({{join \", \" .options}}){{end}}{{end}}{{if .prompt}}\nprompt   {{.prompt}}{{end}}{{if .launches}}\nlaunches ({{len .launches}}):{{range .launches}}\n  #{{pad 4 .id}}  {{pad 10 (state .state)}}  {{ts .createdAt}}{{with .failure}}  {{.runId}}{{end}}{{if .threadUrl}}  {{.threadUrl}}{{else if .threadId}}  t3={{.threadId}}{{end}}{{if .error}}  {{.error}}{{end}}{{end}}{{else}}\n(no launches yet){{end}}"
     };
   }
   // Remove a failure watch and its launches; threads already started go on.
@@ -12787,7 +12788,7 @@ service FailureWatchService {
   rpc LaunchFailureThread(LaunchFailureThreadRequest) returns (ThreadLaunch) {
     option (command) = {
       name: "on-failure launch"
-      format: "#{{.id}}  {{with .failure}}{{.runId}}{{end}}  {{state .state}} for the hotbed daemon on {{.host}}"
+      format: "#{{.id}}  {{with .failure}}{{.runId}}{{end}}  {{state .state}} {{if .host}}for the hotbed daemon on {{.host}}{{else}}in D7{{end}}"
     };
   }
   // The daemon's own call: takes the oldest launch waiting for its host, with
@@ -12839,6 +12840,12 @@ message FailureWatch {
   int64 updated_at = 15;
   // The newest first: one when listed, more from GetFailureWatch.
   repeated ThreadLaunch launches = 16;
+  // Start isolated D7 worktrees using this authorized source thread's project and settings.
+  string d7_thread = 17;
+  // The D7 source thread's environment, when the ID alone is ambiguous.
+  string d7_environment = 18;
+  // The controller binds the watch to the grant selected when saving it.
+  string d7_link_id = 19;
 }
 
 enum ThreadLaunchState {
@@ -13171,6 +13178,10 @@ message D7Link {
   string organization_id = 4;
   string last_error = 5;
   bool workload_verified = 6;
+  bool notifications = 7;
+  bool launches = 8;
+  // The linked workspace's non-secret permissions page.
+  string management_url = 9;
 }
 message ResolveD7ThreadRequest {
   string thread_id = 1 [(param) = {positional: true}];

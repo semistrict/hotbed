@@ -1,3 +1,4 @@
+import { D7Events } from "./d7-events.ts";
 import { create } from "@bufbuild/protobuf";
 import { enumWord } from "../enums.ts";
 import {
@@ -60,10 +61,13 @@ export function address(url: string, thread: string) {
 }
 
 export class D7Store {
+	readonly events: D7Events;
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly meta: MetaStore,
-	) {}
+	) {
+		this.events = new D7Events(this.sql, this);
+	}
 	link(): D7Link {
 		const value = this.meta.get("d7_link");
 		return value
@@ -77,11 +81,17 @@ export class D7Store {
 				marshal(D7LinkSchema, create(D7LinkSchema, { ...link, approvalUrl: "" })),
 			);
 			this.meta.set("d7_source", org);
-			if (["revoking", "revoked", "expired"].includes(link.status))
+			if (["revoking", "revoked", "expired"].includes(link.status)) {
+				this.events.onDisabled?.(link.id);
+				this.sql.exec(
+					"UPDATE d7_events SET due=NULL,spec='{}',status='cancelled',reason='Link disabled' WHERE due IS NOT NULL AND link=?",
+					link.id,
+				);
 				this.sql.exec(
 					"UPDATE d7_deliveries SET due=NULL,status='cancelled',reason='Link disabled' WHERE due IS NOT NULL AND link=?",
 					link.id,
 				);
+			}
 		});
 	}
 	source() {
@@ -155,15 +165,24 @@ export class D7Store {
 		if (!link.id) return false;
 		return (
 			["pending", "revoking"].includes(link.status) ||
+			this.events.hasWork() ||
 			!!this.sql.first("SELECT 1 FROM d7_deliveries WHERE due IS NOT NULL LIMIT 1")
 		);
 	}
 	lastError() {
-		return str(
-			this.sql.first(
-				"SELECT reason FROM d7_deliveries WHERE status='failed' AND link=? ORDER BY id DESC LIMIT 1",
-				this.link().id,
-			)?.reason,
+		return (
+			str(
+				this.sql.first(
+					"SELECT reason FROM d7_events WHERE status='failed' AND link=? ORDER BY id DESC LIMIT 1",
+					this.link().id,
+				)?.reason,
+			) ||
+			str(
+				this.sql.first(
+					"SELECT reason FROM d7_deliveries WHERE status='failed' AND link=? ORDER BY id DESC LIMIT 1",
+					this.link().id,
+				)?.reason,
+			)
 		);
 	}
 	next(now: number) {

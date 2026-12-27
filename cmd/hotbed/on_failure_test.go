@@ -166,6 +166,7 @@ func TestFailureWatchCommands(t *testing.T) {
 		{"on-failure", "add", "w"},
 		{"on-failure", "add", "w", "--schedule", "nightly", "--event", "hourly"},
 		{"on-failure", "add", "w", "--schedule", "nightly", "--model", "m"},
+		{"on-failure", "add", "w", "--schedule", "nightly", "--d7-thread", "t", "--d7-environment", "env", "--dir", "/tmp"},
 		// Another repo's checkout: the threads would look at the wrong code.
 		{"on-failure", "add", "w", "--schedule", "nightly", "--dir", upstream(t)},
 	} {

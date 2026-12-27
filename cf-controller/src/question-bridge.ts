@@ -1,3 +1,4 @@
+import { ciKey, questionKey, type D7Events } from "./store/d7-events.ts";
 import { clone, toJson, type JsonValue } from "@bufbuild/protobuf";
 import {
 	AgentBridgeNoticeSchema,
@@ -113,7 +114,11 @@ function serializeQuestion(q: Question): JsonValue {
 export class QuestionBridgeHub {
 	private readonly ctx: DurableObjectState;
 
-	constructor(ctx: DurableObjectState) {
+	constructor(
+		ctx: DurableObjectState,
+		private readonly events?: D7Events,
+		private readonly now: () => number = Date.now,
+	) {
 		this.ctx = ctx;
 	}
 
@@ -164,9 +169,20 @@ export class QuestionBridgeHub {
 			(q) =>
 				Boolean(q.t3codeThreadId) &&
 				isOutboxState(q.state) &&
+				!this.events?.routed(questionKey(q), q.t3codeThreadId) &&
 				!(q.noAnswerWake && q.state === QuestionState.ANSWERED),
 		);
-		const filteredMsgs = agentMessages.filter((m) => Boolean(m.message?.targetT3codeThreadId));
+		const filteredMsgs = agentMessages.filter(
+			({ message: m }) =>
+				m?.targetT3codeThreadId && !this.events?.routed("msg:" + m.id, m.targetT3codeThreadId),
+		);
+		if (this.events)
+			ciFailures = ciFailures
+				.map((f) => ({
+					...f,
+					candidateThreadIds: f.candidateThreadIds.filter((t) => !this.events!.routed(ciKey(f), t)),
+				}))
+				.filter((f) => f.candidateThreadIds.length);
 		const filteredReviews = reviewBatches.filter(
 			(rb) => Boolean(rb.batch) && rb.targetT3codeThreadIds.length > 0,
 		);
@@ -201,13 +217,15 @@ export class QuestionBridgeHub {
 		this.broadcast({
 			type: "update",
 			event,
-			questions: relevant.map(serializeQuestion),
+			questions: relevant.map((q) =>
+				this.events?.routed(questionKey(q), q.t3codeThreadId) ? { id: q.id } : serializeQuestion(q),
+			),
 		});
 	}
 
 	/** Pushes an external command intervention (stop/pause by a user or another session) to all connected bridges. */
 	broadcastIntervention(intervention: InterventionBridgeNotice): void {
-		if (!intervention.t3codeThreadId) return;
+		if (!intervention.t3codeThreadId || this.events?.intervention(intervention)) return;
 		this.broadcast({
 			type: "intervention",
 			intervention,
@@ -217,6 +235,8 @@ export class QuestionBridgeHub {
 	/** Pushes a newly deliverable memory to all connected bridges so running T3 threads are notified. */
 	broadcastMemory(notice: MemoryBridgeNotice): void {
 		if (!notice.memory || notice.targets.length === 0) return;
+		if (this.events) notice = { ...notice, targets: this.events.memory(notice, this.now()) };
+		if (!notice.targets.length) return;
 		this.broadcast({
 			type: "memory",
 			memory: toJson(MemoryBridgeNoticeSchema, notice),
@@ -226,6 +246,8 @@ export class QuestionBridgeHub {
 	/** Pushes a persistent agent roster update to all connected bridges so running T3 threads stay current. */
 	broadcastAgent(notice: AgentBridgeNotice): void {
 		if (!notice.agent || notice.targets.length === 0) return;
+		if (this.events) notice = { ...notice, targets: this.events.agent(notice, this.now()) };
+		if (!notice.targets.length) return;
 		this.broadcast({
 			type: "agent",
 			agent: toJson(AgentBridgeNoticeSchema, notice),
@@ -234,7 +256,11 @@ export class QuestionBridgeHub {
 
 	/** Pushes a direct message for a persistent agent to all connected bridges so the owning host delivers it. */
 	broadcastAgentMessage(notice: AgentMessageBridgeNotice): void {
-		if (!notice.message?.targetT3codeThreadId) return;
+		if (
+			!notice.message?.targetT3codeThreadId ||
+			this.events?.routed("msg:" + notice.message.id, notice.message.targetT3codeThreadId)
+		)
+			return;
 		this.broadcast({
 			type: "agent_message",
 			agentMessage: toJson(AgentMessageBridgeNoticeSchema, notice),
@@ -248,6 +274,8 @@ export class QuestionBridgeHub {
 	}
 
 	broadcastCIFailure(notice: CIFailureBridgeNotice): void {
+		if (this.events) notice = { ...notice, candidateThreadIds: this.events.ci(notice, this.now()) };
+		if (!notice.candidateThreadIds.length) return;
 		this.broadcast({ type: "ci_failure", ciFailure: toJson(CIFailureBridgeNoticeSchema, notice) });
 	}
 
@@ -256,7 +284,7 @@ export class QuestionBridgeHub {
 		this.broadcast({ type: "thread_launch", host });
 	}
 
-	private broadcast(frame: QuestionBridgeDownMessage): void {
+	broadcast(frame: QuestionBridgeDownMessage): void {
 		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
 		if (!sockets.length) return;
 		const payload = JSON.stringify(frame);

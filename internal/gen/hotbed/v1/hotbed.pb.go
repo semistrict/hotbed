@@ -61591,7 +61591,13 @@ type FailureWatch struct {
 	CreatedAt int64 `protobuf:"varint,14,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	UpdatedAt int64 `protobuf:"varint,15,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
 	// The newest first: one when listed, more from GetFailureWatch.
-	Launches      []*ThreadLaunch `protobuf:"bytes,16,rep,name=launches,proto3" json:"launches,omitempty"`
+	Launches []*ThreadLaunch `protobuf:"bytes,16,rep,name=launches,proto3" json:"launches,omitempty"`
+	// Start isolated D7 worktrees using this authorized source thread's project and settings.
+	D7Thread string `protobuf:"bytes,17,opt,name=d7_thread,json=d7Thread,proto3" json:"d7_thread,omitempty"`
+	// The D7 source thread's environment, when the ID alone is ambiguous.
+	D7Environment string `protobuf:"bytes,18,opt,name=d7_environment,json=d7Environment,proto3" json:"d7_environment,omitempty"`
+	// The controller binds the watch to the grant selected when saving it.
+	D7LinkId      string `protobuf:"bytes,19,opt,name=d7_link_id,json=d7LinkId,proto3" json:"d7_link_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -61747,6 +61753,27 @@ func (x *FailureWatch) GetLaunches() []*ThreadLaunch {
 		return x.Launches
 	}
 	return nil
+}
+
+func (x *FailureWatch) GetD7Thread() string {
+	if x != nil {
+		return x.D7Thread
+	}
+	return ""
+}
+
+func (x *FailureWatch) GetD7Environment() string {
+	if x != nil {
+		return x.D7Environment
+	}
+	return ""
+}
+
+func (x *FailureWatch) GetD7LinkId() string {
+	if x != nil {
+		return x.D7LinkId
+	}
+	return ""
 }
 
 type isFailureWatch_Job interface {
@@ -63583,8 +63610,12 @@ type D7Link struct {
 	OrganizationId   string                 `protobuf:"bytes,4,opt,name=organization_id,json=organizationId,proto3" json:"organization_id,omitempty"`
 	LastError        string                 `protobuf:"bytes,5,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
 	WorkloadVerified bool                   `protobuf:"varint,6,opt,name=workload_verified,json=workloadVerified,proto3" json:"workload_verified,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	Notifications    bool                   `protobuf:"varint,7,opt,name=notifications,proto3" json:"notifications,omitempty"`
+	Launches         bool                   `protobuf:"varint,8,opt,name=launches,proto3" json:"launches,omitempty"`
+	// The linked workspace's non-secret permissions page.
+	ManagementUrl string `protobuf:"bytes,9,opt,name=management_url,json=managementUrl,proto3" json:"management_url,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *D7Link) Reset() {
@@ -63657,6 +63688,27 @@ func (x *D7Link) GetWorkloadVerified() bool {
 		return x.WorkloadVerified
 	}
 	return false
+}
+
+func (x *D7Link) GetNotifications() bool {
+	if x != nil {
+		return x.Notifications
+	}
+	return false
+}
+
+func (x *D7Link) GetLaunches() bool {
+	if x != nil {
+		return x.Launches
+	}
+	return false
+}
+
+func (x *D7Link) GetManagementUrl() string {
+	if x != nil {
+		return x.ManagementUrl
+	}
+	return ""
 }
 
 type ResolveD7ThreadRequest struct {
@@ -70015,7 +70067,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x06remote\x18\x04 \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x06remote\"=\n" +
 	"\x17DeleteBenchmarkResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x05R\x02id\x12\x12\n" +
-	"\x04slug\x18\x02 \x01(\tR\x04slug\"\x93\x04\n" +
+	"\x04slug\x18\x02 \x01(\tR\x04slug\"\xf5\x04\n" +
 	"\fFailureWatch\x12\x1a\n" +
 	"\x04name\x18\x01 \x01(\tB\x06\x82\xb5\x18\x02\x18\x01R\x04name\x12\x1c\n" +
 	"\bschedule\x18\x02 \x01(\tH\x00R\bschedule\x12\x1c\n" +
@@ -70037,7 +70089,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"created_at\x18\x0e \x01(\x03R\tcreatedAt\x12\x1d\n" +
 	"\n" +
 	"updated_at\x18\x0f \x01(\x03R\tupdatedAt\x123\n" +
-	"\blaunches\x18\x10 \x03(\v2\x17.hotbed.v1.ThreadLaunchR\blaunchesB\x05\n" +
+	"\blaunches\x18\x10 \x03(\v2\x17.hotbed.v1.ThreadLaunchR\blaunches\x12\x1b\n" +
+	"\td7_thread\x18\x11 \x01(\tR\bd7Thread\x12%\n" +
+	"\x0ed7_environment\x18\x12 \x01(\tR\rd7Environment\x12\x1c\n" +
+	"\n" +
+	"d7_link_id\x18\x13 \x01(\tR\bd7LinkIdB\x05\n" +
 	"\x03job\"\xfe\x02\n" +
 	"\fThreadLaunch\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x14\n" +
@@ -70194,7 +70250,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x10ConnectD7Request\"9\n" +
 	"\x10GetD7LinkRequest\x12%\n" +
 	"\x0echeck_workload\x18\x01 \x01(\bR\rcheckWorkload\"\x15\n" +
-	"\x13DisconnectD7Request\"\xc8\x01\n" +
+	"\x13DisconnectD7Request\"\xb1\x02\n" +
 	"\x06D7Link\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12!\n" +
@@ -70202,7 +70258,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0forganization_id\x18\x04 \x01(\tR\x0eorganizationId\x12\x1d\n" +
 	"\n" +
 	"last_error\x18\x05 \x01(\tR\tlastError\x12+\n" +
-	"\x11workload_verified\x18\x06 \x01(\bR\x10workloadVerified\"d\n" +
+	"\x11workload_verified\x18\x06 \x01(\bR\x10workloadVerified\x12$\n" +
+	"\rnotifications\x18\a \x01(\bR\rnotifications\x12\x1a\n" +
+	"\blaunches\x18\b \x01(\bR\blaunches\x12%\n" +
+	"\x0emanagement_url\x18\t \x01(\tR\rmanagementUrl\"d\n" +
 	"\x16ResolveD7ThreadRequest\x12#\n" +
 	"\tthread_id\x18\x01 \x01(\tB\x06\x82\xb5\x18\x02\x18\x01R\bthreadId\x12%\n" +
 	"\x0eenvironment_id\x18\x02 \x01(\tR\renvironmentId\"o\n" +
@@ -71188,19 +71247,19 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{.cockpitUrl}}{{end}}\x12\x92\x01\n" +
 	"\x0fDeleteBenchmark\x12!.hotbed.v1.DeleteBenchmarkRequest\x1a\".hotbed.v1.DeleteBenchmarkResponse\"8\x82\xb5\x184\n" +
 	"\bbench rm\x18\x01X\x01b\x1c#{{.id}}  {{.slug}}  removedz\x06delete\x1aR\x82\xb5\x18N\n" +
-	"\x05bench\x12ERecord, view, and compare structured benchmark and profiling results.2\xdc\x14\n" +
-	"\x13FailureWatchService\x12\xf7\x02\n" +
-	"\x0fPutFailureWatch\x12!.hotbed.v1.PutFailureWatchRequest\x1a\x17.hotbed.v1.FailureWatch\"\xa7\x02\x82\xb5\x18\xa2\x02\n" +
-	"\x0eon-failure add\x18\x01:\x14FailureWatchCheckoutb\xb7\x01{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}\n" +
-	"threads start on {{.host}} in {{.dir}}, from {{.base}}j\x10watch.created_atj\x10watch.updated_atj\x0ewatch.launchesj\n" +
-	"dir_remote\x12\xad\x03\n" +
-	"\x12ListFailureWatches\x12$.hotbed.v1.ListFailureWatchesRequest\x1a%.hotbed.v1.ListFailureWatchesResponse\"\xc9\x02\x82\xb5\x18\xc1\x02\n" +
-	"\ron-failure lsP\x01b\xad\x02{{range .watches}}{{pad 24 .name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}{{with .launches}}{{with index . 0}}  last={{with .failure}}{{.runId}}{{end}} {{state .state}}{{with .threadUrl}} {{.}}{{end}}{{end}}{{end}}\n" +
-	"{{end}}\x90\x02\x02\x12\xe4\x06\n" +
-	"\x0fGetFailureWatch\x12!.hotbed.v1.GetFailureWatchRequest\x1a\x17.hotbed.v1.FailureWatch\"\x94\x06\x82\xb5\x18\x8c\x06\n" +
-	"\x0fon-failure showP\x01b\xf6\x05{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}  {{if .paused}}paused{{else}}active{{end}}\n" +
+	"\x05bench\x12ERecord, view, and compare structured benchmark and profiling results.2\xc0\x16\n" +
+	"\x13FailureWatchService\x12\xc0\x03\n" +
+	"\x0fPutFailureWatch\x12!.hotbed.v1.PutFailureWatchRequest\x1a\x17.hotbed.v1.FailureWatch\"\xf0\x02\x82\xb5\x18\xeb\x02\n" +
+	"\x0eon-failure add\x18\x01:\x14FailureWatchCheckoutb\xee\x01{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{if .paused}}  paused{{end}}\n" +
+	"threads start {{if .d7Thread}}in D7 from {{.d7Thread}}{{else}}on {{.host}} in {{.dir}}{{end}}, from {{.base}}j\x10watch.created_atj\x10watch.updated_atj\x0ewatch.launchesj\x10watch.d7_link_idj\n" +
+	"dir_remote\x12\xd0\x03\n" +
+	"\x12ListFailureWatches\x12$.hotbed.v1.ListFailureWatchesRequest\x1a%.hotbed.v1.ListFailureWatchesResponse\"\xec\x02\x82\xb5\x18\xe4\x02\n" +
+	"\ron-failure lsP\x01b\xd0\x02{{range .watches}}{{pad 24 .name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}{{with .d7Thread}}  D7 {{.}}{{end}}{{if .paused}}  paused{{end}}{{with .launches}}{{with index . 0}}  last={{with .failure}}{{.runId}}{{end}} {{state .state}}{{with .threadUrl}} {{.}}{{end}}{{end}}{{end}}\n" +
+	"{{end}}\x90\x02\x02\x12\xb9\a\n" +
+	"\x0fGetFailureWatch\x12!.hotbed.v1.GetFailureWatchRequest\x1a\x17.hotbed.v1.FailureWatch\"\xe9\x06\x82\xb5\x18\xe1\x06\n" +
+	"\x0fon-failure showP\x01b\xcb\x06{{.name}}  {{if .schedule}}schedule {{.schedule}}{{else}}workflow {{.project}}/{{.workflow}}{{end}}  {{if .paused}}paused{{else}}active{{end}}\n" +
 	"project  {{.project}}{{if .events}}  events={{join \",\" .events}}{{end}}\n" +
-	"target   {{.host}}:{{.dir}}{{if .base}}  base={{.base}}{{end}}{{if .provider}}\n" +
+	"target   {{if .d7Thread}}D7 {{.d7Thread}}{{with .d7Environment}} ({{.}}){{end}}{{else}}{{.host}}:{{.dir}}{{end}}{{if .base}}  base={{.base}}{{end}}{{if .provider}}\n" +
 	"model    {{.provider}}{{if .model}}/{{.model}}{{end}}{{if .options}} ({{join \", \" .options}}){{end}}{{end}}{{if .prompt}}\n" +
 	"prompt   {{.prompt}}{{end}}{{if .launches}}\n" +
 	"launches ({{len .launches}}):{{range .launches}}\n" +
@@ -71212,9 +71271,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x10on-failure pause\x12HRecord no failures until resumed, and start no thread for those waiting.*\x0e\n" +
 	"\x06paused\x12\x04trueb\x11{{.name}}  paused\x82\xb5\x18j\n" +
 	"\x11on-failure resume\x121Watch again; failures while paused get no thread.*\x0f\n" +
-	"\x06paused\x12\x05falseb\x11{{.name}}  active\x12\xd1\x01\n" +
-	"\x13LaunchFailureThread\x12%.hotbed.v1.LaunchFailureThreadRequest\x1a\x17.hotbed.v1.ThreadLaunch\"z\x82\xb5\x18v\n" +
-	"\x11on-failure launchba#{{.id}}  {{with .failure}}{{.runId}}{{end}}  {{state .state}} for the hotbed daemon on {{.host}}\x12^\n" +
+	"\x06paused\x12\x05falseb\x11{{.name}}  active\x12\xf4\x01\n" +
+	"\x13LaunchFailureThread\x12%.hotbed.v1.LaunchFailureThreadRequest\x1a\x17.hotbed.v1.ThreadLaunch\"\x9c\x01\x82\xb5\x18\x97\x01\n" +
+	"\x11on-failure launchb\x81\x01#{{.id}}  {{with .failure}}{{.runId}}{{end}}  {{state .state}} {{if .host}}for the hotbed daemon on {{.host}}{{else}}in D7{{end}}\x12^\n" +
 	"\x11ClaimThreadLaunch\x12#.hotbed.v1.ClaimThreadLaunchRequest\x1a$.hotbed.v1.ClaimThreadLaunchResponse\x12a\n" +
 	"\x12ReportThreadLaunch\x12$.hotbed.v1.ReportThreadLaunchRequest\x1a%.hotbed.v1.ReportThreadLaunchResponse\x1a[\x82\xb5\x18W\n" +
 	"\n" +

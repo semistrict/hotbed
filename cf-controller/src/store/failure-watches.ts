@@ -36,7 +36,23 @@ export class FailureWatchStore {
 	/** Told the host a new launch waits for. */
 	private onQueued?: (host: string) => void;
 
-	constructor(private readonly sql: SqlKernel) {}
+	constructor(
+		private readonly sql: SqlKernel,
+		private readonly events: import("./d7-events.ts").D7Events,
+		private readonly meta: import("./meta.ts").MetaStore,
+	) {
+		events.onDisabled = (link) => {
+			for (const w of this.list()) {
+				if (w.d7LinkId !== link) continue;
+				for (const l of this.open(w.name, ThreadLaunchState.PENDING)) {
+					l.state = ThreadLaunchState.FAILED;
+					l.error = "D7 link disabled";
+					l.endedAt = BigInt(Date.now());
+					this.save(l);
+				}
+			}
+		};
+	}
 
 	setOnQueued(fn: (host: string) => void): void {
 		this.onQueued = fn;
@@ -59,8 +75,16 @@ export class FailureWatchStore {
 				workflow,
 				marshal(FailureWatchSchema, stored),
 			);
+			this.events.invalidate("launch:" + w.name);
 			// What still waits starts where the watch now says; or, once paused, nowhere.
 			for (const l of this.open(w.name, ThreadLaunchState.PENDING)) {
+				if (w.d7Thread || !l.host) {
+					l.state = ThreadLaunchState.FAILED;
+					l.error = "The watch changed before launch";
+					l.endedAt = w.updatedAt;
+					this.save(l);
+					continue;
+				}
 				if (w.paused) {
 					l.state = ThreadLaunchState.FAILED;
 					l.error = "the watch was paused before a daemon took it";
@@ -95,7 +119,10 @@ export class FailureWatchStore {
 
 	/** Removes a watch, and by cascade its launches. */
 	delete(name: string): boolean {
-		return this.sql.exec("DELETE FROM failure_watches WHERE name = ?", name).rowsWritten > 0;
+		return this.sql.tx(() => {
+			this.events.invalidate("launch:" + name);
+			return this.sql.exec("DELETE FROM failure_watches WHERE name = ?", name).rowsWritten > 0;
+		});
 	}
 
 	launches(watch: string, limit: number): ThreadLaunch[] {
@@ -175,14 +202,29 @@ export class FailureWatchStore {
 				w.name,
 				KEEP_LAUNCHES,
 			);
+			if (
+				w.d7Thread &&
+				!this.events.launch(
+					w,
+					stored,
+					this.launches(w.name, 51).slice(1),
+					this.meta.get("public_origin") ?? "",
+				)
+			) {
+				stored.state = ThreadLaunchState.FAILED;
+				stored.error = "D7 launch permission unavailable";
+				stored.endedAt = f.at;
+				this.save(stored);
+			}
 			return stored;
 		});
-		this.onQueued?.(w.host);
+		if (!w.d7Thread) this.onQueued?.(w.host);
 		return l;
 	}
 
 	/** Takes the oldest launch waiting for host, first failing those a dead daemon left claimed. */
 	claim(host: string, nowMs: number): ThreadLaunch | undefined {
+		if (!host) return;
 		return this.sql.tx(() => {
 			const stale = this.sql.rows(
 				`SELECT id, doc FROM thread_launches INDEXED BY thread_launches_open

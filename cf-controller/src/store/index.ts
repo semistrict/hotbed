@@ -124,8 +124,8 @@ export class ControllerStore {
 		this.schedules = new ScheduleStore(sql, this.projects, () => {
 			this.sessions.invalidateRecent();
 		});
-		this.questions = new QuestionStore(sql, this.projects, this.sessions);
 		this.d7 = new D7Store(sql, this.meta);
+		this.questions = new QuestionStore(sql, this.projects, this.sessions, this.d7.events);
 		this.reviews = new ReviewStore(sql, this.projects, this.sessions, this.d7);
 		this.memories = new MemoryStore(sql, this.projects);
 		this.projects.setOnRepoFingerprintChanged(() => {
@@ -139,7 +139,7 @@ export class ControllerStore {
 		this.calls = new CallStore(sql);
 		this.snapshots = new SnapshotStore(sql);
 		this.ci = new CIStore(sql);
-		this.failureWatches = new FailureWatchStore(sql);
+		this.failureWatches = new FailureWatchStore(sql, this.d7.events, this.meta);
 		// Hooked here, where every end of a run passes, not at the many places
 		// that end one.
 		this.schedules.setOnRunEnded((run) => {

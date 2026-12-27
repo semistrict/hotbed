@@ -96,20 +96,43 @@ export function createFailureWatchService(
 				if (o.indexOf("=") <= 0) throw invalid(`option "${o}" is not ID=VALUE`);
 			}
 
-			w.host = w.host.trim();
-			if (!w.host) throw invalid("name the machine whose T3 Code starts the threads (--host)");
-			if (!w.dir.startsWith("/")) {
-				throw invalid(
-					`the T3 Code project's folder "${w.dir}" must be an absolute path`,
-				).withSuggestion("pass --dir PATH, or run it in a checkout of the project");
-			}
-			const project = ctrl.store.projects.get(w.project);
-			if (req.dirRemote && !project.repos.includes(req.dirRemote)) {
-				throw invalid(
-					`${w.dir} is a checkout of ${req.dirRemote}, not of a repo of project ${project.name} (${project.repos.join(", ")})`,
-				).withSuggestion("pass --dir with the project's checkout");
-			}
+			w.d7LinkId = "";
 			if (!w.base) w.base = `origin/${repoById(ctrl, repoId).branch || "main"}`;
+			if (w.d7Thread) {
+				for (const id of [w.d7Thread, w.d7Environment]) {
+					if (id === "." || id === ".." || id.length > 1024 || id.trim() !== id)
+						throw invalid("Invalid D7 thread or environment ID");
+				}
+				if (w.host || w.dir || req.dirRemote || w.provider || w.model || w.options.length)
+					throw invalid("D7 inherits the machine, project and model from --d7-thread");
+				if (
+					!/^[A-Za-z0-9][A-Za-z0-9_./-]{0,199}$/.test(w.base) ||
+					/\.\.|\/\/|(?:\.lock|\.|\/)$/.test(w.base)
+				)
+					throw invalid("Invalid D7 base branch");
+				const link = ctrl.store.d7.link();
+				if (link.status !== "active" || !link.launches)
+					throw hotbedError(
+						ErrorCode.NotAuthorized,
+						"Enable D7 launches in Organization → D7 Cloud",
+					);
+				w.d7LinkId = link.id;
+			} else {
+				if (w.d7Environment) throw invalid("--d7-environment requires --d7-thread");
+				w.host = w.host.trim();
+				if (!w.host) throw invalid("name the machine whose T3 Code starts the threads (--host)");
+				if (!w.dir.startsWith("/")) {
+					throw invalid(
+						`the T3 Code project's folder "${w.dir}" must be an absolute path`,
+					).withSuggestion("pass --dir PATH, or run it in a checkout of the project");
+				}
+				const project = ctrl.store.projects.get(w.project);
+				if (req.dirRemote && !project.repos.includes(req.dirRemote)) {
+					throw invalid(
+						`${w.dir} is a checkout of ${req.dirRemote}, not of a repo of project ${project.name} (${project.repos.join(", ")})`,
+					).withSuggestion("pass --dir with the project's checkout");
+				}
+			}
 
 			const now = BigInt(ctrl.now());
 			w.createdAt = watches.tryGet(w.name)?.createdAt ?? now;
@@ -154,6 +177,7 @@ export function createFailureWatchService(
 				);
 			}
 			if (had?.state === ThreadLaunchState.PENDING || had?.state === ThreadLaunchState.STARTING) {
+				if (!had.host) throw hotbedError(ErrorCode.Conflict, "D7 launch already pending");
 				throw hotbedError(
 					ErrorCode.Conflict,
 					`a thread for its latest failed run, ${f.runId}, waits for the hotbed daemon on ${had.host}`,
@@ -177,6 +201,7 @@ export function createFailureWatchService(
 
 		reportThreadLaunch(req) {
 			const l = watches.getLaunch(req.id);
+			if (!l.host) throw invalid("D7 launches cannot be reported by a daemon");
 			if (l.state === ThreadLaunchState.STARTED) return create(ReportThreadLaunchResponseSchema);
 			l.error = req.error;
 			if (req.threadId) {

@@ -1,4 +1,5 @@
 import { canonicalOrgId } from "./orgs.ts";
+import { D7Dispatch } from "./d7-dispatch.ts";
 import { D7 } from "./d7.ts";
 import { d7Api } from "./d7-api.ts";
 import type { CellUsageResult, CollectorBindings } from "./collector.ts";
@@ -315,7 +316,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				this.store = new ControllerStore(this.ctx.storage, this.db);
 				this.store.memories.autoApproveLegacyProposed();
 				this.store.ci.reconcileOrphanedJobs(Date.now());
-				this.questionBridge = new QuestionBridgeHub(this.ctx);
+				this.questionBridge = new QuestionBridgeHub(this.ctx, this.store.d7.events, () =>
+					this.ctrl.now(),
+				);
 				this.loadConnectedTunnels();
 				reconcileIds = this.store.fleet.list().map((n) => n.node.id);
 				// Auto-reply to question-bridge keepalive pings without waking ControllerDO.
@@ -451,12 +454,20 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.ctrl.placementWaitCapMs = this.test.placementWaitCapMs;
 		}
 
+		const api = d7Api(this.env);
 		this.d7 = new D7(
 			this.store.d7,
-			d7Api(this.env),
+			api,
 			() => canonicalOrgId(this.ctrl.orgId, this.env),
 			() => this.ctrl.now(),
 			(notice) => this.questionBridge.broadcastReview(notice),
+			new D7Dispatch(
+				this.store,
+				api,
+				() => this.ctrl.now(),
+				(frame) => this.questionBridge.broadcast(frame),
+				(f) => this.ciRunner.openHead(f),
+			),
 		);
 		this.store.failureWatches.setOnQueued((host) => {
 			this.questionBridge.broadcastThreadLaunch(host);
@@ -544,7 +555,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	// ---- Maintenance alarm --------------------------------------------------
 
+	private maintenanceDue = 0;
 	private desiredAlarmDelayMs(): number | null {
+		if (this.store.d7.events.hasWork()) return this.store.d7.events.captureRun ? 100 : 5000;
 		const hasActiveWork =
 			this.store.d7.hasWork() ||
 			this.store.schedules.hasActive() ||
@@ -569,7 +582,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		if (
 			this.scheduledAlarmAt !== null &&
 			this.scheduledAlarmAt > nowWall &&
-			this.scheduledAlarmAt <= nowWall + ACTIVE_ALARM_MS + 1000
+			this.scheduledAlarmAt <= nowWall + ACTIVE_ALARM_MS + 1000 &&
+			!this.store.d7.events.fresh
 		) {
 			return Promise.resolve();
 		}
@@ -693,8 +707,14 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	override async alarm(): Promise<void> {
 		this.scheduledAlarmAt = null;
+		this.store.d7.events.fresh = false;
+		this.store.d7.events.captureRun = false;
 		try {
-			if (!this.test.maintenancePaused) await Promise.all([this.runMaintenance(), this.d7.drain()]);
+			if (!this.test.maintenancePaused) {
+				const maintain = Date.now() >= this.maintenanceDue || !this.store.d7.events.hasWork();
+				if (maintain) this.maintenanceDue = Date.now() + ACTIVE_ALARM_MS;
+				await Promise.all([maintain && this.runMaintenance(), this.d7.drain()]);
+			}
 		} finally {
 			const delay = this.desiredAlarmDelayMs();
 			if (delay !== null) {

@@ -385,7 +385,11 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			includeSupersedes?: boolean;
 		},
 	): MemoryBridgeNotice | null {
-		if (!ctrl.questionBridge || ctrl.questionBridge.connectedCount() === 0) return null;
+		if (
+			!ctrl.questionBridge ||
+			(ctrl.questionBridge.connectedCount() === 0 && !ctrl.store.d7.events.enabled())
+		)
+			return null;
 		if (m.state !== MemoryState.APPROVED || !m.content) return null;
 
 		const authorThreadId = opts?.authorThreadId?.trim() ?? "";

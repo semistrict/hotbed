@@ -1,3 +1,4 @@
+import type { D7Events } from "./d7-events.ts";
 import { clone, create } from "@bufbuild/protobuf";
 import { enumName } from "../enums.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
@@ -79,6 +80,7 @@ export class QuestionStore {
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
 		private readonly sessions: SessionStore,
+		private readonly events: D7Events,
 	) {
 		this.sql.onRollback(() => {
 			this.pendingByProjectCache = null;
@@ -437,6 +439,7 @@ export class QuestionStore {
 		edit(item);
 		if (what !== "moved") item.updatedAt = by.at;
 		this.save(item, what, by);
+		this.events.question(item, what);
 		if (what === "answered" || what === "dismissed") {
 			const stamp = what === "dismissed" ? item.dismissed : item.answered;
 			const w = what === "dismissed" ? QuestionUpdate_What.DISMISSED : QuestionUpdate_What.ANSWERED;

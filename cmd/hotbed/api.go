@@ -363,6 +363,9 @@ func (h cliHooks) CheckoutRepo(ctx context.Context, _ *apicmd.Call, _ *pb.PutSch
 // linked worktree stands for its main one: it may be gone when a job fails.
 func (h cliHooks) FailureWatchCheckout(ctx context.Context, _ *apicmd.Call, req *pb.PutFailureWatchRequest) error {
 	w := req.Watch
+	if w.D7Thread != "" {
+		return nil
+	}
 	local, err := os.Hostname()
 	if err != nil {
 		return err

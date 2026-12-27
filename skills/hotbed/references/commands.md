@@ -45,7 +45,7 @@ Inspect the organization's D7 link and recent delivery problems.
 
 ### `hotbed d7 disconnect`
 
-Stop forwarding reviews and revoke the organization's D7 link.
+Stop forwarding events and revoke the organization's D7 link.
 
 *MCP tool: `d7_disconnect`*
 
@@ -2192,7 +2192,7 @@ Start a T3 Code thread whenever a scheduled command or CI workflow fails.
 
 ### `hotbed on-failure add NAME`
 
-Start a T3 Code thread whenever a job fails, or replace the watch of that name. Each failed run gets one thread, in a new git worktree of the T3 project; rerunning a CI run's jobs starts no other. A run cancelled, skipped or missed is no failure; one that could not start is.
+Start a D7 or T3 Code thread whenever a job fails, or replace the watch of that name. Each failed run gets one thread, in a new git worktree of the T3 project; rerunning a CI run's jobs starts no other. A run cancelled, skipped or missed is no failure; one that could not start is.
 
 *MCP tool: `on-failure_add` · uses `-s/--session`*
 
@@ -2212,6 +2212,8 @@ Start a T3 Code thread whenever a job fails, or replace the watch of that name. 
 | `--model` |  |  |
 | `--option` |  | Model option as ID=VALUE, such as effort=high (repeatable; needs --model). |
 | `--paused` |  | Record no failures until resumed. |
+| `--d7-thread` |  | Start isolated D7 worktrees using this authorized source thread's project and settings. |
+| `--d7-environment` |  | The D7 source thread's environment, when the ID alone is ambiguous. |
 
 ### `hotbed on-failure ls`
 

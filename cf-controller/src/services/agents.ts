@@ -302,7 +302,11 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 			onlyTargets?: Set<string>;
 		},
 	): AgentBridgeNotice | null {
-		if (!ctrl.questionBridge || ctrl.questionBridge.connectedCount() === 0) return null;
+		if (
+			!ctrl.questionBridge ||
+			(ctrl.questionBridge.connectedCount() === 0 && !ctrl.store.d7.events.enabled())
+		)
+			return null;
 		const live = ctrl.store.sessions.liveT3Sessions("");
 		if (live.length === 0) return null;
 
@@ -706,28 +710,28 @@ export function deliverAgentMessage(
 	const { agent, body } = opts;
 	const createdAt = BigInt(opts.nowMs ?? ctrl.now());
 	const senderSession = opts.senderSession ?? "";
-	const msg = ctrl.store.agents.addMessage({
-		agentId: agent.id,
-		targetT3codeThreadId: agent.t3codeThreadId,
-		senderSession,
-		senderT3codeThreadId: opts.senderT3codeThreadId ?? "",
-		senderLogin: opts.senderLogin ?? "",
-		senderProject: opts.senderProject ?? "",
-		body,
-		createdAt,
-	});
+	// Store the message and pin its route together, before a daemon can replay it.
+	const { msg, notice, direct } = ctrl.store.kernel.tx(() => {
+		const msg = ctrl.store.agents.addMessage({
+			agentId: agent.id,
+			targetT3codeThreadId: agent.t3codeThreadId,
+			senderSession,
+			senderT3codeThreadId: opts.senderT3codeThreadId ?? "",
+			senderLogin: opts.senderLogin ?? "",
+			senderProject: opts.senderProject ?? "",
+			body,
+			createdAt,
+		});
 
-	let bridged = false;
-	if (agent.t3codeThreadId && ctrl.questionBridge && ctrl.questionBridge.connectedCount() > 0) {
 		const notice = create(AgentMessageBridgeNoticeSchema, {
 			message: msg,
 			agentSlug: agent.slug,
 			agentName: agent.name,
 		});
-		ctrl.questionBridge.broadcastAgentMessage(notice);
-		bridged = true;
-	}
-
+		return { msg, notice, direct: ctrl.store.d7.events.message(notice) };
+	});
+	const bridged = !!agent.t3codeThreadId && !direct && !!ctrl.questionBridge?.connectedCount();
+	if (bridged) ctrl.questionBridge!.broadcastAgentMessage(notice);
 	// Also emit a SessionEvent to any live session backing this persistent agent so
 	// non-T3 agents polling `hotbed poll` receive the message immediately.
 	const targetSessionIds = new Set<string>();

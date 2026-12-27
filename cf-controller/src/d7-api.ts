@@ -7,18 +7,44 @@ const id = z
 	.string()
 	.min(1)
 	.refine((v) => v !== "." && v !== "..");
-const thread = z.object({ id, environmentId: id, url: z.string() });
+const thread = z.object({ id, environmentId: id, url: z.string(), activeRunId: id.nullish() });
 const link = z.object({
 	id,
 	status: z.enum(["pending", "active", "revoked", "expired"]),
 	organizationId: id.optional(),
 	approvalUrl: z.string().optional(),
+	notifications: z.boolean().default(false),
+	launches: z.boolean().default(false),
+	managementUrl: z.string().optional(),
 });
 const receipt = z.object({
 	id,
 	status: z.enum(["queued", "accepted", "cancelled", "failed"]),
 	reason: z.string().optional(),
+	validationRequired: z.boolean().optional(),
+	threadId: id.optional(),
+	environmentId: id.optional(),
 });
+
+export type D7Receipt = z.infer<typeof receipt>;
+export type D7Notice = { kind: "notice"; mode: "queue"; text: string } & (
+	| { event: "question" | "intervention"; wake: "idle" }
+	| { event: "memory" | "agent"; wake: "running"; runId: string }
+	| { event: "agent_message"; wake: "always" }
+	| {
+			event: "ci_failure";
+			wake: "always";
+			expiresAt: number;
+			pullRequest: { url: string; headSha: string };
+	  }
+);
+export type D7Launch = {
+	threadId: string;
+	environmentId: string;
+	title: string;
+	text: string;
+	base: string;
+};
 
 export class D7Error extends Error {
 	constructor(
@@ -93,6 +119,21 @@ export class D7Api {
 		);
 		if (result.id !== grant || (result.status === "active" && !result.organizationId))
 			throw new D7Error(502);
+		if (result.status === "active") {
+			const path = "/api/v1/links/" + encodeURIComponent(grant) + "/approve";
+			const u = new URL(result.managementUrl || "https://d7.semistrict.com" + path);
+			if (
+				u.protocol !== "https:" ||
+				!/^(?:[a-z0-9-]+\.)?d7\.semistrict\.com$/.test(u.host) ||
+				u.username ||
+				u.password ||
+				u.pathname !== path ||
+				u.search ||
+				u.hash
+			)
+				throw new D7Error(502);
+			result.managementUrl = u.href;
+		}
 		return result;
 	}
 	async revoke(org: string, grant: string) {
@@ -126,10 +167,35 @@ export class D7Api {
 		if (res.status !== 202) throw new D7Error(502);
 		return receipt.parse(await res.json());
 	}
-	async delivery(org: string, grant: string, deliveryId: string) {
+	async notify(
+		org: string,
+		grant: string,
+		body: D7Notice | D7Launch,
+		tid: string,
+		env: string,
+		key: string,
+	) {
+		const path = "event" in body ? this.path(tid, env, true) : "/threads";
+		const res = await this.call(org, path, "POST", grant, body, key);
+		if (res.status !== 202) throw new D7Error(502);
+		return receipt.parse(await res.json());
+	}
+	async delivery(
+		org: string,
+		grant: string,
+		deliveryId: string,
+		action: "status" | "validate" | "cancel" = "status",
+	) {
 		const res = receipt.parse(
 			await (
-				await this.call(org, "/deliveries/" + encodeURIComponent(deliveryId), "GET", grant)
+				await this.call(
+					org,
+					"/deliveries/" +
+						encodeURIComponent(id.parse(deliveryId)) +
+						(action === "validate" ? "/validate" : ""),
+					action === "cancel" ? "DELETE" : action === "validate" ? "POST" : "GET",
+					grant,
+				)
 			).json(),
 		);
 		if (res.id !== deliveryId) throw new D7Error(502);

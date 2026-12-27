@@ -17,6 +17,7 @@ function admin(caller: CallerIdentity) {
 
 export class D7 {
 	private running = false;
+	private nextRefresh = 0;
 	private starting = false;
 	constructor(
 		private readonly store: D7Store,
@@ -24,6 +25,7 @@ export class D7 {
 		private readonly org: () => string,
 		private readonly now: () => number,
 		private readonly legacy: (notice: ReviewBridgeNotice) => void,
+		private readonly dispatch?: import("./d7-dispatch.ts").D7Dispatch,
 	) {}
 
 	private current(link: D7Link) {
@@ -172,11 +174,21 @@ export class D7 {
 				}
 			}
 			if (link.status !== "active" || !this.current(link)) return;
+			if (this.dispatch && this.now() >= this.nextRefresh) {
+				this.nextRefresh = this.now() + 60000;
+				try {
+					await this.refresh(link);
+				} catch {
+					/* D7 enforces the current permissions on every call. */
+				}
+			}
 			const until = Date.now() + 10000;
 			for (let i = 0; i < 20 && Date.now() < until && this.current(link); i++) {
 				const row = this.store.next(this.now());
-				if (!row) break;
-				await this.process(link, row);
+				if (row) await this.process(link, row);
+				if (!this.current(link)) break;
+				const event = await this.dispatch?.step(link);
+				if (!row && !event) break;
 			}
 		} finally {
 			this.running = false;

@@ -1558,3 +1558,35 @@ export const reviewSubmissions = sqliteTable("review_submissions", {
 	request: text("request").notNull(),
 	response: text("response").notNull(),
 });
+
+// One immutable source event per candidate thread, including the legacy route
+// decision. Reconnect snapshots consult this record even after an unlink.
+export const d7Events = sqliteTable(
+	"d7_events",
+	{
+		id: integer("id").primaryKey({ autoIncrement: true }),
+		eventKey: text("event_key").notNull(),
+		subject: text("subject").notNull(),
+		thread: text("thread").notNull(),
+		link: text("link").notNull(),
+		org: text("org").notNull(),
+		spec: text("spec").notNull(),
+		status: text("status").notNull(),
+		receipt: text("receipt").notNull().default(""),
+		invalid: integer("invalid").notNull().default(0),
+		attempts: integer("attempts").notNull().default(0),
+		reason: text("reason").notNull().default(""),
+		due: integer("due"),
+	},
+	(t) => [
+		uniqueIndex("d7_event_target").on(t.eventKey, t.thread),
+		index("d7_event_due").on(t.due, t.id),
+		index("d7_event_subject")
+			.on(t.subject, t.thread)
+			.where(sql`due IS NOT NULL`),
+		index("d7_event_fifo")
+			.on(t.thread, t.id)
+			.where(sql`due IS NOT NULL AND receipt = ''`),
+		index("d7_event_state").on(t.link, t.status, t.id),
+	],
+);
