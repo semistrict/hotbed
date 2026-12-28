@@ -10403,7 +10403,21 @@ type DownloadFilesRequest struct {
 	// repo first), or absolute (/work/hotbed/bin, /var/log/x). Each is
 	// archived under its last element, a directory with all it holds; no two
 	// may share one. A command's /tmp is its own, gone when it ends.
-	Paths         []string `protobuf:"bytes,2,rep,name=paths,proto3" json:"paths,omitempty"`
+	Paths []string `protobuf:"bytes,2,rep,name=paths,proto3" json:"paths,omitempty"`
+	// Optional stream encoding requested by the caller: "" (raw tar) or "zstd"
+	// (zstd-compressed tar). Workers that support it set
+	// FileArchiveChunk.encoding on the first chunk; older workers ignore this
+	// field and stream raw tar.
+	Encoding string `protobuf:"bytes,3,opt,name=encoding,proto3" json:"encoding,omitempty"`
+	// Optional byte offset into the uncompressed tar archive to resume from
+	// after a transient stream reset. When > 0, the worker verifies the
+	// skipped [0, offset) prefix against prefix_sha256 (when set) and echoes
+	// resumed_offset on the first chunk.
+	Offset uint64 `protobuf:"varint,4,opt,name=offset,proto3" json:"offset,omitempty"`
+	// Lowercase hex SHA-256 of the uncompressed tar bytes [0, offset) already
+	// received by the caller. When set with offset > 0, the worker fails with
+	// CONFLICT if the workspace's archive changed before offset.
+	PrefixSha256  string `protobuf:"bytes,5,opt,name=prefix_sha256,json=prefixSha256,proto3" json:"prefix_sha256,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -10452,6 +10466,27 @@ func (x *DownloadFilesRequest) GetPaths() []string {
 	return nil
 }
 
+func (x *DownloadFilesRequest) GetEncoding() string {
+	if x != nil {
+		return x.Encoding
+	}
+	return ""
+}
+
+func (x *DownloadFilesRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *DownloadFilesRequest) GetPrefixSha256() string {
+	if x != nil {
+		return x.PrefixSha256
+	}
+	return ""
+}
+
 // FileArchiveChunk is the next bytes of a tar archive (USTAR, PAX where a
 // name or size needs it) of the files a DownloadFiles named: regular files,
 // directories and symlinks, with their permission bits and modification
@@ -10461,7 +10496,13 @@ type FileArchiveChunk struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Data  []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
 	// Paths in the archive of special files left out of it.
-	Skipped       []string `protobuf:"bytes,2,rep,name=skipped,proto3" json:"skipped,omitempty"`
+	Skipped []string `protobuf:"bytes,2,rep,name=skipped,proto3" json:"skipped,omitempty"`
+	// Stream encoding of data bytes ("", raw tar; "zstd", zstd-compressed tar).
+	// Set on the first chunk when compressed.
+	Encoding string `protobuf:"bytes,3,opt,name=encoding,proto3" json:"encoding,omitempty"`
+	// Uncompressed tar byte offset at which this stream starts (echoed on the
+	// first chunk when honoring DownloadFilesRequest.offset).
+	ResumedOffset uint64 `protobuf:"varint,4,opt,name=resumed_offset,json=resumedOffset,proto3" json:"resumed_offset,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -10508,6 +10549,20 @@ func (x *FileArchiveChunk) GetSkipped() []string {
 		return x.Skipped
 	}
 	return nil
+}
+
+func (x *FileArchiveChunk) GetEncoding() string {
+	if x != nil {
+		return x.Encoding
+	}
+	return ""
+}
+
+func (x *FileArchiveChunk) GetResumedOffset() uint64 {
+	if x != nil {
+		return x.ResumedOffset
+	}
+	return 0
 }
 
 type PutFileRequest struct {
@@ -65042,13 +65097,18 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vFileContent\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12#\n" +
-	"\rchanged_lines\x18\x03 \x03(\x05R\fchangedLines\"O\n" +
+	"\rchanged_lines\x18\x03 \x03(\x05R\fchangedLines\"\xa8\x01\n" +
 	"\x14DownloadFilesRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x14\n" +
-	"\x05paths\x18\x02 \x03(\tR\x05paths\"@\n" +
+	"\x05paths\x18\x02 \x03(\tR\x05paths\x12\x1a\n" +
+	"\bencoding\x18\x03 \x01(\tR\bencoding\x12\x16\n" +
+	"\x06offset\x18\x04 \x01(\x04R\x06offset\x12#\n" +
+	"\rprefix_sha256\x18\x05 \x01(\tR\fprefixSha256\"\x83\x01\n" +
 	"\x10FileArchiveChunk\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12\x18\n" +
-	"\askipped\x18\x02 \x03(\tR\askipped\"\xac\x01\n" +
+	"\askipped\x18\x02 \x03(\tR\askipped\x12\x1a\n" +
+	"\bencoding\x18\x03 \x01(\tR\bencoding\x12%\n" +
+	"\x0eresumed_offset\x18\x04 \x01(\x04R\rresumedOffset\"\xac\x01\n" +
 	"\x0ePutFileRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +

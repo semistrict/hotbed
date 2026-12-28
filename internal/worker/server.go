@@ -151,7 +151,11 @@ func (s *Service) DownloadFiles(ctx context.Context, req *pb.DownloadFilesReques
 		return err
 	}
 	s.E.usedWorkspace(req.WorkspaceId)
-	return s.E.DownloadFiles(ctx, req.WorkspaceId, req.Paths, stream.Send)
+	return s.E.DownloadFilesWithOptions(ctx, req.WorkspaceId, req.Paths, DownloadOptions{
+		Encoding:     req.GetEncoding(),
+		Offset:       req.GetOffset(),
+		PrefixSHA256: req.GetPrefixSha256(),
+	}, stream.Send)
 }
 
 func (s *Service) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {

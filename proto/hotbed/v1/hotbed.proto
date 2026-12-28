@@ -2168,6 +2168,20 @@ message DownloadFilesRequest {
   // archived under its last element, a directory with all it holds; no two
   // may share one. A command's /tmp is its own, gone when it ends.
   repeated string paths = 2;
+  // Optional stream encoding requested by the caller: "" (raw tar) or "zstd"
+  // (zstd-compressed tar). Workers that support it set
+  // FileArchiveChunk.encoding on the first chunk; older workers ignore this
+  // field and stream raw tar.
+  string encoding = 3;
+  // Optional byte offset into the uncompressed tar archive to resume from
+  // after a transient stream reset. When > 0, the worker verifies the
+  // skipped [0, offset) prefix against prefix_sha256 (when set) and echoes
+  // resumed_offset on the first chunk.
+  uint64 offset = 4;
+  // Lowercase hex SHA-256 of the uncompressed tar bytes [0, offset) already
+  // received by the caller. When set with offset > 0, the worker fails with
+  // CONFLICT if the workspace's archive changed before offset.
+  string prefix_sha256 = 5;
 }
 
 // FileArchiveChunk is the next bytes of a tar archive (USTAR, PAX where a
@@ -2179,6 +2193,12 @@ message FileArchiveChunk {
   bytes data = 1;
   // Paths in the archive of special files left out of it.
   repeated string skipped = 2;
+  // Stream encoding of data bytes ("", raw tar; "zstd", zstd-compressed tar).
+  // Set on the first chunk when compressed.
+  string encoding = 3;
+  // Uncompressed tar byte offset at which this stream starts (echoed on the
+  // first chunk when honoring DownloadFilesRequest.offset).
+  uint64 resumed_offset = 4;
 }
 
 message PutFileRequest {

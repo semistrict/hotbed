@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -177,35 +176,16 @@ func (c *workspaceDownloadCmd) Exec(ctx context.Context, d deps) (any, error) {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	in, err := w.stream.DownloadFiles(ctx, &pb.DownloadFilesRequest{WorkspaceId: ws.Id, Paths: c.Paths})
-	if err != nil {
-		return nil, downloadErrorHint(err, c.Paths, c.Output, c.Workspace)
-	}
-	defer in.Close()
 	res := downloadResult{Workspace: ws.Id, Dir: dir}
 	pr, pw := io.Pipe()
 	// The stream's own failure, which says more than the archive cut short
 	// that Unpack sees of it.
 	recvErr := make(chan error, 1)
+	open := func(octx context.Context, req *pb.DownloadFilesRequest) (downloadChunkStream, error) {
+		return w.stream.DownloadFiles(octx, req)
+	}
 	go func() {
-		for {
-			chunk, err := in.Receive()
-			if errors.Is(err, io.EOF) {
-				recvErr <- nil
-				pw.Close()
-				return
-			}
-			if err != nil {
-				recvErr <- err
-				pw.CloseWithError(err)
-				return
-			}
-			res.Skipped = append(res.Skipped, chunk.Skipped...)
-			if _, err := pw.Write(chunk.Data); err != nil {
-				recvErr <- nil
-				return
-			}
-		}
+		recvErr <- streamDownloadFiles(ctx, d, open, ws.Id, ws.Node, c.Paths, pw, &res.Skipped)
 	}()
 	got, unpackErr := filearchive.Unpack(pr, dir)
 	if unpackErr != nil {

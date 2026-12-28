@@ -1648,10 +1648,10 @@ func (e *Engine) File(ctx context.Context, id, path string) (*pb.FileContent, er
 	return &pb.FileContent{Path: path, Text: string(data), ChangedLines: changed}, nil
 }
 
-// DownloadFiles streams a tar archive of files and directories of the
-// workspace, as filearchive.Sources names them, to send: from its VM's
-// guest, or its volume, the root its commands see.
-func (e *Engine) DownloadFiles(ctx context.Context, id string, paths []string, send func(*pb.FileArchiveChunk) error) error {
+// downloadRawArchive streams an uncompressed tar archive of files and
+// directories of the workspace, as filearchive.Sources names them, to send:
+// from its VM's guest, or its volume, the root its commands see.
+func (e *Engine) downloadRawArchive(ctx context.Context, id string, paths []string, send func(*pb.FileArchiveChunk) error) error {
 	volPath, _, err := e.checkouts(id)
 	if err != nil {
 		return err
