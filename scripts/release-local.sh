@@ -397,10 +397,14 @@ for f in "${UPLOAD_FILES[@]}"; do
   upload_pids+=($!)
   if (( ${#upload_pids[@]} >= UPLOAD_CONCURRENCY )); then
     wait "${upload_pids[0]}"
-    upload_pids=("${upload_pids[@]:1}")
+    if (( ${#upload_pids[@]} > 1 )); then
+      upload_pids=("${upload_pids[@]:1}")
+    else
+      upload_pids=()
+    fi
   fi
 done
-for pid in "${upload_pids[@]}"; do
+for pid in ${upload_pids[@]+"${upload_pids[@]}"}; do
   wait "$pid"
 done
 echo "==> Uploaded all $((${#UPLOAD_FILES[@]} + 1)) files to r2://${BUCKET}/builds/${BUILD_NUM}/"
