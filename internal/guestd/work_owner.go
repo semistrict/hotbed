@@ -136,7 +136,11 @@ func (s *Server) probeCaptureRepoHeads(ctx context.Context) []*guestdv1.RepoHead
 			}
 		}
 		if !dirty {
-			if st, err := g.Run(pctx, "status", "--porcelain", "--untracked-files=no"); err != nil || strings.TrimSpace(st) != "" {
+			// Use --untracked-files=normal so ignored build outputs (target/,
+			// node_modules/) remain clean while untracked non-ignored files
+			// mark the repo dirty and are never published into a shared base
+			// (#20332).
+			if st, err := g.Run(pctx, "status", "--porcelain", "--untracked-files=normal"); err != nil || strings.TrimSpace(st) != "" {
 				dirty = true
 			}
 		}

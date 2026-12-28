@@ -443,6 +443,16 @@ func TestShutdownNormalizeWorkOwnerCompactsMultiPackReposBeforeSync(t *testing.T
 
 	// Empty "hotbed sync" commit on top of base (clean worktree sync) must report Dirty=false.
 	runGit(wsRepo, "commit", "--allow-empty", "-m", "hotbed sync")
+	// Gitignored build output must NOT mark the repo dirty.
+	if err := os.WriteFile(filepath.Join(wsRepo, ".git", "info", "exclude"), []byte("target/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsRepo, "target"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsRepo, "target", "artifact.o"), []byte("obj"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	cleanSyncResp, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
 		SyncFs:             true,
 		NormalizeWorkOwner: true,
@@ -452,6 +462,29 @@ func TestShutdownNormalizeWorkOwnerCompactsMultiPackReposBeforeSync(t *testing.T
 	}
 	if len(cleanSyncResp.GetRepoHeads()) != 1 || cleanSyncResp.GetRepoHeads()[0].GetDirty() {
 		t.Fatalf("clean hotbed sync RepoHeads = %+v, want Dirty=false", cleanSyncResp.GetRepoHeads())
+	}
+
+	// Untracked non-ignored file/dir must report Dirty=true so it is never
+	// captured into a shared warm base (#20332).
+	untrackedDir := filepath.Join(wsRepo, "stray")
+	if err := os.MkdirAll(untrackedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(untrackedDir, "leak.rs"), []byte("fn leak() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	untrackedResp, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
+		SyncFs:             true,
+		NormalizeWorkOwner: true,
+	})
+	if err != nil {
+		t.Fatalf("Shutdown(untracked file): %v", err)
+	}
+	if len(untrackedResp.GetRepoHeads()) != 1 || !untrackedResp.GetRepoHeads()[0].GetDirty() {
+		t.Fatalf("untracked non-ignored RepoHeads = %+v, want Dirty=true", untrackedResp.GetRepoHeads())
+	}
+	if err := os.RemoveAll(untrackedDir); err != nil {
+		t.Fatal(err)
 	}
 
 	// Modifying a tracked file in /work/myrepo must report Dirty=true (#20218).
