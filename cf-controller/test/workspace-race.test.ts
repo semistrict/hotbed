@@ -3130,8 +3130,21 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		expect(listed.workspaces?.[0]?.reason).toContain("migrating from ubu1 to ubu2");
 
 		// 3. A retry while transfer is still in flight waits on the migration rather
-		//    than forking a duplicate workspace.
+		//    than forking a duplicate workspace, and --detach (waitForCapacity: false)
+		//    also returns retryable NodesBusy quickly instead of stalling silently (#20731).
 		await expect(helpers.createWorkspaceInternal(req, "mac")).rejects.toMatchObject({
+			code: ErrorCode.NodesBusy,
+			retryable: true,
+			message: expect.stringContaining("moving workspace ws-7mif from ubu1 to ubu2"),
+		});
+		const detachReq = create(CreateWorkspaceRequestSchema, {
+			sessionId: "good-fish",
+			repo: "cladefs",
+			syncDir: "/repo",
+			placement: create(PlacementSchema, { memoryEstimateBytes: 4n * GiB }),
+			waitForCapacity: false,
+		});
+		await expect(helpers.createWorkspaceInternal(detachReq, "mac")).rejects.toMatchObject({
 			code: ErrorCode.NodesBusy,
 			retryable: true,
 			message: expect.stringContaining("moving workspace ws-7mif from ubu1 to ubu2"),

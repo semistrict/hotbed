@@ -24,11 +24,14 @@ import {
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { ControllerContext, hydrateCommandView, hydrateWorkspaceView } from "../src/context.ts";
 import {
+	AUTO_CROSS_SITE_MOVE_MAX_BYTES,
+	AUTO_SAME_SITE_MOVE_MAX_BYTES,
 	CIMemoryQueue,
 	type Candidate,
 	type NodeView,
 	buildCandidates,
 	buildPlacementDecision,
+	canReceiveMove,
 	candidateCost,
 	candidateHasCapacity,
 	candidateParts,
@@ -2773,5 +2776,67 @@ describe("reserved nodes", () => {
 		expect(migrationTargetUnfit(nv, opts)).toContain("sent to it by name");
 		expect(migrationTargetUnfit(nv, { ...opts, targetNode: "aws" })).toBe("");
 		expect(migrationTargetUnfit(nv, { ...opts, targetNode: "n-aws" })).toBe("");
+	});
+});
+
+describe("automatic workspace migration size caps (#20731)", () => {
+	const GiB = 1024n * 1024n * 1024n;
+	const targetView = (id: string, site: string) =>
+		({
+			node: { id, hostname: id },
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				cladefsPeerSite: site,
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					os: "linux",
+					runtimes: ["vm"],
+					capabilities: ["move"],
+				}),
+			}),
+			bases: [],
+			workspaces: [],
+			commands: [],
+		}) as unknown as Parameters<typeof canReceiveMove>[0];
+
+	it("caps implicit cross-site and same-site moves while allowing explicit -w moves of any size", () => {
+		const ubu2 = targetView("n-ubu2", "home-lan");
+		const vultr = targetView("n-vultr", "vultr-ord");
+		const baseMove = {
+			wsId: "5ppnby3k",
+			sourceNodeId: "n-ubu1",
+			sourceHost: "ubu1",
+			arch: "amd64",
+			os: "linux",
+			runtime: "vm" as const,
+			sourceSite: "home-lan",
+		};
+
+		// Small workspace (<= 4 GiB) may move both same-site and cross-site automatically.
+		expect(
+			canReceiveMove(ubu2, { ...baseMove, exclusiveBytes: AUTO_CROSS_SITE_MOVE_MAX_BYTES }),
+		).toBe(true);
+		expect(
+			canReceiveMove(vultr, { ...baseMove, exclusiveBytes: AUTO_CROSS_SITE_MOVE_MAX_BYTES }),
+		).toBe(true);
+
+		// Medium workspace (6 GiB): skips cross-site WAN auto-move, still allowed same-site.
+		expect(canReceiveMove(vultr, { ...baseMove, exclusiveBytes: 6n * GiB })).toBe(false);
+		expect(canReceiveMove(ubu2, { ...baseMove, exclusiveBytes: 6n * GiB })).toBe(true);
+
+		// Large workspace (30 GiB): skipped for both implicit cross-site and same-site auto-moves.
+		expect(canReceiveMove(vultr, { ...baseMove, exclusiveBytes: 30n * GiB })).toBe(false);
+		expect(
+			canReceiveMove(ubu2, { ...baseMove, exclusiveBytes: AUTO_SAME_SITE_MOVE_MAX_BYTES + 1n }),
+		).toBe(false);
+
+		// Explicit -w move bypasses automatic size caps.
+		expect(canReceiveMove(vultr, { ...baseMove, exclusiveBytes: 30n * GiB, explicit: true })).toBe(
+			true,
+		);
+		expect(canReceiveMove(ubu2, { ...baseMove, exclusiveBytes: 30n * GiB, explicit: true })).toBe(
+			true,
+		);
 	});
 });

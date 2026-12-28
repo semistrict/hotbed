@@ -1606,12 +1606,10 @@ export function createWorkspaceService(
 			const waitInFlightMigration = async (wsId: string): Promise<boolean> => {
 				const inFlightMig = ctrl.activeMigrationPromises?.get(wsId);
 				if (!inFlightMig) return false;
-				const waitSliceMs = ctrl.migrationProgressWaitMs ?? MIGRATE_PROGRESS_WAIT_MS;
-				if (!req.waitForCapacity) {
-					await inFlightMig;
-					if (signal?.aborted) throw hotbedError(ErrorCode.Internal, "placement canceled");
-					return true;
-				}
+				const baseSliceMs = ctrl.migrationProgressWaitMs ?? MIGRATE_PROGRESS_WAIT_MS;
+				// Bound inline wait for both attached and --detach calls so --detach
+				// never hangs silently for minutes behind an in-flight migration (#20731).
+				const waitSliceMs = req.waitForCapacity ? baseSliceMs : Math.min(baseSliceMs, 5_000);
 				let done = false;
 				const tracked = inFlightMig.finally(() => {
 					done = true;
@@ -1782,69 +1780,61 @@ export function createWorkspaceService(
 				const mig = claimed.migrate;
 				const waitSliceMs = ctrl.migrationProgressWaitMs ?? MIGRATE_PROGRESS_WAIT_MS;
 				try {
-					if (req.waitForCapacity) {
-						const migAbort = new AbortController();
-						const forwardAbort = () => migAbort.abort();
-						signal?.addEventListener("abort", forwardAbort, { once: true });
-						let settled = false;
-						let migErr: unknown;
-						const migPromise = migrateWorkspace(ctrl, mig.wsId, {
-							targetNode: node.view.node.id,
-							coldOnly: true,
-							signal: migAbort.signal,
-						}).then(
-							() => {
-								settled = true;
-							},
-							(err) => {
-								migErr = err;
-								settled = true;
-							},
+					const migAbort = new AbortController();
+					const forwardAbort = () => migAbort.abort();
+					signal?.addEventListener("abort", forwardAbort, { once: true });
+					let settled = false;
+					let migErr: unknown;
+					const migPromise = migrateWorkspace(ctrl, mig.wsId, {
+						targetNode: node.view.node.id,
+						coldOnly: true,
+						signal: migAbort.signal,
+					}).then(
+						() => {
+							settled = true;
+						},
+						(err) => {
+							migErr = err;
+							settled = true;
+						},
+					);
+					await Promise.race([migPromise, sleepAbortable(waitSliceMs, signal)]);
+					signal?.removeEventListener("abort", forwardAbort);
+					if (signal?.aborted) {
+						migAbort.abort();
+						await migPromise;
+						throw hotbedError(ErrorCode.Internal, "placement canceled");
+					}
+					if (!settled) {
+						// Keep transferring in the background and report live progress
+						// (for both attached runs and --detach) instead of hanging silently
+						// on "waiting for workspace placement" for minutes (#20684, #20731).
+						ctrl.waitUntil(
+							migPromise.then(() => {
+								if (migErr !== undefined) {
+									ctrl.releaseNodeClaim?.(mig.wsId);
+									ctrl.store.daemonLogs?.log(
+										DaemonLogLevel.WARN,
+										"automatic workspace migration failed in background; keeping workspace on source",
+										{
+											workspace: mig.wsId,
+											source: mig.sourceHost,
+											target: node.host,
+											err: fromUnknownError(migErr).message,
+										},
+										ctrl.now(),
+									);
+									return;
+								}
+								if (claimed.decision) {
+									ctrl.store.fleet.addPlacement(claimed.decision, ctrl.now());
+								}
+							}),
 						);
-						await Promise.race([migPromise, sleepAbortable(waitSliceMs, signal)]);
-						signal?.removeEventListener("abort", forwardAbort);
-						if (signal?.aborted) {
-							migAbort.abort();
-							await migPromise;
-							throw hotbedError(ErrorCode.Internal, "placement canceled");
-						}
-						if (!settled) {
-							// Keep transferring in the background and report live progress to
-							// `hotbed run` instead of sitting silent on "waiting for workspace
-							// placement" for minutes (#20684).
-							ctrl.waitUntil(
-								migPromise.then(() => {
-									if (migErr !== undefined) {
-										ctrl.releaseNodeClaim?.(mig.wsId);
-										ctrl.store.daemonLogs?.log(
-											DaemonLogLevel.WARN,
-											"automatic workspace migration failed in background; keeping workspace on source",
-											{
-												workspace: mig.wsId,
-												source: mig.sourceHost,
-												target: node.host,
-												err: fromUnknownError(migErr).message,
-											},
-											ctrl.now(),
-										);
-										return;
-									}
-									if (claimed.decision) {
-										ctrl.store.fleet.addPlacement(claimed.decision, ctrl.now());
-									}
-								}),
-							);
-							throw movingWorkspaceBusyError(mig.wsId, mig.sourceHost, node.host);
-						}
-						if (migErr !== undefined) {
-							throw migErr;
-						}
-					} else {
-						await migrateWorkspace(ctrl, mig.wsId, {
-							targetNode: node.view.node.id,
-							coldOnly: true,
-							signal,
-						});
+						throw movingWorkspaceBusyError(mig.wsId, mig.sourceHost, node.host);
+					}
+					if (migErr !== undefined) {
+						throw migErr;
 					}
 					if (claimed.decision) {
 						ctrl.store.fleet.addPlacement(claimed.decision, ctrl.now());
@@ -2031,6 +2021,7 @@ export function createWorkspaceService(
 		found: Workspace | undefined,
 		sourceView: ReadonlyNodeView | undefined,
 		unmovableWs?: ReadonlySet<string>,
+		explicit = false,
 	): MoveAssessment {
 		if (w.throwaway || !sourceView) return { kind: "unmovable" };
 		if (unmovableWs?.has(w.id)) return { kind: "unmovable" };
@@ -2053,6 +2044,8 @@ export function createWorkspaceService(
 			os: res?.os ?? "",
 			runtime: "vm",
 			sourceSite: sourceView.hb?.cladefsPeerSite ?? "",
+			exclusiveBytes: found?.exclusiveBytes ?? 0n,
+			explicit,
 			recentlyMoved:
 				ctrl.wasWorkspaceMigratedRecently?.(w.id, ctrl.now(), MIGRATION_COOLDOWN_MS) ?? false,
 		};
@@ -2200,7 +2193,13 @@ export function createWorkspaceService(
 							`workspace ${explicitWsId} is ${wsArch}, not --arch ${req.placement.arch}`,
 						).withSuggestion("drop --arch: -w selects the workspace");
 					}
-					const moveAssess = assessMovableWorkspace(targetRow, found, sourceView, unmovableWs);
+					const moveAssess = assessMovableWorkspace(
+						targetRow,
+						found,
+						sourceView,
+						unmovableWs,
+						true,
+					);
 					const structuralTarget = moveAssess.kind !== "unmovable" ? moveAssess.target : null;
 					const eff = req.placement
 						? clone(PlacementSchema, req.placement)

@@ -264,8 +264,12 @@ func createQueuedWithWait(ctx context.Context, d deps, ws hotbedv1connect.Worksp
 		ae := api.FromConnect(err)
 		if ae.Code == api.CodeNodesBusy {
 			if queueWait < 0 {
+				suggestion := "no node currently has room to create and sync a workspace for --detach: retry once a node frees up, or drop --detach and pass --wait 60m to wait for capacity (hotbed node show says what holds a node)"
+				if strings.HasPrefix(ae.Message, "moving workspace ") {
+					suggestion = "wait for the workspace to finish moving and retry, drop --detach to wait automatically, or pass --fork to start in a fresh workspace"
+				}
 				out := api.Errorf(api.CodeNodesBusy, "%s", ae.Message).
-					WithSuggestion("no node currently has room to create and sync a workspace for --detach: retry once a node frees up, or drop --detach and pass --wait 60m to wait for capacity (hotbed node show says what holds a node)")
+					WithSuggestion(suggestion)
 				out.Retryable = true
 				return nil, out
 			}

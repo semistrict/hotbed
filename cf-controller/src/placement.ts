@@ -29,6 +29,13 @@ const MOVE_COST = 0.3;
 // over the WAN, so minor CPU noise does not bounce workspaces across it while
 // genuinely overloaded/memory-full nodes still shed work cleanly.
 const CROSS_SITE_MOVE_COST = 0.25;
+// Maximum exclusive workspace size for implicit (non-`-w`) automatic cold
+// migration. Larger workspaces (e.g. a 30 GiB Bazel/Chromium workspace) take
+// minutes to copy and hit cladefs's 5m pre-copy deadline over WAN links, where
+// forking a warm base on the target node takes seconds (#20731). Explicit `-w`
+// and `hotbed workspace migrate` are not capped here.
+export const AUTO_CROSS_SITE_MOVE_MAX_BYTES = 4n * 1024n * 1024n * 1024n;
+export const AUTO_SAME_SITE_MOVE_MAX_BYTES = 8n * 1024n * 1024n * 1024n;
 // Anti-ping-pong hysteresis applied for MIGRATION_COOLDOWN_MS after a workspace
 // completes a migration so it does not bounce back and forth on every command.
 export const MIGRATION_COOLDOWN_MS = 5 * 60_000;
@@ -137,6 +144,10 @@ export interface MovableWorkspace {
 	runtime: "vm" | "cladefs";
 	/** Its node's cladefsPeerSite (empty when unspecified). */
 	sourceSite: string;
+	/** Exclusive bytes held by this workspace's disk cell (0 when unknown). */
+	exclusiveBytes?: bigint;
+	/** True when the caller explicitly named this workspace (`-w`), bypassing automatic size caps. */
+	explicit?: boolean;
 	/** True when this workspace completed a migration within MIGRATION_COOLDOWN_MS. */
 	recentlyMoved?: boolean;
 }
@@ -148,13 +159,23 @@ export interface MovableWorkspace {
 export function canReceiveMove(nv: ReadonlyNodeView, m: MovableWorkspace): boolean {
 	if (nv.node.id === m.sourceNodeId || nv.hb?.cladefsStore?.mismatch) return false;
 	const res = nv.hb?.resources ?? nv.node.resources;
-	return (
-		res !== undefined &&
-		res.arch === m.arch &&
-		(!m.os || !res.os || res.os === m.os) &&
-		res.runtimes.includes(m.runtime) &&
-		res.capabilities.includes("move")
-	);
+	if (
+		res === undefined ||
+		res.arch !== m.arch ||
+		(m.os && res.os && res.os !== m.os) ||
+		!res.runtimes.includes(m.runtime) ||
+		!res.capabilities.includes("move")
+	) {
+		return false;
+	}
+	if (!m.explicit && (m.exclusiveBytes ?? 0n) > 0n) {
+		const sourceSite = m.sourceSite.trim();
+		const targetSite = nv.hb?.cladefsPeerSite?.trim() ?? "";
+		const crossSite = Boolean(sourceSite && targetSite && sourceSite !== targetSite);
+		const maxBytes = crossSite ? AUTO_CROSS_SITE_MOVE_MAX_BYTES : AUTO_SAME_SITE_MOVE_MAX_BYTES;
+		if (m.exclusiveBytes! > maxBytes) return false;
+	}
+	return true;
 }
 
 export interface Candidate {
