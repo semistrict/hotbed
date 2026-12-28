@@ -112,12 +112,13 @@ func (b *VMBackend) copyInVM(ctx context.Context, vmID string, root, from, to cl
 	}
 	vcpus, memMiB := b.buildVMSize()
 	inst, err := b.mgr.Start(ctx, vm.LaunchSpec{
-		ID:            vmID,
-		CellHostPath:  root.CellID(),
-		CladefsVMSock: b.currentStore().VMSock(),
-		VCPUs:         min(vcpus, copyVCPUs),
-		MemMiB:        min(memMiB, copyMemMiB),
-		DisableNet:    true,
+		ID:               vmID,
+		CellHostPath:     root.CellID(),
+		CladefsVMSock:    b.currentStore().VMSock(),
+		VCPUs:            min(vcpus, copyVCPUs),
+		MemMiB:           min(memMiB, copyMemMiB),
+		DisableNet:       true,
+		DisableNestedKVM: true,
 		Disks: []vm.Disk{
 			// Not read-only: a VM that died may have left its log to replay,
 			// which mounting the disk does.

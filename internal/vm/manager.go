@@ -64,10 +64,11 @@ type Instance struct {
 	MemoryCell        string
 	MemoryBackendSock string
 	// VCPUs and MemMiB are the size it booted at, as its guest sees it.
-	VCPUs       int
-	MemMiB      int
-	NestedKVM   bool
-	CPUTemplate string
+	VCPUs            int
+	MemMiB           int
+	NestedKVM        bool
+	DisableNestedKVM bool
+	CPUTemplate      string
 	// BenchCPUs is the measurement CPUs it booted pinned to, "" for none
 	// (LaunchSpec.BenchCPUs).
 	BenchCPUs string
@@ -122,6 +123,7 @@ type vmMeta struct {
 	VCPUs             int       `json:"vcpus,omitempty"`
 	MemMiB            int       `json:"memMiB,omitempty"`
 	NestedKVM         bool      `json:"nestedKvm,omitempty"`
+	DisableNestedKVM  bool      `json:"disableNestedKvm,omitempty"`
 	CPUTemplate       string    `json:"cpuTemplate,omitempty"`
 	BenchCPUs         string    `json:"benchCPUs,omitempty"`
 	DisablePauseExits bool      `json:"disablePauseExits,omitempty"`
@@ -361,8 +363,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		return nil, fmt.Errorf("vm %s: %w", spec.ID, err)
 	}
 	_, m.starting[spec.ID] = cfg.size(LaunchSpec{MemMiB: spec.MemMiB})
-	nested := m.vmmRequiresNested(cfg)
-	if !nested {
+	nested := !spec.DisableNestedKVM && m.vmmRequiresNested(cfg)
+	countNonNested := !nested && !spec.DisableNestedKVM
+	if countNonNested {
 		m.nonNestedStarts++
 	}
 	cid := m.allocCIDLocked(spec.ID)
@@ -374,7 +377,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	defer func() {
 		if !startedOK {
 			m.mu.Lock()
-			if !nested {
+			if countNonNested {
 				m.nonNestedStarts--
 			}
 			delete(m.starting, spec.ID)
@@ -398,6 +401,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	now := time.Now().UTC()
 	meta := vmMeta{
 		NestedKVM:         nested,
+		DisableNestedKVM:  spec.DisableNestedKVM,
 		ID:                spec.ID,
 		UnitName:          mach.Unit,
 		CellPath:          spec.CellHostPath,
@@ -513,6 +517,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 
 	inst := &Instance{
 		NestedKVM:         nested,
+		DisableNestedKVM:  spec.DisableNestedKVM,
 		ID:                spec.ID,
 		UnitName:          mach.Unit,
 		Dir:               mach.Dir,
@@ -541,7 +546,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		"prepare", boot.Prepare, "launch", boot.Launch, "guest", boot.Guest, "health_checks", boot.HealthChecks)
 	m.mu.Lock()
 	m.instances[spec.ID] = inst
-	if !nested {
+	if countNonNested {
 		m.nonNestedStarts--
 	}
 	delete(m.starting, spec.ID)
@@ -840,6 +845,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 
 		inst := &Instance{
 			NestedKVM:         meta.NestedKVM,
+			DisableNestedKVM:  meta.DisableNestedKVM,
 			ID:                meta.ID,
 			UnitName:          meta.UnitName,
 			Dir:               vmDir,

@@ -298,7 +298,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		RootDaxWindowBytes: daxWindow,
 		Balloon:            true,
 		// Linux needs a machined build supporting bounded nesting.
-		NestedVirtualization: cfg.requiresNestedVirtualization(goos, runtime.GOARCH),
+		NestedVirtualization: !spec.DisableNestedKVM && cfg.requiresNestedVirtualization(goos, runtime.GOARCH),
 		DisablePauseExits:    spec.DisablePauseExits,
 	}
 	if goos == "linux" && cfg.CPUTemplate != "" {
@@ -989,6 +989,9 @@ func (m *Manager) GuestKVM() bool {
 		return false
 	}
 	for _, inst := range m.instances {
+		if inst.DisableNestedKVM {
+			continue
+		}
 		if !inst.NestedKVM {
 			return false
 		}

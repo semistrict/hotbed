@@ -314,6 +314,32 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 			t.Fatal("native Linux VM lost requested KVM")
 		}
 	})
+	t.Run("DisableNestedKVM omits nested virtualization on NestedKVM hosts (#20683)", func(t *testing.T) {
+		fc := newFakeMachinedClient()
+		vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemoryCells{}, t.TempDir()))
+		dir := t.TempDir()
+		t.Cleanup(func() { vmm.stopConsole("hotbed-vm-copy-ws") })
+		_, err := vmm.Boot(ctx, Machine{ID: "copy-ws", Unit: "hotbed-vm-copy-ws", Dir: dir, ConsoleLog: filepath.Join(dir, "console.log")},
+			LaunchSpec{
+				ID:               "copy-ws",
+				CellHostPath:     "0/1",
+				VCPUs:            2,
+				MemMiB:           2048,
+				DisableNet:       true,
+				DisableNestedKVM: true,
+				Disks: []Disk{
+					{Tag: "from", CellHostPath: "0/2"},
+					{Tag: "to", CellHostPath: "0/3"},
+				},
+			},
+			Config{KernelPath: kernelPath, GuestdBin: guestdPath, NestedKVM: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fc.createReqs[0].GetSpec().GetNestedVirtualization() {
+			t.Fatal("helper VM with DisableNestedKVM requested NestedVirtualization")
+		}
+	})
 	t.Run("a VM for nested guests boots without exits at PAUSE, or not at all", func(t *testing.T) {
 		boot := func(fc *fakeMachinedClient, id string, disable bool) error {
 			vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemoryCells{}, t.TempDir()))
@@ -725,8 +751,9 @@ func TestGuestKVMReloadWaitsForLegacyBoots(t *testing.T) {
 	}
 	delete(m.instances, "old")
 	m.instances["new"] = &Instance{NestedKVM: true}
+	m.instances["copy-ws"] = &Instance{NestedKVM: false, DisableNestedKVM: true}
 	if !m.GuestKVM() {
-		t.Fatal("missing after legacy guest shutdown")
+		t.Fatal("missing after legacy guest shutdown (helper VM with DisableNestedKVM must not suppress GuestKVM)")
 	}
 	m.UpdateConfig(Config{})
 	if m.GuestKVM() {

@@ -137,7 +137,7 @@ func TestSnapshotCopiesOntoAForkOfTheOrigin(t *testing.T) {
 	}
 	c := copies[0]
 	root := cellNumber(t, c.CellHostPath)
-	if !c.DisableNet || c.VCPUs > copyVCPUs || c.MemMiB > copyMemMiB || len(c.Disks) != 2 ||
+	if !c.DisableNet || !c.DisableNestedKVM || c.VCPUs > copyVCPUs || c.MemMiB > copyMemMiB || len(c.Disks) != 2 ||
 		c.Disks[0] != (vm.Disk{Tag: copyFrom, CellHostPath: cladefs.FormatCellID(1, cell.GetCell())}) ||
 		c.Disks[1] != (vm.Disk{Tag: copyTo, CellHostPath: cladefs.FormatCellID(1, kept.SnapCell.GetCell())}) {
 		t.Fatalf("copied in %+v, want from cell %d to %d", c, cell.GetCell(), kept.SnapCell.GetCell())

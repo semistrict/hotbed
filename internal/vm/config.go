@@ -151,6 +151,12 @@ type LaunchSpec struct {
 	// host those exits let another vCPU run where one spins on a lock whose
 	// holder is not running.
 	DisablePauseExits bool
+	// DisableNestedKVM boots this VM without nested virtualization even on
+	// hosts where Config.NestedKVM is enabled. Used for internal helper VMs
+	// (such as copyInVM, which attaches three cladefs disks whose combined DAX
+	// windows exceed Linux machined's 512 GiB nested-virtualization cap) and
+	// does not suppress Manager.GuestKVM advertising for workspace VMs (#20683).
+	DisableNestedKVM bool
 }
 
 // Disk is a cell attached to a VM beside its root.
