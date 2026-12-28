@@ -121,7 +121,7 @@ func (e *Engine) restartHoldLocked() restartHold {
 		if w.vmRetiring {
 			h.retiring++
 		}
-		if w.migrating || w.migrationWaiters > 0 {
+		if w.migrating && !w.movedAway() || w.migrationWaiters > 0 {
 			h.migrations++
 		}
 		if w.releasing {

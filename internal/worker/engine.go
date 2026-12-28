@@ -77,8 +77,12 @@ const (
 	// sit idle waiting for Finalize/Abort before the worker clears its stale
 	// migration lock without re-fencing.
 	staleFrozenMigrationAfter = 3 * time.Minute
-	keepEnded                 = 2 * time.Minute
-	keepReleased              = 10 * time.Minute
+	// stalePreCopyAfter is the same while the target may be copying its cells
+	// ahead, which this worker does not see: a little more than the controller
+	// has it copy for (MIGRATION_PRECOPY_TIMEOUT_MS in migration.ts).
+	stalePreCopyAfter = 16 * time.Minute
+	keepEnded         = 2 * time.Minute
+	keepReleased      = 10 * time.Minute
 	// keepProfiles is how long a command's profile file stays when the
 	// controller may lack it: as long as the controller keeps history.
 	keepProfiles = 30 * 24 * time.Hour
@@ -367,6 +371,7 @@ type Engine struct {
 	baseImagesMu sync.Mutex
 	baseImages   map[string]string
 	workspaces   map[string]*workspace
+	importing    map[string]bool // workspaces whose ImportWorkspaceMigration is under way
 	commands     map[string]*command
 	projectSteps map[string]*pb.ProjectSteps
 	usage        *pb.NodeUsage
@@ -589,21 +594,20 @@ type workspace struct {
 	// snapshotDone closes when it finishes. Guarded by e.mu.
 	snapshotting bool
 	snapshotDone chan struct{}
-	// migrating says a cross-node workspace migration is in flight on this
-	// worker; migrationFrozen is true once cutover has begun (blocking new
-	// commands/syncs/writes until FinalizeWorkspaceMigration or
-	// AbortWorkspaceMigration), while migrationVMFrozen is true only when the
-	// Firecracker VM itself was actually suspended with its root cell released
-	// by FreezeForMigration and therefore needs AbortFrozenMigration on abort.
-	// migrationOp is true while a migration RPC is actively executing, and
-	// migratingSince records when the last migration step started/finished so
-	// reapStaleMigrations can abort migrations orphaned by a controller reset.
+	// migrating says w is moving to another node, or has yet to go on after
+	// it moved here: nothing new starts in it. migrationCopying says the
+	// target may copy its cells ahead. migrationFrozen says its cutover has
+	// begun: nothing changes it any more, and its commands are not looked at.
+	// migrationCut says that has got as far as its VM and cells
+	// (rec.Suspended, rec.Move). migrationOps counts the steps under way, and
+	// migratingSince is when one last began or ended (reapStaleMigrations).
 	// Guarded by e.mu.
 	migrating         bool
 	migrationColdOnly bool
+	migrationCopying  bool
 	migrationFrozen   bool
-	migrationVMFrozen bool
-	migrationOp       bool
+	migrationCut      bool
+	migrationOps      int
 	migratingSince    time.Time
 	// baseRequiresSteps says its project had setup steps when it forked, so
 	// auto-capture refuses it while it has none of them (rec.StepHashes): an
@@ -818,6 +822,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		baseBuilds:       map[string]*pb.BaseBuildRecord{},
 		baseImages:       map[string]string{},
 		workspaces:       map[string]*workspace{},
+		importing:        map[string]bool{},
 		commands:         map[string]*command{},
 		projectSteps:     map[string]*pb.ProjectSteps{},
 		usage:            &pb.NodeUsage{},
@@ -877,9 +882,9 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		e.resources.Runtimes = b.Runtimes()
 		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume", "base-image", CapOutputFilter, CapOutputKeep}
 		if cfg.VM != nil {
-			e.resources.Capabilities = append(e.resources.Capabilities, "cold-migrate")
-			if cfg.VM.SupportsLiveMigration() {
-				e.resources.Capabilities = append(e.resources.Capabilities, "live-migrate")
+			e.resources.Capabilities = append(e.resources.Capabilities, "move")
+			if cfg.VM.CanSuspend() {
+				e.resources.Capabilities = append(e.resources.Capabilities, "move-running")
 				e.resources.CpuTemplate = cfg.VM.CPUTemplate()
 			}
 		}
@@ -925,6 +930,10 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	for _, c := range e.commands {
 		// A guest command that ran on as the worker restarted is the guest
 		// executor's again, its log pumped on from where it was.
+		// One of a workspace that is frozen is once it goes on.
+		if w := e.workspaces[c.cmd().WorkspaceId]; w != nil && w.migrationFrozen {
+			continue
+		}
 		if started(c.cmd().State) && e.runsInGuest(c) {
 			if lp, lerr := e.logPath(c.cmd().Id); lerr == nil {
 				e.guest.register(e.ref(c), lp)
@@ -1022,6 +1031,10 @@ func (e *Engine) load() error {
 		// none is taken for fresh: the next command boots its own.
 		e.workspaces[r.Workspace.Id] = &workspace{rec: r, vmUsed: r.Workspace.Runtime == runtime.KindVM,
 			vmMeasured: e.cfg.VM != nil && e.cfg.VM.MeasuredVM(r.Workspace.Id)}
+		if len(r.Move) > 0 || r.Suspended != nil {
+			// The next step settles whether it goes on here.
+			e.workspaces[r.Workspace.Id].freezeLocked(time.Time{})
+		}
 		if r.Workspace.Runtime == runtime.KindHost {
 			e.hostWorkspaces.Store(r.Workspace.Id, struct{}{})
 		}

@@ -397,6 +397,7 @@ Explicitly upgrade host cladefs components (cladefsd, firecracker, guest kernel)
 | `--force` |  | Restart cladefsd even when installed binaries already match the configured SHA-256. |
 | `--dry-run` |  | Stage and verify artifacts and report active work without terminating commands or restarting cladefsd. |
 | `--wipe-data` |  | Wipe all cladefs data for a breaking storage/protocol format upgrade: pre-stage artifacts on every online node, stop machined and wipe local cladefs disks on every online node simultaneously, wipe the shared R2 cladefs bucket and controller cladefs metadata, then install and start machined cleanly across the fleet. When a single node is named, only that node's local cladefs disks and caches are wiped. |
+| `--stop-only` |  | Stop machined and wipe local cladefs disks after staging and installing configured binaries, leaving machined stopped and admission held without wiping the shared R2 bucket or controller cladefs metadata. Used for in-place bucket conversions (`cladefsctl sweep-storage`), followed by `hotbed system upgrade --force` to restart machined. |
 
 ## `poll`
 

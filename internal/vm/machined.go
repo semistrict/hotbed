@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -748,175 +749,86 @@ func (d *Machined) Sweep(ctx context.Context, _ map[string]bool) {
 	}
 }
 
-// SupportsLiveMigration reports whether this Machined instance is wired with a
-// MemoryCellMigrator and socket directory for live cross-node migration.
-func (d *Machined) SupportsLiveMigration(Config) bool {
-	if d.memCells == nil || d.memSockDir == "" {
-		return false
+// CanSuspend reports whether d keeps its VMs' memory in cells.
+func (d *Machined) CanSuspend(Config) bool { return d.memCells != nil && d.memSockDir != "" }
+
+func (d *Machined) SaveMemory(ctx context.Context, m Machine) error {
+	if _, err := d.pausedState(ctx, m); err != nil {
+		return err
 	}
-	_, ok := d.memCells.(MemoryCellMigrator)
-	return ok
+	return d.Unsuspend(ctx, m)
 }
 
-func (d *Machined) PromoteMemoryCell(ctx context.Context, cellID string, token uint64) error {
-	mig, ok := d.memCells.(MemoryCellMigrator)
-	if !ok {
-		return ErrLiveMigrationUnsupported
-	}
-	return mig.PromoteMemoryCell(ctx, cellID, token)
+func (d *Machined) Suspend(ctx context.Context, m Machine) ([]byte, error) {
+	return d.pausedState(ctx, m)
 }
 
-func (d *Machined) SyncMemoryCell(ctx context.Context, cellID string) error {
-	mig, ok := d.memCells.(MemoryCellMigrator)
-	if !ok {
-		return ErrLiveMigrationUnsupported
-	}
-	return mig.SyncMemoryCell(ctx, cellID)
-}
-
-func (d *Machined) PreCopySnapshot(ctx context.Context, m Machine, _ Booted) (PersistedMemory, error) {
+// pausedState pauses m, writes its memory to its cell and returns its state.
+// It has m run on if it fails.
+func (d *Machined) pausedState(ctx context.Context, m Machine) (state []byte, err error) {
 	if _, err := d.client.PauseMachine(ctx, &machinedv1.PauseMachineRequest{Name: m.Unit}); err != nil {
-		return PersistedMemory{}, fmt.Errorf("vm %s: pause for pre-copy: %w", m.ID, err)
+		return nil, fmt.Errorf("vm %s: pause: %w", m.ID, err)
 	}
-	snapPath := migrationStatePath(d.memSockDir, m.Dir, m.ID, "precopy")
-	removeMachinedSnapshot(snapPath)
-	resp, snapErr := d.client.SnapshotMachine(ctx, &machinedv1.SnapshotMachineRequest{
-		Name:         m.Unit,
-		SnapshotPath: snapPath,
-		ForMigration: true,
-	})
-	removeMachinedSnapshot(snapPath)
-	_, resumeErr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit})
-	if snapErr != nil {
-		if resumeErr != nil {
-			slog.Error("resume VM after failed pre-copy snapshot", "vm", m.ID, "err", resumeErr)
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, d.Unsuspend(context.WithoutCancel(ctx), m))
 		}
-		return PersistedMemory{}, fmt.Errorf("vm %s: pre-copy snapshot: %w", m.ID, snapErr)
+	}()
+	snap := suspendStatePath(d.memSockDir, m.ID)
+	defer removeMachinedSnapshot(snap)
+	// ForMigration makes no version of the disk, and makes its last commits
+	// local, which a move takes along.
+	if _, err := d.client.SnapshotMachine(ctx, &machinedv1.SnapshotMachineRequest{Name: m.Unit, SnapshotPath: snap, ForMigration: true}); err != nil {
+		return nil, fmt.Errorf("vm %s: save its memory and state: %w", m.ID, err)
 	}
-	if resumeErr != nil {
-		return PersistedMemory{}, fmt.Errorf("vm %s: resume after pre-copy snapshot: %w", m.ID, resumeErr)
+	vmState, err := os.ReadFile(snap)
+	if err != nil {
+		return nil, fmt.Errorf("vm %s: read its saved state: %w", m.ID, err)
 	}
-	return persistedMemoryFromSnapshot(resp), nil
+	meta, err := os.ReadFile(snap + machinedMetaSuffix)
+	if err != nil {
+		return nil, fmt.Errorf("vm %s: read its saved state: %w", m.ID, err)
+	}
+	return packMachinedSnapshot(vmState, meta), nil
 }
 
-func (d *Machined) FreezeForMigration(ctx context.Context, m Machine, _ Booted) (FrozenVMState, error) {
-	if _, err := d.client.PauseMachine(ctx, &machinedv1.PauseMachineRequest{Name: m.Unit}); err != nil {
-		return FrozenVMState{}, fmt.Errorf("vm %s: pause for migration: %w", m.ID, err)
-	}
-	snapPath := migrationStatePath(d.memSockDir, m.Dir, m.ID, "migrate")
-	removeMachinedSnapshot(snapPath)
-	resp, err := d.client.SnapshotMachine(ctx, &machinedv1.SnapshotMachineRequest{
-		Name:         m.Unit,
-		SnapshotPath: snapPath,
-		ForMigration: true,
-	})
-	if err != nil {
-		removeMachinedSnapshot(snapPath)
-		if _, rerr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit}); rerr != nil {
-			slog.Error("resume VM after failed migration snapshot", "vm", m.ID, "err", rerr)
-		}
-		return FrozenVMState{}, fmt.Errorf("vm %s: migration snapshot: %w", m.ID, err)
-	}
-	stateBytes, err := os.ReadFile(snapPath)
-	var metaBytes []byte
-	if err == nil {
-		metaBytes, err = os.ReadFile(snapPath + machinedMetaSuffix)
-		if errors.Is(err, os.ErrNotExist) {
-			metaBytes, err = nil, nil
-		}
-	}
-	removeMachinedSnapshot(snapPath)
-	if err != nil {
-		if _, rerr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit}); rerr != nil {
-			slog.Error("resume VM after reading migration state failed", "vm", m.ID, "err", rerr)
-		}
-		return FrozenVMState{}, fmt.Errorf("vm %s: read migration snapshot state: %w", m.ID, err)
-	}
-	if _, err := d.client.ReleaseMachineCells(ctx, &machinedv1.ReleaseMachineCellsRequest{Name: m.Unit}); err != nil {
-		if _, rerr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit}); rerr != nil {
-			slog.Error("resume VM after ReleaseMachineCells failed", "vm", m.ID, "err", rerr)
-		}
-		return FrozenVMState{}, fmt.Errorf("vm %s: release root cell on paused VM: %w", m.ID, err)
-	}
-	return FrozenVMState{
-		VMStateBytes: packMachinedSnapshot(stateBytes, metaBytes),
-		Memory:       persistedMemoryFromSnapshot(resp),
-	}, nil
-}
-
-func (d *Machined) AbortFrozenMigration(ctx context.Context, m Machine, _ Booted) error {
-	if _, err := d.client.ReopenMachineCells(ctx, &machinedv1.ReopenMachineCellsRequest{Name: m.Unit}); err != nil {
-		return fmt.Errorf("vm %s: reopen root cell on abort: %w", m.ID, err)
-	}
+func (d *Machined) Unsuspend(ctx context.Context, m Machine) error {
 	if _, err := d.client.ResumeMachine(ctx, &machinedv1.ResumeMachineRequest{Name: m.Unit}); err != nil {
-		return fmt.Errorf("vm %s: resume VM on abort: %w", m.ID, err)
+		return fmt.Errorf("vm %s: run on: %w", m.ID, err)
 	}
 	return nil
 }
 
-func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreSpec, cfg Config) (Booted, error) {
-	if len(spec.VMStateBytes) == 0 {
-		return Booted{}, fmt.Errorf("vm %s: RestoreSpec.VMStateBytes is empty", m.ID)
-	}
+func (d *Machined) Resume(ctx context.Context, m Machine, spec ResumeSpec, cfg Config) (Booted, error) {
 	tenant, cell, ok := cladefs.ParseCellID(spec.CellHostPath)
 	if !ok {
 		return Booted{}, fmt.Errorf("vm %s: %q is no cell ID (TENANT/CELL)", m.ID, spec.CellHostPath)
 	}
-	memMig, ok := d.memCells.(MemoryCellMigrator)
-	if !ok || d.memSockDir == "" {
-		return Booted{}, fmt.Errorf("vm %s: %w (no MemoryCellMigrator)", m.ID, ErrLiveMigrationUnsupported)
-	}
-
-	var memCell, memSock, statePath string
-	freeResources := func() {
-		if statePath != "" {
-			removeMachinedSnapshot(statePath)
-		}
-		wakeAndRemoveMemorySock(memSock)
-		if memCell != "" {
-			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteMemCellTimeout)
-			d.deleteMemoryCell(cctx, m.ID, memCell)
-			cancel()
-		}
-	}
-
-	// Stage snapshot files and stop any prior machine BEFORE serving the
-	// one-shot memory backend socket so disk writes or teardown never burn
-	// memoryBackendConnectDeadline (#19079).
-	statePath = migrationStatePath(d.memSockDir, m.Dir, m.ID, "restore")
-	stateBytes, metaBytes := unpackMachinedSnapshot(spec.VMStateBytes)
-	if err := os.WriteFile(statePath, stateBytes, 0o644); err != nil {
-		freeResources()
-		return Booted{}, fmt.Errorf("vm %s: write restore state: %w", m.ID, err)
-	}
-	if len(metaBytes) > 0 {
-		if err := os.WriteFile(statePath+machinedMetaSuffix, metaBytes, 0o644); err != nil {
-			freeResources()
-			return Booted{}, fmt.Errorf("vm %s: write restore snapshot metadata: %w", m.ID, err)
-		}
-	}
-
-	if err := d.Stop(ctx, m.Unit); err != nil {
-		freeResources()
-		return Booted{}, fmt.Errorf("vm %s: remove old machine before restore: %w", m.ID, err)
-	}
-
-	var err error
-	memCell, err = memMig.ForkMemoryVersion(ctx, spec.MemTenant, spec.MemCell, spec.MemVersion)
+	vmState, meta, err := unpackMachinedSnapshot(spec.State)
 	if err != nil {
-		freeResources()
-		return Booted{}, fmt.Errorf("vm %s: fork memory version %d/%d@%d: %w", m.ID, spec.MemTenant, spec.MemCell, spec.MemVersion, err)
+		return Booted{}, fmt.Errorf("vm %s: %w", m.ID, err)
 	}
-	memSock = memoryBackendSocketPath(d.memSockDir, m.ID)
+
+	// All that takes time comes before the memory is served, as its one-shot
+	// socket waits only memoryBackendConnectDeadline for the VM (#19079).
+	snap := suspendStatePath(d.memSockDir, m.ID)
+	defer removeMachinedSnapshot(snap)
+	if err := errors.Join(os.WriteFile(snap, vmState, 0o600), os.WriteFile(snap+machinedMetaSuffix, meta, 0o600)); err != nil {
+		return Booted{}, fmt.Errorf("vm %s: write its saved state: %w", m.ID, err)
+	}
+	if err := d.Stop(ctx, m.Unit); err != nil {
+		return Booted{}, fmt.Errorf("vm %s: remove its old machine: %w", m.ID, err)
+	}
+	memSock := memoryBackendSocketPath(d.memSockDir, m.ID)
 	_ = os.Remove(memSock)
-	if err := memMig.ServeMemoryCell(ctx, memCell, memSock, memoryBackendConnectDeadline); err != nil {
-		freeResources()
-		return Booted{}, fmt.Errorf("vm %s: serve forked memory cell %s: %w", m.ID, memCell, err)
+	if err := d.memCells.ServeMemoryCell(ctx, spec.MemoryCell, memSock, memoryBackendConnectDeadline); err != nil {
+		wakeAndRemoveMemorySock(memSock)
+		return Booted{}, fmt.Errorf("vm %s: serve its memory cell %s: %w", m.ID, spec.MemoryCell, err)
 	}
 
 	req := &machinedv1.RestoreMachineRequest{
 		Name:                m.Unit,
-		SnapshotPath:        statePath,
+		SnapshotPath:        snap,
 		MemoryBackendSocket: memSock,
 		Root:                &machinedv1.Cell{Tenant: tenant, Cell: cell},
 		VsockListenPorts:    guestd.HostBridgePorts(),
@@ -927,39 +839,20 @@ func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreS
 		req.Network = machinedDefaultNetwork()
 	}
 	restored, err := d.client.RestoreMachine(ctx, req)
-	removeMachinedSnapshot(statePath)
-	statePath = ""
 	if err != nil {
-		freeResources()
-		return Booted{}, fmt.Errorf("vm %s: restore machine: %w", m.ID, err)
+		wakeAndRemoveMemorySock(memSock)
+		return Booted{}, fmt.Errorf("vm %s: restore its machine: %w", m.ID, err)
 	}
 	d.copyConsole(m)
 	rm := restored.GetMachine()
-	vcpus := spec.VCPUs
-	if vcpus <= 0 {
-		vcpus = int(rm.GetSpec().GetVcpus())
-	}
-	memMiB := spec.MemMiB
-	if memMiB <= 0 {
-		memMiB = int(rm.GetSpec().GetMemoryBytes() >> 20)
-	}
 	return Booted{
 		VsockUDS:          rm.GetVsockSocket(),
-		MemoryCell:        memCell,
+		MemoryCell:        spec.MemoryCell,
 		MemoryBackendSock: memSock,
-		VCPUs:             vcpus,
-		MemMiB:            memMiB,
+		VCPUs:             cmp.Or(spec.VCPUs, int(rm.GetSpec().GetVcpus())),
+		MemMiB:            cmp.Or(spec.MemMiB, int(rm.GetSpec().GetMemoryBytes()>>20)),
 		CPUTemplate:       cmp.Or(rm.GetSpec().GetCpuTemplate(), spec.CPUTemplate),
 	}, nil
-}
-
-func persistedMemoryFromSnapshot(resp *machinedv1.SnapshotMachineResponse) PersistedMemory {
-	return PersistedMemory{
-		Tenant:    resp.GetMemoryTenant(),
-		Cell:      resp.GetMemoryCell(),
-		Version:   resp.GetMemoryVersion(),
-		Ephemeral: resp.GetMemoryEphemeral(),
-	}
 }
 
 // machinedMetaSuffix is the snapshot metadata sidecar written beside every
@@ -976,34 +869,22 @@ func removeMachinedSnapshot(snapPath string) {
 	_ = os.Remove(snapPath + machinedMetaSuffix)
 }
 
-// packMachinedSnapshot bundles Firecracker's vmstate binary and machined's
-// .machined-meta.json sidecar into a single MigratedVM.vm_state_bytes blob so
-// cross-node restore receives both without changing the wire protocol.
-func packMachinedSnapshot(stateBytes, metaBytes []byte) []byte {
-	if len(metaBytes) == 0 {
-		return stateBytes
-	}
-	out := make([]byte, len(machinedSnapshotMagic)+4+len(metaBytes)+len(stateBytes))
-	n := copy(out, machinedSnapshotMagic)
-	binary.BigEndian.PutUint32(out[n:n+4], uint32(len(metaBytes)))
-	n += 4
-	n += copy(out[n:], metaBytes)
-	copy(out[n:], stateBytes)
+// packMachinedSnapshot puts the VMM's state and machined's sidecar in one
+// SuspendedVM.State.
+func packMachinedSnapshot(vmState, meta []byte) []byte {
+	out := slices.Concat(machinedSnapshotMagic, binary.BigEndian.AppendUint32(nil, uint32(len(meta))), meta, vmState)
 	return out
 }
 
-// unpackMachinedSnapshot extracts the vmstate binary and optional
-// .machined-meta.json sidecar from a blob produced by packMachinedSnapshot
-// (passing raw legacy vmstate blobs through unchanged).
-func unpackMachinedSnapshot(blob []byte) (stateBytes, metaBytes []byte) {
-	hdr := len(machinedSnapshotMagic) + 4
-	if len(blob) >= hdr && bytes.Equal(blob[:len(machinedSnapshotMagic)], machinedSnapshotMagic) {
-		metaLen := int(binary.BigEndian.Uint32(blob[len(machinedSnapshotMagic):hdr]))
-		if metaLen >= 0 && hdr+metaLen <= len(blob) {
-			return blob[hdr+metaLen:], blob[hdr : hdr+metaLen]
+func unpackMachinedSnapshot(state []byte) (vmState, meta []byte, err error) {
+	rest, ok := bytes.CutPrefix(state, machinedSnapshotMagic)
+	if ok && len(rest) >= 4 {
+		n := uint64(binary.BigEndian.Uint32(rest))
+		if rest = rest[4:]; n <= uint64(len(rest)) {
+			return rest[n:], rest[:n], nil
 		}
 	}
-	return blob, nil
+	return nil, nil, errors.New("its saved state is not one of machined's")
 }
 
 // memoryBackendSocketPath returns a unique Unix socket path inside sockDir
@@ -1024,14 +905,10 @@ func memoryBackendSocketPath(sockDir, vmID string) string {
 	return filepath.Join(sockDir, fmt.Sprintf("mem-%s-%x.sock", b.String(), rnd))
 }
 
-func migrationStatePath(sockDir, vmDir, vmID, kind string) string {
-	dir := sockDir
-	if dir == "" {
-		dir = vmDir
-	}
-	var rnd [4]byte
-	_, _ = rand.Read(rnd[:])
-	return filepath.Join(dir, fmt.Sprintf("%s-%s-%x.state", kind, vmID, rnd))
+// suspendStatePath is where machined is to write, or read, vmID's saved state:
+// in sockDir, which it can reach.
+func suspendStatePath(sockDir, vmID string) string {
+	return filepath.Join(sockDir, fmt.Sprintf("suspend-%s-%s.state", vmID, rand.Text()[:8]))
 }
 
 // wakeAndRemoveMemorySock wakes cladefsd's ServeMemory accept loop immediately

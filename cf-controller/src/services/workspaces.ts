@@ -114,6 +114,7 @@ import { SAFE_SYNC_BUNDLE_ID_RE, syncBundleR2Key } from "../sync-bundles-route.t
 import { checkCommandDescription, newCommandId, newId } from "../ids.ts";
 import { DEFAULT_QUEUE_LIMIT_MS, queueExpiredError } from "../queue-limit.ts";
 import {
+	canReceiveMove,
 	buildCandidates,
 	buildPlacementDecision,
 	chooseCandidate,
@@ -143,7 +144,8 @@ import {
 	type WorkspaceRow,
 } from "../store/index.ts";
 import type { SharedBaseWithMeta } from "../store/cladefs.ts";
-import { hasPendingMigration, migrateWorkspace, reconcilePendingMigration } from "./migration.ts";
+import { migrateWorkspace, reconcilePendingMigration } from "./migration.ts";
+import { hasPendingMigration } from "./pending-migrations.ts";
 
 const DEFAULT_COMMAND_LIMIT = 50;
 const BASE_CAPTURE_MAX_AGE_MS = 6 * 3600_000;
@@ -1871,19 +1873,6 @@ export function createWorkspaceService(
 		);
 	}
 
-	// Structural check only: keep momentarily offline or tunnel-disconnected
-	// target nodes in scope so placement waits/retries transiently instead of
-	// dropping them and permanently refusing against a too-small source (#20288).
-	function canNodeReceiveMove(nv: ReadonlyNodeView, m: MovableWorkspace): boolean {
-		if (nv.node.id === m.sourceNodeId) return false;
-		if (nv.hb?.cladefsStore?.mismatch) return false;
-		const res = nv.hb?.resources ?? nv.node.resources;
-		if (!res || res.arch !== m.arch) return false;
-		if (m.os && res.os && res.os !== m.os) return false;
-		if (!res.runtimes.includes(m.runtime)) return false;
-		return res.capabilities.includes("cold-migrate") || res.capabilities.includes("live-migrate");
-	}
-
 	type MoveAssessment =
 		| { kind: "movable"; target: MovableWorkspace }
 		| {
@@ -1908,7 +1897,8 @@ export function createWorkspaceService(
 		if (sourceView.hb?.cladefsStore?.mismatch) return { kind: "unmovable" };
 		const res = sourceView.hb?.resources ?? sourceView.node.resources;
 		const caps = res?.capabilities ?? [];
-		if (!caps.includes("cold-migrate")) return { kind: "unmovable" };
+		if (!caps.includes("move")) return { kind: "unmovable" };
+		if (sourceView.hb && !sourceView.hb.cladefsPeerAddr) return { kind: "unmovable" };
 		const arch = found?.cladefsCell?.arch || res?.arch || "";
 		if (!arch) return { kind: "unmovable" };
 		const target: MovableWorkspace = {
@@ -1918,7 +1908,7 @@ export function createWorkspaceService(
 			arch,
 			os: res?.os ?? "",
 			runtime: "vm",
-			sourceSite: sourceView.hb?.cladefsPeerSite?.trim() || undefined,
+			sourceSite: sourceView.hb?.cladefsPeerSite ?? "",
 			recentlyMoved:
 				ctrl.wasWorkspaceMigratedRecently?.(w.id, ctrl.now(), MIGRATION_COOLDOWN_MS) ?? false,
 		};
@@ -2089,7 +2079,7 @@ export function createWorkspaceService(
 								`workspace ${explicitWsId} is on ${sourceHost}, not --node ${eff.node}`,
 							).withSuggestion("drop --node: -w says where it runs");
 						}
-						if (!canNodeReceiveMove(namedView, structuralTarget)) {
+						if (!canReceiveMove(namedView, structuralTarget)) {
 							const namedArch = namedView.hb?.resources?.arch ?? "";
 							if (namedArch && namedArch !== structuralTarget.arch) {
 								throw hotbedError(
@@ -2114,7 +2104,7 @@ export function createWorkspaceService(
 					if (moveAssess.kind === "movable") {
 						movableWithAge.push({ m: moveAssess.target, lastActiveAt: found?.lastActiveAt ?? 0n });
 						eligibleNvs = eligibleNvs.filter(
-							(nv) => nv.node.id === targetRow.node || canNodeReceiveMove(nv, moveAssess.target),
+							(nv) => nv.node.id === targetRow.node || canReceiveMove(nv, moveAssess.target),
 						);
 					} else if (moveAssess.kind === "transient") {
 						// Structurally movable workspace whose source is momentarily
@@ -2122,7 +2112,7 @@ export function createWorkspaceService(
 						// or busy: do not pin to sourceHost and permanently reject against
 						// a too-small source when a valid target exists (#20288).
 						const moveEligibleNvs = eligibleNvs.filter(
-							(nv) => nv.node.id === targetRow.node || canNodeReceiveMove(nv, moveAssess.target),
+							(nv) => nv.node.id === targetRow.node || canReceiveMove(nv, moveAssess.target),
 						);
 						const scopedMoveNvs = eff.node
 							? moveEligibleNvs.filter((nv) => nv.node.hostname === eff.node)
@@ -2728,6 +2718,14 @@ export function createWorkspaceService(
 				),
 		);
 	}
+
+	/** Refuses to anyone else what the controller asks of workers to move a workspace. */
+	const stepOfMove = (rpc: string) => (): never => {
+		throw hotbedError(
+			ErrorCode.NotAuthorized,
+			`WorkspaceService.${rpc} is an internal controller-to-worker RPC`,
+		).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
+	};
 
 	const impl: ServiceImpl<typeof WorkspaceService> = {
 		async createWorkspace(req, ctx) {
@@ -4435,54 +4433,15 @@ export function createWorkspaceService(
 			});
 		},
 
-		prepareWorkspaceMigration() {
-			throw hotbedError(
-				ErrorCode.NotAuthorized,
-				"WorkspaceService.PrepareWorkspaceMigration is an internal controller-to-worker RPC",
-			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
-		},
-
-		freezeWorkspaceMigration() {
-			throw hotbedError(
-				ErrorCode.NotAuthorized,
-				"WorkspaceService.FreezeWorkspaceMigration is an internal controller-to-worker RPC",
-			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
-		},
-
-		readKeptLog() {
-			throw hotbedError(
-				ErrorCode.NotAuthorized,
-				"WorkspaceService.ReadKeptLog is an internal controller-to-worker RPC",
-			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
-		},
-
-		writeKeptLog() {
-			throw hotbedError(
-				ErrorCode.NotAuthorized,
-				"WorkspaceService.WriteKeptLog is an internal controller-to-worker RPC",
-			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
-		},
-
-		importWorkspaceMigration() {
-			throw hotbedError(
-				ErrorCode.NotAuthorized,
-				"WorkspaceService.ImportWorkspaceMigration is an internal controller-to-worker RPC",
-			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
-		},
-
-		finalizeWorkspaceMigration() {
-			throw hotbedError(
-				ErrorCode.NotAuthorized,
-				"WorkspaceService.FinalizeWorkspaceMigration is an internal controller-to-worker RPC",
-			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
-		},
-
-		abortWorkspaceMigration() {
-			throw hotbedError(
-				ErrorCode.NotAuthorized,
-				"WorkspaceService.AbortWorkspaceMigration is an internal controller-to-worker RPC",
-			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
-		},
+		prepareWorkspaceMigration: stepOfMove("PrepareWorkspaceMigration"),
+		allowWorkspacePreCopy: stepOfMove("AllowWorkspacePreCopy"),
+		preCopyWorkspace: stepOfMove("PreCopyWorkspace"),
+		freezeWorkspaceMigration: stepOfMove("FreezeWorkspaceMigration"),
+		readKeptLog: stepOfMove("ReadKeptLog"),
+		writeKeptLog: stepOfMove("WriteKeptLog"),
+		importWorkspaceMigration: stepOfMove("ImportWorkspaceMigration"),
+		finalizeWorkspaceMigration: stepOfMove("FinalizeWorkspaceMigration"),
+		abortWorkspaceMigration: stepOfMove("AbortWorkspaceMigration"),
 	};
 
 	return {

@@ -722,11 +722,32 @@ service WorkspaceService {
   // providers' API hosts (EngineConfig.RelayHosts). Called only by the
   // controller (CloudService).
   rpc RelayCloudRequest(RelayCloudRequestRequest) returns (RelayCloudRequestResponse);
-  // Controller-to-worker live migration protocol RPCs (invoked only by the controller).
+  // The steps of MigrateWorkspace, which only the controller calls, in this
+  // order. The cells of the workspace (its disk and, if its VM runs, the VM's
+  // memory) go from the source's cladefsd to the target's, which copies them
+  // from there. Every step can be asked again. Until Import answers, or
+  // Abort says that cells moved, the workspace is the source's.
+  //
+  // PrepareWorkspaceMigration, of the source: it starts nothing new in the
+  // workspace from here on, and stops its VM if that is idle.
   rpc PrepareWorkspaceMigration(PrepareWorkspaceMigrationRequest) returns (PrepareWorkspaceMigrationResponse);
+  // AllowWorkspacePreCopy, of the source: the target may copy its cells while
+  // they are in use. PreCopyWorkspace, of the target, does so.
+  rpc AllowWorkspacePreCopy(AllowWorkspacePreCopyRequest) returns (AllowWorkspacePreCopyResponse);
+  rpc PreCopyWorkspace(PreCopyWorkspaceRequest) returns (PreCopyWorkspaceResponse);
+  // FreezeWorkspaceMigration, of the source: it suspends the VM and offers the
+  // cells to the target. After an Abort that said that cells moved, it offers
+  // those that did not again.
   rpc FreezeWorkspaceMigration(FreezeWorkspaceMigrationRequest) returns (FreezeWorkspaceMigrationResponse);
+  // ImportWorkspaceMigration, of the target: it takes the cells and has the VM
+  // go on.
   rpc ImportWorkspaceMigration(ImportWorkspaceMigrationRequest) returns (ImportWorkspaceMigrationResponse);
+  // FinalizeWorkspaceMigration, of the source, once the target has the
+  // workspace: it removes what is left of it.
   rpc FinalizeWorkspaceMigration(FinalizeWorkspaceMigrationRequest) returns (FinalizeWorkspaceMigrationResponse);
+  // AbortWorkspaceMigration, of the source, for a move that failed or that it
+  // is not known what became of: the workspace goes on there, unless the
+  // target has some of its cells already.
   rpc AbortWorkspaceMigration(AbortWorkspaceMigrationRequest) returns (AbortWorkspaceMigrationResponse);
   // ReadKeptLog reads part of the kept log of a command whose workspace is
   // being moved from this worker, for WriteKeptLog on the one it moves to:
@@ -784,7 +805,7 @@ message Resources {
   // reads from kernel (a Mac's is "Darwin <release>").
   string os = 10;
   // Optional feature capabilities advertised by this worker build (e.g.
-  // "snapshots", "http-proxy", "live-migrate", "output-filter") so the controller never sends
+  // "snapshots", "http-proxy", "move", "output-filter") so the controller never sends
   // features an older worker build would silently ignore during rolling deploys.
   repeated string capabilities = 11;
   // Host CPU vendor string (e.g. "AuthenticAMD", "GenuineIntel", "Apple") used
@@ -1381,6 +1402,12 @@ message UpgradeSystemRequest {
   // machined cleanly across the fleet. When a single node is named, only that
   // node's local cladefs disks and caches are wiped.
   bool wipe_data = 4 [(param) = {name: "wipe-data"}];
+  // Stop machined and wipe local cladefs disks after staging and installing
+  // configured binaries, leaving machined stopped and admission held without
+  // wiping the shared R2 bucket or controller cladefs metadata. Used for
+  // in-place bucket conversions (`cladefsctl sweep-storage`), followed by
+  // `hotbed system upgrade --force` to restart machined.
+  bool stop_only = 5 [(param) = {name: "stop-only"}];
 }
 
 message WorkerUpgradeSystemRequest {
@@ -4584,29 +4611,48 @@ message MigratedWorkspace {
   string error = 9;
 }
 
-// Network allocation carried across live VM migration so the target node can
-// preserve the guest's IPv4 address (or reconfigure eth0 on rare collision).
-message MigratedNet {
-  string guest_ip = 1;
-  string gateway_ip = 2;
-  string netmask = 3;
-  string guest_mac = 4;
-}
-
-// Live VM snapshot state transferred during workspace live migration.
-message MigratedVM {
-  // Firecracker microVM state file bytes (registers, KVM state, virtio devices).
-  bytes vm_state = 1;
-  // Bucket-backed memory cell version created by memory_backend::persist().
+// A VM without its process: what goes on from its memory and disk cells, on
+// the node that has them.
+message SuspendedVM {
+  // What the VMM saved of its CPUs and devices.
+  bytes state = 1;
+  // Its memory, as the state goes with it: of no use once the disk was
+  // written to again.
   CladefsCell memory_cell = 2;
   int32 vcpus = 3;
   int32 mem_mib = 4;
   string cpu_template = 5;
-  MigratedNet net = 6;
-  bool vm_used = 7;
-  // Custom VM boot sizing requested for this VM (0 means host default).
-  int32 boot_vcpus = 8;
-  int32 boot_mem_mib = 9;
+  bool used = 6; // a command ran in it
+  // The size asked for it (0 means host default).
+  int32 boot_vcpus = 7;
+  int32 boot_mem_mib = 8;
+}
+
+// The plan by which one cell goes from one node's cladefsd to another's: see
+// cladefs.Handover. The source node makes it, and keeps it until the move is
+// over.
+message CellMove {
+  // Whoever has it can take the cell: keep it out of logs and errors, and out
+  // of what the API shows of a workspace.
+  bytes secret = 1 [debug_redact = true];
+  uint64 tenant = 2;
+  uint64 cell = 3;
+  // Of an ephemeral cell: its hosts (HeartbeatRequest.cladefs_incarnation).
+  uint64 source_incarnation = 4;
+  uint64 target_incarnation = 5;
+  // Of one in the bucket: its placements.
+  uint64 source_token = 6;
+  uint64 target_token = 7;
+  // Once the source closed the cell.
+  CellMoveOffer offer = 8;
+  // The target has it, for all that the source knows.
+  bool moved = 9;
+}
+
+message CellMoveOffer {
+  bytes digest = 1;
+  uint64 copy = 2;
+  uint64 swaps = 3;
 }
 
 // One live or queued command transferred with its workspace during migration.
@@ -4662,8 +4708,11 @@ message KeptWriter {
 message MigrationPayload {
   Workspace workspace = 1;
   repeated MigratedCommand commands = 2;
-  CladefsCell disk_cell = 3;
-  uint64 disk_capacity_bytes = 4;
+  // The workspace's disk, and its VM's memory if vm is set.
+  repeated CellMove cells = 3;
+  // Its VM, if one ran.
+  SuspendedVM vm = 4;
+  // The rest is WorkspaceRecord's.
   int64 disk_reserve_bytes = 5;
   string base_key = 6;
   int64 scratch_epoch = 7;
@@ -4673,18 +4722,16 @@ message MigrationPayload {
   string note = 11;
   string throwaway_command = 12;
   string base_snapshot = 13;
-  // Present when the workspace has a running VM being live-migrated; nil for cold moves.
-  MigratedVM vm = 14;
+  bool capture_base = 14;
+  bool preserve_capture_cell = 15;
+  bool no_capture = 16;
 }
 
 message PrepareWorkspaceMigrationRequest {
   string workspace_id = 1;
-  // Fencing token for promoting an ephemeral disk cell (or memory cell) on source.
-  uint64 fencing_token = 2;
   // When true (automatic placement mobility), refuse with retryable CONFLICT if
-  // the workspace has any live command or running VM instead of starting a
-  // live-migration pre-copy or failing with nested-KVM errors.
-  bool cold_only = 3;
+  // the workspace has any live command or running VM.
+  bool cold_only = 2;
 }
 
 message PrepareWorkspaceMigrationResponse {
@@ -4696,15 +4743,42 @@ message PrepareWorkspaceMigrationResponse {
   string cpu_template = 6;
   int64 resident_memory_bytes = 7;
   int64 disk_bytes = 8;
-  int64 precopy_millis = 9;
-  int32 live_commands = 10;
+  int32 live_commands = 9;
   // Live VM CPU compatibility fingerprint (from machined when available, else host).
-  string cpu_fingerprint = 11;
+  string cpu_fingerprint = 10;
+}
+
+// Where a workspace moves to, as the plans for its cells name it.
+message MigrationTarget {
+  // Its HeartbeatRequest.cladefs_incarnation.
+  uint64 cladefs_incarnation = 1;
+  // A fencing token above any given out before, for a disk kept in the bucket.
+  uint64 fencing_token = 2;
+}
+
+message AllowWorkspacePreCopyRequest {
+  string workspace_id = 1;
+  MigrationTarget target = 2;
+}
+
+message AllowWorkspacePreCopyResponse {
+  repeated CellMove cells = 1;
+}
+
+message PreCopyWorkspaceRequest {
+  repeated CellMove cells = 1;
+  // The source's HeartbeatRequest.cladefs_peer_addr.
+  string source_peer_addr = 2;
+}
+
+message PreCopyWorkspaceResponse {
+  // How much it copied this time.
+  int64 copied_bytes = 1;
 }
 
 message FreezeWorkspaceMigrationRequest {
   string workspace_id = 1;
-  uint64 fencing_token = 2;
+  MigrationTarget target = 2;
   // When true, refuse with retryable CONFLICT if any command or VM became live
   // before cutover instead of unregistering commands or suspending a running VM.
   bool cold_only = 3;
@@ -4738,14 +4812,18 @@ message WriteKeptLogResponse {}
 
 message ImportWorkspaceMigrationRequest {
   MigrationPayload payload = 1;
-  // Fresh strictly higher fencing token for target's TakeCell + PlaceCell.
-  uint64 fencing_token = 2;
+  // The source's HeartbeatRequest.cladefs_peer_addr.
+  string source_peer_addr = 2;
 }
 
 message ImportWorkspaceMigrationResponse {
   Workspace workspace = 1;
   repeated Command commands = 2;
   int64 restore_millis = 3;
+  // Why its VM could not go on here, if so: the workspace is this node's
+  // nonetheless, its VM suspended, and can be moved on. AbortWorkspaceMigration
+  // has it go on here without what the VM ran.
+  string resume_error = 4;
 }
 
 message FinalizeWorkspaceMigrationRequest {
@@ -4756,11 +4834,13 @@ message FinalizeWorkspaceMigrationResponse {}
 
 message AbortWorkspaceMigrationRequest {
   string workspace_id = 1;
-  // If >0, re-fence the disk cell on source with this token before reopening.
-  uint64 fencing_token = 2;
 }
 
-message AbortWorkspaceMigrationResponse {}
+message AbortWorkspaceMigrationResponse {
+  // The target has some of its cells: the workspace stays frozen, and the move
+  // is to be completed from FreezeWorkspaceMigration on.
+  bool moved = 1;
+}
 
 message GetNodeRequest {
   // Its host name or ID.

@@ -91,10 +91,6 @@ func (f *fakeRetireCladefsClient) DropCell(_ context.Context, req *cladefsdv1.Dr
 	return &cladefsdv1.DropCellResponse{}, nil
 }
 
-func (f *fakeRetireCladefsClient) AbortEphemeralPromotion(_ context.Context, _ *cladefsdv1.AbortEphemeralPromotionRequest, _ ...grpc.CallOption) (*cladefsdv1.AbortEphemeralPromotionResponse, error) {
-	return nil, status.Error(codes.NotFound, "no promotion")
-}
-
 func (f *fakeRetireCladefsClient) GetCellDiskUsage(context.Context, *cladefsdv1.GetCellDiskUsageRequest, ...grpc.CallOption) (*cladefsdv1.GetCellDiskUsageResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "old daemon")
 }

@@ -18,9 +18,9 @@ async function gc(path: string, method: "GET" | "POST" = "GET", headers = OWNER_
 	return { status: res!.status, body: (await res!.json()) as Record<string, unknown> };
 }
 
-// CladeFS bucket gate metadata matching the live hotbed-cladefs bucket (storage 13,
-// required by cladefs-gc after cladefs#364 reset formats to storage 13 / layout 45).
-const BUCKET_METADATA = JSON.stringify({ format: 1, storage: 13, storage_versions: [13] });
+// CladeFS bucket gate metadata matching the live hotbed-cladefs bucket (storage 14,
+// required by cladefs-gc after cladefs#376 moved formats to storage 14 / layout 46).
+const BUCKET_METADATA = JSON.stringify({ format: 1, storage: 14, storage_versions: [14] });
 
 // The controller runs cladefs's bucket collector itself (src/collector.ts): /api/gc calls it
 // in-process on the cells' bucket, its cron trigger sweeps, and its queue collects.

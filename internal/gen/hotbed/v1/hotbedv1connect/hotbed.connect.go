@@ -315,6 +315,12 @@ const (
 	// WorkspaceServicePrepareWorkspaceMigrationProcedure is the procedure name of the
 	// WorkspaceService's PrepareWorkspaceMigration RPC.
 	WorkspaceServicePrepareWorkspaceMigrationProcedure = "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration"
+	// WorkspaceServiceAllowWorkspacePreCopyProcedure is the procedure name of the WorkspaceService's
+	// AllowWorkspacePreCopy RPC.
+	WorkspaceServiceAllowWorkspacePreCopyProcedure = "/hotbed.v1.WorkspaceService/AllowWorkspacePreCopy"
+	// WorkspaceServicePreCopyWorkspaceProcedure is the procedure name of the WorkspaceService's
+	// PreCopyWorkspace RPC.
+	WorkspaceServicePreCopyWorkspaceProcedure = "/hotbed.v1.WorkspaceService/PreCopyWorkspace"
 	// WorkspaceServiceFreezeWorkspaceMigrationProcedure is the procedure name of the WorkspaceService's
 	// FreezeWorkspaceMigration RPC.
 	WorkspaceServiceFreezeWorkspaceMigrationProcedure = "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration"
@@ -3389,6 +3395,20 @@ var (
 			Procedure:  WorkspaceServicePrepareWorkspaceMigrationProcedure,
 		}
 	})
+	workspaceServiceAllowWorkspacePreCopySpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("AllowWorkspacePreCopy"),
+			Procedure:  WorkspaceServiceAllowWorkspacePreCopyProcedure,
+		}
+	})
+	workspaceServicePreCopyWorkspaceSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("PreCopyWorkspace"),
+			Procedure:  WorkspaceServicePreCopyWorkspaceProcedure,
+		}
+	})
 	workspaceServiceFreezeWorkspaceMigrationSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -3585,11 +3605,32 @@ type WorkspaceServiceClient interface {
 	// providers' API hosts (EngineConfig.RelayHosts). Called only by the
 	// controller (CloudService).
 	RelayCloudRequest(context.Context, *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error)
-	// Controller-to-worker live migration protocol RPCs (invoked only by the controller).
+	// The steps of MigrateWorkspace, which only the controller calls, in this
+	// order. The cells of the workspace (its disk and, if its VM runs, the VM's
+	// memory) go from the source's cladefsd to the target's, which copies them
+	// from there. Every step can be asked again. Until Import answers, or
+	// Abort says that cells moved, the workspace is the source's.
+	//
+	// PrepareWorkspaceMigration, of the source: it starts nothing new in the
+	// workspace from here on, and stops its VM if that is idle.
 	PrepareWorkspaceMigration(context.Context, *v1.PrepareWorkspaceMigrationRequest) (*v1.PrepareWorkspaceMigrationResponse, error)
+	// AllowWorkspacePreCopy, of the source: the target may copy its cells while
+	// they are in use. PreCopyWorkspace, of the target, does so.
+	AllowWorkspacePreCopy(context.Context, *v1.AllowWorkspacePreCopyRequest) (*v1.AllowWorkspacePreCopyResponse, error)
+	PreCopyWorkspace(context.Context, *v1.PreCopyWorkspaceRequest) (*v1.PreCopyWorkspaceResponse, error)
+	// FreezeWorkspaceMigration, of the source: it suspends the VM and offers the
+	// cells to the target. After an Abort that said that cells moved, it offers
+	// those that did not again.
 	FreezeWorkspaceMigration(context.Context, *v1.FreezeWorkspaceMigrationRequest) (*v1.FreezeWorkspaceMigrationResponse, error)
+	// ImportWorkspaceMigration, of the target: it takes the cells and has the VM
+	// go on.
 	ImportWorkspaceMigration(context.Context, *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error)
+	// FinalizeWorkspaceMigration, of the source, once the target has the
+	// workspace: it removes what is left of it.
 	FinalizeWorkspaceMigration(context.Context, *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error)
+	// AbortWorkspaceMigration, of the source, for a move that failed or that it
+	// is not known what became of: the workspace goes on there, unless the
+	// target has some of its cells already.
 	AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error)
 	// ReadKeptLog reads part of the kept log of a command whose workspace is
 	// being moved from this worker, for WriteKeptLog on the one it moves to:
@@ -3888,11 +3929,32 @@ type WorkspaceServiceHandler interface {
 	// providers' API hosts (EngineConfig.RelayHosts). Called only by the
 	// controller (CloudService).
 	RelayCloudRequest(context.Context, *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error)
-	// Controller-to-worker live migration protocol RPCs (invoked only by the controller).
+	// The steps of MigrateWorkspace, which only the controller calls, in this
+	// order. The cells of the workspace (its disk and, if its VM runs, the VM's
+	// memory) go from the source's cladefsd to the target's, which copies them
+	// from there. Every step can be asked again. Until Import answers, or
+	// Abort says that cells moved, the workspace is the source's.
+	//
+	// PrepareWorkspaceMigration, of the source: it starts nothing new in the
+	// workspace from here on, and stops its VM if that is idle.
 	PrepareWorkspaceMigration(context.Context, *v1.PrepareWorkspaceMigrationRequest) (*v1.PrepareWorkspaceMigrationResponse, error)
+	// AllowWorkspacePreCopy, of the source: the target may copy its cells while
+	// they are in use. PreCopyWorkspace, of the target, does so.
+	AllowWorkspacePreCopy(context.Context, *v1.AllowWorkspacePreCopyRequest) (*v1.AllowWorkspacePreCopyResponse, error)
+	PreCopyWorkspace(context.Context, *v1.PreCopyWorkspaceRequest) (*v1.PreCopyWorkspaceResponse, error)
+	// FreezeWorkspaceMigration, of the source: it suspends the VM and offers the
+	// cells to the target. After an Abort that said that cells moved, it offers
+	// those that did not again.
 	FreezeWorkspaceMigration(context.Context, *v1.FreezeWorkspaceMigrationRequest) (*v1.FreezeWorkspaceMigrationResponse, error)
+	// ImportWorkspaceMigration, of the target: it takes the cells and has the VM
+	// go on.
 	ImportWorkspaceMigration(context.Context, *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error)
+	// FinalizeWorkspaceMigration, of the source, once the target has the
+	// workspace: it removes what is left of it.
 	FinalizeWorkspaceMigration(context.Context, *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error)
+	// AbortWorkspaceMigration, of the source, for a move that failed or that it
+	// is not known what became of: the workspace goes on there, unless the
+	// target has some of its cells already.
 	AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error)
 	// ReadKeptLog reads part of the kept log of a command whose workspace is
 	// being moved from this worker, for WriteKeptLog on the one it moves to:
@@ -3951,6 +4013,8 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceUpgradeSystemSpec(), Handler: adapter.upgradeSystem},
 		connect.Method{Spec: workspaceServiceRelayCloudRequestSpec(), Handler: adapter.relayCloudRequest},
 		connect.Method{Spec: workspaceServicePrepareWorkspaceMigrationSpec(), Handler: adapter.prepareWorkspaceMigration},
+		connect.Method{Spec: workspaceServiceAllowWorkspacePreCopySpec(), Handler: adapter.allowWorkspacePreCopy},
+		connect.Method{Spec: workspaceServicePreCopyWorkspaceSpec(), Handler: adapter.preCopyWorkspace},
 		connect.Method{Spec: workspaceServiceFreezeWorkspaceMigrationSpec(), Handler: adapter.freezeWorkspaceMigration},
 		connect.Method{Spec: workspaceServiceImportWorkspaceMigrationSpec(), Handler: adapter.importWorkspaceMigration},
 		connect.Method{Spec: workspaceServiceFinalizeWorkspaceMigrationSpec(), Handler: adapter.finalizeWorkspaceMigration},
@@ -4216,6 +4280,14 @@ func (UnimplementedWorkspaceServiceHandler) RelayCloudRequest(context.Context, *
 
 func (UnimplementedWorkspaceServiceHandler) PrepareWorkspaceMigration(context.Context, *v1.PrepareWorkspaceMigrationRequest) (*v1.PrepareWorkspaceMigrationResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.PrepareWorkspaceMigration is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) AllowWorkspacePreCopy(context.Context, *v1.AllowWorkspacePreCopyRequest) (*v1.AllowWorkspacePreCopyResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.AllowWorkspacePreCopy is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) PreCopyWorkspace(context.Context, *v1.PreCopyWorkspaceRequest) (*v1.PreCopyWorkspaceResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.PreCopyWorkspace is not implemented")
 }
 
 func (UnimplementedWorkspaceServiceHandler) FreezeWorkspaceMigration(context.Context, *v1.FreezeWorkspaceMigrationRequest) (*v1.FreezeWorkspaceMigrationResponse, error) {
@@ -4565,6 +4637,22 @@ func (c *workspaceServiceClient) RelayCloudRequest(ctx context.Context, req *v1.
 func (c *workspaceServiceClient) PrepareWorkspaceMigration(ctx context.Context, req *v1.PrepareWorkspaceMigrationRequest) (*v1.PrepareWorkspaceMigrationResponse, error) {
 	var res v1.PrepareWorkspaceMigrationResponse
 	if err := c.client.CallUnary(ctx, workspaceServicePrepareWorkspaceMigrationSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) AllowWorkspacePreCopy(ctx context.Context, req *v1.AllowWorkspacePreCopyRequest) (*v1.AllowWorkspacePreCopyResponse, error) {
+	var res v1.AllowWorkspacePreCopyResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceAllowWorkspacePreCopySpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) PreCopyWorkspace(ctx context.Context, req *v1.PreCopyWorkspaceRequest) (*v1.PreCopyWorkspaceResponse, error) {
+	var res v1.PreCopyWorkspaceResponse
+	if err := c.client.CallUnary(ctx, workspaceServicePreCopyWorkspaceSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -5078,6 +5166,30 @@ func (h workspaceServiceHandler) prepareWorkspaceMigration(ctx context.Context, 
 		return err
 	}
 	res, err := h.svc.PrepareWorkspaceMigration(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) allowWorkspacePreCopy(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.AllowWorkspacePreCopyRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.AllowWorkspacePreCopy(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) preCopyWorkspace(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PreCopyWorkspaceRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PreCopyWorkspace(ctx, &req)
 	if err != nil {
 		return err
 	}

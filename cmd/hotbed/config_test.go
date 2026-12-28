@@ -229,6 +229,22 @@ func TestSystemUpgradeCLI(t *testing.T) {
 		t.Fatalf("wipe-data counts: stops=%d wipes=%d restarts=%d, want 1/1/2", stops.Load(), wipes.Load(), restarts.Load())
 	}
 
+	// 3c. --stop-only stops and wipes local data without restarting, then --force restarts.
+	c.ok(&out, "system", "upgrade", "asahimbp", "--stop-only")
+	if len(out.Nodes) != 1 || out.Nodes[0].Status != "stopped" || out.Nodes[0].RestartedCladefsd {
+		t.Fatalf("stop-only out = %+v", out)
+	}
+	if stops.Load() != 2 || wipes.Load() != 2 || restarts.Load() != 2 {
+		t.Fatalf("stop-only counts: stops=%d wipes=%d restarts=%d, want 2/2/2", stops.Load(), wipes.Load(), restarts.Load())
+	}
+	c.ok(&out, "system", "upgrade", "asahimbp", "--force")
+	if len(out.Nodes) != 1 || out.Nodes[0].Status != "upgraded" || !out.Nodes[0].RestartedCladefsd {
+		t.Fatalf("force restart after stop-only out = %+v", out)
+	}
+	if restarts.Load() != 3 {
+		t.Fatalf("restarts after force = %d, want 3", restarts.Load())
+	}
+
 	// 4. Verify `system upgrade` is marked `waits: true` so the CLI uses the
 	// no-header-timeout stream client for large binary downloads + rolling restarts.
 	schema, err := apiSchema()

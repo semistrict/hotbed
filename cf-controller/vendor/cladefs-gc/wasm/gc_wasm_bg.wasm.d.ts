@@ -7,10 +7,11 @@ export const dryRunCell: (a: any, b: number, c: number, d: number, e: number) =>
 export const listCells: (a: any) => any;
 export const liveCell: (a: any, b: number, c: number) => any;
 export const readShreddedTenants: (a: any) => any;
-export const wasm_bindgen_dd6a229a40b1d821___convert__closures_____invoke___js_sys_6f2981afd812e757___Function_fn_wasm_bindgen_dd6a229a40b1d821___JsValue_____wasm_bindgen_dd6a229a40b1d821___sys__Undefined___js_sys_6f2981afd812e757___Function_fn_wasm_bindgen_dd6a229a40b1d821___JsValue_____wasm_bindgen_dd6a229a40b1d821___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-export const wasm_bindgen_dd6a229a40b1d821___convert__closures_____invoke___wasm_bindgen_dd6a229a40b1d821___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_dd6a229a40b1d821___JsError___true_: (a: number, b: number, c: any) => [number, number];
+export const wasm_bindgen_b82812760c7188a4___convert__closures_____invoke___js_sys_51a156004fb5a52d___Function_fn_wasm_bindgen_b82812760c7188a4___JsValue_____wasm_bindgen_b82812760c7188a4___sys__Undefined___js_sys_51a156004fb5a52d___Function_fn_wasm_bindgen_b82812760c7188a4___JsValue_____wasm_bindgen_b82812760c7188a4___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+export const wasm_bindgen_b82812760c7188a4___convert__closures_____invoke___wasm_bindgen_b82812760c7188a4___JsValue__core_37adf5fa73ae8b92___result__Result_____wasm_bindgen_b82812760c7188a4___JsError___true_: (a: number, b: number, c: any) => [number, number];
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __wbindgen_exn_store: (a: number) => void;
 export const __externref_table_alloc: () => number;
 export const __wbindgen_externrefs: WebAssembly.Table;

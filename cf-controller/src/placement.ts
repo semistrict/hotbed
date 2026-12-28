@@ -24,10 +24,10 @@ import type { RoomKeptFor } from "./capacity-waiters.ts";
 import { ErrorCode, HotbedError, hotbedError } from "./errors.ts";
 
 const MOVE_COST = 0.3;
-// Extra soft cost for moving an existing workspace across distinct peer sites
-// (e.g. home-lan <-> vultr-ord via shared R2 bucket + cold VM boot, ~10-25s)
-// so minor CPU noise does not bounce workspaces across the WAN while genuinely
-// overloaded/memory-full nodes still shed work cleanly.
+// Extra soft cost for moving an existing workspace between nodes far from each
+// other (cladefs_peer_site, e.g. home-lan <-> vultr-ord), whose cells are copied
+// over the WAN, so minor CPU noise does not bounce workspaces across it while
+// genuinely overloaded/memory-full nodes still shed work cleanly.
 const CROSS_SITE_MOVE_COST = 0.25;
 // Anti-ping-pong hysteresis applied for MIGRATION_COOLDOWN_MS after a workspace
 // completes a migration so it does not bounce back and forth on every command.
@@ -135,10 +135,26 @@ export interface MovableWorkspace {
 	arch: string;
 	os: string;
 	runtime: "vm" | "cladefs";
-	/** Source node's cladefsPeerSite (empty when unspecified). */
-	sourceSite?: string;
+	/** Its node's cladefsPeerSite (empty when unspecified). */
+	sourceSite: string;
 	/** True when this workspace completed a migration within MIGRATION_COOLDOWN_MS. */
 	recentlyMoved?: boolean;
+}
+
+/**
+ * Whether `nv` is a node that `m` could move to, as far as it can be told of
+ * one that is offline or out of reach for the moment too (#20288).
+ */
+export function canReceiveMove(nv: ReadonlyNodeView, m: MovableWorkspace): boolean {
+	if (nv.node.id === m.sourceNodeId || nv.hb?.cladefsStore?.mismatch) return false;
+	const res = nv.hb?.resources ?? nv.node.resources;
+	return (
+		res !== undefined &&
+		res.arch === m.arch &&
+		(!m.os || !res.os || res.os === m.os) &&
+		res.runtimes.includes(m.runtime) &&
+		res.capabilities.includes("move")
+	);
 }
 
 export interface Candidate {
@@ -449,13 +465,13 @@ export function candidateParts(
 				MOVE_COST,
 				`will move workspace ${c.moveFrom.wsId} from ${c.moveFrom.sourceHost}`,
 			);
-			const sourceSite = c.moveFrom.sourceSite?.trim() ?? "";
+			const sourceSite = c.moveFrom.sourceSite.trim();
 			const targetSite = c.view.hb?.cladefsPeerSite?.trim() ?? "";
 			if (sourceSite && targetSite && sourceSite !== targetSite) {
 				add(
 					"cross-site",
 					CROSS_SITE_MOVE_COST,
-					`moves across sites (${sourceSite} -> ${targetSite}) via shared bucket`,
+					`moves across sites (${sourceSite} -> ${targetSite})`,
 				);
 			}
 			if (c.moveFrom.recentlyMoved) {
@@ -1002,22 +1018,7 @@ export function buildCandidates(
 			// waits/retries transiently instead of permanently refusing against a
 			// too-small source node (#20288). candidateUnfit and pickFromFit still
 			// prevent picking offline or tunnel-disconnected targets.
-			const mismatch = nv.hb?.cladefsStore?.mismatch ?? "";
-			const moveRes = res ?? nv.node.resources;
-			const moveRuntimes = moveRes?.runtimes ?? [];
-			const moveArch = moveRes?.arch ?? "";
-			const caps = moveRes?.capabilities ?? [];
-			const canImport = caps.includes("cold-migrate") || caps.includes("live-migrate");
-			const nodeOS = moveRes?.os ?? "";
-			if (!mismatch && canImport && moveArch) {
-				moveFrom = movable.find(
-					(m) =>
-						m.sourceNodeId !== nv.node.id &&
-						m.arch === moveArch &&
-						(!m.os || !nodeOS || m.os === nodeOS) &&
-						moveRuntimes.includes(m.runtime),
-				);
-			}
+			moveFrom = movable.find((m) => canReceiveMove(nv, m));
 		}
 
 		out.push({
@@ -1629,7 +1630,7 @@ export interface MigrationTargetOptions {
 	targetNode?: string;
 	/**
 	 * Capabilities the workspace's commands need of the node they move to,
-	 * beyond live-migrate: "output-filter" for a command run with a filter,
+	 * beyond moving it: "output-filter" for a command run with a filter,
 	 * which an older worker would drop (capabilitiesCommandsNeed).
 	 */
 	requiredCapabilities?: string[];
@@ -1701,11 +1702,11 @@ export function migrationTargetUnfit(nv: ReadonlyNodeView, opts: MigrationTarget
 		}
 	}
 	const caps = res?.capabilities ?? [];
-	const supportsMigrate = opts.live
-		? caps.includes("live-migrate")
-		: caps.includes("cold-migrate") || caps.includes("live-migrate");
-	if (!supportsMigrate) {
+	if (!caps.includes(opts.live ? "move-running" : "move")) {
 		return `${host} does not support workspace migration yet (worker upgrade pending)`;
+	}
+	if (!nv.hb.cladefsIncarnation) {
+		return `${host} does not say that its cladefsd runs`;
 	}
 	for (const cap of opts.requiredCapabilities ?? []) {
 		if (!caps.includes(cap)) {

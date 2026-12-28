@@ -20,12 +20,12 @@ import (
 
 // snapshotRPCTimeout and migrateRPCTimeout bound long-running workspace RPCs
 // over d.stream (no short 35s ResponseHeaderTimeout / 60s Client.Timeout),
-// slightly exceeding the controller's SNAPSHOT_RPC_TIMEOUT_MS (10m) and
-// migration phase timeouts so large R2 uploads complete without hitting
-// http2: timeout awaiting response headers (#19597).
+// exceeding the controller's SNAPSHOT_RPC_TIMEOUT_MS (10m) and the timeouts of
+// a move's steps together (cf-controller's workspace-move.ts) so what copies a
+// lot completes without hitting http2: timeout awaiting response headers (#19597).
 var (
 	snapshotRPCTimeout = 11 * time.Minute
-	migrateRPCTimeout  = 12 * time.Minute
+	migrateRPCTimeout  = 30 * time.Minute
 )
 
 func (f workspaceOfSession) longControllerClient(ctx context.Context, d deps, timeout time.Duration) (context.Context, context.CancelFunc, clients, error) {

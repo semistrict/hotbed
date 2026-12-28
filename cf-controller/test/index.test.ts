@@ -3638,6 +3638,25 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				(doInst as unknown as { listLiveCladefsCells(): string[] }).listLiveCladefsCells(),
 			);
 			expect(liveCells).toHaveLength(0);
+
+			// --stop-only combined with --wipe-data is refused.
+			await expect(owner.cluster.upgradeSystem({ stopOnly: true, wipeData: true })).rejects.toThrow(
+				/--stop-only cannot be combined with --wipe-data/,
+			);
+
+			// --stop-only stops all nodes and wipes local disks without wiping R2 or restarting.
+			await env.GC_BUCKET.put("metadata.json", JSON.stringify({ format: 1, storage: 13 }));
+			timeline.length = 0;
+			const stopRes = await owner.cluster.upgradeSystem({ stopOnly: true });
+			expect(stopRes.nodes).toHaveLength(2);
+			for (const n of stopRes.nodes) {
+				expect(n.status).toBe("stopped");
+			}
+			expect(timeline.slice(0, 2).every((e) => e.startsWith("dry:"))).toBe(true);
+			expect(timeline.slice(2).every((e) => e.startsWith("stop:"))).toBe(true);
+			expect(timeline).toHaveLength(4);
+			const kept = await env.GC_BUCKET.list({ limit: 10 });
+			expect(kept.objects.map((o) => o.key)).toContain("metadata.json");
 		} finally {
 			tun1.close();
 			tun2.close();

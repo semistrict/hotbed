@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -353,65 +352,6 @@ func TestConcurrentExecBesideLiveServerVM(t *testing.T) {
 		t.Fatal("expected VM retirement once server stopped")
 	}
 	eng.mu.Unlock()
-}
-
-// A migration prepares a cell's promotion once however often it is asked, and
-// deleting the workspace aborts it first, as cladefsd refuses to delete a cell
-// while it is being promoted, whether this worker started that or one before.
-func TestDeleteWorkspaceAbortsPreparedPromotion(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	capi := newStrictVMCladefsClient()
-	b, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
-	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
-	deleted := func(wsID string, cell uint64) {
-		t.Helper()
-		if err := b.DeleteWorkspace(ctx, wsID); err != nil {
-			t.Fatalf("DeleteWorkspace %s with an active promotion: %v", wsID, err)
-		}
-		capi.mu.Lock()
-		defer capi.mu.Unlock()
-		if n := len(capi.abortPromoReqs); n == 0 || capi.abortPromoReqs[n-1].GetCell() != cell {
-			t.Fatalf("aborted %+v, want last cell %d", capi.abortPromoReqs, cell)
-		}
-		if capi.cells[cell] {
-			t.Fatalf("cell %d of %s is still there", cell, wsID)
-		}
-	}
-
-	cell, err := b.PrepareWorkspace(ctx, "ws-repeat", baseRef, 1, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	errs := make(chan error, 4)
-	var wg sync.WaitGroup
-	for range cap(errs) {
-		wg.Go(func() { errs <- b.PrepareWorkspaceDiskPromotion(ctx, "ws-repeat", 50) })
-	}
-	wg.Wait()
-	for range cap(errs) {
-		if err := <-errs; err != nil {
-			t.Errorf("concurrent PrepareWorkspaceDiskPromotion: %v", err)
-		}
-	}
-	if err := b.PrepareWorkspaceDiskPromotion(ctx, "ws-repeat", 51); err != nil {
-		t.Errorf("repeated PrepareWorkspaceDiskPromotion: %v", err)
-	}
-	capi.mu.Lock()
-	if n := len(capi.preparePromoReq); n != 1 {
-		t.Errorf("prepared the promotion %d times, want 1", n)
-	}
-	capi.mu.Unlock()
-	deleted("ws-repeat", cell.GetCell())
-
-	cell, err = b.PrepareWorkspace(ctx, "ws-restarted", baseRef, 2, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	capi.mu.Lock()
-	capi.activePromos[cell.GetCell()] = true
-	capi.mu.Unlock()
-	deleted("ws-restarted", cell.GetCell())
 }
 
 // TestSnapshotPreservesSetupStepHashesAndRepoTrees verifies that taking a

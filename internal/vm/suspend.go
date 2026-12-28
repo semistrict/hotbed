@@ -12,17 +12,13 @@ import (
 	"github.com/semistrict/hotbed/internal/guestd"
 )
 
-// ErrLiveMigrationUnsupported is returned when a VMM or memory backend cannot
-// live-migrate a running VM.
-var ErrLiveMigrationUnsupported = errors.New("vm: live migration is not supported by this VMM")
+// ErrCannotSuspend is a VMM that cannot keep a VM without its process.
+var ErrCannotSuspend = errors.New("vm: this VMM cannot suspend a VM")
 
-// SupportsLiveMigration reports whether this manager's VMM supports live VM migration.
-func (m *Manager) SupportsLiveMigration() bool {
-	lm, ok := m.vmm.(LiveMigrator)
-	if !ok {
-		return false
-	}
-	return lm.SupportsLiveMigration(m.configSnapshot())
+// CanSuspend reports whether m's VMM can suspend a VM and go on with it.
+func (m *Manager) CanSuspend() bool {
+	_, err := m.suspender()
+	return err == nil
 }
 
 // CPUTemplate returns the configured CPU template metadata for new boots.
@@ -30,145 +26,99 @@ func (m *Manager) CPUTemplate() string {
 	return m.configSnapshot().CPUTemplate
 }
 
-func (m *Manager) liveMigrator() (LiveMigrator, error) {
-	lm, ok := m.vmm.(LiveMigrator)
-	if !ok {
-		return nil, ErrLiveMigrationUnsupported
+func (m *Manager) suspender() (Suspender, error) {
+	s, ok := m.vmm.(Suspender)
+	if !ok || !s.CanSuspend(m.configSnapshot()) {
+		return nil, ErrCannotSuspend
 	}
-	if !lm.SupportsLiveMigration(m.configSnapshot()) {
-		return nil, ErrLiveMigrationUnsupported
-	}
-	return lm, nil
+	return s, nil
 }
 
-// PromoteMemoryCell promotes VM id's ephemeral memory cell to bucket-backed so
-// subsequent migration snapshots create bucket versions for cross-node restore.
-func (m *Manager) PromoteMemoryCell(ctx context.Context, id string, token uint64) error {
-	lm, err := m.liveMigrator()
+func (m *Manager) toSuspend(id string) (Suspender, *Instance, error) {
+	s, err := m.suspender()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	inst := m.Get(id)
 	if inst == nil {
-		return fmt.Errorf("vm %s: not running", id)
+		return nil, nil, fmt.Errorf("vm %s: not running", id)
+	}
+	if inst.NestedKVM {
+		// Its saved state would leave out the VMs that run in it.
+		return nil, nil, fmt.Errorf("vm %s may run VMs of its own: %w", id, ErrCannotSuspend)
 	}
 	if inst.MemoryCell == "" {
-		return fmt.Errorf("vm %s: has no cladefs memory cell", id)
+		return nil, nil, fmt.Errorf("vm %s has no memory cell: %w", id, ErrCannotSuspend)
 	}
-	return lm.PromoteMemoryCell(ctx, inst.MemoryCell, token)
+	return s, inst, nil
 }
 
-// SyncMemoryCell waits until all commits of VM id's memory cell are uploaded to
-// the shared bucket.
-func (m *Manager) SyncMemoryCell(ctx context.Context, id string) error {
-	lm, err := m.liveMigrator()
+// SaveMemory writes the memory of VM id to its cell while the VM goes on, but
+// for a pause, so that Suspend takes less.
+func (m *Manager) SaveMemory(ctx context.Context, id string) error {
+	s, inst, err := m.toSuspend(id)
 	if err != nil {
 		return err
 	}
-	inst := m.Get(id)
-	if inst == nil {
-		return fmt.Errorf("vm %s: not running", id)
-	}
-	if inst.MemoryCell == "" {
-		return fmt.Errorf("vm %s: has no cladefs memory cell", id)
-	}
-	return lm.SyncMemoryCell(ctx, inst.MemoryCell)
+	return s.SaveMemory(ctx, inst.machine())
 }
 
-// PreCopySnapshot takes a brief pre-copy memory snapshot of running VM id and
-// resumes it immediately so the bulk of RAM can upload while the guest keeps
-// running.
-func (m *Manager) PreCopySnapshot(ctx context.Context, id string) (PersistedMemory, error) {
-	lm, err := m.liveMigrator()
+// Suspend ends VM id's process and returns what Resume goes on from. Its cells
+// are closed then. The VM runs on if it fails.
+func (m *Manager) Suspend(ctx context.Context, id string) (SuspendedVM, error) {
+	s, inst, err := m.toSuspend(id)
 	if err != nil {
-		return PersistedMemory{}, err
+		return SuspendedVM{}, err
 	}
-	inst := m.Get(id)
-	if inst == nil {
-		return PersistedMemory{}, fmt.Errorf("vm %s: not running", id)
+	state, err := s.Suspend(ctx, inst.machine())
+	if err != nil {
+		return SuspendedVM{}, err
 	}
-	return lm.PreCopySnapshot(ctx, inst.machine(), inst.booted())
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.stopTimeout())
+	defer cancel()
+	if err := m.forceStopUnit(stopCtx, inst.UnitName); err != nil {
+		return SuspendedVM{}, errors.Join(fmt.Errorf("vm %s: end its process: %w", id, err), s.Unsuspend(context.WithoutCancel(ctx), inst.machine()))
+	}
+	m.forgetSuspended(ctx, inst)
+	return SuspendedVM{State: state, MemoryCell: inst.MemoryCell, VCPUs: inst.VCPUs, MemMiB: inst.MemMiB, CPUTemplate: inst.CPUTemplate}, nil
 }
 
-// FreezeForMigration pauses VM id, captures its final migration snapshot and
-// memory version, and releases its root cell while keeping the VM paused so
-// AbortFrozenMigration can resume it cleanly if the target fails.
-func (m *Manager) FreezeForMigration(ctx context.Context, id string) (FrozenVMState, *Instance, error) {
-	lm, err := m.liveMigrator()
-	if err != nil {
-		return FrozenVMState{}, nil, err
-	}
-	inst := m.Get(id)
-	if inst == nil {
-		return FrozenVMState{}, nil, fmt.Errorf("vm %s: not running", id)
-	}
-	frozen, err := lm.FreezeForMigration(ctx, inst.machine(), inst.booted())
-	if err != nil {
-		return FrozenVMState{}, nil, err
-	}
-	return frozen, inst, nil
-}
-
-// AbortFrozenMigration reopens VM id's root cell and resumes the paused VM on
-// the source host after a failed migration attempt.
-func (m *Manager) AbortFrozenMigration(ctx context.Context, id string) error {
-	lm, err := m.liveMigrator()
-	if err != nil {
-		return err
-	}
-	inst := m.Get(id)
-	if inst == nil {
-		return fmt.Errorf("vm %s: not running", id)
-	}
-	return lm.AbortFrozenMigration(ctx, inst.machine(), inst.booted())
-}
-
-// KillMigratedVM tears down the paused source VM after the target has resumed
-// it, freeing its sockets and deleting its temporary source memory cell.
-func (m *Manager) KillMigratedVM(ctx context.Context, id string) error {
+// forgetSuspended lets go of all that inst, whose process ended, had here but
+// its memory cell.
+func (m *Manager) forgetSuspended(ctx context.Context, inst *Instance) {
 	m.mu.Lock()
-	inst := m.instances[id]
-	delete(m.instances, id)
+	delete(m.instances, inst.ID)
+	delete(m.usedCIDs, inst.GuestCID)
 	m.memoryChangedLocked()
-	if inst != nil {
-		delete(m.usedCIDs, inst.GuestCID)
-	}
 	m.mu.Unlock()
-	if inst == nil {
-		return nil
+	for _, b := range []*gitAuthBridge{inst.gitAuth, inst.cfAuth, inst.progress} {
+		if b != nil {
+			_ = b.Close()
+		}
 	}
-	if inst.gitAuth != nil {
-		_ = inst.gitAuth.Close()
-	}
-	if inst.cfAuth != nil {
-		_ = inst.cfAuth.Close()
-	}
-	if inst.progress != nil {
-		_ = inst.progress.Close()
-	}
-	stopCtx, cancel := context.WithTimeout(ctx, m.stopTimeout())
-	err := m.forceStopUnit(stopCtx, inst.UnitName)
-	cancel()
-	if err != nil {
-		return err
-	}
-	m.freeVM(ctx, inst.machine(), inst.booted())
+	m.freeVM(ctx, inst.machine(), withoutMemoryCell(inst.booted()))
 	_ = os.RemoveAll(inst.Dir)
-	return nil
 }
 
-// RestoreMigratedVM launches and resumes a live-migrated VM on this target
-// host, registers its live Instance, and waits for hotbed-guestd health over
-// the new vsock. With machined's userspace network stack every VM keeps
-// 10.0.2.2/30 with zero host IP or MAC collisions.
-func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Instance, error) {
+// withoutMemoryCell is b for freeVM to leave its memory cell be.
+func withoutMemoryCell(b Booted) Booted {
+	b.MemoryCell = ""
+	return b
+}
+
+// Resume goes on with a suspended VM, on spec's disk, and waits for its guest
+// to answer. If it fails, the memory cell stays, and is good for another try
+// unless the guest ran meanwhile, which cladefs refuses to go back from. With
+// machined's userspace network stack every VM keeps 10.0.2.2/30 with zero host
+// IP or MAC collisions.
+func (m *Manager) Resume(ctx context.Context, spec ResumeSpec) (*Instance, error) {
 	if spec.ID == "" {
-		return nil, errors.New("vm: RestoreSpec.ID is required")
+		return nil, errors.New("vm: ResumeSpec.ID is required")
 	}
 	if spec.CellHostPath == "" {
-		return nil, errors.New("vm: RestoreSpec.CellHostPath is required")
+		return nil, errors.New("vm: ResumeSpec.CellHostPath is required")
 	}
-	lm, err := m.liveMigrator()
+	sus, err := m.suspender()
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +134,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 	}
 	if _, ok := m.instances[spec.ID]; ok {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("vm %s: already running on target: %w", spec.ID, ErrVMRunning)
+		return nil, fmt.Errorf("vm %s: already running: %w", spec.ID, ErrVMRunning)
 	}
 	if _, busy := m.starting[spec.ID]; busy {
 		m.mu.Unlock()
@@ -214,7 +164,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		return nil, fmt.Errorf("vm: create dir %s: %w", mach.Dir, err)
 	}
 	cleanupOnErr := func(b Booted) {
-		m.freeVM(ctx, mach, b)
+		m.freeVM(ctx, mach, withoutMemoryCell(b))
 		m.releaseCID(spec.ID, cid)
 		_ = os.RemoveAll(mach.Dir)
 	}
@@ -234,7 +184,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		return nil, fmt.Errorf("vm %s: persist metadata: %w", spec.ID, err)
 	}
 
-	b, err := lm.RestoreMigrated(ctx, mach, spec, cfg)
+	b, err := sus.Resume(ctx, mach, spec, cfg)
 	if err != nil {
 		cleanupOnErr(Booted{})
 		return nil, err
@@ -251,7 +201,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 	}
 
 	if err := writeMeta(mach.Dir, meta); err != nil {
-		return stopOnErr(fmt.Errorf("persist restored metadata: %w", err))
+		return stopOnErr(fmt.Errorf("persist resumed metadata: %w", err))
 	}
 	var gaBridge *gitAuthBridge
 	if cfg.GitAuthHostSock != "" {
@@ -295,7 +245,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		if progressBridge != nil {
 			_ = progressBridge.Close()
 		}
-		return stopOnErr(fmt.Errorf("restored guestd health check: %w", err))
+		return stopOnErr(fmt.Errorf("resumed guestd health check: %w", err))
 	}
 
 	inst := &Instance{
@@ -319,7 +269,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		progress:          progressBridge,
 	}
 	inst.hungScan.init(inst.ConsoleLog, false)
-	slog.Info("vm live-migrated and resumed", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB)
+	slog.Info("vm resumed", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB)
 	m.mu.Lock()
 	m.instances[spec.ID] = inst
 	m.nonNestedStarts--

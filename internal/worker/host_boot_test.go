@@ -105,9 +105,7 @@ func TestHostBootAfterMigration(t *testing.T) {
 	if len(ids) != 1 || ids[0] != "c-moving" || !e.boot.Active["c-moving"] {
 		t.Fatal("migration must protect only live launches")
 	}
-	if _, err := e.FinalizeWorkspaceMigration(t.Context(), &pb.FinalizeWorkspaceMigrationRequest{WorkspaceId: "w"}); err != nil {
-		t.Fatal(err)
-	}
+	e.forgetMoved("w")
 	e.Close()
 	e = open("after")
 	if e.boot.Quarantine != "" {

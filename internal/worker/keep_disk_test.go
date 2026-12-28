@@ -159,9 +159,6 @@ func TestSnapshotCopiesOntoAForkOfTheOrigin(t *testing.T) {
 	if v := r.capi.versionReqs; len(v) != 1 || v[0].GetCell() != kept.SnapCell.GetCell() || v[0].GetKeepLast() != 0 {
 		t.Errorf("versions made: %+v, want one of the copy, all kept", v)
 	}
-	if len(r.capi.promoteReqs) != 0 {
-		t.Errorf("promoted %+v", r.capi.promoteReqs)
-	}
 	r.capi.mu.Unlock()
 	if kept.SnapCell.GetVersion() == 0 || r.wasDeleted(kept.SnapCell.GetCell()) {
 		t.Errorf("snapshot %v is no version, or deleted", kept.SnapCell)
