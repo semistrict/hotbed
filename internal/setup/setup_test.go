@@ -83,4 +83,17 @@ func TestSystemdMachinedUnit(t *testing.T) {
 			t.Fatalf("machined.service must not contain %q:\n%s", forbid, unit)
 		}
 	}
+
+	script := SetupHostScript()
+	for _, want := range []string{
+		"nsenter --mount=/proc/1/ns/mnt --",
+		"/zram*)",
+		"in_host_mnt swapon -p 100 \"/dev/zram$dev_num\"",
+		"in_host_mnt swapoff \"$dev\"",
+		"/proc/sys/vm/max_map_count",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("SetupHostScript lacks %q:\n%s", want, script)
+		}
+	}
 }

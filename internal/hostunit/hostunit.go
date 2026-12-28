@@ -81,16 +81,32 @@ func SystemdCladefsSlice() string {
 // file swap so decrypted tenant memory never touches disk), vm.max_map_count
 // >= 1048576, MGLRU enabled with min_ttl_ms=1000, and at least MemTotal/2 of
 // zstd zram swap active.
+//
+// Because machined.service runs ExecStartPre=+ inside a private mount namespace
+// (ProtectSystem=strict, PrivateTmp=yes), swapon/swapoff run in PID 1's mount
+// namespace via nsenter; otherwise Linux d_path() records /zramN instead of
+// /dev/zramN in /proc/swaps, which cladefsd's swap::on_zram_alone rejects.
 func SetupHostScript() string {
 	return `#!/bin/bash
 set -euo pipefail
 # Idempotent host setup for cladefsd's TMO+zram memory governor inside machined:
 # ensure swap is on zram alone, raise vm.max_map_count, enable MGLRU, and ensure
 # at least MemTotal/2 of zram swap is active.
+in_host_mnt() {
+  if [[ -r /proc/1/ns/mnt ]] && command -v nsenter >/dev/null 2>&1; then
+    nsenter --mount=/proc/1/ns/mnt -- "$@"
+  else
+    "$@"
+  fi
+}
 while read -r dev _; do
   case "$dev" in
-    Filename|""|/dev/zram*|/zram*) ;;
-    *) swapoff "$dev" || true ;;
+    Filename|""|/dev/zram*) ;;
+    /zram*)
+      in_host_mnt swapoff "/dev$dev" || true
+      in_host_mnt swapon -p 100 "/dev$dev" || true
+      ;;
+    *) in_host_mnt swapoff "$dev" || true ;;
   esac
 done < /proc/swaps
 if [[ -w /proc/sys/vm/max_map_count ]]; then
@@ -113,7 +129,7 @@ if [[ -n $mem_kb && -n $swap_kb && $((swap_kb * 2)) -lt $mem_kb ]]; then
   echo zstd > "/sys/block/zram$dev_num/comp_algorithm" 2>/dev/null || echo lz4 > "/sys/block/zram$dev_num/comp_algorithm"
   echo $((mem_kb * 1024)) > "/sys/block/zram$dev_num/disksize"
   mkswap "/dev/zram$dev_num" >/dev/null
-  swapon -p 100 "/dev/zram$dev_num"
+  in_host_mnt swapon -p 100 "/dev/zram$dev_num"
 fi
 `
 }
