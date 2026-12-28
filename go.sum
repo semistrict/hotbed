@@ -242,6 +242,8 @@ github.com/semistrict/cladefs/go v0.0.0-20261227000914-dafcb32a8ca8 h1:J5AVeNmZE
 github.com/semistrict/cladefs/go v0.0.0-20261227000914-dafcb32a8ca8/go.mod h1:Dkanzko22daorK2VOjZmKpPDg53/4L8AgcNDP2xZJ8I=
 github.com/semistrict/cladefs/go v0.0.0-20261227220640-0c8766ad04af h1:MlSMSZsc2gTS6orN2YVk5F1g+Dd9Yt+I53sWqIe3Irs=
 github.com/semistrict/cladefs/go v0.0.0-20261227220640-0c8766ad04af/go.mod h1:WTbaDUzBipUyg3UtQFlX4y6wgCyeyuXfoeNU7+g21wE=
+github.com/semistrict/cladefs/go v0.0.0-20261228074535-3973a5077a9c h1:dX53mvuAG6Ek6wS4gB9411Urn4uO/akxTyXN+51LAZM=
+github.com/semistrict/cladefs/go v0.0.0-20261228074535-3973a5077a9c/go.mod h1:WTbaDUzBipUyg3UtQFlX4y6wgCyeyuXfoeNU7+g21wE=
 github.com/sethvargo/go-retry v0.5.0 h1:JYfFKmVJ8ER06GReN1efzc5cm52BrVsFVzmcHiKJwfY=
 github.com/sethvargo/go-retry v0.5.0/go.mod h1:tvsjdKG6xfiCx4LSiUZ06kcv38xvdVQwv8R6/VnnVWg=
 github.com/sirupsen/logrus v1.10.2 h1:G2SED73/qrAu6YwbdxOD6peLkCBI3z7L+ykJFTXJBBo=

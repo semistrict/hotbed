@@ -2152,6 +2152,9 @@ export function createClusterService(
 						: "only organization admins may trigger system upgrades",
 				);
 			}
+			if (req.stopOnly && req.wipeData) {
+				throw hotbedError(ErrorCode.InvalidArgs, "--stop-only cannot be combined with --wipe-data");
+			}
 			const target = req.node.trim();
 			const targets: Node[] = [];
 			if (target) {
@@ -2302,12 +2305,14 @@ export function createClusterService(
 				);
 			};
 
-			// Cluster-wide breaking format upgrade with --wipe-data:
+			// Cluster-wide breaking format upgrade with --wipe-data or --stop-only:
 			//   Phase 0: pre-stage and SHA-verify artifacts on all online nodes (no disruption).
 			//   Phase 1: stop machined, wipe local cladefs disks, and install binaries on all nodes in parallel.
-			//   Phase 2: wipe shared R2 cladefs bucket + ControllerDO cladefs metadata.
-			//   Phase 3: start first node to format the empty bucket cleanly, then start remaining nodes.
-			if (req.wipeData && !target && !req.dryRun) {
+			//   --stop-only stops here, preserving the R2 bucket and ControllerDO metadata for in-place conversion.
+			//   Phase 2 (--wipe-data): wipe shared R2 cladefs bucket + ControllerDO cladefs metadata.
+			//   Phase 3 (--wipe-data): start first node to format the empty bucket cleanly, then start remaining nodes.
+			if ((req.wipeData || req.stopOnly) && !target && !req.dryRun) {
+				const modeLabel = req.stopOnly ? "stop-only" : "wipe-data";
 				const skippedResults: NodeSystemUpgrade[] = [];
 				const active: Array<{ node: (typeof targets)[number]; arch: string }> = [];
 				for (const node of targets) {
@@ -2343,7 +2348,7 @@ export function createClusterService(
 							const msg = err instanceof Error ? err.message : String(err);
 							throw hotbedError(
 								ErrorCode.Internal,
-								`wipe-data preflight failed on ${node.hostname} (no data wiped): ${msg}`,
+								`${modeLabel} preflight failed on ${node.hostname} (no data wiped): ${msg}`,
 							);
 						}
 					}),
@@ -2367,11 +2372,24 @@ export function createClusterService(
 							const msg = err instanceof Error ? err.message : String(err);
 							throw hotbedError(
 								ErrorCode.Internal,
-								`wipe-data stop/wipe phase failed on ${node.hostname}: ${msg}`,
+								`${modeLabel} stop/wipe phase failed on ${node.hostname}: ${msg}`,
 							);
 						}
 					}),
 				);
+
+				if (req.stopOnly) {
+					const results: NodeSystemUpgrade[] = [...skippedResults];
+					for (const { node } of active) {
+						const res = phase1ByNode.get(node.id);
+						if (!res) continue;
+						results.push(res);
+						if (res.status === "stopped") {
+							await recordUpgradeEvent(node, res, true);
+						}
+					}
+					return create(UpgradeSystemResponseSchema, { nodes: results });
+				}
 
 				// Phase 2: wipe shared R2 bucket and ControllerDO cladefs metadata while all nodes are stopped.
 				if (gcBucket) {
@@ -2427,10 +2445,10 @@ export function createClusterService(
 			const results: NodeSystemUpgrade[] = [];
 			for (const node of targets) {
 				const built = buildWorkerReq(node, {
-					force: req.force || req.wipeData,
+					force: req.force || req.wipeData || req.stopOnly,
 					dryRun: req.dryRun,
-					wipeLocalData: req.wipeData,
-					stopOnly: false,
+					wipeLocalData: req.wipeData || req.stopOnly,
+					stopOnly: req.stopOnly,
 				});
 				if (built.skipped) {
 					results.push(built.skipped);
@@ -2441,8 +2459,8 @@ export function createClusterService(
 					const res = await callWorkerUpgrade(node, built.arch, built.workerReq!);
 					results.push(res);
 
-					if (!req.dryRun && res.status === "upgraded") {
-						await recordUpgradeEvent(node, res, req.wipeData);
+					if (!req.dryRun && (res.status === "upgraded" || res.status === "stopped")) {
+						await recordUpgradeEvent(node, res, req.wipeData || req.stopOnly);
 					}
 				} catch (err) {
 					const msg = err instanceof Error ? err.message : String(err);

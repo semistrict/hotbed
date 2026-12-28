@@ -1402,6 +1402,12 @@ message UpgradeSystemRequest {
   // machined cleanly across the fleet. When a single node is named, only that
   // node's local cladefs disks and caches are wiped.
   bool wipe_data = 4 [(param) = {name: "wipe-data"}];
+  // Stop machined and wipe local cladefs disks after staging and installing
+  // configured binaries, leaving machined stopped and admission held without
+  // wiping the shared R2 bucket or controller cladefs metadata. Used for
+  // in-place bucket conversions (`cladefsctl sweep-storage`), followed by
+  // `hotbed system upgrade --force` to restart machined.
+  bool stop_only = 5 [(param) = {name: "stop-only"}];
 }
 
 message WorkerUpgradeSystemRequest {

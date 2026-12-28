@@ -6395,7 +6395,13 @@ type UpgradeSystemRequest struct {
 	// cladefs bucket and controller cladefs metadata, then install and start
 	// machined cleanly across the fleet. When a single node is named, only that
 	// node's local cladefs disks and caches are wiped.
-	WipeData      bool `protobuf:"varint,4,opt,name=wipe_data,json=wipeData,proto3" json:"wipe_data,omitempty"`
+	WipeData bool `protobuf:"varint,4,opt,name=wipe_data,json=wipeData,proto3" json:"wipe_data,omitempty"`
+	// Stop machined and wipe local cladefs disks after staging and installing
+	// configured binaries, leaving machined stopped and admission held without
+	// wiping the shared R2 bucket or controller cladefs metadata. Used for
+	// in-place bucket conversions (`cladefsctl sweep-storage`), followed by
+	// `hotbed system upgrade --force` to restart machined.
+	StopOnly      bool `protobuf:"varint,5,opt,name=stop_only,json=stopOnly,proto3" json:"stop_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6454,6 +6460,13 @@ func (x *UpgradeSystemRequest) GetDryRun() bool {
 func (x *UpgradeSystemRequest) GetWipeData() bool {
 	if x != nil {
 		return x.WipeData
+	}
+	return false
+}
+
+func (x *UpgradeSystemRequest) GetStopOnly() bool {
+	if x != nil {
+		return x.StopOnly
 	}
 	return false
 }
@@ -64645,14 +64658,16 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\adeleted\x18\x02 \x01(\bR\adeleted\"5\n" +
 	"\x0fGetBuildRequest\x12\x0e\n" +
 	"\x02os\x18\x01 \x01(\tR\x02os\x12\x12\n" +
-	"\x04arch\x18\x02 \x01(\tR\x04arch\"\xa0\x01\n" +
+	"\x04arch\x18\x02 \x01(\tR\x04arch\"\xce\x01\n" +
 	"\x14UpgradeSystemRequest\x12\x1c\n" +
 	"\x04node\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01`\x01R\x04node\x12\x14\n" +
 	"\x05force\x18\x02 \x01(\bR\x05force\x12&\n" +
 	"\adry_run\x18\x03 \x01(\bB\r\x82\xb5\x18\t\n" +
 	"\adry-runR\x06dryRun\x12,\n" +
 	"\twipe_data\x18\x04 \x01(\bB\x0f\x82\xb5\x18\v\n" +
-	"\twipe-dataR\bwipeData\"\xb1\x03\n" +
+	"\twipe-dataR\bwipeData\x12,\n" +
+	"\tstop_only\x18\x05 \x01(\bB\x0f\x82\xb5\x18\v\n" +
+	"\tstop-onlyR\bstopOnly\"\xb1\x03\n" +
 	"\x1aWorkerUpgradeSystemRequest\x126\n" +
 	"\bcladefsd\x18\x01 \x01(\v2\x1a.hotbed.v1.ManagedArtifactR\bcladefsd\x12<\n" +
 	"\vfirecracker\x18\x02 \x01(\v2\x1a.hotbed.v1.ManagedArtifactR\vfirecracker\x122\n" +
