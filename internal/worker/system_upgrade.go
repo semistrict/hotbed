@@ -639,6 +639,11 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 				return fmt.Errorf("reconcile %s: %w", cladefsTOML, err)
 			}
 		}
+		if e.cfg.SystemUpgradeOps == nil || e.cfg.SystemUpgradeOps.RestartService == nil {
+			if _, err := reconcileLinuxMachinedHostUnits(ctx); err != nil {
+				return fmt.Errorf("reconcile machined host units: %w", err)
+			}
+		}
 		return nil
 	}
 	var wipeFn func(context.Context) error

@@ -231,8 +231,8 @@ func TestStoreLifecycleAndCellIDFormat(t *testing.T) {
 	if base.HostPath != FormatCellID(base.Tenant, base.Cell) {
 		t.Fatalf("base.HostPath = %q, want %q", base.HostPath, FormatCellID(base.Tenant, base.Cell))
 	}
-	if len(api.importReqs) != 1 || api.importReqs[0].GetFilesystem() != cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_XFS {
-		t.Fatalf("ImportImage filesystem = %v, want IMPORT_FILESYSTEM_XFS", api.importReqs)
+	if len(api.importReqs) != 1 || api.importReqs[0].GetFilesystem() != cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_EXT4 {
+		t.Fatalf("ImportImage filesystem = %v, want IMPORT_FILESYSTEM_EXT4", api.importReqs)
 	}
 
 	raw, err := st.ImportRawImage(ctx, "/tmp/img.xfs", 4<<30)

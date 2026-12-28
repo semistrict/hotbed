@@ -52,8 +52,10 @@ func TestSystemdWorkerUnitDependencies(t *testing.T) {
 
 func TestSystemdMachinedUnit(t *testing.T) {
 	slice := SystemdCladefsSlice()
-	if !strings.Contains(slice, "MemoryLow=4G") || strings.Contains(slice, "MemoryMax") {
-		t.Fatalf("cladefs.slice must set MemoryLow=4G and omit MemoryMax:\n%s", slice)
+	for _, forbid := range []string{"MemoryMin", "MemoryLow", "MemoryHigh", "MemoryMax", "MemorySwapMax"} {
+		if strings.Contains(slice, forbid) {
+			t.Fatalf("cladefs.slice must omit %q:\n%s", forbid, slice)
+		}
 	}
 
 	unit := SystemdMachinedUnit(MachinedUnitOptions{
@@ -68,7 +70,6 @@ func TestSystemdMachinedUnit(t *testing.T) {
 		"RuntimeDirectory=machined",
 		"ExecStartPre=-/bin/rm -f /run/machined/machined.sock",
 		"ExecStart=/usr/local/bin/machined --socket /run/machined/machined.sock --images /var/lib/machined/images --state /run/machined/state --helper /usr/local/bin/firecracker --cladefs-config /etc/cladefs/cladefs.toml --cgroup-base /sys/fs/cgroup/machined-vms",
-		"MemoryLow=4G",
 		"ProtectControlGroups=no",
 		"RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET",
 		"ReadWritePaths=/var/lib/cladefsd /mnt/cladefs0/cladefsd /run/machined /var/lib/machined/images /sys/fs/cgroup",
@@ -77,7 +78,7 @@ func TestSystemdMachinedUnit(t *testing.T) {
 			t.Fatalf("machined.service lacks %q:\n%s", want, unit)
 		}
 	}
-	for _, forbid := range []string{"MemoryMax", "User=cladefsd"} {
+	for _, forbid := range []string{"MemoryMin", "MemoryLow", "MemoryHigh", "MemoryMax", "MemorySwapMax", "User=cladefsd"} {
 		if strings.Contains(unit, forbid) {
 			t.Fatalf("machined.service must not contain %q:\n%s", forbid, unit)
 		}

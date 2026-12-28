@@ -66,24 +66,39 @@ func SystemdWorkerUnit(binaryPath, stateDir string) string {
 	return b.String()
 }
 
-// SystemdCladefsSlice renders cladefs.slice protecting machined (and its
-// embedded cladefs daemon) from memory pressure without setting MemoryMax
-// (cladefsd's memory governor manages its own page cache and zram reclaim).
+// SystemdCladefsSlice renders cladefs.slice for machined (and its embedded
+// cladefs daemon). Per cladefs docs/operating.md, set none of MemoryMin=,
+// MemoryLow=, MemoryHigh=, MemoryMax=, or MemorySwapMax= on the daemon's cgroup
+// or slice so the kernel never protects cold DAX cache over VMs' hot memory.
 func SystemdCladefsSlice() string {
 	return "[Unit]\n" +
-		"Description=cladefs (machined and embedded cladefsd memory protection)\n\n" +
-		"[Slice]\n" +
-		"MemoryLow=4G\n"
+		"Description=cladefs (machined and embedded cladefsd)\n\n" +
+		"[Slice]\n"
 }
 
-// SetupHostScript returns the idempotent root pre-start script that enables
-// MGLRU and ensures at least MemTotal/2 of zram swap is active for machined's
-// embedded cladefsd memory governor.
+// SetupHostScript returns the idempotent root pre-start script that enforces
+// cladefsd's host prerequisites: swap on zram alone (swapping off any disk or
+// file swap so decrypted tenant memory never touches disk), vm.max_map_count
+// >= 1048576, MGLRU enabled with min_ttl_ms=1000, and at least MemTotal/2 of
+// zstd zram swap active.
 func SetupHostScript() string {
 	return `#!/bin/bash
 set -euo pipefail
 # Idempotent host setup for cladefsd's TMO+zram memory governor inside machined:
-# enable MGLRU and ensure at least MemTotal/2 of zram swap is active.
+# ensure swap is on zram alone, raise vm.max_map_count, enable MGLRU, and ensure
+# at least MemTotal/2 of zram swap is active.
+while read -r dev _; do
+  case "$dev" in
+    Filename|""|/dev/zram*|/zram*) ;;
+    *) swapoff "$dev" || true ;;
+  esac
+done < /proc/swaps
+if [[ -w /proc/sys/vm/max_map_count ]]; then
+  cur_maps=$(cat /proc/sys/vm/max_map_count)
+  if [[ -n $cur_maps && $cur_maps -lt 1048576 ]]; then
+    echo 1048576 > /proc/sys/vm/max_map_count
+  fi
+fi
 if [[ -w /sys/kernel/mm/lru_gen/enabled ]]; then
   echo y > /sys/kernel/mm/lru_gen/enabled
 fi
@@ -204,7 +219,6 @@ func SystemdMachinedUnit(opts MachinedUnitOptions) string {
 		systemdQuote(cfg),
 		systemdQuote(cgBase),
 	)
-	b.WriteString("MemoryLow=4G\n")
 	b.WriteString("OOMScoreAdjust=-900\n")
 	b.WriteString("LimitNOFILE=1048576\n")
 	b.WriteString("KillSignal=SIGTERM\n")

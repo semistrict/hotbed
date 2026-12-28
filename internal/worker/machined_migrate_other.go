@@ -10,6 +10,10 @@ import (
 	"github.com/semistrict/hotbed/internal/statedir"
 )
 
+func reconcileLinuxMachinedHostUnits(_ context.Context) (bool, error) {
+	return false, nil
+}
+
 func ensureLinuxMachined(
 	_ context.Context,
 	_ hotbedv1connect.ClusterServiceClient,

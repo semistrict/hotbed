@@ -213,6 +213,16 @@ func patchMachinedUnitCapabilities(unit string) (string, bool) {
 			case trimmed == "SupplementaryGroups=kvm":
 				changed = true
 				continue
+			case strings.HasPrefix(trimmed, "MemoryMin="),
+				strings.HasPrefix(trimmed, "MemoryLow="),
+				strings.HasPrefix(trimmed, "MemoryHigh="),
+				strings.HasPrefix(trimmed, "MemoryMax="),
+				strings.HasPrefix(trimmed, "MemorySwapMax="):
+				// cladefs docs/operating.md forbids cgroup memory limits on
+				// machined.service so the kernel never protects cold DAX cache
+				// at VMs' expense or swaps hot cache out under a hard limit.
+				changed = true
+				continue
 			case strings.HasPrefix(trimmed, "AmbientCapabilities="):
 				have := strings.Fields(strings.SplitN(trimmed, "=", 2)[1])
 				updated := append([]string(nil), have...)

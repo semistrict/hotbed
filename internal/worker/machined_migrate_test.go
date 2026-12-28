@@ -101,6 +101,8 @@ func TestPatchMachinedUnitCapabilities(t *testing.T) {
 		"User=cladefsd",
 		"Group=cladefsd",
 		"SupplementaryGroups=kvm",
+		"MemoryLow=4G",
+		"MemoryMax=16G",
 		"AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN",
 		"CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN",
 		"NoNewPrivileges=yes",
@@ -121,7 +123,7 @@ func TestPatchMachinedUnitCapabilities(t *testing.T) {
 			t.Fatalf("missing %q in patched unit:\n%s", want, patched)
 		}
 	}
-	for _, forbid := range []string{"User=cladefsd", "Group=cladefsd", "SupplementaryGroups=kvm"} {
+	for _, forbid := range []string{"User=cladefsd", "Group=cladefsd", "SupplementaryGroups=kvm", "MemoryLow=", "MemoryMax="} {
 		if strings.Contains(patched, forbid) {
 			t.Fatalf("patched unit still contains %q:\n%s", forbid, patched)
 		}

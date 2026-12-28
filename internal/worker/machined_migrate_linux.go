@@ -30,6 +30,58 @@ import (
 // cladefsd.service it performs a one-time, idempotent cutover to
 // machined.service using the controller's pinned machined/firecracker/kernel
 // artifacts and the existing cladefsd.service disk/peer configuration.
+// reconcileLinuxMachinedHostUnits keeps /usr/local/sbin/hotbed-setup-host,
+// /etc/systemd/system/cladefs.slice, and /etc/systemd/system/machined.service
+// compliant with cladefs's operator manual (zram-only swap, vm.max_map_count,
+// no cgroup memory limits on machined/cladefs.slice, and required capabilities),
+// running `systemctl daemon-reload` when any unit changes. Returns whether any
+// unit or setup script changed.
+func reconcileLinuxMachinedHostUnits(ctx context.Context) (bool, error) {
+	if os.Geteuid() != 0 {
+		return false, nil
+	}
+	if _, err := os.Stat(linuxMachinedServicePath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	changedAny := false
+	unitsChanged := false
+	if cur, err := os.ReadFile(linuxSetupHostBinPath); err != nil || string(cur) != linuxSetupHostScript {
+		if err := os.MkdirAll(filepath.Dir(linuxSetupHostBinPath), 0o755); err != nil {
+			return false, fmt.Errorf("mkdir %s: %w", filepath.Dir(linuxSetupHostBinPath), err)
+		}
+		if err := writeFileAtomic(linuxSetupHostBinPath, []byte(linuxSetupHostScript), 0o755); err != nil {
+			return false, fmt.Errorf("update %s: %w", linuxSetupHostBinPath, err)
+		}
+		changedAny = true
+	}
+	if cur, err := os.ReadFile(linuxCladefsSlicePath); err != nil || string(cur) != linuxCladefsSliceUnit {
+		if err := writeFileAtomic(linuxCladefsSlicePath, []byte(linuxCladefsSliceUnit), 0o644); err != nil {
+			return false, fmt.Errorf("update %s: %w", linuxCladefsSlicePath, err)
+		}
+		changedAny = true
+		unitsChanged = true
+	}
+	if unitBytes, err := os.ReadFile(linuxMachinedServicePath); err == nil {
+		if patched, changed := patchMachinedUnitCapabilities(string(unitBytes)); changed {
+			slog.Info("patching machined.service to match cladefs operator manual")
+			if err := writeFileAtomic(linuxMachinedServicePath, []byte(patched), 0o644); err != nil {
+				return false, fmt.Errorf("update %s: %w", linuxMachinedServicePath, err)
+			}
+			changedAny = true
+			unitsChanged = true
+		}
+	}
+	if unitsChanged {
+		if out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
+			return changedAny, fmt.Errorf("systemctl daemon-reload: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	return changedAny, nil
+}
+
 func ensureLinuxMachined(
 	ctx context.Context,
 	cluster hotbedv1connect.ClusterServiceClient,
@@ -42,29 +94,32 @@ func ensureLinuxMachined(
 		return remote, nil
 	}
 	sock := cmp.Or(vmCfg.MachinedSock, vm.DefaultLinuxMachinedSock)
-	if unitBytes, err := os.ReadFile(linuxMachinedServicePath); err == nil {
-		if patched, changed := patchMachinedUnitCapabilities(string(unitBytes)); changed {
-			slog.Info("patching machined.service for root per-VM Firecracker isolation")
-			if err := writeFileAtomic(linuxMachinedServicePath, []byte(patched), 0o644); err != nil {
-				return remote, fmt.Errorf("update %s: %w", linuxMachinedServicePath, err)
-			}
-			if out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
-				return remote, fmt.Errorf("systemctl daemon-reload: %w (%s)", err, strings.TrimSpace(string(out)))
-			}
-			// Never interrupt live Firecracker VMs during a worker restart: if
-			// machined is already running with live Firecracker children, defer
-			// restarting machined until the next idle restart / system upgrade.
-			if isUnixSocket(sock) && hasLiveFirecrackerProcesses(ctx) {
-				slog.Info("machined.service updated; deferring restart while Firecracker VMs are live")
-				return remote, nil
-			}
-			if out, err := exec.CommandContext(ctx, "systemctl", "restart", defaultCladefsdService).CombinedOutput(); err != nil {
-				return remote, fmt.Errorf("restart %s: %w (%s)", defaultCladefsdService, err, strings.TrimSpace(string(out)))
-			}
-			return remote, waitForUnixSocket(ctx, sock, 90*time.Second)
+	if changed, err := reconcileLinuxMachinedHostUnits(ctx); err != nil {
+		return remote, err
+	} else if changed {
+		// Never interrupt live Firecracker VMs during a worker restart: if
+		// machined is already running with live Firecracker children, defer
+		// restarting machined until the next idle restart / system upgrade.
+		if isUnixSocket(sock) && hasLiveFirecrackerProcesses(ctx) {
+			slog.Info("machined host units updated; deferring restart while Firecracker VMs are live")
+			return remote, nil
 		}
+		// If a system upgrade hold is active (machined stopped for format
+		// upgrade), keep it stopped until explicit system upgrade restarts it.
+		if _, err := os.Stat(filepath.Join(workerDir, cladefsStoppedMarker)); err == nil {
+			slog.Info("machined host units updated; keeping machined stopped during upgrade hold")
+			return remote, nil
+		}
+		if out, err := exec.CommandContext(ctx, "systemctl", "restart", defaultCladefsdService).CombinedOutput(); err != nil {
+			return remote, fmt.Errorf("restart %s: %w (%s)", defaultCladefsdService, err, strings.TrimSpace(string(out)))
+		}
+		return remote, waitForUnixSocket(ctx, sock, 90*time.Second)
 	}
 	if isUnixSocket(sock) {
+		return remote, nil
+	}
+	if _, err := os.Stat(filepath.Join(workerDir, cladefsStoppedMarker)); err == nil {
+		slog.Info("machined stopped during upgrade hold; skipping startup start")
 		return remote, nil
 	}
 

@@ -706,7 +706,7 @@ func (b *VMBackend) runGuestCommand(ctx context.Context, vmID, cmdID, dir string
 func (b *VMBackend) baseKey(spec baseimage.Spec) string {
 	cfg := b.configSnapshot()
 	h := sha256.New()
-	fmt.Fprintf(h, "disk=%d\ndns=%s\nfs=xfs\n", cfg.DiskBytes, strings.Join(cfg.DNSServers, ","))
+	fmt.Fprintf(h, "disk=%d\ndns=%s\nfs=ext4\n", cfg.DiskBytes, strings.Join(cfg.DNSServers, ","))
 	return spec.Key() + "-" + hex.EncodeToString(h.Sum(nil))[:8]
 }
 
@@ -799,7 +799,7 @@ func (b *VMBackend) takeForBuild(ctx context.Context, cell cladefs.CellRef) (cla
 // one raw cell in the shared bucket can be forked by any matching worker.
 func rawOSBaseKey(imageRef, arch string, dns []string, diskBytes uint64) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "image=%s\narch=%s\ndisk=%d\ndns=%s\nfs=xfs\n", imageRef, arch, diskBytes, strings.Join(dns, ","))
+	fmt.Fprintf(h, "image=%s\narch=%s\ndisk=%d\ndns=%s\nfs=ext4\n", imageRef, arch, diskBytes, strings.Join(dns, ","))
 	return "raw-" + arch + "-" + hex.EncodeToString(h.Sum(nil))[:16]
 }
 
@@ -826,14 +826,14 @@ func (b *VMBackend) importLocalXFSImage(ctx context.Context, key, imageRef, arch
 	var err error
 	if goruntime.GOOS == "linux" && os.Geteuid() == 0 {
 		// machined.service runs unprivileged as User=cladefsd, so its own
-		// IMPORT_FILESYSTEM_XFS falls back to mkfs.xfs -p (which rejects
-		// hardlinks and security.capability xattrs with ENOTSUP). Format the
-		// sparse XFS image here as root in a private mount namespace and stream
-		// it into machined via IMPORT_FILESYSTEM_RAW.
-		imgPath := filepath.Join(st.PickRoot(), "vm-"+key+".xfs")
+		// IMPORT_FILESYSTEM_EXT4 populates via mke2fs -d (which has no mounted
+		// namespace for full tar POSIX semantics). Format the sparse ext4 image
+		// here as root in a private mount namespace and stream it into machined
+		// via IMPORT_FILESYSTEM_RAW.
+		imgPath := filepath.Join(st.PickRoot(), "vm-"+key+".ext4")
 		defer os.Remove(imgPath)
 		if err := vm.BuildGuestXFSImage(ctx, tarPath, imgPath, diskBytes); err != nil {
-			return cladefs.CellRef{}, fmt.Errorf("build VM guest XFS image: %w", err)
+			return cladefs.CellRef{}, fmt.Errorf("build VM guest ext4 image: %w", err)
 		}
 		_ = os.Remove(tarPath)
 		ref, err = st.ImportRawImage(ctx, imgPath, diskBytes)

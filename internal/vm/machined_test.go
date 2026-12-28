@@ -400,8 +400,8 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 			t.Errorf("staged kernel rel path = %q, want hotbed/kernel-*", spec.GetBoot().GetKernel())
 		}
 		cmd := spec.GetBoot().GetCommandLine()
-		if !strings.Contains(cmd, "HOTBED_ROOT=xfs:/dev/vext0:dax=always") {
-			t.Errorf("Linux cmdline = %q, want HOTBED_ROOT=xfs:/dev/vext0:dax=always", cmd)
+		if !strings.Contains(cmd, "HOTBED_ROOT=ext4:/dev/vext0:dax=always") {
+			t.Errorf("Linux cmdline = %q, want HOTBED_ROOT=ext4:/dev/vext0:dax=always", cmd)
 		}
 		if !strings.Contains(cmd, "HOTBED_VCPUS=64") {
 			t.Errorf("Linux cmdline = %q, want HOTBED_VCPUS=64", cmd)
@@ -465,8 +465,8 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 			t.Errorf("darwin kernel = %q, want Image", spec.GetBoot().GetKernel())
 		}
 		cmd := spec.GetBoot().GetCommandLine()
-		if !strings.Contains(cmd, "HOTBED_ROOT=xfs:/dev/vext0") || strings.Contains(cmd, "HOTBED_ROOT=xfs:/dev/vext0:dax=always") {
-			t.Errorf("darwin cmdline = %q, want HOTBED_ROOT=xfs:/dev/vext0 (without dax=always)", cmd)
+		if !strings.Contains(cmd, "HOTBED_ROOT=ext4:/dev/vext0") || strings.Contains(cmd, "HOTBED_ROOT=ext4:/dev/vext0:dax=always") {
+			t.Errorf("darwin cmdline = %q, want HOTBED_ROOT=ext4:/dev/vext0 (without dax=always)", cmd)
 		}
 	})
 }

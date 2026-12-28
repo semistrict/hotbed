@@ -397,7 +397,20 @@ cat > /usr/local/sbin/hotbed-setup-host <<'EOF'
 #!/bin/bash
 set -euo pipefail
 # Idempotent host setup for cladefsd's TMO+zram memory governor inside machined:
-# enable MGLRU and ensure at least MemTotal/2 of zram swap is active.
+# ensure swap is on zram alone, raise vm.max_map_count, enable MGLRU, and ensure
+# at least MemTotal/2 of zram swap is active.
+while read -r dev _; do
+  case "$dev" in
+    Filename|""|/dev/zram*|/zram*) ;;
+    *) swapoff "$dev" || true ;;
+  esac
+done < /proc/swaps
+if [[ -w /proc/sys/vm/max_map_count ]]; then
+  cur_maps=$(cat /proc/sys/vm/max_map_count)
+  if [[ -n $cur_maps && $cur_maps -lt 1048576 ]]; then
+    echo 1048576 > /proc/sys/vm/max_map_count
+  fi
+fi
 if [[ -w /sys/kernel/mm/lru_gen/enabled ]]; then
   echo y > /sys/kernel/mm/lru_gen/enabled
 fi
@@ -418,10 +431,9 @@ EOF
 chmod 0755 /usr/local/sbin/hotbed-setup-host
 cat > /etc/systemd/system/cladefs.slice <<'EOF'
 [Unit]
-Description=cladefs (machined and embedded cladefsd memory protection)
+Description=cladefs (machined and embedded cladefsd)
 
 [Slice]
-MemoryLow=4G
 EOF
 cat > /etc/systemd/system/machined.service <<EOF
 [Unit]
@@ -444,7 +456,6 @@ Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key
 ExecStartPre=+/usr/local/sbin/hotbed-setup-host
 ExecStartPre=-/bin/rm -f /run/machined/machined.sock
 ExecStart=/usr/local/bin/machined --socket /run/machined/machined.sock --images /var/lib/machined/images --state /run/machined/state --helper /usr/local/bin/firecracker --cladefs-config /etc/cladefs/cladefs.toml --cgroup-base /sys/fs/cgroup/machined-vms
-MemoryLow=4G
 OOMScoreAdjust=-900
 LimitNOFILE=1048576
 KillSignal=SIGTERM

@@ -396,10 +396,10 @@ func (s *Store) CapacityOrDefault(capBytes uint64) uint64 {
 }
 
 // ImportImage imports an OCI layout or tar archive at imagePath into a new
-// cladefsd-managed XFS disk cell, creates a version, and syncs it to the shared
-// bucket.
+// cladefsd-managed ext4 disk cell, creates a version, and syncs it to the
+// shared bucket.
 func (s *Store) ImportImage(ctx context.Context, imagePath string, capBytes uint64) (CellRef, error) {
-	return s.importImageWithFS(ctx, imagePath, capBytes, cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_XFS)
+	return s.importImageWithFS(ctx, imagePath, capBytes, cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_EXT4)
 }
 
 // ImportRawImage imports a pre-formatted sparse raw disk image (for example an

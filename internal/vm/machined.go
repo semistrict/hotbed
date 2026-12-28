@@ -422,13 +422,13 @@ func machinedBootArgs(cfg Config, spec LaunchSpec) []string {
 // machinedBootArgsForOS is the kernel command line of a machine for spec on
 // goos, appended after machined's own prefix (on Linux: console=ttyS0 reboot=k
 // panic=-1 8250.nr_uarts=1 i8042.noaux i8042.nokbd root=/dev/vext0
-// rootfstype=xfs rootflags=dax=always rw rootwait [ip=10.0.2.2::10.0.2.1:...]).
+// rootfstype=ext4 rootflags=dax=always rw rootwait [ip=10.0.2.2::10.0.2.1:...]).
 // Because initramfs runs rdinit=/hotbed-guestd, HOTBED_ROOT tells PID 1 how
 // to mount and switch_root onto the workspace cell.
 func machinedBootArgsForOS(cfg Config, spec LaunchSpec, goos string, vcpus int) []string {
-	rootSpec := "xfs:" + machinedRootBlockDev + ":dax=always"
+	rootSpec := "ext4:" + machinedRootBlockDev + ":dax=always"
 	if cfg.DisableDAX {
-		rootSpec = "xfs:" + machinedRootBlockDev
+		rootSpec = "ext4:" + machinedRootBlockDev
 	}
 	var args []string
 	if goos == "linux" {
