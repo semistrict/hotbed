@@ -99,14 +99,6 @@ func (m *mcpClient) fails(tool string, args map[string]any) *api.Error {
 	return e
 }
 
-var storeQuestionArgs = map[string]any{"questions": []any{map[string]any{
-	"question": "Which store should sessions use?", "header": "Store",
-	"options": []any{
-		map[string]any{"label": "SQLite", "description": "One file"},
-		map[string]any{"label": "Postgres", "description": "A server"},
-	},
-}}}
-
 // The MCP server is a session: it starts one bound where it runs, which
 // its tools act as and hotbed commands run there use too; when it exits, the
 // session stays live under the normal idle TTL so a restarted server reattaches
@@ -126,20 +118,23 @@ func TestMCPServerIsASession(t *testing.T) {
 		t.Fatal(err)
 	}
 	var names []string
-	var add *mcp.Tool
+	var rmTool *mcp.Tool
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
-		if tool.Name == "question_add" {
-			add = tool
+		if tool.Name == "question_rm" {
+			rmTool = tool
 		}
 	}
-	for _, want := range []string{"question_add", "question_ls", "question_outbox", "question_move", "poll"} {
+	if slices.Contains(names, "question_add") {
+		t.Errorf("tools %v must not advertise disabled question_add", names)
+	}
+	for _, want := range []string{"question_ls", "question_outbox", "question_move", "question_rm", "poll"} {
 		if !slices.Contains(names, want) {
 			t.Errorf("tools %v lack %s", names, want)
 		}
 	}
 	var schema struct{ Properties map[string]any }
-	b, err := json.Marshal(add.InputSchema)
+	b, err := json.Marshal(rmTool.InputSchema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,26 +146,24 @@ func TestMCPServerIsASession(t *testing.T) {
 		params = append(params, k)
 	}
 	slices.Sort(params)
-	if !slices.Equal(params, []string{"answered", "no_answer_wake", "questions", "repo"}) {
-		t.Errorf("question_add takes %v, want [answered no_answer_wake questions repo]: no session, the server is the session", params)
+	if !slices.Equal(params, []string{"id", "if_revision", "reason"}) {
+		t.Errorf("question_rm takes %v, want [id if_revision reason]: no session, the server is the session", params)
 	}
 
-	added := &pb.AddQuestionsResponse{}
-	m.call(added, "question_add", map[string]any{"questions": storeQuestionArgs["questions"], "no_answer_wake": true})
-	if !added.Questions[0].NoAnswerWake {
-		t.Fatal("question_add lost the daemon answer wake opt-out")
-	}
-	session := added.Questions[0].Asked.Session
-	if session == "" || added.Questions[0].Project != "test" {
-		t.Fatalf("question asked as %q in project %q, want the server's session in the tests' project", session, added.Questions[0].Project)
-	}
-	if want := c.cockpit().base + "/questions/" + fmt.Sprint(added.Questions[0].Id); added.Questions[0].CockpitUrl != want {
-		t.Errorf("question_add's question links to %q, want its page %s", added.Questions[0].CockpitUrl, want)
-	}
 	var current sessionBinding
 	c.ok(&current, "session", "current")
-	if current.ID != session || current.Source != "thread" {
-		t.Errorf("session current = %+v, want %s bound to the thread", current, session)
+	session := current.ID
+	if session == "" || current.Source != "thread" {
+		t.Fatalf("session current = %+v, want a session bound to the thread", current)
+	}
+	seeded := c.ask(session, storeQuestion)
+	shownQ := &pb.Question{}
+	m.call(shownQ, "question_show", map[string]any{"id": seeded[0].Id})
+	if shownQ.Project != "test" {
+		t.Fatalf("question in project %q, want test", shownQ.Project)
+	}
+	if want := c.cockpit().base + "/questions/" + fmt.Sprint(seeded[0].Id); shownQ.CockpitUrl != want {
+		t.Errorf("question_show's question links to %q, want its page %s", shownQ.CockpitUrl, want)
 	}
 	listed := &pb.ListQuestionsResponse{}
 	c.ok(listed, "question", "ls")
@@ -304,10 +297,11 @@ func TestMCPServerTakesTheNamedSession(t *testing.T) {
 		t.Errorf("MCP server instructions missing setup-steps reminder: %q", instr)
 	}
 	defer m.stop()
-	added := &pb.AddQuestionsResponse{}
-	m.call(added, "question_add", storeQuestionArgs)
-	if got := added.Questions[0].Asked.Session; got != "named-otter" {
-		t.Errorf("asked as %q, want named-otter", got)
+	c.ask("named-otter", storeQuestion)
+	deleted := &pb.Question{}
+	m.call(deleted, "question_rm", map[string]any{"id": 1, "reason": "done"})
+	if got := deleted.Deleted.Session; got != "named-otter" {
+		t.Errorf("deleted as %q, want named-otter", got)
 	}
 }
 
@@ -335,7 +329,9 @@ func TestMCPToolErrors(t *testing.T) {
 	if e := m.fails("question_ls", map[string]any{"project": "test", "all_projects": true}); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "all_projects and project are one or the other") {
 		t.Errorf("question_ls naming a project and all of them = %v, want INVALID_ARGS", e)
 	}
-	m.call(nil, "question_add", storeQuestionArgs)
+	var current sessionBinding
+	c.ok(&current, "session", "current")
+	c.ask(current.ID, storeQuestion)
 	moved := &pb.Question{}
 	m.call(moved, "question_move", map[string]any{"id": 1, "last": true})
 	if moved.Id != 1 {
@@ -368,6 +364,9 @@ func TestMCPRegistersEveryProtoCommand(t *testing.T) {
 				continue
 			}
 			for _, cs := range proto.GetExtension(method.Options(), pb.E_Command).([]*pb.CommandSpec) {
+				if cs.GetDisabled() {
+					continue
+				}
 				wantTools = append(wantTools, strings.Join(strings.Fields(cs.GetName()), "_"))
 			}
 		}
@@ -390,6 +389,12 @@ func TestMCPRegistersEveryProtoCommand(t *testing.T) {
 	}
 	for _, cmd := range schema.Commands {
 		tool := gotByName[cmd.Tool()]
+		if cmd.Disabled {
+			if tool != nil {
+				t.Errorf("disabled command %q must not be registered as an MCP tool", cmd.Name())
+			}
+			continue
+		}
 		if tool == nil {
 			t.Errorf("missing MCP tool %q for command %q", cmd.Tool(), cmd.Name())
 			continue
@@ -524,6 +529,7 @@ type testEvents struct {
 func TestMCPAnswerEvents(t *testing.T) {
 	t.Parallel()
 	c := newControllerOnly(t)
+	c.setenv("T3CODE_THREAD_ID", "thread-mcp-events")
 	m := c.mcp()
 	defer m.stop()
 	call := func(method string, p *eventParams) *testEvents {
@@ -538,9 +544,15 @@ func TestMCPAnswerEvents(t *testing.T) {
 	if list := call("events/list", &eventParams{}); len(list.Events) == 0 || list.Events[0].Name != name {
 		t.Fatalf("missing answer event: %+v", list)
 	}
-	added := &pb.AddQuestionsResponse{}
-	m.call(added, "question_add", map[string]any{"questions": storeQuestionArgs["questions"], "no_answer_wake": true})
-	id := added.Questions[0].Id
+	var current sessionBinding
+	c.ok(&current, "session", "current")
+	req := &pb.AddQuestionsRequest{}
+	if err := protojson.Unmarshal([]byte(storeQuestion), req); err != nil {
+		t.Fatal(err)
+	}
+	req.SessionId = current.ID
+	req.NoAnswerWake = true
+	id := c.askReq(req)[0].Id
 	args, _ := json.Marshal(map[string]any{"questionId": id})
 	poll := func(cursor string) *testEvents {
 		raw, _ := json.Marshal(cursor)

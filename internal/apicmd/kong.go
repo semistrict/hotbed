@@ -63,6 +63,9 @@ type Parsed struct {
 // command's JSON from --file or stdin, unless what stands in for it was
 // given. read reads a file, "-" for stdin; nil for none.
 func (p *Parsed) Load(read func(path string) ([]byte, error)) error {
+	if p.Command.Disabled {
+		return nil
+	}
 	for flag, d := range p.Durations {
 		if _, ok := p.Args.Given[flag.Duration]; ok {
 			return api.Errorf(api.CodeInvalidArgs, "give --%s %s or --%s, not both", flag.Name, d, flag.Duration.Name).WithSuggestion(helpOf(p.Command))
@@ -202,7 +205,11 @@ func (k *Kong) Names() []string {
 func (k *Kong) Options() []kong.Option {
 	var out []kong.Option
 	for _, n := range k.roots {
-		out = append(out, kong.DynamicCommand(n.name, n.help, "", reflect.New(n.typ).Interface()))
+		tag := ""
+		if n.leaf != nil && n.leaf.cmd.Disabled {
+			tag = `hidden:""`
+		}
+		out = append(out, kong.DynamicCommand(n.name, n.help, "", reflect.New(n.typ).Interface(), tag))
 	}
 	return out
 }
@@ -301,6 +308,9 @@ func groupType(n *kongNode) reflect.Type {
 		kv := []string{"cmd", "", "name", ch.name, "help", ch.help}
 		if len(ch.aliases) > 0 {
 			kv = append(kv, "aliases", strings.Join(ch.aliases, ","))
+		}
+		if ch.leaf != nil && ch.leaf.cmd.Disabled {
+			kv = append(kv, "hidden", "")
 		}
 		fields = append(fields, reflect.StructField{
 			Name: fmt.Sprintf("C%d", i),

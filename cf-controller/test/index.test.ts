@@ -5,6 +5,7 @@ import {
 	fromBinary,
 	toBinary,
 	type DescMessage,
+	type MessageInitShape,
 	type MessageShape,
 } from "@bufbuild/protobuf";
 import { Code, createClient, type Interceptor } from "@connectrpc/connect";
@@ -152,6 +153,39 @@ function ownerClients(extraHeaders?: Record<string, string>) {
 		gitauth: createClient(GitAuthService, transport),
 		ci: createClient(CIService, transport),
 	};
+}
+
+async function seedQuestions(opts: {
+	sessionId: string;
+	questions: MessageInitShape<typeof PromptSchema>[];
+	noAnswerWake?: boolean;
+}) {
+	const prompts = opts.questions.map((p) => create(PromptSchema, p));
+	return await runInDurableObject(env.CONTROLLER.getByName("default"), (instance) => {
+		const host = instance as unknown as {
+			store: ControllerStore;
+			ctrl: { now(): number };
+		};
+		const sess = host.store.sessions.get(opts.sessionId);
+		const by = create(StampSchema, {
+			at: BigInt(host.ctrl.now()),
+			session: sess.id,
+			host: "macbook",
+			actorKind: ActorKind.AGENT,
+			t3codeThreadId: sess.t3codeThreadId,
+		});
+		const qs = host.store.questions.add(
+			sess.project,
+			"",
+			prompts,
+			null,
+			by,
+			undefined,
+			sess.t3codeThreadId,
+			opts.noAnswerWake ?? false,
+		);
+		return qs.map((q) => ({ id: q.id, project: q.project, t3codeThreadId: q.t3codeThreadId }));
+	});
 }
 
 function workerClients(token: string, nodeId: string, hostname: string) {
@@ -767,23 +801,43 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 			t3codeThreadId: "thread-proj-q",
 		});
 
-		// Questions lifecycle
-		const added = await owner.questions.addQuestions({
+		// Creating new hotbed questions via RPC is disabled; threads use D7 questions.
+		await expect(
+			owner.questions.addQuestions({
+				sessionId: sess.id,
+				questions: [
+					create(PromptSchema, {
+						header: "Cache",
+						question: "Which cache tier should we use?",
+						options: [
+							{ label: "R2", description: "Zero egress object cache", implemented: true },
+							{ label: "None", description: "Direct GitHub proxy" },
+						],
+					}),
+				],
+			}),
+		).rejects.toMatchObject({
+			code: Code.Unimplemented,
+			rawMessage: expect.stringContaining("creating new hotbed questions is disabled"),
+		});
+
+		// Existing questions lifecycle (seeded directly as pre-existing records)
+		const seeded = await seedQuestions({
 			sessionId: sess.id,
 			questions: [
-				create(PromptSchema, {
+				{
 					header: "Cache",
 					question: "Which cache tier should we use?",
 					options: [
 						{ label: "R2", description: "Zero egress object cache", implemented: true },
 						{ label: "None", description: "Direct GitHub proxy" },
 					],
-				}),
+				},
 			],
 		});
-		expect(added.questions.length).toBe(1);
-		expect(added.questions[0].t3codeThreadId).toBe("thread-proj-q");
-		const qid = added.questions[0].id;
+		expect(seeded.length).toBe(1);
+		expect(seeded[0].t3codeThreadId).toBe("thread-proj-q");
+		const qid = seeded[0].id;
 
 		const answered = await owner.questions.answerQuestion({
 			id: qid,
@@ -3719,7 +3773,8 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			return body.result;
 		};
 		const tools = await request("tools/list", {});
-		expect(tools.tools).toContainEqual(expect.objectContaining({ name: "question_add" }));
+		expect(tools.tools).not.toContainEqual(expect.objectContaining({ name: "question_add" }));
+		expect(tools.tools).toContainEqual(expect.objectContaining({ name: "question_ls" }));
 		const call = (name: string, args: Record<string, unknown>) =>
 			request("tools/call", { name, arguments: args });
 		const started = await call("session_start", {});
@@ -3727,9 +3782,9 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			structuredContent: { project: "mcp", id: expect.any(String) },
 		});
 		const session = (started.structuredContent as { id: string }).id;
-		const added = await call("question_add", {
-			session,
-			no_answer_wake: true,
+		const [seeded] = await seedQuestions({
+			sessionId: session,
+			noAnswerWake: true,
 			questions: [
 				{
 					question: "Pick one?",
@@ -3741,10 +3796,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				},
 			],
 		});
-		expect(added).toMatchObject({
-			structuredContent: { questions: [{ project: "mcp", id: expect.any(Number) }] },
-		});
-		const id = (added.structuredContent as { questions: { id: number }[] }).questions[0].id;
+		const id = seeded.id;
 		expect(await call("question_show", { id })).toMatchObject({ structuredContent: { id } });
 		expect(await call("question_show", {})).toMatchObject({ isError: true });
 		// The tool calls are kept for the session: which and how each ended.
@@ -3752,13 +3804,6 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		const { calls } = await owner.sessions.listCalls({ bySession: session });
 		expect(calls.map((c) => [c.command, c.flags, c.client, c.outcome, c.errorCode])).toEqual([
 			["question ls", ["session", "project"], CallClient.MCP, CallOutcome.ERROR, "NOT_FOUND"],
-			[
-				"question add",
-				["session", "no_answer_wake", "questions"],
-				CallClient.MCP,
-				CallOutcome.OK,
-				"",
-			],
 			["session start", [], CallClient.MCP, CallOutcome.OK, ""],
 		]);
 		const poll = { name: "question.answered", arguments: { questionId: id } };
@@ -3852,9 +3897,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				{ label: "B", description: "Second" },
 			],
 		};
-		const {
-			questions: [first, second],
-		} = await owner.questions.addQuestions({ sessionId, questions: [prompt, prompt] });
+		const [first, second] = await seedQuestions({ sessionId, questions: [prompt, prompt] });
 		const id = first.id;
 		const poll = async (start: Record<string, unknown>) => {
 			const res = await mcpRequest("events/poll", {
@@ -4062,20 +4105,20 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			],
 		});
 
-		// Add questions before connecting: q1 (T3, answered -> in initial snapshot),
+		// Seed existing questions before connecting: q1 (T3, answered -> in initial snapshot),
 		// q2 (T3, open -> NOT in snapshot), q3 (no T3 thread, answered -> NOT in snapshot).
-		const addedT3 = await owner.questions.addQuestions({
+		const addedT3 = await seedQuestions({
 			sessionId: t3Sess.id,
 			questions: [promptA, promptB],
 		});
-		const q1 = addedT3.questions[0].id;
-		const q2 = addedT3.questions[1].id;
+		const q1 = addedT3[0].id;
+		const q2 = addedT3[1].id;
 
-		const addedPlain = await owner.questions.addQuestions({
+		const addedPlain = await seedQuestions({
 			sessionId: plainSess.id,
 			questions: [promptB],
 		});
-		const q3 = addedPlain.questions[0].id;
+		const q3 = addedPlain[0].id;
 
 		await owner.questions.answerQuestion({
 			id: q1,
@@ -4239,12 +4282,12 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 
 			// A migrated question still delivers dismissals. Replacing a dismissal
 			// with an answer evicts the pending wake, also on resync/reconnect.
-			const migrated = await owner.questions.addQuestions({
+			const migrated = await seedQuestions({
 				sessionId: t3Sess.id,
 				questions: [promptA],
 				noAnswerWake: true,
 			});
-			const id = migrated.questions[0].id;
+			const id = migrated[0].id;
 			await owner.questions.dismissQuestion({ id, reason: "later" });
 			expect(await bridge.next()).toMatchObject({
 				event: "dismissed",

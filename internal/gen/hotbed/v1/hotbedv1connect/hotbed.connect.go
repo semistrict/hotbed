@@ -5636,13 +5636,8 @@ var (
 
 // QuestionServiceClient is a client for the hotbed.v1.QuestionService service.
 type QuestionServiceClient interface {
-	// Ask the user: AskUserQuestion's JSON ({"questions": [...]}) on stdin
-	// or --file. Each question is an entry of its own, at the top of the
-	// user's order, on the list of the session's project, which its sessions
-	// share; carry on with your best guess and read the answer later. With
-	// --answered, record decisions already taken instead: each question is
-	// answered with its implemented options and handled at once, for the user
-	// to reopen if they disagree.
+	// Disabled: creating new hotbed questions is disabled; threads should use
+	// D7 questions instead.
 	AddQuestions(context.Context, *v1.AddQuestionsRequest) (*v1.AddQuestionsResponse, error)
 	// Rewrite an open question: one question's JSON on stdin or --file, bare
 	// or as add takes it.
@@ -5691,13 +5686,8 @@ func NewQuestionServiceClient(client *connect.Client) QuestionServiceClient {
 
 // QuestionServiceHandler is an implementation of the hotbed.v1.QuestionService service.
 type QuestionServiceHandler interface {
-	// Ask the user: AskUserQuestion's JSON ({"questions": [...]}) on stdin
-	// or --file. Each question is an entry of its own, at the top of the
-	// user's order, on the list of the session's project, which its sessions
-	// share; carry on with your best guess and read the answer later. With
-	// --answered, record decisions already taken instead: each question is
-	// answered with its implemented options and handled at once, for the user
-	// to reopen if they disagree.
+	// Disabled: creating new hotbed questions is disabled; threads should use
+	// D7 questions instead.
 	AddQuestions(context.Context, *v1.AddQuestionsRequest) (*v1.AddQuestionsResponse, error)
 	// Rewrite an open question: one question's JSON on stdin or --file, bare
 	// or as add takes it.

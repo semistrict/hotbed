@@ -123,22 +123,22 @@ func TestRideOutRetriesIdempotentGeneratedCommand(t *testing.T) {
 	}
 }
 
-// A non-idempotent generated CLI command (question add) cut off mid-call may
+// A non-idempotent generated CLI command (question rm) cut off mid-call may
 // have landed and must NOT be retried by api.RideOut.
 func TestRideOutDoesNotRetryNonIdempotentGeneratedCommand(t *testing.T) {
 	t.Parallel()
 	peer := &flakyPeer{
 		broken: 1,
-		answer: &pb.AddQuestionsResponse{},
+		answer: &pb.Question{},
 	}
 	addr := startFlakyPeer(t, peer)
-	code, stdout, stderr := runGeneratedWithPeer(t, addr, storeQuestion, "question", "add", "-s", "brave-otter")
+	code, stdout, stderr := runGeneratedWithPeer(t, addr, "", "question", "rm", "-s", "brave-otter", "1")
 	if code == 0 {
-		t.Fatalf("question add succeeded unexpectedly: stdout=%q", stdout)
+		t.Fatalf("question rm succeeded unexpectedly: stdout=%q", stdout)
 	}
 	var out output
 	if err := json.Unmarshal([]byte(stdout), &out); err != nil || out.OK || out.Error == nil {
-		t.Fatalf("question add output=%q err=%v", stdout, err)
+		t.Fatalf("question rm output=%q err=%v", stdout, err)
 	}
 	if out.Error.Code != api.CodeControllerUnreachable {
 		t.Errorf("error code = %q, want %q", out.Error.Code, api.CodeControllerUnreachable)

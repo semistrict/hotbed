@@ -56,6 +56,9 @@ type Args struct {
 // Run builds c's request from a and calls its RPC, with the command's
 // before hooks first and after hooks last.
 func (r *Runner) Run(ctx context.Context, c *Command, a Args) (proto.Message, error) {
+	if c.Disabled {
+		return r.call(ctx, c, dynamicpb.NewMessage(c.Method.Input()))
+	}
 	req, call, err := r.Build(ctx, c, a)
 	if err != nil {
 		return nil, err

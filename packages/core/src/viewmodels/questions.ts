@@ -27,7 +27,7 @@ import {
 import { mergeLatestByRevision, useOptimisticReorder } from "../lib/rankedList";
 
 export const QUESTION_TABS: readonly { tab: QuestionTab; label: string; empty: string }[] = [
-  { tab: "inbox", label: "Inbox", empty: "No questions wait for you. An agent asks with hotbed question add." },
+  { tab: "inbox", label: "Inbox", empty: "No legacy hotbed questions wait for you. New questions use D7 questions." },
   { tab: "outbox", label: "Outbox", empty: "Every answer has been picked up by an agent." },
   { tab: "handled", label: "Handled", empty: "No agent has acknowledged an answer yet." },
   { tab: "deleted", label: "Deleted", empty: "No question has been deleted." },

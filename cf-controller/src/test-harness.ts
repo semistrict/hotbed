@@ -1,22 +1,36 @@
 // The /__test/* control plane: endpoints the local test harnesses
 // (cmd/hotbed's cfharness, internal/cfbundle, cmd/dev-cockpit) drive the
 // controller with. ControllerDO serves them only when TEST_HARNESS is "1".
-import { create, toJson, type DescMessage, type MessageShape } from "@bufbuild/protobuf";
+import {
+	create,
+	fromJson,
+	toJson,
+	type DescMessage,
+	type JsonValue,
+	type MessageShape,
+} from "@bufbuild/protobuf";
 import type { BuildDistributor, TestBuildConfig } from "./builds.ts";
 import type { ControllerContext } from "./context.ts";
 import {
+	ActorKind,
+	AnswerSchema,
+	AskedFromSchema,
 	BaseSchema,
 	CommandProfileSchema,
 	CommandSchema,
 	DaemonLogLevel,
 	FinishedCommandSchema,
+	PromptSchema,
+	QuestionSchema,
 	RunOutcome,
 	ScheduledRunSchema,
 	SessionEventSchema,
 	SessionSchema,
 	StampSchema,
 	WorkspaceSchema,
+	type Question,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
+import { projectRepo } from "./services/project-items.ts";
 import type { QuestionBridgeHub } from "./question-bridge.ts";
 import type { BoardServiceBundle } from "./services/board.ts";
 import type { CloudServiceBundle } from "./services/cloud.ts";
@@ -171,8 +185,8 @@ export async function handleTestHarness(
 		return Response.json({ ok: true });
 	}
 	if (sub === "seed" && post) {
-		seed(host, await body<SeedBody>(request));
-		return Response.json({ ok: true });
+		const res = seed(host, await body<SeedBody>(request));
+		return Response.json(res);
 	}
 	if (sub === "inspect" && request.method === "GET") {
 		return inspect(host, url.searchParams.get("kind") ?? "", url.searchParams.get("id") ?? "");
@@ -265,9 +279,20 @@ interface SeedBody {
 		startedAt?: number;
 		outcome?: number;
 	};
+	questions?: {
+		sessionId: string;
+		project?: string;
+		repo?: string;
+		host?: string;
+		t3codeThreadId?: string;
+		noAnswerWake?: boolean;
+		answered?: boolean;
+		askedFrom?: JsonValue;
+		prompts: JsonValue[];
+	};
 }
 
-function seed(host: TestHarnessHost, b: SeedBody): void {
+function seed(host: TestHarnessHost, b: SeedBody): { ok: true; questions?: JsonValue[] } {
 	const { store } = host;
 	const now = host.runtime().ctrl.now();
 	if (b.project) {
@@ -306,6 +331,48 @@ function seed(host: TestHarnessHost, b: SeedBody): void {
 			}),
 		);
 	}
+	let seededQuestions: Question[] | undefined;
+	if (b.questions) {
+		const q = b.questions;
+		const sess = store.sessions.tryGet(q.sessionId);
+		const projectName = q.project || sess?.project || "";
+		const project = store.projects.get(projectName);
+		const t3Thread = q.t3codeThreadId ?? "";
+		if (t3Thread && sess && !sess.t3codeThreadId) {
+			store.sessions.adoptT3CodeThread(sess.id, { id: t3Thread, url: "" });
+		}
+		const effectiveT3 = t3Thread || sess?.t3codeThreadId || "";
+		const askedFrom = q.askedFrom ? fromJson(AskedFromSchema, q.askedFrom) : undefined;
+		const repo = projectRepo(project, q.repo ?? "", askedFrom?.remote ?? "");
+		const prompts = q.prompts.map((p) => fromJson(PromptSchema, p));
+		const decided = q.answered
+			? prompts.map((p) =>
+					create(AnswerSchema, {
+						picked: p.options.filter((o) => o.implemented).map((o) => o.label),
+					}),
+				)
+			: null;
+		const by = create(StampSchema, {
+			at: BigInt(now),
+			session: q.sessionId,
+			host: q.host ?? "laptop",
+			actorKind: ActorKind.AGENT,
+			t3codeThreadId: effectiveT3,
+		});
+		seededQuestions = store.questions.add(
+			project.name,
+			repo,
+			prompts,
+			decided,
+			by,
+			askedFrom,
+			effectiveT3,
+			q.noAnswerWake ?? false,
+		);
+	}
+	return seededQuestions
+		? { ok: true, questions: seededQuestions.map((item) => toJson(QuestionSchema, item)) }
+		: { ok: true };
 }
 
 async function inspect(host: TestHarnessHost, kind: string, id: string): Promise<Response> {

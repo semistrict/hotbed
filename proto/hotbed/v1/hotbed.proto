@@ -5857,21 +5857,16 @@ message ProfileVM {
 service QuestionService {
   option (group) = {
     name: "question"
-    help: "Ask the user questions and read answers from the cockpit."
+    help: "View, answer, and acknowledge existing hotbed questions. Creating new hotbed questions is disabled; use D7 questions instead."
   };
-  // Ask the user: AskUserQuestion's JSON ({"questions": [...]}) on stdin
-  // or --file. Each question is an entry of its own, at the top of the
-  // user's order, on the list of the session's project, which its sessions
-  // share; carry on with your best guess and read the answer later. With
-  // --answered, record decisions already taken instead: each question is
-  // answered with its implemented options and handled at once, for the user
-  // to reopen if they disagree.
+  // Disabled: creating new hotbed questions is disabled; threads should use
+  // D7 questions instead.
   rpc AddQuestions(AddQuestionsRequest) returns (AddQuestionsResponse) {
     option (command) = {
       name: "question add"
       session: true
       input: {}
-      format: "{{range .questions}}#{{.id}}  {{state .state}}  rev={{.revision}}  {{with .prompt}}{{short 72 .question}}{{end}}{{with .cockpitUrl}}\n      {{.}}{{end}}\n{{end}}{{with .reminder}}{{.}}{{end}}"
+      disabled: true
     };
   }
   // Rewrite an open question: one question's JSON on stdin or --file, bare
@@ -13111,6 +13106,10 @@ message CommandSpec {
   repeated CommandParam params = 14;
   // Other names for its last word on the CLI: reject for review dismiss.
   repeated string aliases = 15;
+  // Disabled command: still accepted on the CLI (hidden from --help) so
+  // stale callers receive the server's disabled error without needing
+  // stdin or session setup, and omitted from MCP tools and generated docs.
+  bool disabled = 16;
 }
 
 // One command's take on one of its params.

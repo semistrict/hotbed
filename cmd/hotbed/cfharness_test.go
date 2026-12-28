@@ -272,6 +272,47 @@ func (s *testStore) AddRun(ctx context.Context, run *pb.ScheduledRun) error {
 	return s.h.DoJSON(ctx, s.doName, http.MethodPost, "/__test/seed", map[string]any{"run": r}, nil)
 }
 
+func (s *testStore) SeedQuestions(ctx context.Context, req *pb.AddQuestionsRequest) ([]*pb.Question, error) {
+	prompts := make([]json.RawMessage, len(req.Questions))
+	for i, p := range req.Questions {
+		b, err := protojson.Marshal(p)
+		if err != nil {
+			return nil, err
+		}
+		prompts[i] = b
+	}
+	q := map[string]any{
+		"sessionId":      req.SessionId,
+		"repo":           req.Repo,
+		"t3codeThreadId": req.T3CodeThreadId,
+		"noAnswerWake":   req.NoAnswerWake,
+		"answered":       req.Answered,
+		"prompts":        prompts,
+	}
+	if req.AskedFrom != nil {
+		b, err := protojson.Marshal(req.AskedFrom)
+		if err != nil {
+			return nil, err
+		}
+		q["askedFrom"] = json.RawMessage(b)
+	}
+	var res struct {
+		Questions []json.RawMessage `json:"questions"`
+	}
+	if err := s.h.DoJSON(ctx, s.doName, http.MethodPost, "/__test/seed", map[string]any{"questions": q}, &res); err != nil {
+		return nil, err
+	}
+	out := make([]*pb.Question, len(res.Questions))
+	for i, raw := range res.Questions {
+		item := &pb.Question{}
+		if err := unmarshalRawProto(raw, item); err != nil {
+			return nil, err
+		}
+		out[i] = item
+	}
+	return out, nil
+}
+
 func (s *testStore) Session(ctx context.Context, id string) (*pb.Session, error) {
 	var res struct {
 		Found bool            `json:"found"`

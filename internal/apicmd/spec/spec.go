@@ -55,6 +55,10 @@ type Command struct {
 	Format string
 	// Aliases are other names for its last word on the CLI.
 	Aliases []string
+	// Disabled commands stay callable on the CLI (hidden from --help) so
+	// stale callers reach the server's disabled error directly, and are
+	// omitted from MCP tools and generated docs.
+	Disabled bool
 }
 
 // Name is the command's words: "question ls".
@@ -510,7 +514,7 @@ func readCommand(m protoreflect.MethodDescriptor, cs *pb.CommandSpec) (*Command,
 	c := &Command{
 		Words: strings.Fields(cs.GetName()), Help: cs.GetHelp(), Method: m, Session: cs.GetSession(),
 		Before: cs.GetBefore(), After: cs.GetAfter(), Waits: cs.GetWaits(), ReadOnly: cs.GetReadOnly(), Destructive: cs.GetDestructive(),
-		Format: cs.GetFormat(), Aliases: cs.GetAliases(),
+		Format: cs.GetFormat(), Aliases: cs.GetAliases(), Disabled: cs.GetDisabled(),
 	}
 	if len(c.Words) == 0 {
 		return nil, fmt.Errorf("a command needs a name")

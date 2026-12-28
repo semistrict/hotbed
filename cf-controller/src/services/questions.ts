@@ -2,8 +2,6 @@ import type { ServiceImpl } from "@connectrpc/connect";
 import { clone, create } from "@bufbuild/protobuf";
 import {
 	AckQuestionsResponseSchema,
-	AddQuestionsResponseSchema,
-	AnswerSchema,
 	ListQuestionProjectsResponseSchema,
 	ListQuestionsResponseSchema,
 	QuestionSchema,
@@ -20,13 +18,11 @@ import { listedProject } from "../project-scope.ts";
 import { inProject, stamped, validateT3CodeThreadId, type ControllerContext } from "../context.ts";
 import { MEMORY_FEEDBACK_REMINDER } from "../reminders.ts";
 import { ErrorCode, hotbedError, type HotbedError } from "../errors.ts";
-import { checkRevision, projectRepo } from "./project-items.ts";
+import { checkRevision } from "./project-items.ts";
 
-const MAX_ASKED = 4;
 const MAX_HEADER = 12;
 const MIN_OPTIONS = 2;
 const MAX_OPTIONS = 4;
-const DIRTY_KEPT = 20;
 
 const POLL_REMINDER =
 	"Reminder: the user answers questions in the cockpit whenever they like, and the asking session receives answers through `hotbed poll` (MCP: `poll`). " +
@@ -155,22 +151,6 @@ function checkAnswer(q: Question, a?: Answer): HotbedError | null {
 	return null;
 }
 
-function decisionFor(p: Prompt): { answer?: Answer; err?: HotbedError } {
-	const a = create(AnswerSchema, {
-		picked: p.options.filter((o) => o.implemented).map((o) => o.label),
-	});
-	if (a.picked.length === 0) {
-		return {
-			err: hotbedError(
-				ErrorCode.InvalidArgs,
-				`question "${p.question}" is answered, but no option is implemented: mark what was decided`,
-			).withSuggestion(`{"label": "What was decided", "description": "...", "implemented": true}`),
-		};
-	}
-	const err = checkAnswer(create(QuestionSchema, { prompt: p }), a);
-	return err ? { err } : { answer: a };
-}
-
 function checkQuestionRevision(q: Question, want: bigint): void {
 	checkRevision(q.revision, want, `question ${q.id}`, `hotbed question show ${q.id}`);
 }
@@ -181,7 +161,7 @@ function mustBeOpen(q: Question, done: string): void {
 			ErrorCode.Conflict,
 			`question ${q.id} is ${enumWord(QuestionStateSchema, q.state)}; only an open question can be ${done}`,
 		).withSuggestion(
-			`hotbed question show ${q.id} says who changed it; ask a new question if it still needs asking`,
+			`hotbed question show ${q.id} says who changed it; ask a D7 question if it still needs asking`,
 		);
 	}
 }
@@ -199,55 +179,13 @@ export function createQuestionService(
 	ctrl: ControllerContext,
 ): ServiceImpl<typeof QuestionService> {
 	return {
-		addQuestions(req, ctx) {
-			const caller = getCaller(ctx.values);
-			if (req.questions.length === 0 || req.questions.length > MAX_ASKED) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`ask one to ${MAX_ASKED} questions at a time, as AskUserQuestion does; got ${req.questions.length}`,
-				).withSuggestion(
-					`{"questions": [{"question": "Which ...?", "header": "Short", "options": [{"label": "A", "description": "..."}, {"label": "B", "description": "..."}], "multiSelect": false}]}`,
-				);
-			}
-			const decided: Answer[] = [];
-			for (let i = 0; i < req.questions.length; i++) {
-				const p = req.questions[i];
-				let err = checkPrompt(p);
-				if (!err && req.answered) {
-					const d = decisionFor(p);
-					if (d.err) err = d.err;
-					else if (d.answer) decided.push(d.answer);
-				}
-				if (err) {
-					throw hotbedError(
-						ErrorCode.InvalidArgs,
-						`question ${i + 1} of ${req.questions.length}: ${err.message}`,
-						{ suggestion: err.suggestion },
-					);
-				}
-			}
-			const t3Thread = validateT3CodeThreadId(req.t3codeThreadId);
-			const { by, project } = ctrl.agentStamp(caller, req.sessionId, "");
-			const sess = ctrl.store.sessions.tryGet(by.session);
-			if (t3Thread && sess && !sess.t3codeThreadId) {
-				ctrl.store.sessions.adoptT3CodeThread(sess.id, { id: t3Thread, url: "" });
-			}
-			const effectiveT3 = t3Thread || sess?.t3codeThreadId || "";
-			const repo = projectRepo(project, req.repo, req.askedFrom?.remote ?? "");
-			if (req.askedFrom && req.askedFrom.dirty.length > DIRTY_KEPT) {
-				req.askedFrom.dirty = req.askedFrom.dirty.slice(0, DIRTY_KEPT);
-			}
-			const qs = ctrl.store.questions.add(
-				project.name,
-				repo,
-				req.questions,
-				req.answered ? decided : null,
-				by,
-				req.askedFrom,
-				effectiveT3,
-				req.noAnswerWake,
+		addQuestions() {
+			throw hotbedError(
+				ErrorCode.PlatformNotSupported,
+				"creating new hotbed questions is disabled; threads should use D7 questions instead",
+			).withSuggestion(
+				"use D7's ask_user_question (or record_question_assumption / keep_question_open) instead; existing hotbed questions can still be listed, answered, and acknowledged",
 			);
-			return create(AddQuestionsResponseSchema, { questions: qs, reminder: POLL_REMINDER });
 		},
 
 		editQuestion(req, ctx) {
@@ -371,7 +309,7 @@ export function createQuestionService(
 				if (item.state === QuestionState.DELETED) {
 					throw hotbedError(
 						ErrorCode.Conflict,
-						`question ${item.id} was deleted ${stamped(item.deleted)}; ask it again if it still needs asking`,
+						`question ${item.id} was deleted ${stamped(item.deleted)}; ask a D7 question if it still needs asking`,
 					);
 				}
 				const revised = clone(QuestionSchema, item);
@@ -404,7 +342,7 @@ export function createQuestionService(
 				if (item.state === QuestionState.DELETED) {
 					throw hotbedError(
 						ErrorCode.Conflict,
-						`question ${item.id} was deleted ${stamped(item.deleted)}; ask it again if it still needs asking`,
+						`question ${item.id} was deleted ${stamped(item.deleted)}; ask a D7 question if it still needs asking`,
 					);
 				}
 				item.state = QuestionState.OPEN;

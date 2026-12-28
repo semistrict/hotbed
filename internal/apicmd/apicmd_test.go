@@ -172,7 +172,7 @@ func TestHotbedCommandsLoad(t *testing.T) {
 	if ls.Help == "" || ls.Tool() != "question_ls" || !ls.Session || !ls.ReadOnly {
 		t.Errorf("question ls = %+v", ls.Command)
 	}
-	if got := s.Groups["question"]; !strings.HasPrefix(got, "Ask the user questions") {
+	if got := s.Groups["question"]; !strings.HasPrefix(got, "View, answer, and acknowledge existing hotbed questions") {
 		t.Errorf("question's help = %q, want QuestionService's group help", got)
 	}
 	if got := s.Groups["project"]; !strings.HasPrefix(got, "Manage projects") {
@@ -1076,5 +1076,61 @@ func TestOptionalPositionalParam(t *testing.T) {
 				t.Fatalf("Load err = %v, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestDisabledCommandHiddenFromToolsAndDocsAndSkipsInput(t *testing.T) {
+	t.Parallel()
+	raw := descriptors(t, map[string]string{"test.proto": `syntax = "proto3";
+package t.v1;
+import "hotbed/v1/hotbed.proto";
+service DemoService {
+  rpc OldAdd(Req) returns (Res) {
+    option (hotbed.v1.command) = {name: "demo add", session: true, input: {}, disabled: true};
+  }
+  rpc List(Req) returns (Res) {
+    option (hotbed.v1.command) = {name: "demo ls", session: true, read_only: true};
+  }
+}
+message Req {
+  string session_id = 1 [(hotbed.v1.param) = {hidden: true, default: "session"}];
+}
+message Res {}
+`})
+	s, err := apicmd.Load(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range s.Tools() {
+		if tool.Name == "demo_add" {
+			t.Fatalf("disabled command must not appear in Tools()")
+		}
+	}
+	if doc := apicmd.RenderCommandReference(s.Schema); strings.Contains(doc, "demo add") {
+		t.Fatalf("disabled command must not appear in RenderCommandReference:\n%s", doc)
+	}
+	k, err := s.Kong()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root struct{}
+	parser, err := kong.New(&root, append([]kong.Option{kong.Name("hotbed")}, k.Options()...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kctx, err := parser.Parse([]string{"demo", "add"})
+	if err != nil {
+		t.Fatalf("parse disabled command: %v", err)
+	}
+	parsed, ok := k.Selected(kctx.Selected())
+	if !ok || !parsed.Command.Disabled {
+		t.Fatalf("selected = (%+v, %v), want disabled command", parsed, ok)
+	}
+	// Load must not read stdin for a disabled command.
+	if err := parsed.Load(func(string) ([]byte, error) {
+		t.Fatal("Load read input for a disabled command")
+		return nil, nil
+	}); err != nil {
+		t.Fatalf("Load disabled command: %v", err)
 	}
 }

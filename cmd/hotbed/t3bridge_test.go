@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
+
 	"github.com/semistrict/hotbed/internal/daemon"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/t3bridge"
@@ -107,9 +109,13 @@ func TestT3BridgeEndToEndWithControllerDO(t *testing.T) {
 
 	// A single thread can migrate one question while keeping the old bridge
 	// for the rest. Replacing a queued dismissal must also remove its wake.
-	var migrated pb.AddQuestionsResponse
-	c.okIn(storeQuestion, &migrated, "question", "add", "-s", "s-t3", "--no-answer-wake")
-	watched := fmt.Sprint(migrated.Questions[0].Id)
+	migratedReq := &pb.AddQuestionsRequest{}
+	if err := protojson.Unmarshal([]byte(storeQuestion), migratedReq); err != nil {
+		t.Fatal(err)
+	}
+	migratedReq.SessionId = "s-t3"
+	migratedReq.NoAnswerWake = true
+	watched := fmt.Sprint(c.askReq(migratedReq)[0].Id)
 
 	t3 := newBridgeTestT3()
 	// thread-e2e-1 starts busy; thread-e2e-remote does not exist on this machine.

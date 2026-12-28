@@ -381,7 +381,6 @@ func (dc *devCluster) seed(ctx context.Context, hc, workerHC *http.Client) error
 	cluster := hotbedv1connect.NewClusterServiceClient(conn)
 	sessions := hotbedv1connect.NewSessionServiceClient(conn)
 	workspaces := hotbedv1connect.NewWorkspaceServiceClient(conn)
-	questions := hotbedv1connect.NewQuestionServiceClient(conn)
 	reviews := hotbedv1connect.NewReviewServiceClient(conn)
 	schedules := hotbedv1connect.NewScheduleServiceClient(conn)
 	board := hotbedv1connect.NewBoardServiceClient(conn)
@@ -541,35 +540,39 @@ func (dc *devCluster) seed(ctx context.Context, hc, workerHC *http.Client) error
 
 	dc.seedProfiles(liveTest.Id, liveServer.Id)
 
-	// Seed two open questions across the two sessions.
-	if _, err := questions.AddQuestions(ctx, &pb.AddQuestionsRequest{
-		SessionId: "brave-otter",
-		Questions: []*pb.Prompt{{
-			Question: "How should eviction handle pinned pages during flush?",
-			Header:   "Eviction",
-			Body:     "Under concurrent `write` + `fsync`, the page cache can hold a pin while the sweeper scans the LRU tail.",
-			Options: []*pb.PromptOption{
-				{Label: "Skip pinned pages", Description: "Keep sweep lock-free and retry on the next pass.", Implemented: true},
-				{Label: "Drain pins before sweep", Description: "Wait on in-flight writes so memory drops deterministically.", Recommended: true},
-			},
-		}},
-	}); err != nil {
-		return fmt.Errorf("add question 1: %w", err)
+	// Seed two open legacy questions across the two sessions via the test harness.
+	if err := dc.harness.DoJSON(ctx, dc.doName, http.MethodPost, "/__test/seed", map[string]any{
+		"questions": map[string]any{
+			"sessionId": "brave-otter",
+			"prompts": []any{map[string]any{
+				"question": "How should eviction handle pinned pages during flush?",
+				"header":   "Eviction",
+				"body":     "Under concurrent `write` + `fsync`, the page cache can hold a pin while the sweeper scans the LRU tail.",
+				"options": []any{
+					map[string]any{"label": "Skip pinned pages", "description": "Keep sweep lock-free and retry on the next pass.", "implemented": true},
+					map[string]any{"label": "Drain pins before sweep", "description": "Wait on in-flight writes so memory drops deterministically.", "recommended": true},
+				},
+			}},
+		},
+	}, nil); err != nil {
+		return fmt.Errorf("seed question 1: %w", err)
 	}
-	if _, err := questions.AddQuestions(ctx, &pb.AddQuestionsRequest{
-		SessionId: "calm-heron",
-		Questions: []*pb.Prompt{{
-			Question:    "Which target architectures should nightly CI build?",
-			Header:      "Targets",
-			MultiSelect: true,
-			Options: []*pb.PromptOption{
-				{Label: "linux/amd64", Description: "Primary bench and build hosts.", Implemented: true},
-				{Label: "linux/arm64", Description: "Apple Silicon Linux workers.", Implemented: true},
-				{Label: "darwin/arm64", Description: "Local developer CLI builds.", Recommended: true},
-			},
-		}},
-	}); err != nil {
-		return fmt.Errorf("add question 2: %w", err)
+	if err := dc.harness.DoJSON(ctx, dc.doName, http.MethodPost, "/__test/seed", map[string]any{
+		"questions": map[string]any{
+			"sessionId": "calm-heron",
+			"prompts": []any{map[string]any{
+				"question":    "Which target architectures should nightly CI build?",
+				"header":      "Targets",
+				"multiSelect": true,
+				"options": []any{
+					map[string]any{"label": "linux/amd64", "description": "Primary bench and build hosts.", "implemented": true},
+					map[string]any{"label": "linux/arm64", "description": "Apple Silicon Linux workers.", "implemented": true},
+					map[string]any{"label": "darwin/arm64", "description": "Local developer CLI builds.", "recommended": true},
+				},
+			}},
+		},
+	}, nil); err != nil {
+		return fmt.Errorf("seed question 2: %w", err)
 	}
 
 	// Seed one finished review with two reviewers and two findings.

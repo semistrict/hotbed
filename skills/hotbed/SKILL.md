@@ -17,7 +17,7 @@ the rest; a session start lists them, and `hotbed skills get NAME` reads one:
 | Skill | When |
 |---|---|
 | `hotbed-setup-steps` | A workspace lacks a tool, dependency or pre-build; a base fails a step |
-| `hotbed-questions` | You need the user's decision, or `poll` brings an answer |
+| `hotbed-questions` | Reading or acknowledging existing hotbed questions (new questions use D7 questions) |
 | `hotbed-reviews` | A change needs review, or you were given a review number |
 | `hotbed-memories` | A listed memory's summary applies, or a lesson has no better home |
 | `hotbed-agents` | Creating, updating, or contacting a persistent-identity agent |
@@ -174,8 +174,8 @@ when starting a session. Pass its ID as `session` where requested.
 Hosted tools have no local checkout. Supply their file contents or project inputs directly.
 Use `session_end` to release the session when done.
 
-`hotbed mcp` serves hotbed's commands as MCP tools over stdin and stdout (`question add` is the tool
-`question_add`, its flags and arguments the tool's parameters), for an agent to start as a local
+`hotbed mcp` serves hotbed's commands as MCP tools over stdin and stdout (`memory ls` is the tool
+`memory_ls`, its flags and arguments the tool's parameters), for an agent to start as a local
 MCP server, e.g. `claude mcp add hotbed -- hotbed mcp`. The server is a session: it takes the one
 `HOTBED_SESSION` or this T3 thread or git worktree names (reattached if live, resumed if it expired
 or ended while still bound), or starts one bound here, so `hotbed` commands run here use it too. It
@@ -523,7 +523,7 @@ diagnostics:
   `hotbed diagnostics CMD`.
 - **Paused**: exits 124 saying `CMD was paused by …`. Unlike a soft-limit pause, waiting on it
   (`hotbed logs -f`) does **not** resume it: it stays paused until resumed (`hotbed resume CMD`, or
-  the cockpit). Read the comment and the diagnostics, and answer the user (`hotbed question add`)
+  the cockpit). Read the comment and the diagnostics, and answer the user (or use D7 questions)
   before resuming it yourself.
 
 `hotbed diagnostics CMD [--seq N | --after-seq N]` (also available as the `diagnostics` MCP tool)

@@ -53,7 +53,7 @@ export function QuestionsPage() {
     <div className="space-y-6 [overflow-anchor:auto]">
       <PageTitle
         title="Questions"
-        sub={`What agents asked you about ${project ?? "every project"}: each project's sessions share one list. Answer when you like; an answer waits in the outbox until an agent reads it and marks it handled. Nothing is ever removed.`}
+        sub={`Existing hotbed questions for ${project ?? "every project"} (creating new hotbed questions is disabled; threads now use D7 questions). Answer remaining questions here; an answer waits in the outbox until an agent marks it handled.`}
       />
       <div className="rise flex flex-wrap items-center gap-2.5 sm:gap-3">
         <div className="max-w-full overflow-x-auto no-scrollbar">

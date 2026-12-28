@@ -18,6 +18,9 @@ func RenderCommandReference(s *spec.Schema) string {
 
 	var currentGroup string
 	for _, c := range s.Commands {
+		if c.Disabled {
+			continue
+		}
 		group := c.Words[0]
 		if group != currentGroup {
 			currentGroup = group

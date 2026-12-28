@@ -30,10 +30,13 @@ type Tool struct {
 	Destructive bool
 }
 
-// Tools is the schema's commands' tools.
+// Tools is the schema's commands' tools (omitting disabled commands).
 func (s *Schema) Tools() []Tool {
 	var out []Tool
 	for _, c := range s.Commands {
+		if c.Disabled {
+			continue
+		}
 		out = append(out, Tool{
 			Command: c, Name: c.Tool(), Description: c.Help, InputSchema: inputSchema(c),
 			ReadOnly: c.ReadOnly, Destructive: c.Destructive,

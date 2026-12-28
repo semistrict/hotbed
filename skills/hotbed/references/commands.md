@@ -642,19 +642,7 @@ Run again, from the next slot; the slots paused through are not made up.
 
 ## `question`
 
-Ask the user questions and read answers from the cockpit.
-
-### `hotbed question add`
-
-Ask the user: AskUserQuestion's JSON ({"questions": [...]}) on stdin or --file. Each question is an entry of its own, at the top of the user's order, on the list of the session's project, which its sessions share; carry on with your best guess and read the answer later. With --answered, record decisions already taken instead: each question is answered with its implemented options and handled at once, for the user to reopen if they disagree.
-
-*MCP tool: `question_add` · uses `-s/--session` · reads JSON from stdin or `--file`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `--repo` |  | The repo of the session's project they are about, as a git remote in any form (default: the checkout's asked from, if the project holds it, or else the project as a whole). |
-| `--answered` |  | The questions record decisions the asking agent already took: each marks what it decided as implemented, and is kept answered with those options, by the asking session, and handled, never waiting in the outbox. The user reopens one to overturn it. |
-| `--no-answer-wake` |  | Skip the daemon's answer wake for these questions when using MCP Events. Dismissals and the asking session's poll are unchanged. |
+View, answer, and acknowledge existing hotbed questions. Creating new hotbed questions is disabled; use D7 questions instead.
 
 ### `hotbed question edit ID`
 

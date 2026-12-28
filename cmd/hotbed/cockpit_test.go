@@ -155,21 +155,17 @@ func TestOutputsCarryCockpitURLs(t *testing.T) {
 		t.Errorf("snapshot sessions %v, workspaces %v, nodes %v", snap.Sessions, snap.Workspaces, snap.Nodes)
 	}
 
-	// A question links to its own page, and question add prints the link.
-	added := &pb.AddQuestionsResponse{}
-	c.okIn(storeQuestion, added, "question", "add", "-s", S)
-	qURL := fmt.Sprintf("%s/questions/%d", base, added.Questions[0].GetId())
-	if len(added.Questions) != 1 || added.Questions[0].CockpitUrl != qURL {
-		t.Errorf("question add = %v, want it to link to %s", added.Questions, qURL)
-	}
+	// A question links to its own page, and question show prints the link.
+	seeded := c.ask(S, storeQuestion)
+	qURL := fmt.Sprintf("%s/questions/%d", base, seeded[0].GetId())
 	shown := &pb.Question{}
-	c.ok(shown, "question", "show", fmt.Sprint(added.Questions[0].GetId()))
+	c.ok(shown, "question", "show", fmt.Sprint(seeded[0].GetId()))
 	if shown.CockpitUrl != qURL {
 		t.Errorf("question show: cockpitUrl %q, want %s", shown.CockpitUrl, qURL)
 	}
-	code, text, stderr := c.hotbedIn(storeQuestion, "question", "add", "-s", S)
-	if want := fmt.Sprintf("%s/questions/%d\n", base, added.Questions[0].GetId()+1); code != exitOK || !strings.Contains(text, "\n      "+want) {
-		t.Errorf("question add printed %q (stderr %q, exit %d), want the question's link %q on its own line", text, stderr, code, want)
+	code, text, stderr := c.hotbed("question", "show", fmt.Sprint(seeded[0].GetId()))
+	if want := "link     " + qURL; code != exitOK || !strings.Contains(text, want) {
+		t.Errorf("question show printed %q (stderr %q, exit %d), want %q", text, stderr, code, want)
 	}
 
 	var released releaseResult

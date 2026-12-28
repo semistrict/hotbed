@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -60,9 +61,67 @@ func questionCluster(t *testing.T) (*cluster, hotbedv1connect.QuestionServiceCli
 
 func (c *cluster) ask(session, input string) []*pb.Question {
 	c.t.Helper()
-	res := &pb.AddQuestionsResponse{}
-	c.okIn(input, res, "question", "add", "-s", session)
-	return res.Questions
+	req := &pb.AddQuestionsRequest{}
+	if err := protojson.Unmarshal([]byte(input), req); err != nil {
+		c.t.Fatalf("parse seed questions: %v", err)
+	}
+	req.SessionId = session
+	if req.T3CodeThreadId == "" {
+		req.T3CodeThreadId = c.cli.getenv("T3CODE_THREAD_ID")
+	}
+	return c.askReq(req)
+}
+
+func (c *cluster) askReq(req *pb.AddQuestionsRequest) []*pb.Question {
+	c.t.Helper()
+	qs, err := c.store.SeedQuestions(c.t.Context(), req)
+	if err != nil {
+		c.t.Fatalf("seed questions: %v", err)
+	}
+	return qs
+}
+
+// Creating new hotbed questions is disabled across CLI and RPC: threads now use
+// D7 questions while existing hotbed questions remain readable and answerable.
+func TestQuestionAddIsDisabled(t *testing.T) {
+	t.Parallel()
+	c, user := questionCluster(t)
+
+	// Bare CLI call (no stdin, no session) hits the server's disabled error immediately.
+	if code, e := c.fails("question", "add"); code != exitError || e.Code != api.CodePlatformNotSupported ||
+		!strings.Contains(e.Message, "creating new hotbed questions is disabled") || !strings.Contains(e.Suggestion, "ask_user_question") {
+		t.Errorf("question add = (exit %d, %+v), want PLATFORM_NOT_SUPPORTED directing to D7 questions", code, e)
+	}
+
+	// Legacy CLI invocation with flags and JSON stdin returns the same disabled error.
+	if code, e := c.failsIn(storeQuestion, "question", "add", "-s", "brave-otter", "--answered", "--no-answer-wake"); code != exitError ||
+		e.Code != api.CodePlatformNotSupported || !strings.Contains(e.Message, "D7 questions") {
+		t.Errorf("question add with flags/stdin = (exit %d, %+v), want PLATFORM_NOT_SUPPORTED", code, e)
+	}
+
+	// Direct ConnectRPC call is rejected with PLATFORM_NOT_SUPPORTED.
+	if _, err := user.AddQuestions(t.Context(), &pb.AddQuestionsRequest{
+		SessionId: "brave-otter",
+		Questions: []*pb.Prompt{{
+			Question: "Still allowed?",
+			Header:   "Check",
+			Options: []*pb.PromptOption{
+				{Label: "Yes", Description: "a"},
+				{Label: "No", Description: "b"},
+			},
+		}},
+	}); api.CodeOf(err) != api.CodePlatformNotSupported || !strings.Contains(err.Error(), "D7 questions") {
+		t.Errorf("AddQuestions RPC = %v, want PLATFORM_NOT_SUPPORTED", err)
+	}
+
+	// `question --help` hides the disabled `add` subcommand.
+	code, help, stderr := c.hotbed("question", "--help")
+	if code != exitOK {
+		t.Fatalf("question --help exited %d: %s", code, stderr)
+	}
+	if strings.Contains(help, "\n  add") {
+		t.Errorf("question --help still lists disabled add subcommand:\n%s", help)
+	}
 }
 
 // listed is the IDs hotbed question ls lists with args.
@@ -144,61 +203,10 @@ func TestQuestionsAreOneListForEverySession(t *testing.T) {
 	}
 }
 
-// A question keeps where its agent asked from: the checkout's top, origin,
-// branch, commit and what was changed in it.
-func TestQuestionKeepsWhereItWasAsked(t *testing.T) {
-	t.Parallel()
-	c, _ := questionCluster(t)
-	dir := t.TempDir()
-	gitIn(t, dir, "init", "-q", "-b", "work")
-	write(t, filepath.Join(dir, "a.txt"), "a\n")
-	gitIn(t, dir, "add", "a.txt")
-	gitIn(t, dir, "commit", "-qm", "first")
-	gitIn(t, dir, "remote", "add", "origin", "https://example.invalid/app.git")
-	write(t, filepath.Join(dir, "a.txt"), "b\n")
-	write(t, filepath.Join(dir, "new.txt"), "new\n")
-	c.chdir(dir)
-
-	// The project holds the checkout's repo, so the question is about it.
-	c.ok(nil, "project", "add", "test", "--repo", "https://example.invalid/app.git")
-	q := c.ask("brave-otter", storeQuestion)[0]
-	if q.Project != "test" || q.Repo != "example.invalid/app" {
-		t.Errorf("question about project %q, repo %q; want test, example.invalid/app", q.Project, q.Repo)
-	}
-	from := q.AskedFrom
-	want := &pb.AskedFrom{
-		Dir: gitIn(t, dir, "rev-parse", "--show-toplevel"), Remote: "https://example.invalid/app.git", Branch: "work",
-		Head: gitIn(t, dir, "rev-parse", "HEAD"), DirtyFiles: 2, Dirty: []string{" M a.txt", "?? new.txt"},
-	}
-	if from.Dir != want.Dir || from.Remote != want.Remote || from.Branch != want.Branch || from.Head != want.Head ||
-		from.DirtyFiles != want.DirtyFiles || !slices.Equal(from.Dirty, want.Dirty) {
-		t.Errorf("asked from %v, want %v", from, want)
-	}
-
-	// Outside a checkout, only the directory.
-	out := t.TempDir()
-	c.chdir(out)
-	q = c.ask("brave-otter", storeQuestion)[0]
-	if from := q.AskedFrom; from.Dir != out || from.Head != "" || from.DirtyFiles != 0 {
-		t.Errorf("asked from outside a checkout: %v, want only the directory %s", from, out)
-	}
-	if q.Repo != "" {
-		t.Errorf("question asked outside a checkout is about repo %q, want the whole project", q.Repo)
-	}
-	res := &pb.AddQuestionsResponse{}
-	c.okIn(storeQuestion, res, "question", "add", "-s", "brave-otter", "--repo", "git@example.invalid:app.git")
-	if res.Questions[0].Repo != "example.invalid/app" {
-		t.Errorf("add --repo: repo %q", res.Questions[0].Repo)
-	}
-	if _, e := c.failsIn(storeQuestion, "question", "add", "-s", "brave-otter", "--repo", "github.com/o/elsewhere"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "does not hold github.com/o/elsewhere") {
-		t.Errorf("add --repo of another project = %v, want INVALID_ARGS", e)
-	}
-}
-
-// A question has a title and, if it needs one, a body. Its options say
-// which the agent went ahead with (implemented) and which it would go on
-// to (recommended). A question that takes one option marks one of each at
-// most, and no option is both.
+// A question's options say which the agent went ahead with (implemented) and
+// which it would go on to (recommended). A question that takes one option marks
+// one of each at most, and no option is both. Editing an existing question
+// enforces those rules.
 func TestQuestionsMarkTheImplementedAndRecommendedOptions(t *testing.T) {
 	t.Parallel()
 	c, _ := questionCluster(t)
@@ -220,11 +228,14 @@ func TestQuestionsMarkTheImplementedAndRecommendedOptions(t *testing.T) {
 		t.Errorf("second option = %v, want recommended", o)
 	}
 
-	// Several of each go together only where the user picks several.
-	c.ask("brave-otter", `{"questions": [{"question": "Which platforms ship?", "header": "Platforms", "multiSelect": true,
-	  "options": [{"label": "linux", "description": "x", "implemented": true}, {"label": "darwin", "description": "y", "implemented": true},
-	              {"label": "windows", "description": "z", "recommended": true}, {"label": "freebsd", "description": "w", "recommended": true}]}]}`)
-
+	// An edit is held to the same marks.
+	edited := &pb.Question{}
+	c.okIn(`{"question": "Keep the README guard?", "header": "/work guard", "options": [
+	  {"label": "Keep the file", "description": "a", "implemented": true}, {"label": "Bind-mount", "description": "b", "recommended": true}]}`,
+		edited, "question", "edit", "-s", "calm-heron", "1")
+	if o := edited.Prompt.Options[1]; o.Label != "Bind-mount" || !o.Recommended || edited.Prompt.Body != "" {
+		t.Errorf("edited = %v", edited.Prompt)
+	}
 	for _, tc := range []struct {
 		name, options, says string
 	}{
@@ -238,25 +249,11 @@ func TestQuestionsMarkTheImplementedAndRecommendedOptions(t *testing.T) {
 			"has an option with no label"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			in := `{"questions": [{"question": "Which?", "header": "Pick", "options": [` + tc.options + `]}]}`
-			if _, e := c.failsIn(in, "question", "add", "-s", "brave-otter"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, tc.says) {
-				t.Errorf("add = %v, want INVALID_ARGS saying %q", e, tc.says)
+			in := `{"question": "Which?", "header": "Pick", "options": [` + tc.options + `]}`
+			if _, e := c.failsIn(in, "question", "edit", "-s", "calm-heron", "1"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, tc.says) {
+				t.Errorf("edit = %v, want INVALID_ARGS saying %q", e, tc.says)
 			}
 		})
-	}
-
-	// An edit is held to the same marks.
-	edited := &pb.Question{}
-	c.okIn(`{"question": "Keep the README guard?", "header": "/work guard", "options": [
-	  {"label": "Keep the file", "description": "a", "implemented": true}, {"label": "Bind-mount", "description": "b", "recommended": true}]}`,
-		edited, "question", "edit", "-s", "calm-heron", "1")
-	if o := edited.Prompt.Options[1]; o.Label != "Bind-mount" || !o.Recommended || edited.Prompt.Body != "" {
-		t.Errorf("edited = %v", edited.Prompt)
-	}
-	if _, e := c.failsIn(`{"question": "Keep it?", "header": "/work guard", "options": [
-	  {"label": "A", "description": "a", "implemented": true}, {"label": "B", "description": "b", "implemented": true}]}`,
-		"question", "edit", "-s", "calm-heron", "1"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "2 are implemented") {
-		t.Errorf("edit to two implemented = %v, want INVALID_ARGS", e)
 	}
 }
 
@@ -438,27 +435,29 @@ func TestUserChangesResponsesReopensAndRevises(t *testing.T) {
 	}
 }
 
-// A decision an agent already took is added answered: picked as its
-// implemented options, answered and handled by the asking session in the
-// one add, so it never waits in the outbox and wakes no one. The user
-// overturns it by reopening it and answering. A decision marks what was
-// decided, or none of the add's questions is made.
-func TestDecisionsAreAddedAnswered(t *testing.T) {
+// An existing answered decision stays handled and out of the outbox until the
+// user reopens and overturns it, which then reaches the outbox and asking session.
+func TestAnsweredDecisionCanBeOverturnedByReopen(t *testing.T) {
 	t.Parallel()
 	c, user := questionCluster(t)
 	c.ok(nil, "poll", "-s", "brave-otter", "--timeout", "1") // past what happened so far
-	res := &pb.AddQuestionsResponse{}
-	c.okIn(`{"questions": [
+	req := &pb.AddQuestionsRequest{}
+	if err := protojson.Unmarshal([]byte(`{"questions": [
 	  {"question": "Which store do sessions use?", "header": "Store", "body": "Decided on 2026-11-08: one file.",
 	   "options": [{"label": "SQLite", "description": "One file", "implemented": true}, {"label": "Postgres", "description": "A server", "recommended": true}]},
 	  {"question": "Which platforms ship?", "header": "Platforms", "multiSelect": true,
 	   "options": [{"label": "linux", "description": "x", "implemented": true}, {"label": "darwin", "description": "y", "implemented": true},
-	               {"label": "windows", "description": "z"}]}]}`, res, "question", "add", "-s", "brave-otter", "--answered")
-	if got := ids(res.Questions); !slices.Equal(got, []int32{1, 2}) {
-		t.Fatalf("add --answered made %v, want [1 2]", got)
+	               {"label": "windows", "description": "z"}]}]}`), req); err != nil {
+		t.Fatal(err)
+	}
+	req.SessionId = "brave-otter"
+	req.Answered = true
+	seeded := c.askReq(req)
+	if got := ids(seeded); !slices.Equal(got, []int32{1, 2}) {
+		t.Fatalf("seeded %v, want [1 2]", got)
 	}
 	for i, want := range [][]string{{"SQLite"}, {"linux", "darwin"}} {
-		q := res.Questions[i]
+		q := seeded[i]
 		if q.State != pb.QuestionState_QUESTION_STATE_HANDLED || !slices.Equal(q.Answer.GetPicked(), want) ||
 			q.Answered.GetSession() != "brave-otter" || q.Handled.GetSession() != "brave-otter" {
 			t.Errorf("decision %d = %v, want handled, picked %v by brave-otter", q.Id, q, want)
@@ -494,23 +493,6 @@ func TestDecisionsAreAddedAnswered(t *testing.T) {
 	c.ok(waited, "poll", "-s", "brave-otter", "--timeout", "5")
 	if len(waited.Events) != 1 || waited.Events[0].Detail != "question 1 (Store) answered: Postgres" {
 		t.Errorf("brave-otter's wait = %v, want the user's answer", waited.Events)
-	}
-
-	// No implemented option: nothing of the add is made.
-	noDecision := `{"questions": [
-	  {"question": "Keep it?", "header": "Keep", "options": [{"label": "Keep", "description": "a", "implemented": true}, {"label": "Drop", "description": "b"}]},
-	  {"question": "Which?", "header": "Pick", "options": [{"label": "A", "description": "a", "recommended": true}, {"label": "B", "description": "b"}]}]}`
-	if _, e := c.failsIn(noDecision, "question", "add", "-s", "brave-otter", "--answered"); e.Code != api.CodeInvalidArgs ||
-		!strings.Contains(e.Message, `question 2 of 2: question "Which?" is answered, but no option is implemented`) {
-		t.Errorf("add --answered without a decision = %v, want INVALID_ARGS", e)
-	}
-	if got := c.listed(); !slices.Equal(got, []int32{2, 1}) {
-		t.Errorf("ls after the refused add = %v, want only [2 1]", got)
-	}
-	// Without --answered, an implemented option is the agent's guess, and
-	// the question waits on the user.
-	if q := c.ask("brave-otter", noDecision)[0]; q.State != pb.QuestionState_QUESTION_STATE_OPEN || q.Answer != nil {
-		t.Errorf("asked with an implemented option = %v, want open", q)
 	}
 }
 
@@ -869,7 +851,6 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		args  []string
 		says  string
 	}{
-		"question add":    {storeQuestion, nil, "name the session making the change"},
 		"question edit":   {edited, []string{"1"}, "name the session making the change"},
 		"question rm":     {"", []string{"1"}, "name the session making the change"},
 		"question ack":    {"", []string{"1"}, "name the session making the change"},
@@ -932,6 +913,9 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, cmd := range s.Commands {
+		if cmd.Disabled {
+			continue
+		}
 		for _, p := range cmd.Params {
 			if _, ok := cases[cmd.Name()]; p.Default == "session" && !ok && !asUser[cmd.Name()] {
 				t.Errorf("%s defaults %s to the session, and is not tested acting as none here", cmd.Name(), p.Field().FullName())
@@ -967,8 +951,7 @@ func TestEveryQuestionResponseReminds(t *testing.T) {
 	}
 
 	c, user := questionCluster(t)
-	added := &pb.AddQuestionsResponse{}
-	c.okIn(storeQuestion, added, "question", "add", "-s", "brave-otter")
+	c.ask("brave-otter", storeQuestion)
 	if _, err := user.AnswerQuestion(t.Context(), &pb.AnswerQuestionRequest{Id: 1, Answer: &pb.Answer{Picked: []string{"Postgres"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -979,7 +962,7 @@ func TestEveryQuestionResponseReminds(t *testing.T) {
 	acked := &pb.AckQuestionsResponse{}
 	c.ok(acked, "question", "ack", "1", "-s", "brave-otter")
 	for name, got := range map[string]string{
-		"question add": added.GetReminder(), "question ls": listed.GetReminder(), "question show": shown.GetReminder(), "question ack": acked.GetReminder(),
+		"question ls": listed.GetReminder(), "question show": shown.GetReminder(), "question ack": acked.GetReminder(),
 	} {
 		if !strings.Contains(got, "run `hotbed poll`") || !strings.Contains(got, "Before you end your turn, commit") {
 			t.Errorf("%s's reminder = %q, want it to say to poll before ending the turn or committing", name, got)

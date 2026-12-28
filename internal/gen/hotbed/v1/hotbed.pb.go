@@ -62967,7 +62967,11 @@ type CommandSpec struct {
 	// How it gives some of its params, where not as their fields say.
 	Params []*CommandParam `protobuf:"bytes,14,rep,name=params,proto3" json:"params,omitempty"`
 	// Other names for its last word on the CLI: reject for review dismiss.
-	Aliases       []string `protobuf:"bytes,15,rep,name=aliases,proto3" json:"aliases,omitempty"`
+	Aliases []string `protobuf:"bytes,15,rep,name=aliases,proto3" json:"aliases,omitempty"`
+	// Disabled command: still accepted on the CLI (hidden from --help) so
+	// stale callers receive the server's disabled error without needing
+	// stdin or session setup, and omitted from MCP tools and generated docs.
+	Disabled      bool `protobuf:"varint,16,opt,name=disabled,proto3" json:"disabled,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -63098,6 +63102,13 @@ func (x *CommandSpec) GetAliases() []string {
 		return x.Aliases
 	}
 	return nil
+}
+
+func (x *CommandSpec) GetDisabled() bool {
+	if x != nil {
+		return x.Disabled
+	}
+	return false
 }
 
 // One command's take on one of its params.
@@ -70429,7 +70440,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x1aReportThreadLaunchResponse\"3\n" +
 	"\tGroupSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
-	"\x04help\x18\x02 \x01(\tR\x04help\"\xaf\x03\n" +
+	"\x04help\x18\x02 \x01(\tR\x04help\"\xcb\x03\n" +
 	"\vCommandSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04help\x18\x02 \x01(\tR\x04help\x12\x18\n" +
@@ -70445,7 +70456,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x06format\x18\f \x01(\tR\x06format\x12\x12\n" +
 	"\x04omit\x18\r \x03(\tR\x04omit\x12/\n" +
 	"\x06params\x18\x0e \x03(\v2\x17.hotbed.v1.CommandParamR\x06params\x12\x18\n" +
-	"\aaliases\x18\x0f \x03(\tR\aaliasesJ\x04\b\x04\x10\x05R\x05flags\"h\n" +
+	"\aaliases\x18\x0f \x03(\tR\aaliases\x12\x1a\n" +
+	"\bdisabled\x18\x10 \x01(\bR\bdisabledJ\x04\b\x04\x10\x05R\x05flags\"h\n" +
 	"\fCommandParam\x12\x14\n" +
 	"\x05field\x18\x01 \x01(\tR\x05field\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -71070,12 +71082,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x06paused\x12\x04trueb\x11{{.name}}  paused\x82\xb5\x18\xa9\x01\n" +
 	"\x0fschedule resume\x12HRun again, from the next slot; the slots paused through are not made up.*\x0f\n" +
 	"\x06paused\x12\x05falseb;{{.name}}  active{{if .nextAt}}  next={{ts .nextAt}}{{end}}\x1a9\x82\xb5\x185\n" +
-	"\bschedule\x12)Manage recurring cron-scheduled commands.2\xbe\x1f\n" +
-	"\x0fQuestionService\x12\xa9\x02\n" +
-	"\fAddQuestions\x12\x1e.hotbed.v1.AddQuestionsRequest\x1a\x1f.hotbed.v1.AddQuestionsResponse\"\xd7\x01\x82\xb5\x18\xd2\x01\n" +
-	"\fquestion add\x18\x012\x00b\xbd\x01{{range .questions}}#{{.id}}  {{state .state}}  rev={{.revision}}  {{with .prompt}}{{short 72 .question}}{{end}}{{with .cockpitUrl}}\n" +
-	"      {{.}}{{end}}\n" +
-	"{{end}}{{with .reminder}}{{.}}{{end}}\x12\x8a\x02\n" +
+	"\bschedule\x12)Manage recurring cron-scheduled commands.2\xc4\x1e\n" +
+	"\x0fQuestionService\x12j\n" +
+	"\fAddQuestions\x12\x1e.hotbed.v1.AddQuestionsRequest\x1a\x1f.hotbed.v1.AddQuestionsResponse\"\x19\x82\xb5\x18\x15\n" +
+	"\fquestion add\x18\x012\x00\x80\x01\x01\x12\x8a\x02\n" +
 	"\fEditQuestion\x12\x1e.hotbed.v1.EditQuestionRequest\x1a\x13.hotbed.v1.Question\"\xc4\x01\x82\xb5\x18\xbf\x01\n" +
 	"\rquestion edit\x18\x012\x10\n" +
 	"\x06prompt\x12\x06Promptb\x99\x01#{{.id}}  {{state .state}}  rev={{.revision}}  {{with .prompt}}{{.question}}{{end}}{{with .cockpitUrl}}\n" +
@@ -71126,8 +71136,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{.}}{{end}}\x12\xce\x01\n" +
 	"\fAckQuestions\x12\x1e.hotbed.v1.AckQuestionsRequest\x1a\x1f.hotbed.v1.AckQuestionsResponse\"}\x82\xb5\x18y\n" +
 	"\fquestion ack\x18\x01bg{{range .questions}}#{{.id}}  {{state .state}}  rev={{.revision}}\n" +
-	"{{end}}{{with .reminder}}{{.}}{{end}}\x1aI\x82\xb5\x18E\n" +
-	"\bquestion\x129Ask the user questions and read answers from the cockpit.2\x81'\n" +
+	"{{end}}{{with .reminder}}{{.}}{{end}}\x1a\x8e\x01\x82\xb5\x18\x89\x01\n" +
+	"\bquestion\x12}View, answer, and acknowledge existing hotbed questions. Creating new hotbed questions is disabled; use D7 questions instead.2\x81'\n" +
 	"\rReviewService\x12\xf6\x03\n" +
 	"\rRequestReview\x12\x1f.hotbed.v1.RequestReviewRequest\x1a\x11.hotbed.v1.Review\"\xb0\x03\x82\xb5\x18\xab\x03\n" +
 	"\x0ereview request\x18\x01:\x12PinReviewedVersionb\xe7\x02#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\n" +

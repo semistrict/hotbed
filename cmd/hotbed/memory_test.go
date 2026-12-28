@@ -450,8 +450,7 @@ func TestMemorySavingReminders(t *testing.T) {
 	}
 
 	// 4. `question ack` includes the memory-saving nudge alongside the poll reminder.
-	c.okIn(`{"questions":[{"question":"Which linter?","header":"Lint","options":[{"label":"oxlint","description":"fast","implemented":true},{"label":"eslint","description":"classic"}]}]}`,
-		nil, "question", "add", "-s", "bright-jay")
+	c.ask("bright-jay", `{"questions":[{"question":"Which linter?","header":"Lint","options":[{"label":"oxlint","description":"fast","implemented":true},{"label":"eslint","description":"classic"}]}]}`)
 	c.ok(nil, "question", "answer", "1", "--pick", "oxlint")
 	acked := &pb.AckQuestionsResponse{}
 	c.ok(acked, "question", "ack", "1", "-s", "bright-jay")
