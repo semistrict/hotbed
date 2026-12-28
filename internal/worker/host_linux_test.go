@@ -24,6 +24,12 @@ func TestBoundMachinedCgroup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cgroup.subtree_control"), []byte("memory\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	bs := unit.Backstop{
 		High:    16 << 30,
@@ -48,6 +54,7 @@ func TestBoundMachinedCgroup(t *testing.T) {
 	check("memory.swap.max", strconv.FormatInt(bs.SwapMax, 10))
 	check("cpu.weight", "1")
 	check("io.weight", "default 1")
+	check("cgroup.subtree_control", "+cpu")
 
 	// SwapMax == 0 writes "max" (unbounded swap on non-zram hosts).
 	bs.SwapMax = 0

@@ -144,6 +144,12 @@ func boundMachinedCgroup(cgroupBase string, backstop unit.Backstop) error {
 			slog.Warn("set machined VM cgroup priority", "path", p, "value", kv[1], "err", err)
 		}
 	}
+	// Delegate cpu (and best-effort io) into machined's per-VM cgroup leaves so
+	// competing VMs share CPU fairly by cgroup cpu.weight rather than flatly per
+	// vCPU thread (board 20514).
+	if err := enableMachinedSubtreeControllers(cgroupBase); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -2174,7 +2174,7 @@ func (e *Engine) roomFor(c *command, mem sysinfo.Mem, hasMem bool) (kind, reason
 	case e.memPressureHolding || e.usage.GetMemoryPressure() >= admitPressure:
 		return "pressure", fmt.Sprintf("waiting: memory pressure %.0f%% (resumes under %.0f%%)", e.usage.GetMemoryPressure(), memPressureResumeAt)
 	case e.cpu.holding && !c.cmd().Bench:
-		return "cpu", fmt.Sprintf("waiting: CPU pressure %.0f%% (peak %.0f%% in the last %s); the node holds new work until it is under %.0f%%", e.usage.GetCpuPressure(), e.cpu.peak(), cpuWindow, cpuResumeAt)
+		return "cpu", e.cpu.waitReason(e.usage.GetCpuPressure(), e.usage.GetCpuBusy())
 	}
 	return "", ""
 }

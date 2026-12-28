@@ -1568,7 +1568,7 @@ func (e *Engine) sample(ctx context.Context) {
 		MemoryPressure:  memP,
 	}
 	now := e.now()
-	e.cpu.weigh(now, cpuP)
+	e.cpu.weigh(now, cpuP, cpu.Busy)
 	e.weighMemPressure(memP)
 	if objStore != nil || objErr != nil {
 		e.cladefsd.weigh(now, objStore, objErr)

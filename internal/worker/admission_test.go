@@ -9,6 +9,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/sysinfo"
 )
 
 // feedOf is the engine's feed events of a kind, oldest first.
@@ -287,12 +288,130 @@ func TestCPUGateWeighCompactsBackingArray(t *testing.T) {
 	var g cpuGate
 	t0 := time.Unix(1795300000, 0)
 	for i := range 1000 {
-		g.weigh(t0.Add(time.Duration(i)*5*time.Second), 10)
+		g.weigh(t0.Add(time.Duration(i)*5*time.Second), 10, 0.5)
 	}
 	if len(g.recent) > 8 {
 		t.Fatalf("len(g.recent) = %d, want <= 8 for 30s window at 5s interval", len(g.recent))
 	}
 	if cap(g.recent) > 32 {
 		t.Fatalf("cap(g.recent) = %d, want bounded backing array after 1000 samples", cap(g.recent))
+	}
+}
+
+// Sustained host CPU saturation (busy >= 95% with pressure >= 20% for 60s)
+// holds new work even when PSI stays below 60% (board 20514: 48-CPU host at
+// 99.6% busy with 18-25% PSI). A single busy VM with low PSI (<= 10%) or a
+// burst under 60s never triggers it, and clearing pressure below 15% (e.g.
+// down to one busy VM) or busy below 85% resumes admission after the cool-down
+// window.
+func TestCPUSaturationHoldsNewWork(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now)
+	sys := e.cfg.System.(*fake.System)
+
+	// 1. A single busy VM (99% busy, 10% PSI) never locks out the node.
+	sys.SetCPU(sysinfo.CPUShare{Busy: 0.99})
+	sys.SetCPUPressure(10)
+	for range 20 {
+		e.Sample()
+		now = now.Add(5 * time.Second)
+	}
+	if e.cpu.holding {
+		t.Fatal("99% busy with 10% PSI held new work; a single busy VM must not lock out the node")
+	}
+
+	// 2. A 45s saturation burst does not trigger a hold (allows bursting).
+	sys.SetCPU(sysinfo.CPUShare{Busy: 0.996})
+	sys.SetCPUPressure(22)
+	for range 10 { // spans 45s
+		e.Sample()
+		now = now.Add(5 * time.Second)
+	}
+	if e.cpu.holding {
+		t.Fatal("45s saturation burst held new work before cpuSatWindow elapsed")
+	}
+	sys.SetCPU(sysinfo.CPUShare{Busy: 0.60})
+	sys.SetCPUPressure(5)
+	e.Sample()
+	now = now.Add(5 * time.Second)
+
+	// 3. Sustained 99.6% busy + 22% PSI across cpuSatWindow (60s) holds new work.
+	sys.SetCPU(sysinfo.CPUShare{Busy: 0.996})
+	sys.SetCPUPressure(22)
+	for i := range 13 { // 0s, 5s, ..., 60s
+		e.Sample()
+		if i < 12 && e.cpu.holding {
+			t.Fatalf("held too early at %ds", i*5)
+		}
+		if i < 12 {
+			now = now.Add(5 * time.Second)
+		}
+	}
+	if !e.cpu.holding {
+		t.Fatal("sustained 99.6% busy + 22% PSI for 60s did not hold new work")
+	}
+	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{Id: "c-sat", WorkspaceId: "w", Args: []string{"sleep", "300"}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.cfg.Units.Stop(context.WithoutCancel(t.Context()), "hotbed-c-sat") })
+	e.admit(t.Context())
+	c := e.commands["c-sat"].cmd()
+	if c.State != queued || !strings.Contains(c.Reason, "CPU saturated") {
+		t.Fatalf("c-sat while saturated = %v: %q, want queued with CPU saturated reason", c.State, c.Reason)
+	}
+	a := e.Heartbeat("c").Admission
+	sig := signal(a, "cpu-pressure")
+	if !a.Holding || sig == nil || !sig.Holding || sig.Waiting != 1 || !strings.Contains(sig.Detail, "saturated") {
+		t.Fatalf("admission while saturated = %+v (signal=%+v)", a, sig)
+	}
+
+	// 4. Contention clears to 12% PSI (even if one VM still keeps CPUs 99% busy):
+	// holds during 30s cool-down, then resumes so one VM cannot lock out the node.
+	now = now.Add(10 * time.Second)
+	sys.SetCPU(sysinfo.CPUShare{Busy: 0.99})
+	sys.SetCPUPressure(12)
+	e.Sample()
+	e.admit(t.Context())
+	if s := e.state("c-sat"); s != queued {
+		t.Fatalf("10s after saturation ended, c-sat is %v, want queued during cool-down", s)
+	}
+	now = now.Add(25 * time.Second) // 35s after last saturated reading
+	e.Sample()
+	e.admit(t.Context())
+	if s := e.state("c-sat"); s != running {
+		t.Fatalf("35s after saturation cleared to 12%% PSI, c-sat is %v, want running", s)
+	}
+
+	// 5. High-PSI hold (70%) dipping to 22% while CPUs stay 99% busy for >= 60s
+	// transitions into sustained saturation hold instead of unholding onto a
+	// saturated host.
+	now = now.Add(5 * time.Second)
+	sys.SetCPU(sysinfo.CPUShare{Busy: 0.99})
+	sys.SetCPUPressure(70)
+	e.Sample()
+	if !e.cpu.holding {
+		t.Fatal("70% PSI did not hold")
+	}
+	for range 13 { // 65s at 99% busy, 22% PSI (stays held: first by peak>=60%, then sustained saturation)
+		now = now.Add(5 * time.Second)
+		sys.SetCPUPressure(22)
+		e.Sample()
+	}
+	if !e.cpu.holding {
+		t.Fatal("prematurely unheld while host remained 99% busy with 22% PSI")
+	}
+	// Once CPU busy drops under 85% and cools down for 30s, it resumes.
+	sys.SetCPU(sysinfo.CPUShare{Busy: 0.70})
+	sys.SetCPUPressure(16)
+	now = now.Add(5 * time.Second)
+	e.Sample()
+	if !e.cpu.holding {
+		t.Fatal("resumed before cool-down elapsed")
+	}
+	now = now.Add(30 * time.Second)
+	e.Sample()
+	if e.cpu.holding {
+		t.Fatal("still holding 35s after busy dropped to 70%")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,11 +47,12 @@ type commandExecutor interface {
 
 // cmdRef names a command to its executor.
 type cmdRef struct {
-	unit   string // its unit name, hotbed-<id>
-	slice  string // the slice its unit runs in, for Wait (unitExecutor)
-	cgroup string // its unit's host cgroup, once seen (unitExecutor)
-	target string // what it runs in: its workspace, or a base build's VM (guestExecutor)
-	id     string // its command ID
+	unit      string // its unit name, hotbed-<id>
+	slice     string // the slice its unit runs in, for Wait (unitExecutor)
+	cgroup    string // its unit's host cgroup, once seen (unitExecutor)
+	target    string // what it runs in: its workspace, or a base build's VM (guestExecutor)
+	id        string // its command ID
+	cpuWeight int    // optional cgroup cpu.weight override (0 means default 100)
 }
 
 // launch is how to start a command: as a systemd unit (host) on the host,
@@ -65,7 +67,11 @@ type launch struct {
 // ref names c to its executor. It reads only what never changes of c, so
 // needs no lock, and leaves slice and cgroup to callers that hold e.mu.
 func (e *Engine) ref(c *command) cmdRef {
-	return cmdRef{unit: c.unitName(), target: c.runtimeTarget(), id: c.cmd().Id}
+	var cpuWeight int
+	if c.isFreshen() {
+		cpuWeight = int(c.cmd().Limits.GetCpuWeight())
+	}
+	return cmdRef{unit: c.unitName(), target: c.runtimeTarget(), id: c.cmd().Id, cpuWeight: cpuWeight}
 }
 
 // runsOnNativeHost reports whether c runs directly on the worker host OS
@@ -278,11 +284,12 @@ func isGuestdUnreachable(ctx context.Context, err error) bool {
 }
 
 type rtCmd struct {
-	wsID    string
-	cmdID   string
-	logPath string
-	cancel  context.CancelFunc
-	done    chan struct{}
+	wsID      string
+	cmdID     string
+	logPath   string
+	cpuWeight int
+	cancel    context.CancelFunc
+	done      chan struct{}
 }
 
 // newGuestExecutor runs commands in VMs through rt as uid:gid; its log
@@ -373,8 +380,11 @@ func (g *guestExecutor) Start(ctx context.Context, l launch) error {
 	}
 	g.mu.Lock()
 	delete(g.unreachable, l.ref.target)
-	g.trackLocked(l.ref.unit, l.ref.target, l.ref.id, spec.LogPath)
+	g.trackLocked(l.ref.unit, l.ref.target, l.ref.id, spec.LogPath, spec.CPUWeight)
 	g.mu.Unlock()
+	if len(spec.VM.BenchCPUs) == 0 {
+		g.applyVMCPUWeight(l.ref.target)
+	}
 	return nil
 }
 
@@ -383,23 +393,26 @@ func (g *guestExecutor) Start(ctx context.Context, l launch) error {
 // from the host file's end.
 func (g *guestExecutor) register(r cmdRef, logPath string) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if _, exists := g.cmds[r.unit]; exists {
+		g.mu.Unlock()
 		return
 	}
-	g.trackLocked(r.unit, r.target, r.id, logPath)
+	g.trackLocked(r.unit, r.target, r.id, logPath, r.cpuWeight)
+	g.mu.Unlock()
+	g.applyVMCPUWeight(r.target)
 }
 
 // trackLocked tracks the guest command unitName and starts pumping its log
 // into logPath, unless Close began. Call with g.mu held.
-func (g *guestExecutor) trackLocked(unitName, wsID, cmdID, logPath string) {
+func (g *guestExecutor) trackLocked(unitName, wsID, cmdID, logPath string, cpuWeight int) {
 	ctx, cancel := context.WithCancel(g.pumpCtx)
 	rc := &rtCmd{
-		wsID:    wsID,
-		cmdID:   cmdID,
-		logPath: logPath,
-		cancel:  cancel,
-		done:    make(chan struct{}),
+		wsID:      wsID,
+		cmdID:     cmdID,
+		logPath:   logPath,
+		cpuWeight: cpuWeight,
+		cancel:    cancel,
+		done:      make(chan struct{}),
 	}
 	g.cmds[unitName] = rc
 	if g.closed {
@@ -427,6 +440,7 @@ func (g *guestExecutor) unregister(unitName string) {
 		case <-rc.done:
 		case <-time.After(2 * time.Second):
 		}
+		g.applyVMCPUWeight(rc.wsID)
 	}
 }
 
@@ -693,6 +707,7 @@ func (g *guestExecutor) Stop(ctx context.Context, r cmdRef) error {
 	g.mu.Lock()
 	delete(g.cmds, r.unit)
 	g.mu.Unlock()
+	g.applyVMCPUWeight(rc.wsID)
 	return err
 }
 
@@ -773,6 +788,70 @@ func (g *guestExecutor) forgetVMCgroup(wsID string) {
 	g.mu.Lock()
 	delete(g.vmCgroups, wsID)
 	g.mu.Unlock()
+}
+
+// effectiveVMCPUWeight returns the host cgroup cpu.weight for wsID's VM:
+// the maximum normalized weight across active commands in that VM, or
+// defaultVMCPUWeight (100) when none are tracked.
+func (g *guestExecutor) effectiveVMCPUWeight(wsID string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	best := 0
+	for _, rc := range g.cmds {
+		if rc.wsID != wsID {
+			continue
+		}
+		best = max(best, normalizeVMCPUWeight(rc.cpuWeight))
+	}
+	if best == 0 {
+		return defaultVMCPUWeight
+	}
+	return best
+}
+
+// applyVMCPUWeight writes the active commands' effective cpu.weight onto wsID's
+// machined host cgroup leaf so competing VMs share host CPU fairly by weight
+// rather than flatly per vCPU thread (board 20514). If cpu.weight is absent
+// because machined created or recreated machined-vms after prepareHost, it
+// delegates +cpu in machinedCgroupBase/cgroup.subtree_control and retries once.
+func (g *guestExecutor) applyVMCPUWeight(wsID string) {
+	if wsID == "" || g.machinedCgroupBase == "" || g.cgroupRoot == "" {
+		return
+	}
+	weight := g.effectiveVMCPUWeight(wsID)
+	val := []byte(strconv.Itoa(weight))
+	for attempt := range 2 {
+		cg := g.findMachinedVMCgroup(wsID)
+		if cg == "" {
+			return
+		}
+		g.mu.Lock()
+		g.vmCgroups[wsID] = cg
+		g.mu.Unlock()
+		p := filepath.Join(g.cgroupRoot, strings.TrimPrefix(cg, "/"), "cpu.weight")
+		if _, err := os.Stat(p); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("stat VM host cgroup cpu.weight", "workspace", wsID, "path", p, "err", err)
+				return
+			}
+			if attempt == 0 {
+				if serr := enableMachinedSubtreeControllers(g.machinedCgroupBase); serr != nil {
+					slog.Warn("enable cpu controller on machined VM cgroup", "workspace", wsID, "base", g.machinedCgroupBase, "err", serr)
+					return
+				}
+				continue
+			}
+			return
+		}
+		if err := os.WriteFile(p, val, 0o644); err != nil {
+			if errors.Is(err, os.ErrNotExist) && attempt == 0 {
+				g.forgetVMCgroup(wsID)
+				continue
+			}
+			slog.Warn("set VM host cgroup cpu.weight", "workspace", wsID, "path", p, "weight", weight, "err", err)
+		}
+		return
+	}
 }
 
 func (g *guestExecutor) vmHostMemory(ctx context.Context, wsID string) (cg string, mem unit.MemoryUse, ok bool) {

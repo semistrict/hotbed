@@ -11,14 +11,27 @@ import (
 	"github.com/semistrict/hotbed/internal/sysinfo"
 )
 
-// CPU pressure (PSI some avg10, %) past which more work makes all of it
-// slower: the node holds new work once pressure reaches cpuHoldAt, and
-// starts it again only once it is under cpuResumeAt and has not reached
-// cpuHoldAt for cpuWindow. Measurements, on CPUs of their own, are not held.
+// CPU pressure (PSI some avg10, %) and sustained saturation past which more
+// work makes all of it slower: the node holds new work once pressure reaches
+// cpuHoldAt, OR once host CPUs stay saturated (busy >= cpuSatBusyAt with
+// pressure >= cpuSatPressureAt) continuously for cpuSatWindow. On large hosts
+// (e.g. 48 CPUs at 99.6% busy), a dozen stalled threads produce only 18-25%
+// system-wide PSI — well under cpuHoldAt — while a single busy VM stays near
+// 0-5% PSI because it has at most host-CPU vCPU threads, and short bursts under
+// cpuSatWindow are allowed to fully utilize the CPUs (board 20514).
+// High-PSI holds resume once pressure is under cpuResumeAt and has not reached
+// cpuHoldAt for cpuWindow; saturation holds resume once busy drops under
+// cpuSatResumeBusy or pressure drops under cpuSatResumePressure for cpuWindow.
+// Measurements, on CPUs of their own, are not held.
 const (
-	cpuHoldAt   = 60.0
-	cpuResumeAt = 30.0
-	cpuWindow   = 30 * time.Second
+	cpuHoldAt            = 60.0
+	cpuResumeAt          = 30.0
+	cpuSatBusyAt         = 0.95
+	cpuSatPressureAt     = 20.0
+	cpuSatResumeBusy     = 0.85
+	cpuSatResumePressure = 15.0
+	cpuWindow            = 30 * time.Second
+	cpuSatWindow         = 60 * time.Second
 )
 
 // pressureAt is one CPU pressure reading.
@@ -29,7 +42,10 @@ type pressureAt struct {
 
 // cpuGate holds new work while the CPUs are saturated.
 type cpuGate struct {
-	holding bool
+	holding         bool
+	saturated       bool
+	saturatedSince  time.Time
+	lastSaturatedAt time.Time
 	// recent is the readings of the last cpuWindow, oldest first.
 	recent []pressureAt
 }
@@ -43,8 +59,9 @@ func (g *cpuGate) peak() float64 {
 	return p
 }
 
-// weigh takes a reading and says whether the gate now holds new work.
-func (g *cpuGate) weigh(now time.Time, v float64) bool {
+// weigh takes a CPU pressure (%) and CPU busy ([0,1]) reading and says whether
+// the gate now holds new work.
+func (g *cpuGate) weigh(now time.Time, v, busy float64) bool {
 	g.recent = append(g.recent, pressureAt{now, v})
 	drop := 0
 	for drop < len(g.recent) && now.Sub(g.recent[drop].at) > cpuWindow {
@@ -55,13 +72,62 @@ func (g *cpuGate) weigh(now time.Time, v float64) bool {
 		clear(g.recent[n:])
 		g.recent = g.recent[:n]
 	}
+	isSaturated := busy >= cpuSatBusyAt && v >= cpuSatPressureAt
+	if isSaturated {
+		if g.saturatedSince.IsZero() {
+			g.saturatedSince = now
+		}
+		g.lastSaturatedAt = now
+	} else {
+		g.saturatedSince = time.Time{}
+	}
+	sustainedSaturation := isSaturated && now.Sub(g.saturatedSince) >= cpuSatWindow
+	satClear := busy < cpuSatResumeBusy || v < cpuSatResumePressure
+	satCool := g.lastSaturatedAt.IsZero() || now.Sub(g.lastSaturatedAt) >= cpuWindow
+
 	switch {
 	case v >= cpuHoldAt:
 		g.holding = true
+		g.saturated = false
+	case sustainedSaturation:
+		g.holding = true
+		g.saturated = true
 	case g.holding && v < cpuResumeAt && g.peak() < cpuHoldAt:
-		g.holding = false
+		if isSaturated {
+			g.saturated = true
+		} else if !g.saturated || (satClear && satCool) {
+			g.holding = false
+			g.saturated = false
+			g.lastSaturatedAt = time.Time{}
+		}
 	}
 	return g.holding
+}
+
+func (g *cpuGate) holdReason(pressure, busy float64) string {
+	if g.saturated && g.peak() < cpuHoldAt {
+		return fmt.Sprintf("CPU saturated (%.0f%% busy, %.0f%% pressure for %s); new work starts again under %.0f%% busy or %.0f%% pressure",
+			busy*100, pressure, cpuSatWindow, cpuSatResumeBusy*100, cpuSatResumePressure)
+	}
+	return fmt.Sprintf("CPU pressure %.0f%% (peak %.0f%% in the last %s); new work starts again under %.0f%%",
+		pressure, g.peak(), cpuWindow, cpuResumeAt)
+}
+
+func (g *cpuGate) waitReason(pressure, busy float64) string {
+	if g.saturated && g.peak() < cpuHoldAt {
+		return fmt.Sprintf("waiting: CPU saturated (%.0f%% busy, %.0f%% pressure for %s); the node holds new work until it is under %.0f%% busy or %.0f%% pressure",
+			busy*100, pressure, cpuSatWindow, cpuSatResumeBusy*100, cpuSatResumePressure)
+	}
+	return fmt.Sprintf("waiting: CPU pressure %.0f%% (peak %.0f%% in the last %s); the node holds new work until it is under %.0f%%",
+		pressure, g.peak(), cpuWindow, cpuResumeAt)
+}
+
+func (g *cpuGate) signalDetail(busy float64) string {
+	if g.saturated && g.peak() < cpuHoldAt {
+		return fmt.Sprintf("saturated (%.0f%% busy, peak %.0f%% pressure in the last %s; holds at %.0f%% busy + %.0f%% pressure for %s); measurements are not held",
+			busy*100, g.peak(), cpuWindow, cpuSatBusyAt*100, cpuSatPressureAt, cpuSatWindow)
+	}
+	return fmt.Sprintf("peak %.0f%% in the last %s; measurements are not held", g.peak(), cpuWindow)
 }
 
 // hold is why the node holds new work, and since when; zero when it
@@ -190,7 +256,7 @@ func (e *Engine) nodeHold() (kind, reason string) {
 	}
 	switch u := e.usage; {
 	case e.cpu.holding:
-		return "cpu", fmt.Sprintf("CPU pressure %.0f%% (peak %.0f%% in the last %s); new work starts again under %.0f%%", u.GetCpuPressure(), e.cpu.peak(), cpuWindow, cpuResumeAt)
+		return "cpu", e.cpu.holdReason(u.GetCpuPressure(), u.GetCpuBusy())
 	case e.memPressureHolding || u.GetMemoryPressure() >= admitPressure:
 		return "pressure", fmt.Sprintf("memory pressure %.0f%%; new work starts again under %.0f%%", u.GetMemoryPressure(), memPressureResumeAt)
 	case e.diskLow():
@@ -372,7 +438,7 @@ func (e *Engine) admission() *pb.Admission {
 		{
 			Name: "cpu-pressure", Value: u.GetCpuPressure(), Limit: cpuHoldAt, Resume: cpuResumeAt, Unit: "%",
 			Holding: e.cpu.holding, Waiting: waiting["cpu"],
-			Detail: fmt.Sprintf("peak %.0f%% in the last %s; measurements are not held", e.cpu.peak(), cpuWindow),
+			Detail: e.cpu.signalDetail(u.GetCpuBusy()),
 		},
 		{
 			Name: "memory-pressure", Value: u.GetMemoryPressure(), Limit: admitPressure, Resume: memPressureResumeAt, Unit: "%",
