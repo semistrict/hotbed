@@ -665,4 +665,139 @@ describe("D7 direct notifications", () => {
 			expect(watches.getLaunch(third.id).state).toBe(ThreadLaunchState.FAILED);
 			expect(t.events.hasWork()).toBe(false);
 		}));
+	it("recovers when a thread moved from legacy T3 Code to a new D7 environment", () =>
+		inside(async (store) => {
+			let now = 1_000_000;
+			const calls: Request[] = [];
+			const legacy: QuestionBridgeDownMessage[] = [];
+			const legacyReviews: ReviewBridgeNotice[] = [];
+			const link = create(D7LinkSchema, {
+				id: "l",
+				status: "active",
+				organizationId: "dest",
+				notifications: true,
+				launches: true,
+			});
+			store.d7.save(link, "hb");
+			const by = create(StampSchema, { actorKind: ActorKind.USER, at: BigInt(now) });
+			store.projects.add("p", [], by);
+			// Thread was previously seen with a legacy https://app.t3.codes URL carrying
+			// the old T3 Code environment ID, before the host moved to D7 ("d7-env").
+			store.sessions.start(
+				"s-old",
+				"hotbed-fixer",
+				"p",
+				{
+					id: "th-migrated",
+					url: "https://app.t3.codes/threads/legacy-t3-env/th-migrated",
+				},
+				now,
+			);
+			const api = new D7Api(
+				async () => "tok",
+				async (input, init) => {
+					const req = new Request(input, init);
+					calls.push(req);
+					const u = new URL(req.url);
+					if (req.method === "POST") {
+						return Response.json(
+							{ id: req.headers.get("Idempotency-Key"), status: "accepted" },
+							{ status: 202 },
+						);
+					}
+					if (u.pathname.endsWith("/threads/th-migrated")) {
+						const envParam = u.searchParams.get("environmentId") ?? "";
+						if (envParam === "legacy-t3-env") {
+							return new Response(null, { status: 404 });
+						}
+						return Response.json({
+							id: "th-migrated",
+							environmentId: "d7-env",
+							url: "https://dest.d7.semistrict.com/d7-env/th-migrated",
+						});
+					}
+					return new Response(null, { status: 404 });
+				},
+			);
+			const dispatch = new D7Dispatch(
+				store,
+				api,
+				() => now,
+				(f) => legacy.push(f),
+				async () => true,
+			);
+			const d7 = new D7(
+				store.d7,
+				api,
+				() => "hb",
+				() => now,
+				(n) => legacyReviews.push(n),
+				dispatch,
+			);
+
+			// 1. Agent message enqueues with stale legacy env hint, gets 404 with
+			//    environmentId=legacy-t3-env, retries without env hint, delivers via
+			//    D7 (never falls back to legacy bridge), and saves d7-env in d7_bindings.
+			const notice = create(AgentMessageBridgeNoticeSchema, {
+				agentSlug: "hotbed-fixer",
+				agentName: "Hotbed Fixer",
+				message: {
+					id: 270,
+					agentId: 1,
+					targetT3codeThreadId: "th-migrated",
+					body: "New issue on board #20684",
+					createdAt: BigInt(now),
+				},
+			});
+			expect(store.d7.events.message(notice)).toBe(true);
+			await dispatch.step(link);
+			expect(legacy).toHaveLength(0);
+			const posts = calls.filter((c) => c.method === "POST");
+			expect(posts).toHaveLength(1);
+			expect(posts[0]!.url).toBe(resource + "/threads/th-migrated/messages?environmentId=d7-env");
+			expect(store.d7.target("th-migrated")).toEqual({ known: true, environment: "d7-env" });
+
+			// 2. Subsequent D7.resolve without explicit env hits d7-env directly, while
+			//    an explicit wrong --environment-id still returns unresolved.
+			const resolved = await d7.resolve("th-migrated", "");
+			expect(resolved.provider).toBe("d7");
+			expect(resolved.environmentId).toBe("d7-env");
+			const explicitWrong = await d7.resolve("th-migrated", "legacy-t3-env");
+			expect(explicitWrong.provider).toBe("unresolved");
+
+			// 3. Reviews (D7.process) also recover when an unclassified review row
+			//    starts with a stale legacy environment hint.
+			store.sessions.start(
+				"s-rev",
+				"reviewer",
+				"p",
+				{
+					id: "th-migrated",
+					url: "https://app.t3.codes/threads/legacy-t3-env/th-migrated",
+				},
+				now + 1,
+			);
+			store.kernel.exec("DELETE FROM d7_bindings WHERE thread='th-migrated'");
+			const rev = store.reviews.add(
+				"p",
+				create(ReviewSchema, {
+					title: "Migrated review",
+					requested: { ...by, t3codeThreadId: "th-migrated" },
+				}),
+			);
+			store.reviews.submitReviewBatch(
+				rev.id,
+				ReviewVerdict.APPROVE,
+				"LGTM",
+				[],
+				by,
+				"https://hotbed.example",
+				() => by,
+				{ key: "migrated-rev", request: "LGTM" },
+			);
+			await d7.drain();
+			expect(legacyReviews).toHaveLength(0);
+			expect(calls.filter((c) => c.method === "POST")).toHaveLength(2);
+			expect(store.d7.target("th-migrated")).toEqual({ known: true, environment: "d7-env" });
+		}));
 });

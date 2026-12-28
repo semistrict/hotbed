@@ -82,9 +82,10 @@ type CLIClient struct {
 	BaseDir string
 }
 
-// ResolveT3Binary locates the `t3` CLI binary, checking explicit, $T3_BIN,
-// PATH, and the default ~/.t3/bin/t3 install location (important for LaunchAgents
-// where PATH does not include ~/.t3/bin).
+// ResolveT3Binary locates the local Dockyard 7 (`d7`) or T3 Code (`t3`) CLI
+// binary, checking explicit, $T3_BIN, $T3CODE_CLI_PATH, Dockyard 7's bundled
+// ~/.d7/bin/d7, `d7` on PATH, legacy ~/.t3/bin/t3, and `t3` on PATH (important
+// for LaunchAgents where PATH omits ~/.d7/bin and ~/.t3/bin).
 func ResolveT3Binary(explicit string) (string, error) {
 	if bin := strings.TrimSpace(explicit); bin != "" {
 		if _, err := os.Stat(bin); err == nil {
@@ -95,31 +96,56 @@ func ResolveT3Binary(explicit string) (string, error) {
 		}
 		return "", fmt.Errorf("t3 binary %q not found", bin)
 	}
-	if envBin := strings.TrimSpace(os.Getenv("T3_BIN")); envBin != "" {
-		if _, err := os.Stat(envBin); err == nil {
-			return envBin, nil
+	for _, envName := range []string{"T3_BIN", "T3CODE_CLI_PATH"} {
+		if envBin := strings.TrimSpace(os.Getenv(envName)); envBin != "" {
+			if _, err := os.Stat(envBin); err == nil {
+				return envBin, nil
+			}
+			if p, err := exec.LookPath(envBin); err == nil {
+				return p, nil
+			}
+			if envName == "T3_BIN" {
+				return "", fmt.Errorf("T3_BIN %q not found", envBin)
+			}
 		}
-		if p, err := exec.LookPath(envBin); err == nil {
-			return p, nil
+	}
+	home, homeErr := os.UserHomeDir()
+	if homeErr == nil {
+		if cand := filepath.Join(home, ".d7", "bin", "d7"); fileExists(cand) {
+			return cand, nil
 		}
-		return "", fmt.Errorf("T3_BIN %q not found", envBin)
+	}
+	if p, err := exec.LookPath("d7"); err == nil {
+		return p, nil
+	}
+	if homeErr == nil {
+		if cand := filepath.Join(home, ".t3", "bin", "t3"); fileExists(cand) {
+			return cand, nil
+		}
 	}
 	if p, err := exec.LookPath("t3"); err == nil {
 		return p, nil
 	}
-	if home, err := os.UserHomeDir(); err == nil {
+	if homeErr == nil {
 		for _, cand := range []string{
-			filepath.Join(home, ".t3", "bin", "t3"),
+			filepath.Join(home, ".local", "bin", "d7"),
 			filepath.Join(home, ".local", "bin", "t3"),
+			"/opt/homebrew/bin/d7",
 			"/opt/homebrew/bin/t3",
+			"/usr/local/bin/d7",
 			"/usr/local/bin/t3",
 		} {
-			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			if fileExists(cand) {
 				return cand, nil
 			}
 		}
 	}
-	return "", errors.New("could not find `t3` CLI on PATH or in ~/.t3/bin/t3 (pass --t3-bin or set T3_BIN)")
+	return "", errors.New("could not find `d7` or `t3` CLI on PATH or in ~/.d7/bin/d7 or ~/.t3/bin/t3 (pass --t3-bin or set T3_BIN)")
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
 }
 
 // PullRequest is a PR explicitly associated with a T3 thread.
@@ -304,6 +330,10 @@ func isServerDownOutput(out string) bool {
 	lower := strings.ToLower(out)
 	return strings.Contains(lower, "no running t3 code server") ||
 		strings.Contains(lower, "could not reach the t3 code server") ||
+		strings.Contains(lower, "no running dockyard 7 server") ||
+		strings.Contains(lower, "could not reach the dockyard 7 server") ||
+		strings.Contains(lower, "no running d7 server") ||
+		strings.Contains(lower, "could not reach the d7 server") ||
 		strings.Contains(lower, "connection refused") ||
 		strings.Contains(lower, "econnrefused")
 }

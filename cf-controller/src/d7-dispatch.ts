@@ -125,22 +125,44 @@ export class D7Dispatch {
 					return true;
 				}
 				let target;
+				let usedHint = Boolean(s.environment);
 				try {
 					target = await this.api.resolve(r.org, r.link, r.thread, s.environment || "");
 				} catch (e) {
+					let resolveErr: unknown = e;
+					// A stored session URL or binding can carry a legacy T3 Code
+					// environment ID (https://app.t3.codes/threads/<old-env>/<tid>) or
+					// a pre-migration environment after the host moves to D7. Retry
+					// once without the environment hint before treating the thread as
+					// legacy or unresolved.
 					if (
-						e instanceof D7Error &&
-						e.status === 404 &&
-						!s.known &&
-						s.legacy &&
-						!this.store.d7.target(r.thread).known &&
-						this.valid(r)
+						resolveErr instanceof D7Error &&
+						resolveErr.status === 404 &&
+						s.environment &&
+						s.event !== "launch"
 					) {
-						this.events.save(r, "legacy", null);
-						this.legacy(s.legacy);
-						return true;
+						usedHint = false;
+						try {
+							target = await this.api.resolve(r.org, r.link, r.thread, "");
+						} catch (e2) {
+							resolveErr = e2;
+						}
 					}
-					throw e;
+					if (!target) {
+						if (
+							resolveErr instanceof D7Error &&
+							resolveErr.status === 404 &&
+							!s.known &&
+							s.legacy &&
+							!this.store.d7.target(r.thread).known &&
+							this.valid(r)
+						) {
+							this.events.save(r, "legacy", null);
+							this.legacy(s.legacy);
+							return true;
+						}
+						throw resolveErr;
+					}
 				}
 				if (!this.valid(r)) {
 					await this.settle(r, { id: "", status: "cancelled" });
@@ -148,7 +170,7 @@ export class D7Dispatch {
 				}
 				this.store.d7.remember(
 					r.thread,
-					target.id === r.thread ? target.environmentId : s.environment || "",
+					target.id === r.thread || !usedHint ? target.environmentId : s.environment || "",
 					r.link,
 				);
 				if (s.event === "memory" || s.event === "agent") {

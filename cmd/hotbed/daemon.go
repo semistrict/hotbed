@@ -29,7 +29,7 @@ type daemonCommonFlags struct {
 	Controller   string        `env:"HOTBED_CONTROLLER" help:"Controller URL (default: HOTBED_CONTROLLER or configured controller)."`
 	Debounce     time.Duration `name:"debounce" default:"5s" help:"Wait window after an answer arrives so rapid answers coalesce into one T3 wake message."`
 	PollInterval time.Duration `name:"poll-interval" default:"3s" help:"Re-check interval while a T3 thread with pending answers is busy."`
-	T3Bin        string        `name:"t3-bin" env:"T3_BIN" help:"Path to the local t3 CLI binary (default: t3 on PATH or ~/.t3/bin/t3)."`
+	T3Bin        string        `name:"t3-bin" env:"T3_BIN" help:"Path to the local d7/t3 CLI binary (default: auto-detected from ~/.d7/bin/d7, d7, ~/.t3/bin/t3, or t3 on PATH)."`
 	T3BaseDir    string        `name:"t3-base-dir" env:"T3CODE_HOME" help:"Optional T3 Code base directory passed as --base-dir to t3."`
 	NoT3Bridge   bool          `name:"no-t3-bridge" help:"Disable T3 Code question notifications."`
 	NoWorker     bool          `name:"no-worker" help:"Do not run this Mac's worker and machined."`
@@ -167,8 +167,6 @@ func (c *daemonInstallCmd) Exec(ctx context.Context, d deps) (any, error) {
 	}
 	if t3Bin := strings.TrimSpace(c.T3Bin); t3Bin != "" {
 		args = append(args, "--t3-bin", t3Bin)
-	} else if found, err := t3bridge.ResolveT3Binary(""); err == nil && found != "" {
-		args = append(args, "--t3-bin", found)
 	}
 	if bd := strings.TrimSpace(c.T3BaseDir); bd != "" {
 		args = append(args, "--t3-base-dir", bd)

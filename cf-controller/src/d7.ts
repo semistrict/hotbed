@@ -140,13 +140,18 @@ export class D7 {
 			create(D7ThreadSchema, { id: tid, provider: legacy ? "legacy" : "unresolved" });
 		if (link.status !== "active") return fallback(!target.known);
 		if (!this.current(link)) return fallback(false);
+		const hintEnv = environment || target.environment;
 		try {
-			const result = await this.api.resolve(
-				this.org(),
-				link.id,
-				tid,
-				environment || target.environment,
-			);
+			let result;
+			try {
+				result = await this.api.resolve(this.org(), link.id, tid, hintEnv);
+			} catch (e) {
+				if (e instanceof D7Error && e.status === 404 && !environment && target.environment) {
+					result = await this.api.resolve(this.org(), link.id, tid, "");
+				} else {
+					throw e;
+				}
+			}
 			if (!this.current(link)) return fallback(false);
 			if (!environment || environment === target.environment)
 				this.store.remember(
@@ -203,25 +208,43 @@ export class D7 {
 		try {
 			if (!row.receipt && row.status !== "sending") {
 				let result;
+				let usedHint = Boolean(row.environment);
 				try {
 					result = await this.api.resolve(row.org, row.link, row.thread, row.environment);
 				} catch (e) {
-					// A legacy address stays on the bridge only when D7 has no match.
-					// Never reroute known D7 threads, denied lookups or uncertain sends.
-					if (
-						e instanceof D7Error &&
-						e.status === 404 &&
-						row.status === "unclassified" &&
-						this.current(link) &&
-						!this.store.target(row.thread).known
-					) {
-						this.legacy(this.store.legacy(row.id, row.batch, row.thread));
-						return;
+					let resolveErr: unknown = e;
+					if (resolveErr instanceof D7Error && resolveErr.status === 404 && row.environment) {
+						usedHint = false;
+						try {
+							result = await this.api.resolve(row.org, row.link, row.thread, "");
+						} catch (e2) {
+							resolveErr = e2;
+						}
 					}
-					throw e;
+					if (!result) {
+						// A legacy address stays on the bridge only when D7 has no match.
+						// Never reroute known D7 threads, denied lookups or uncertain sends.
+						if (
+							resolveErr instanceof D7Error &&
+							resolveErr.status === 404 &&
+							row.status === "unclassified" &&
+							this.current(link) &&
+							!this.store.target(row.thread).known
+						) {
+							this.legacy(this.store.legacy(row.id, row.batch, row.thread));
+							return;
+						}
+						throw resolveErr;
+					}
 				}
 				if (!this.current(link)) return;
-				this.store.pin(row.id, row.thread, row.environment, row.link, result);
+				this.store.pin(
+					row.id,
+					row.thread,
+					usedHint ? row.environment : result.environmentId,
+					row.link,
+					result,
+				);
 				row.destination = result.id;
 				row.environment = result.environmentId;
 				row.status = "sending";

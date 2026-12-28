@@ -1659,3 +1659,48 @@ func TestBridgeDeliversReviewBatchOverWSAndDeduplicatesAcrossRestart(t *testing.
 	}()
 	assertNoSent(t, t3, 200*time.Millisecond)
 }
+
+func TestResolveT3BinaryPrefersD7OverLegacyT3(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("T3_BIN", "")
+	t.Setenv("T3CODE_CLI_PATH", "")
+	t.Setenv("PATH", t.TempDir())
+
+	t3Path := filepath.Join(home, ".t3", "bin", "t3")
+	if err := os.MkdirAll(filepath.Dir(t3Path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(t3Path, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ResolveT3Binary("")
+	if err != nil {
+		t.Fatalf("ResolveT3Binary with only legacy t3: %v", err)
+	}
+	if got != t3Path {
+		t.Fatalf("ResolveT3Binary = %q, want %q", got, t3Path)
+	}
+
+	d7Path := filepath.Join(home, ".d7", "bin", "d7")
+	if err := os.MkdirAll(filepath.Dir(d7Path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d7Path, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ResolveT3Binary("")
+	if err != nil {
+		t.Fatalf("ResolveT3Binary with both d7 and t3: %v", err)
+	}
+	if got != d7Path {
+		t.Fatalf("ResolveT3Binary = %q, want %q (d7 must take precedence over legacy t3)", got, d7Path)
+	}
+
+	if !isServerDownOutput("No running Dockyard 7 server uses /Users/ramon/.d7.") {
+		t.Error("isServerDownOutput should recognize Dockyard 7 server-down messages")
+	}
+	if isThreadNotFoundOutput("No running Dockyard 7 server uses /Users/ramon/.d7.") {
+		t.Error("isThreadNotFoundOutput must not treat server-down as thread-not-found")
+	}
+}
