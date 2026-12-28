@@ -276,6 +276,10 @@ func createQueuedWithWait(ctx context.Context, d deps, ws hotbedv1connect.Worksp
 				fmt.Fprintf(d.stderr, "hotbed: %s\n", ae.Message)
 				lastBusyMsg = busyMsgKey(ae.Message)
 			}
+			if strings.HasPrefix(ae.Message, "moving workspace ") {
+				phase, _, _ := strings.Cut(ae.Message, ";")
+				startupPhase(d.stderr, "%s", phase)
+			}
 			saidBusy = true
 			lastOfflineErr = nil
 			ctrlUnreachableSince = time.Time{}

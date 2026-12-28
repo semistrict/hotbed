@@ -109,7 +109,14 @@ import {
 import { parseDurationMs } from "../durations.ts";
 import { cellKey } from "../store/cladefs.ts";
 import { waitAtMost } from "../waits.ts";
-import { ErrorCode, codeOf, fromWorkerError, hotbedError, type HotbedError } from "../errors.ts";
+import {
+	ErrorCode,
+	codeOf,
+	fromUnknownError,
+	fromWorkerError,
+	hotbedError,
+	type HotbedError,
+} from "../errors.ts";
 import { SAFE_SYNC_BUNDLE_ID_RE, syncBundleR2Key } from "../sync-bundles-route.ts";
 import { checkCommandDescription, newCommandId, newId } from "../ids.ts";
 import { DEFAULT_QUEUE_LIMIT_MS, queueExpiredError } from "../queue-limit.ts";
@@ -145,11 +152,40 @@ import {
 } from "../store/index.ts";
 import type { SharedBaseWithMeta } from "../store/cladefs.ts";
 import { migrateWorkspace, reconcilePendingMigration } from "./migration.ts";
-import { hasPendingMigration } from "./pending-migrations.ts";
+import {
+	hasPendingMigration,
+	pendingMigrations,
+	type PendingMigrationRecord,
+} from "./pending-migrations.ts";
 
 const DEFAULT_COMMAND_LIMIT = 50;
 const BASE_CAPTURE_MAX_AGE_MS = 6 * 3600_000;
 const OFFLINE_RETRYABLE_WINDOW_MS = 5 * 60_000;
+const MIGRATE_PROGRESS_WAIT_MS = 15_000;
+
+function annotateMigrationReason(
+	ws: Workspace,
+	pending: Record<string, PendingMigrationRecord>,
+): Workspace {
+	const rec = pending[ws.id];
+	if (!rec || rec.phase !== "moving") return ws;
+	const note = rec.targetHost
+		? `migrating from ${rec.sourceHost} to ${rec.targetHost}`
+		: `migrating from ${rec.sourceHost}`;
+	if (ws.reason.includes(note)) return ws;
+	ws.reason = ws.reason ? `${ws.reason} (${note})` : note;
+	return ws;
+}
+
+function movingWorkspaceBusyError(wsId: string, sourceHost: string, targetHost: string) {
+	const msg = targetHost
+		? `moving workspace ${wsId} from ${sourceHost} to ${targetHost}; waiting for transfer to finish`
+		: `moving workspace ${wsId} from ${sourceHost}; waiting for transfer to finish`;
+	return hotbedError(ErrorCode.NodesBusy, msg, {
+		retryable: true,
+		suggestion: "hotbed run waits automatically until the workspace finishes moving",
+	});
+}
 
 function formatOfflineAge(ms: number): string {
 	const totalSecs = Math.max(1, Math.floor(ms / 1000));
@@ -739,14 +775,18 @@ export function createWorkspaceService(
 					const arch = nodeRow.hb?.resources?.arch ?? nodeRow.node.resources?.arch ?? "";
 					ctrl.store.captures.syncFromWorkspace(ws, row.node, arch, ctrl.now());
 				}
-				return ws;
+				return annotateMigrationReason(ws, pendingMigrations(ctrl.store.meta));
 			} catch (err) {
 				const werr = fromWorkerError(host, err);
-				if (isUnreachable(werr)) return viewWorkspace(id);
+				if (isUnreachable(werr)) {
+					return annotateMigrationReason(viewWorkspace(id), pendingMigrations(ctrl.store.meta));
+				}
 				throw werr;
 			}
 		} catch (err) {
-			if (isUnreachable(err)) return viewWorkspace(id);
+			if (isUnreachable(err)) {
+				return annotateMigrationReason(viewWorkspace(id), pendingMigrations(ctrl.store.meta));
+			}
 			throw err;
 		}
 	}
@@ -1563,11 +1603,45 @@ export function createWorkspaceService(
 					if (signal?.aborted) throw hotbedError(ErrorCode.Internal, "placement canceled");
 				}
 			}
-			if (explicitWsId) {
-				const inFlightMig = ctrl.activeMigrationPromises?.get(explicitWsId);
-				if (inFlightMig) {
+			const waitInFlightMigration = async (wsId: string): Promise<boolean> => {
+				const inFlightMig = ctrl.activeMigrationPromises?.get(wsId);
+				if (!inFlightMig) return false;
+				const waitSliceMs = ctrl.migrationProgressWaitMs ?? MIGRATE_PROGRESS_WAIT_MS;
+				if (!req.waitForCapacity) {
 					await inFlightMig;
 					if (signal?.aborted) throw hotbedError(ErrorCode.Internal, "placement canceled");
+					return true;
+				}
+				let done = false;
+				const tracked = inFlightMig.finally(() => {
+					done = true;
+				});
+				await Promise.race([tracked, sleepAbortable(waitSliceMs, signal)]);
+				if (signal?.aborted) throw hotbedError(ErrorCode.Internal, "placement canceled");
+				if (!done) {
+					const rec = pendingMigrations(ctrl.store.meta)[wsId];
+					throw movingWorkspaceBusyError(
+						wsId,
+						rec?.sourceHost || "source node",
+						rec?.targetHost || "",
+					);
+				}
+				return true;
+			};
+			if (explicitWsId) {
+				await waitInFlightMigration(explicitWsId);
+			} else if (
+				!req.throwaway &&
+				!req.fresh &&
+				!req.captureBase &&
+				!req.resumeCapture &&
+				!req.fromSnapshot &&
+				curSess
+			) {
+				// Avoid forking a duplicate workspace while one of this session's
+				// workspaces is already mid-migration (#20684).
+				for (const wsId of curSess.workspaceIds) {
+					if (await waitInFlightMigration(wsId)) break;
 				}
 			}
 			const claimed = await claim(
@@ -1706,13 +1780,83 @@ export function createWorkspaceService(
 			const node = claimed.node!;
 			if (claimed.migrate) {
 				const mig = claimed.migrate;
+				const waitSliceMs = ctrl.migrationProgressWaitMs ?? MIGRATE_PROGRESS_WAIT_MS;
 				try {
-					await migrateWorkspace(ctrl, mig.wsId, {
-						targetNode: node.view.node.id,
-						coldOnly: true,
-						signal,
-					});
+					if (req.waitForCapacity) {
+						const migAbort = new AbortController();
+						const forwardAbort = () => migAbort.abort();
+						signal?.addEventListener("abort", forwardAbort, { once: true });
+						let settled = false;
+						let migErr: unknown;
+						const migPromise = migrateWorkspace(ctrl, mig.wsId, {
+							targetNode: node.view.node.id,
+							coldOnly: true,
+							signal: migAbort.signal,
+						}).then(
+							() => {
+								settled = true;
+							},
+							(err) => {
+								migErr = err;
+								settled = true;
+							},
+						);
+						await Promise.race([migPromise, sleepAbortable(waitSliceMs, signal)]);
+						signal?.removeEventListener("abort", forwardAbort);
+						if (signal?.aborted) {
+							migAbort.abort();
+							await migPromise;
+							throw hotbedError(ErrorCode.Internal, "placement canceled");
+						}
+						if (!settled) {
+							// Keep transferring in the background and report live progress to
+							// `hotbed run` instead of sitting silent on "waiting for workspace
+							// placement" for minutes (#20684).
+							ctrl.waitUntil(
+								migPromise.then(() => {
+									if (migErr !== undefined) {
+										ctrl.releaseNodeClaim?.(mig.wsId);
+										ctrl.store.daemonLogs?.log(
+											DaemonLogLevel.WARN,
+											"automatic workspace migration failed in background; keeping workspace on source",
+											{
+												workspace: mig.wsId,
+												source: mig.sourceHost,
+												target: node.host,
+												err: fromUnknownError(migErr).message,
+											},
+											ctrl.now(),
+										);
+										return;
+									}
+									if (claimed.decision) {
+										ctrl.store.fleet.addPlacement(claimed.decision, ctrl.now());
+									}
+								}),
+							);
+							throw movingWorkspaceBusyError(mig.wsId, mig.sourceHost, node.host);
+						}
+						if (migErr !== undefined) {
+							throw migErr;
+						}
+					} else {
+						await migrateWorkspace(ctrl, mig.wsId, {
+							targetNode: node.view.node.id,
+							coldOnly: true,
+							signal,
+						});
+					}
+					if (claimed.decision) {
+						ctrl.store.fleet.addPlacement(claimed.decision, ctrl.now());
+					}
 				} catch (err) {
+					if (
+						codeOf(err) === ErrorCode.NodesBusy &&
+						err instanceof Error &&
+						err.message.startsWith("moving workspace ")
+					) {
+						throw err;
+					}
 					ctrl.releaseNodeClaim?.(mig.wsId);
 					if (signal?.aborted) throw err;
 					const errCode = codeOf(err);
@@ -2355,7 +2499,7 @@ export function createWorkspaceService(
 				const activeSess = ensureSession();
 				d.sessionId = activeSess.id;
 				req.sessionId = activeSess.id;
-				if (!runnerUp) {
+				if (!runnerUp && !chosen.moveFrom) {
 					ctrl.store.fleet.addPlacement(d, ctrl.now());
 				}
 				if (chosen.mine) {
@@ -2781,6 +2925,7 @@ export function createWorkspaceService(
 			}
 			const releasedWS = ctrl.store.workspaces.released(viewIds);
 			const sessProj = ctrl.store.sessions.projectsFor(sessIds);
+			const pendingMigs = pendingMigrations(ctrl.store.meta);
 			const out: Workspace[] = [];
 			const seen = new Set<string>();
 			for (const nv of nvs) {
@@ -2793,7 +2938,9 @@ export function createWorkspaceService(
 					if (req.sessionId && ws.sessionId !== req.sessionId) continue;
 					const proj = sessProj.get(ws.sessionId) || ws.project;
 					if (filterProject && proj !== filterProject) continue;
-					out.push(hydrateWorkspaceView(ws, nv, proj, wsUsage));
+					out.push(
+						annotateMigrationReason(hydrateWorkspaceView(ws, nv, proj, wsUsage), pendingMigs),
+					);
 					seen.add(ws.id);
 				}
 			}

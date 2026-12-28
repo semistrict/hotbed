@@ -213,6 +213,12 @@ export class ControllerContext {
 	/** In-flight migration completion promises so concurrent placement waits cleanly. */
 	readonly activeMigrationPromises = new Map<string, Promise<void>>();
 	/**
+	 * Optional override for how long CreateWorkspace waits inline on an automatic
+	 * migration before returning a retryable progress notice to attached clients
+	 * (tests only; default 15s).
+	 */
+	migrationProgressWaitMs?: number;
+	/**
 	 * Last completed migration timestamp per workspace (unix ms) so automatic
 	 * placement applies soft anti-ping-pong hysteresis for a few minutes after a
 	 * move instead of bouncing a workspace across nodes on minor load noise.

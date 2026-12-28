@@ -20,6 +20,7 @@ import {
 	GetSessionRequestSchema,
 	ImportWorkspaceMigrationResponseSchema,
 	ListCommandsRequestSchema,
+	ListWorkspacesRequestSchema,
 	MigratedCommandSchema,
 	MigrationPayloadSchema,
 	OpenShellRequestSchema,
@@ -41,6 +42,7 @@ import {
 	NodeUsageSchema,
 	WorkspaceSchema,
 	WorkspaceState,
+	type PlacementDecision,
 	type Workspace,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { createSessionService } from "../src/services/sessions.ts";
@@ -2893,5 +2895,258 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		importErr = hotbedError(ErrorCode.Internal, "simulated import fault");
 		await expect(run10G(false)).rejects.toThrow(/simulated import fault/);
 		importErr = null;
+	});
+
+	it("reports slow automatic migration progress instead of stalling and withholds premature placement (#20684)", async () => {
+		const GiB = 1024n * 1024n * 1024n;
+		const metaStore = new Map<string, string>();
+		const placements: PlacementDecision[] = [];
+		const waitUntilPromises: Promise<unknown>[] = [];
+		const ubu1Node = create(NodeSchema, {
+			id: "n-ubu1",
+			hostname: "ubu1",
+			resources: create(ResourcesSchema, {
+				arch: "amd64",
+				os: "linux",
+				cpus: 16,
+				memoryBytes: 24n * GiB,
+				runtimes: ["vm"],
+				capabilities: ["move", "move-running"],
+			}),
+		});
+		const ubu2Node = create(NodeSchema, {
+			id: "n-ubu2",
+			hostname: "ubu2",
+			resources: create(ResourcesSchema, {
+				arch: "amd64",
+				os: "linux",
+				cpus: 8,
+				memoryBytes: 10n * GiB,
+				runtimes: ["vm"],
+				capabilities: ["move", "move-running"],
+			}),
+		});
+		const wsRow = {
+			id: "ws-7mif",
+			node: "n-ubu1",
+			session: "good-fish",
+			project: "cladefs",
+			throwaway: false,
+			released: false,
+		};
+		const wsProto = create(WorkspaceSchema, {
+			id: "ws-7mif",
+			nodeId: "n-ubu1",
+			sessionId: "good-fish",
+			project: "cladefs",
+			runtime: "vm",
+			state: WorkspaceState.IDLE,
+			setupRevision: 0n,
+			cladefsCell: create(CladefsCellSchema, { tenant: 0n, cell: 55n, arch: "amd64" }),
+		});
+		const mkView = (node: typeof ubu1Node, memUsed: bigint, inc: bigint, peer: string) => ({
+			node,
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: node.resources,
+				cladefsIncarnation: inc,
+				cladefsPeerAddr: peer,
+				cladefsPeerSite: "home-lan",
+				usage: create(NodeUsageSchema, {
+					cpuBusy: 0.05,
+					memoryUsedBytes: memUsed,
+				}),
+			}),
+			workspaces: wsRow.node === node.id ? [wsProto] : [],
+			commands: [],
+			bases: [],
+		});
+		let releasePreCopy!: () => void;
+		const preCopyGate = new Promise<void>((r) => {
+			releasePreCopy = r;
+		});
+		let createCalls = 0;
+		const activeMigrations = new Set<string>();
+		const activeMigrationPromises = new Map<string, Promise<void>>();
+		const ctrl = {
+			now: () => 1_798_460_137_020,
+			placementWaitCapMs: 500,
+			maxQueueWaitMs: 60_000,
+			migrationProgressWaitMs: 25,
+			cladefsTenantId: 1n,
+			creatingWS: new Map(),
+			sessionRaces: new Map(),
+			activeMigrations,
+			activeMigrationPromises,
+			capacityWaiters: newWaiters(),
+			nodeChanges: new Wakeups(),
+			capacityChanges: new Wakeups(),
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({ ...n, online: true }),
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			isWorkspaceBusyInController: () => false,
+			wasWorkspaceMigratedRecently: () => false,
+			noteWorkspaceMigrated: () => {},
+			waitUntil: (p: Promise<unknown>) => {
+				waitUntilPromises.push(p);
+			},
+			readonlyViews: () => [
+				mkView(ubu1Node, 23n * GiB, 11n, "10.0.0.1:7000"),
+				mkView(ubu2Node, 2n * GiB, 22n, "10.0.0.2:7000"),
+			],
+			beginMigrationCutover: () => () => {},
+			reserveNodeClaim: () => {},
+			releaseNodeClaim: () => {},
+			pendingNodeClaimBytes: () => ({ memoryBytes: 0n, diskBytes: 0n }),
+			workers: { appendEvents: async () => {} },
+			tunnel: {
+				isConnected: () => true,
+				callUnary: async (_nodeId: string, _host: string, proc: string) => {
+					if (proc.endsWith("/CreateWorkspace")) {
+						createCalls++;
+						throw new Error("should not fork a duplicate workspace while migrating");
+					}
+					if (proc.endsWith("/PrepareWorkspaceMigration")) {
+						return create(PrepareWorkspaceMigrationResponseSchema, {
+							workspaceId: wsProto.id,
+							hasLiveVm: false,
+						});
+					}
+					if (proc.endsWith("/AllowWorkspacePreCopy")) {
+						return create(AllowWorkspacePreCopyResponseSchema, { cells: [] });
+					}
+					if (proc.endsWith("/PreCopyWorkspace")) {
+						await preCopyGate;
+						return create(PreCopyWorkspaceResponseSchema, { copiedBytes: 4n * GiB });
+					}
+					if (proc.endsWith("/FreezeWorkspaceMigration")) {
+						return create(FreezeWorkspaceMigrationResponseSchema, {
+							payload: create(MigrationPayloadSchema, { workspace: wsProto, cells: [] }),
+						});
+					}
+					if (proc.endsWith("/ImportWorkspaceMigration")) {
+						return create(ImportWorkspaceMigrationResponseSchema, {
+							workspace: create(WorkspaceSchema, { ...wsProto, nodeId: "n-ubu2" }),
+							commands: [],
+						});
+					}
+					if (proc.endsWith("/FinalizeWorkspaceMigration")) {
+						return create(FinalizeWorkspaceMigrationResponseSchema, {});
+					}
+					if (proc.endsWith("/GetWorkspace")) {
+						return create(WorkspaceSchema, { ...wsProto });
+					}
+					throw new Error(`unexpected worker call: ${proc}`);
+				},
+			},
+			store: {
+				meta: {
+					get: (k: string) => metaStore.get(k) ?? null,
+					set: (k: string, v: string) => metaStore.set(k, v),
+					delete: (k: string) => metaStore.delete(k),
+				},
+				fleet: {
+					get: (id: string) => ({ node: id === "n-ubu1" ? ubu1Node : ubu2Node }),
+					tryGetActive: (id: string) =>
+						id === "n-ubu1"
+							? mkView(ubu1Node, 23n * GiB, 11n, "10.0.0.1:7000")
+							: mkView(ubu2Node, 2n * GiB, 22n, "10.0.0.2:7000"),
+					addPlacement: (d: PlacementDecision) => placements.push(d),
+				},
+				sessions: {
+					live: (id: string) =>
+						create(SessionSchema, {
+							id,
+							project: "cladefs",
+							agent: "agent",
+							workspaceIds: [wsRow.id],
+						}),
+					projectsFor: () => new Map([["good-fish", "cladefs"]]),
+					touch: () => {},
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/cladefs"] }),
+					listRepos: () => [
+						create(RepoSchema, {
+							id: "cladefs",
+							url: "https://github.com/semistrict/cladefs.git",
+						}),
+					],
+				},
+				workspaces: {
+					get: (id: string) => {
+						if (id !== wsRow.id) throw hotbedError(ErrorCode.NotFound, `no workspace ${id}`);
+						return { ...wsRow };
+					},
+					ofSession: () => [{ ...wsRow }],
+					released: () => new Set<string>(),
+					diskEstimate: () => 0n,
+				},
+				nodeState: {
+					migrateWorkspaceState: (_wsId: string, _from: string, to: string) => {
+						wsRow.node = to;
+						wsProto.nodeId = to;
+					},
+				},
+				cladefs: {
+					hasSharedBase: () => false,
+					latestSharedBaseWithMeta: () => undefined,
+					nextFencingToken: () => 300n,
+				},
+				workerConfigs: { get: () => null },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const { impl, helpers } = createWorkspaceService(ctrl);
+		const req = create(CreateWorkspaceRequestSchema, {
+			sessionId: "good-fish",
+			repo: "cladefs",
+			syncDir: "/repo",
+			placement: create(PlacementSchema, { memoryEstimateBytes: 4n * GiB }),
+			waitForCapacity: true,
+		});
+
+		// 1. Slow transfer exceeds migrationProgressWaitMs: returns retryable NodesBusy
+		//    naming the migration instead of silently hanging, and does NOT record a
+		//    premature "moved workspace" placement yet.
+		await expect(helpers.createWorkspaceInternal(req, "mac")).rejects.toMatchObject({
+			code: ErrorCode.NodesBusy,
+			retryable: true,
+			message: expect.stringContaining("moving workspace ws-7mif from ubu1 to ubu2"),
+		});
+		expect(placements).toHaveLength(0);
+
+		// 2. While transferring, listWorkspaces annotates the workspace as migrating
+		//    instead of looking plain idle on ubu1.
+		const listed = await impl.listWorkspaces(
+			create(ListWorkspacesRequestSchema, { sessionId: "good-fish" }),
+			{} as never,
+		);
+		expect(listed.workspaces?.[0]?.reason).toContain("migrating from ubu1 to ubu2");
+
+		// 3. A retry while transfer is still in flight waits on the migration rather
+		//    than forking a duplicate workspace.
+		await expect(helpers.createWorkspaceInternal(req, "mac")).rejects.toMatchObject({
+			code: ErrorCode.NodesBusy,
+			retryable: true,
+			message: expect.stringContaining("moving workspace ws-7mif from ubu1 to ubu2"),
+		});
+		expect(createCalls).toBe(0);
+
+		// 4. Once PreCopy completes, the retry lands directly on ubu2 with ws-7mif
+		//    and the "moved workspace" placement is recorded.
+		releasePreCopy();
+		await Promise.all(waitUntilPromises);
+		expect(
+			placements.some((p) => p.reason.includes("moved workspace ws-7mif from ubu1 to ubu2")),
+		).toBe(true);
+		const ready = await helpers.createWorkspaceInternal(req, "mac");
+		expect(ready.id).toBe("ws-7mif");
+		expect(ready.nodeId).toBe("n-ubu2");
 	});
 });
