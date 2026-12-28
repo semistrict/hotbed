@@ -133,8 +133,8 @@ export class MemoryStore {
 
 	// Every session start lists these summaries, so they bound what memory
 	// costs each session's context.
-	static readonly BRIEFING_MAX_COUNT = 40;
-	static readonly BRIEFING_MAX_BYTES = 8192;
+	static readonly BRIEFING_MAX_COUNT = 160;
+	static readonly BRIEFING_MAX_BYTES = 32 * 1024;
 	// Agent-scoped memories are private to one persistent agent (costing other
 	// sessions nothing), so each persistent agent gets its own generous budget.
 	static readonly AGENT_BRIEFING_MAX_COUNT = 80;

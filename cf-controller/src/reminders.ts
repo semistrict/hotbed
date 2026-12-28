@@ -1,5 +1,5 @@
 // The reminders the controller appends to its answers to agents.
-import type { Project, Review, Reviewer } from "./gen/hotbed/v1/hotbed_pb.ts";
+import type { MemoryBriefing, Project, Review, Reviewer } from "./gen/hotbed/v1/hotbed_pb.ts";
 import type { UnresolvedReview } from "./store/reviews.ts";
 import { ISSUE_PROJECT } from "./services/issues.ts";
 
@@ -100,7 +100,11 @@ export function ciReminder(): string {
 	return "CI (don't run its checks by hand, skip unnecessary jobs, source reuse & mid-run reruns): Never run by hand (`hotbed run`) the checks a repo's CI runs anyway on your push or PR (`hotbed ci workflows`): push and let CI run them, or, for CI's result before pushing, `hotbed ci trigger NAME --job KEY --event pull_request` from a clean commit; `hotbed run` is for what CI does not run (one failing test, a seed loop, a measurement), and refuses a command that is a CI job's step word for word (`hotbed ci covers -- CMD`; `--allow-ci-step` when your run must differ from CI's). Actively skip unnecessary CI jobs whenever submitting a PR, pushing updates, or rebasing — do NOT waste CI time running jobs that cannot be affected: (1) docs/comments/non-code changes, (2) a rebase/merge where CI already passed beforehand and conflict resolution was trivial, or (3) a code change that obviously cannot affect a job or test suite. After committing (before pushing, or right after while runs are active), run `hotbed ci skip --all --reason \"...\"` or `hotbed ci skip --job NAME --reason \"...\"` (repeatable; matches job keys, matrix display names, or `*` globs). It binds to the exact commit & Git tree (automatically stopping matching active jobs and reporting `skipped` to GitHub without booting VMs, and never carries over to later code edits). Also: Hotbed CI tracks passing jobs by Git tree and job spec hash across squash merges and rebases (`hotbed ci trigger NAME` before pushing bundles clean commits and reuses passes; `--fresh` bypasses reuse & skips). While a run is active, `hotbed ci rerun-node RUN_ID --mode failed|single|downstream` safely reruns failed/targeted jobs or matrix cells without disturbing sibling jobs still running.";
 }
 
-export function sessionStartReminder(p?: Project | null, persistentAgentSlug?: string): string {
+export function sessionStartReminder(
+	p?: Project | null,
+	persistentAgentSlug?: string,
+	memories?: MemoryBriefing,
+): string {
 	const parts = [
 		setupStepsReminder(p),
 		compilerCacheReminder(),
@@ -108,6 +112,14 @@ export function sessionStartReminder(p?: Project | null, persistentAgentSlug?: s
 		benchmarksReminder(),
 		ciReminder(),
 	];
+	if (memories) {
+		const omitted = memories.omitted + memories.agentOmitted;
+		if (omitted > 0) {
+			parts.unshift(
+				`Hotbed omitted ${omitted} memory ${omitted === 1 ? "summary" : "summaries"} from this briefing (${memories.omitted} shared, ${memories.agentOmitted} private) for space. Tell the user how many were omitted and recommend memory cleanup by merging duplicates or archiving stale entries.`,
+			);
+		}
+	}
 	if (persistentAgentSlug) {
 		parts.push(persistentAgentMemoryReminder(persistentAgentSlug));
 	}

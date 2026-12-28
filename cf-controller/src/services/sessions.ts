@@ -17,9 +17,11 @@ import {
 	WorkspaceUpdate_What,
 	type Command,
 	type ListCallsRequest,
+	type Project,
 	type Session,
 	type SessionEvent,
 	type SessionEvents,
+	type StartSessionRequest,
 	type SummarizeCallsRequest,
 	type Workspace,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
@@ -139,6 +141,30 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 		);
 	}
 
+	function updateFingerprint(project: Project, req: StartSessionRequest) {
+		if (req.repoFiles) {
+			const remote =
+				canonicalRemote(req.remote) || (project.repos.length === 1 ? project.repos[0] : "");
+			if (remote) ctrl.store.projects.updateRepoFingerprint({ remote }, req.repoFiles);
+		}
+	}
+
+	function briefSession(sess: Session, project: Project, req: StartSessionRequest): Session {
+		const selfAgent = sess.t3codeThreadId
+			? ctrl.store.agents.findActiveByT3CodeThread(sess.t3codeThreadId)
+			: null;
+		if (!req.omitMemories) {
+			sess.memories = ctrl.store.memories.briefing(project.name, selfAgent?.id ?? 0);
+		}
+		if (!req.omitSkills) sess.skills = ctrl.store.skills.briefing(project.name);
+		if (!req.omitAgents) sess.agents = ctrl.store.agents.briefing(sess.t3codeThreadId);
+		sess.reminder = joinReminders(
+			sessionStartReminder(project, selfAgent?.slug, sess.memories),
+			unresolvedReviews(sess.id, sess.t3codeThreadId),
+		);
+		return sess;
+	}
+
 	/** The calls a request means; `windowMs` is how far back when it does not say. */
 	function callFilter(req: ListCallsRequest | SummarizeCallsRequest, windowMs: number) {
 		if (req.bySession) ctrl.store.sessions.get(req.bySession);
@@ -218,41 +244,13 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 					);
 				}
 				const resumed = await resumeSession(req.id, req.project, t3codeThread, model);
-				const proj = ctrl.store.projects.get(resumed.project);
-				if (req.repoFiles) {
-					const remote =
-						canonicalRemote(req.remote) || (proj.repos.length === 1 ? proj.repos[0] : "");
-					if (remote) {
-						ctrl.store.projects.updateRepoFingerprint({ remote }, req.repoFiles);
-					}
-				}
-				const selfAgent = resumed.t3codeThreadId
-					? ctrl.store.agents.findActiveByT3CodeThread(resumed.t3codeThreadId)
-					: null;
-				resumed.reminder = joinReminders(
-					sessionStartReminder(proj, selfAgent?.slug),
-					unresolvedReviews(resumed.id, resumed.t3codeThreadId),
-				);
-				if (!req.omitMemories) {
-					resumed.memories = ctrl.store.memories.briefing(resumed.project, selfAgent?.id ?? 0);
-				}
-				if (!req.omitSkills) {
-					resumed.skills = ctrl.store.skills.briefing(resumed.project);
-				}
-				if (!req.omitAgents) {
-					resumed.agents = ctrl.store.agents.briefing(resumed.t3codeThreadId);
-				}
-				return resumed;
+				const project = ctrl.store.projects.get(resumed.project);
+				updateFingerprint(project, req);
+				return briefSession(resumed, project, req);
 			}
 
 			const { project } = sessionProject(ctrl, caller, req.project, canonicalRemote(req.remote));
-			if (req.repoFiles) {
-				const remote =
-					canonicalRemote(req.remote) || (project.repos.length === 1 ? project.repos[0] : "");
-				if (remote) {
-					ctrl.store.projects.updateRepoFingerprint({ remote }, req.repoFiles);
-				}
-			}
+			updateFingerprint(project, req);
 			let sess: Session | null = null;
 			if (req.id) {
 				sess = ctrl.store.sessions.start(
@@ -283,23 +281,7 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 					throw hotbedError(ErrorCode.Conflict, "could not find a free session name");
 				}
 			}
-			const selfAgent = sess.t3codeThreadId
-				? ctrl.store.agents.findActiveByT3CodeThread(sess.t3codeThreadId)
-				: null;
-			sess.reminder = joinReminders(
-				sessionStartReminder(project, selfAgent?.slug),
-				unresolvedReviews(sess.id, sess.t3codeThreadId),
-			);
-			if (!req.omitMemories) {
-				sess.memories = ctrl.store.memories.briefing(project.name, selfAgent?.id ?? 0);
-			}
-			if (!req.omitSkills) {
-				sess.skills = ctrl.store.skills.briefing(project.name);
-			}
-			if (!req.omitAgents) {
-				sess.agents = ctrl.store.agents.briefing(sess.t3codeThreadId);
-			}
-			return sess;
+			return briefSession(sess, project, req);
 		},
 
 		async getSession(req) {

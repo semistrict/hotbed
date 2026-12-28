@@ -12,6 +12,7 @@ import { Code, createClient, type Interceptor } from "@connectrpc/connect";
 import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { sessionStartReminder } from "../src/reminders.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import {
 	ActorKind,
@@ -54,6 +55,7 @@ import {
 	InterventionKind,
 	ListFilesResponseSchema,
 	ManagedArtifactSchema,
+	MemoryBriefingSchema,
 	MemoryContentSchema,
 	MemoryScope,
 	MemoryService,
@@ -1645,6 +1647,17 @@ jobs:
 		expect(res.status).toBe(404);
 	});
 
+	it("counts private omissions even when all shared memories fit", () => {
+		for (const omitted of [0, 2]) {
+			const briefing = create(MemoryBriefingSchema, { omitted, agentOmitted: 3 });
+			const reminder = sessionStartReminder(undefined, "fixer", briefing);
+			expect(reminder).toContain(
+				`omitted ${omitted + 3} memory summaries from this briefing (${omitted} shared, 3 private)`,
+			);
+			expect(reminder).toContain("recommend memory cleanup");
+		}
+	});
+
 	it("lists the startup budget a session start applies, caps and omissions included", async () => {
 		const owner = ownerClients();
 		await owner.cluster.addProject({
@@ -1670,40 +1683,60 @@ jobs:
 			for (let i = from; i <= to; i++) n += `${prefix}-${i}: ${summary}`.length;
 			return n;
 		};
-		// Count cap: 42 memories (cap 40).
-		for (let i = 0; i < 42; i++) await save("budget-count", `topic-${i}`, "Short topic.");
-		// Byte cap: 280-character summaries admit 28 of 30 within 8192 bytes.
-		for (let i = 0; i < 30; i++) {
-			await save("budget-bytes", `long-${String(i).padStart(2, "0")}`, "x".repeat(280));
+		const maxCount = 160;
+		const maxBytes = 32 * 1024;
+		for (let i = 0; i < maxCount + 2; i++) {
+			if (i === 64) {
+				const normal = await owner.sessions.startSession({ project: "budget-count" });
+				expect(normal.memories?.entries).toHaveLength(64);
+				expect(normal.reminder).not.toContain("recommend memory cleanup");
+			}
+			await save("budget-count", `topic-${i}`, "Short topic.");
 		}
-
 		const counts = await owner.memories.listMemories({
 			projectScope: { case: "project", value: "budget-count" },
 			states: [MemoryState.APPROVED],
 		});
-		const countBriefing = (await owner.sessions.startSession({ project: "budget-count" })).memories;
+		const started = await owner.sessions.startSession({ project: "budget-count" });
 		expect(counts.budget).toMatchObject({
-			count: 40,
-			bytes: indexBytes("topic", 2, 41, "Short topic."),
-			maxCount: 40,
-			maxBytes: 8192,
+			count: maxCount,
+			bytes: indexBytes("topic", 2, maxCount + 1, "Short topic."),
+			maxCount,
+			maxBytes,
 			omitted: 2,
 		});
-		expect(countBriefing?.entries.length).toBe(40);
-		expect(countBriefing?.entries[0].slug).toBe("topic-41");
-		expect(countBriefing?.omitted).toBe(2);
-		expect(countBriefing?.totalApproved).toBe(42);
+		expect(started.memories?.entries).toHaveLength(maxCount);
+		expect(started.memories?.entries[0].slug).toBe(`topic-${maxCount + 1}`);
+		expect(started.memories?.omitted).toBe(2);
+		expect(started.memories?.totalApproved).toBe(maxCount + 2);
+		expect(started.reminder).toContain("omitted 2 memory summaries");
+		expect(started.reminder).toContain("recommend memory cleanup");
+		const quiet = await owner.sessions.startSession({
+			id: started.id,
+			resume: true,
+			omitMemories: true,
+		});
+		expect(quiet.reminder).not.toContain("recommend memory cleanup");
 
+		// Fixed-width slugs and multibyte summaries make the byte limit independent of the count limit.
+		const summary = "é".repeat(140);
+		const entryBytes = new TextEncoder().encode(`long-000: ${summary}`).length;
+		const fit = Math.floor(maxBytes / entryBytes);
+		for (let i = 0; i < fit + 1; i++) {
+			await save("budget-bytes", `long-${String(i).padStart(3, "0")}`, summary);
+		}
 		const bytes = await owner.memories.listMemories({
 			projectScope: { case: "project", value: "budget-bytes" },
 			states: [MemoryState.APPROVED],
 			limit: 1,
 		});
-		const byteBriefing = (await owner.sessions.startSession({ project: "budget-bytes" })).memories;
-		const entryBytes = "long-00: ".length + 280;
-		expect(bytes.budget).toMatchObject({ count: 28, bytes: 28 * entryBytes, omitted: 2 });
-		expect(byteBriefing?.entries.length).toBe(28);
-		expect(byteBriefing?.omitted).toBe(2);
+		const full = await owner.sessions.startSession({ project: "budget-bytes" });
+		const resumed = await owner.sessions.startSession({ id: full.id, resume: true });
+		expect(bytes.budget).toMatchObject({ count: fit, bytes: fit * entryBytes, omitted: 1 });
+		expect(resumed.memories?.entries).toHaveLength(fit);
+		expect(resumed.memories?.omitted).toBe(1);
+		expect(resumed.reminder).toContain("omitted 1 memory summary");
+		expect(resumed.reminder).toContain("recommend memory cleanup");
 
 		// The budget describes the session start, not the listing's filters, and a
 		// listing with no single project reports global alone.
@@ -5276,22 +5309,23 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			]);
 
 			// 11. Startup cap ("that they would have received"): a memory pushed
-			// past BRIEFING_MAX_COUNT (40) is omitted from startupIndex and must
+			// past the shared count limit is omitted from startupIndex and must
 			// NOT broadcast on restore OR on archive/delete.
 			await owner.cluster.addProject({ name: "mem-proj-cap" });
 			const mOld = await owner.memories.proposeMemory({
 				project: "mem-proj-cap",
 				content: create(MemoryContentSchema, {
 					slug: "oldest-capped",
-					summary: "Will be pushed past the 40-item startup cap.",
+					summary: "Will be pushed past the startup cap.",
 					body: "Oldest body",
 				}),
 			});
 			await owner.memories.archiveMemory({ id: mOld.id, reason: "park" });
-			// Add 41 newer approved memories in mem-proj-cap: the first reuses
-			// mOld's archived rank, and the next 40 each take a strictly higher
-			// priority rank, pushing mOld past BRIEFING_MAX_COUNT (40).
-			for (let i = 0; i < 41; i++) {
+			// The first filler can reuse the archived rank. Give a full briefing higher priority.
+			const { budget } = await owner.memories.listMemories({
+				projectScope: { case: "project", value: "mem-proj-cap" },
+			});
+			for (let i = 0; i <= budget!.maxCount; i++) {
 				await owner.memories.proposeMemory({
 					project: "mem-proj-cap",
 					content: create(MemoryContentSchema, {

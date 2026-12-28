@@ -417,7 +417,7 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
     observedIn: "Global preferences (#88 no-tests-in-mac-shell, #89 never-pin-hotbed-node, #103 do-ops-yourself), Cloudflare Durable Object gotchas, and shared skills",
     howItWorks: [
       "Every lesson goes to its best home first: fix the bug/script itself, document code constraints in comments or AGENTS.md, or put tool instructions in a skill. Shared Hotbed memories (--global or project) are reserved for standing user preferences, machine facts, and workarounds for open bugs.",
-      "Each memory has a 1-line trigger --summary (<= 280 chars, telling agents when to read it) and a full --body loaded on demand via hotbed memory get SLUG. Every hotbed session start prints up to 40 shared summaries (8 KiB) in startup order.",
+      "Each memory has a 1-line trigger --summary (<= 280 chars, telling agents when to read it) and a full --body loaded on demand via hotbed memory get SLUG. Each session lists up to 160 shared summaries (32 KiB) in startup order. If any are omitted, the briefing gives the count and asks the agent to recommend cleanup.",
       "New memories activate immediately. When a memory is added, promoted, edited, or archived, hotbed daemon pushes a live notice into already-running T3 Code threads so agents don't keep following revoked workarounds.",
       "Reusable multi-file Agent Skills (SKILL.md + references/ + scripts/) live in /skills, install directly from GitHub or local directories (npx skills compatible), and are exposed natively over hotbed mcp.",
     ],

@@ -78,7 +78,7 @@ hotbed memory rm 2                               # permanently remove a memory
   `--clear-title`, `--replace-tags`, `--when-file`, `--replace-when-files`, `--replace-content`,
   `--repo`, `--rationale`). `hotbed memory show REF` prints provenance, supersession links, and full
   revision history.
-- **Startup caps:** a session start lists at most 40 shared summaries in 8 KiB, in the user's
-  order; persistent agents get a separate budget of up to 80 private summaries in 16 KiB under
-  `<your_persistent_memories>`. Each section says how many it left out (`hotbed memory ls` /
-  `hotbed memory ls --agent self` lists them all).
+- **Startup limits.** A session lists up to 160 shared summaries in 32 KiB in the user's order.
+  Persistent agents also get up to 80 private summaries in 16 KiB under `<your_persistent_memories>`.
+  If summaries did not fit, tell the user how many were omitted and recommend merging duplicates or archiving stale memories.
+  Use `hotbed memory ls` or `hotbed memory ls --agent self` to see the full list.
