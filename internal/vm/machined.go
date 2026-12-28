@@ -967,6 +967,16 @@ func (cfg Config) requiresNestedVirtualization(goos, arch string) bool {
 	return goos == "darwin" || (goos == "linux" && arch == "amd64" && cfg.NestedKVM && cfg.CPUTemplate == "")
 }
 
+// vmmRequiresNested reports whether m's VMM boots VMs with nested
+// virtualization enabled, honoring WithMachinedGOOS when m uses Machined so
+// Start agrees with Machined.Boot even when Linux machined is tested on macOS.
+func (m *Manager) vmmRequiresNested(cfg Config) bool {
+	if d, ok := m.vmm.(*Machined); ok {
+		return cfg.requiresNestedVirtualization(d.goos(), runtime.GOARCH)
+	}
+	return cfg.NestedKVM && cfg.CPUTemplate == ""
+}
+
 func (m *Manager) GuestKVM() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

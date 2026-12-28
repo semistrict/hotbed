@@ -596,7 +596,7 @@ describe("sign-in with Bouncer", () => {
 		const stray = "tenants/0000000000000/cells/000000000000b/e/0000000000001/seg/0000000000000";
 		await testEnv.GC_BUCKET.put(
 			"metadata.json",
-			JSON.stringify({ format: 1, storage: 13, storage_versions: [13] }),
+			JSON.stringify({ format: 1, storage: 14, storage_versions: [14] }),
 		);
 		await testEnv.GC_BUCKET.put(stray, new Uint8Array([1]));
 		const gc = async (token: string, path: string) => {

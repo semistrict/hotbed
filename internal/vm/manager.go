@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -362,7 +361,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		return nil, fmt.Errorf("vm %s: %w", spec.ID, err)
 	}
 	_, m.starting[spec.ID] = cfg.size(LaunchSpec{MemMiB: spec.MemMiB})
-	nested := cfg.requiresNestedVirtualization(runtime.GOOS, runtime.GOARCH)
+	nested := m.vmmRequiresNested(cfg)
 	if !nested {
 		m.nonNestedStarts++
 	}
