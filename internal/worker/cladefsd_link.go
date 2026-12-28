@@ -17,12 +17,12 @@ import (
 )
 
 // cladefsdStartWait bounds how long an upgrade waits for a restarted
-// cladefsd to answer. cladefsd recovers its cells before it serves its
-// control socket: 32s on vm1 (2026-11-26). It only bounds what the upgrade
-// reports: a daemon that answers later is still picked up, since every
-// heartbeat follows its incarnation (cladefsdLink.sync).
+// cladefsd/machined to open its control socket. cladefsd scans its part cache
+// before opening its sockets, which can take >5 min on a large ZFS cache
+// (ubu2 took 5m01s for 192 GB / 26k files, #20581). A daemon that answers
+// even later is still picked up on subsequent heartbeats (cladefsdLink.sync).
 const (
-	cladefsdStartWait        = 2 * time.Minute
+	cladefsdStartWait        = 10 * time.Minute
 	decommissionRetryInitial = 30 * time.Second
 	decommissionRetryMax     = 15 * time.Minute
 )

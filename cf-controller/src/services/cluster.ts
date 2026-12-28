@@ -2245,7 +2245,7 @@ export function createClusterService(
 					WorkerUpgradeSystemRequestSchema,
 					workerReq,
 					NodeSystemUpgradeSchema,
-					5 * 60_000,
+					12 * 60_000,
 					ctx.signal,
 				);
 				if (!res.node) res.node = node.hostname;

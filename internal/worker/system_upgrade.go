@@ -888,7 +888,9 @@ func serviceJournalTail(service string) string {
 // waitForCladefsReconnect polls cladefs.Open until control.sock answers and
 // check(store) succeeds, or until timeout expires.
 func waitForCladefsReconnect(ctx context.Context, cfg cladefs.Config, timeout time.Duration, check func(context.Context, *cladefs.Store) (uint64, error)) (*cladefs.Store, uint64, error) {
-	deadline := time.Now().Add(timeout)
+	started := time.Now()
+	deadline := started.Add(timeout)
+	nextLog := started.Add(30 * time.Second)
 	var lastErr error
 	for {
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -905,8 +907,17 @@ func waitForCladefsReconnect(ctx context.Context, cfg cladefs.Config, timeout ti
 			cancel()
 			lastErr = err
 		}
-		if time.Now().After(deadline) {
+		now := time.Now()
+		if now.After(deadline) {
 			return nil, 0, fmt.Errorf("timed out waiting for cladefsd after %s (last err: %w)", timeout, lastErr)
+		}
+		if !now.Before(nextLog) {
+			slog.Info("still waiting for cladefsd/machined to open its socket after restart (e.g. part-cache scan)",
+				"elapsed", now.Sub(started).Round(time.Second),
+				"remaining", deadline.Sub(now).Round(time.Second),
+				"err", lastErr,
+			)
+			nextLog = now.Add(30 * time.Second)
 		}
 		select {
 		case <-ctx.Done():

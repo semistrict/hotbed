@@ -1218,10 +1218,10 @@ var (
 
 // cladefsdRestartWait bounds how long a fork waits for a cladefsd that
 // does not answer (board 14866, issue 56): one restarting drains for up to
-// cladefsd.service's TimeoutStopSec (90s), refusing new calls, and the next
-// recovers its cells before it serves its socket (cladefsdStartWait). One
-// that stays away past it is not restarting, and the fork fails, saying so.
-var cladefsdRestartWait = 90*time.Second + cladefsdStartWait
+// cladefsd.service's TimeoutStopSec (90s), refusing new calls, plus a brief
+// startup recovery window. One that stays away past it is not restarting,
+// and the fork fails, saying so.
+var cladefsdRestartWait = 3*time.Minute + 30*time.Second
 
 const bootMemoryWait = "waiting for cladefsd host memory headroom (daemon memory full)"
 
