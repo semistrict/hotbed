@@ -70,7 +70,7 @@ import { directFetch } from "./cloud/provider.ts";
 import { workerRelay } from "./cloud/relay.ts";
 import { VULTR_API_BASE, VultrProvider } from "./cloud/vultr.ts";
 import { createCloudService, type CloudServiceBundle } from "./services/cloud.ts";
-import { hasPendingMigrations, reconcilePendingMigrations } from "./services/migration.ts";
+import { hasReachablePendingMigrations, reconcilePendingMigrations } from "./services/migration.ts";
 import {
 	createCloudflareAuthService,
 	type CloudflareAuthServiceBundle,
@@ -565,7 +565,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.boardSvc.store.hasPendingWork(this.ctrl.now()) ||
 			this.store.cloud.hasLive() ||
 			this.ciRunner.hasActiveWork() ||
-			hasPendingMigrations(this.store.meta);
+			hasReachablePendingMigrations(this.ctrl);
 		if (hasActiveWork) return ACTIVE_ALARM_MS;
 		const hasIdleWork =
 			this.store.fleet.list().length > 0 ||

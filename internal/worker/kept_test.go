@@ -452,7 +452,7 @@ func asIfDied(t *testing.T, dir string) string {
 func movingRun(t *testing.T, src *Engine, wsID, id string) (*command, keeper) {
 	t.Helper()
 	idleWorkspace(t, src, wsID)
-	if _, err := src.PrepareWorkspaceMigration(t.Context(), &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: wsID, FencingToken: 1}); err != nil {
+	if _, err := src.PrepareWorkspaceMigration(t.Context(), &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: wsID}); err != nil {
 		t.Fatal(err)
 	}
 	c := &command{rec: &pb.CommandRecord{ProgressToken: cmdprogress.NewToken(), Command: &pb.Command{
@@ -515,7 +515,7 @@ func TestWhatARunKeptMovesWhole(t *testing.T) {
 	}
 	freezing := make(chan froze, 1)
 	go func() {
-		res, err := src.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: "ws-keep", FencingToken: 2})
+		res, err := src.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: "ws-keep", Target: testMoveTarget})
 		freezing <- froze{res, err}
 	}()
 	eventuallyTrue(t, "the freeze to begin", func() bool {
@@ -550,7 +550,7 @@ func TestWhatARunKeptMovesWhole(t *testing.T) {
 	}
 
 	// Without the rest of the log the run is not taken.
-	take := &pb.ImportWorkspaceMigrationRequest{Payload: payload, FencingToken: 3}
+	take := &pb.ImportWorkspaceMigrationRequest{Payload: payload}
 	if _, err := dst.ImportWorkspaceMigration(ctx, take); err == nil || !strings.Contains(err.Error(), "kept log") {
 		t.Fatalf("import without all of the kept log = %v, want it refused", err)
 	}

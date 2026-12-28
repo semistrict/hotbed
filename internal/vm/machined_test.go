@@ -39,15 +39,12 @@ type fakeMachinedClient struct {
 	createReqs   []*machinedv1.CreateMachineRequest
 	startReqs    []*machinedv1.StartMachineRequest
 	deleteReqs   []*machinedv1.DeleteMachineRequest
-	pauseReqs    []string
-	resumeReqs   []string
-	snapReqs     []*machinedv1.SnapshotMachineRequest
-	releaseReqs  []string
-	reopenReqs   []string
 	restoreReqs  []*machinedv1.RestoreMachineRequest
 	calls        []string
 	nextPID      uint32
 	startErr     error
+	snapErr      error
+	restoreErr   error
 	startErrFn   func(attempt int) error
 	vsockForName func(name string) string
 	// predatesPauseExits is a machined built before
@@ -149,7 +146,6 @@ func (f *fakeMachinedClient) PauseMachine(_ context.Context, req *machinedv1.Pau
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "PauseMachine:"+req.GetName())
-	f.pauseReqs = append(f.pauseReqs, req.GetName())
 	m, ok := f.machines[req.GetName()]
 	if !ok {
 		return nil, status.Error(codes.NotFound, "not found")
@@ -162,7 +158,6 @@ func (f *fakeMachinedClient) ResumeMachine(_ context.Context, req *machinedv1.Re
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "ResumeMachine:"+req.GetName())
-	f.resumeReqs = append(f.resumeReqs, req.GetName())
 	m, ok := f.machines[req.GetName()]
 	if !ok {
 		return nil, status.Error(codes.NotFound, "not found")
@@ -175,7 +170,9 @@ func (f *fakeMachinedClient) SnapshotMachine(_ context.Context, req *machinedv1.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "SnapshotMachine:"+req.GetName())
-	f.snapReqs = append(f.snapReqs, req)
+	if f.snapErr != nil {
+		return nil, f.snapErr
+	}
 	if err := os.WriteFile(req.GetSnapshotPath(), []byte("fake-machined-vmstate"), 0o600); err != nil {
 		return nil, status.Errorf(codes.Internal, "write snapshot: %v", err)
 	}
@@ -190,27 +187,14 @@ func (f *fakeMachinedClient) SnapshotMachine(_ context.Context, req *machinedv1.
 	}, nil
 }
 
-func (f *fakeMachinedClient) ReleaseMachineCells(_ context.Context, req *machinedv1.ReleaseMachineCellsRequest, _ ...grpc.CallOption) (*machinedv1.ReleaseMachineCellsResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, "ReleaseMachineCells:"+req.GetName())
-	f.releaseReqs = append(f.releaseReqs, req.GetName())
-	return &machinedv1.ReleaseMachineCellsResponse{}, nil
-}
-
-func (f *fakeMachinedClient) ReopenMachineCells(_ context.Context, req *machinedv1.ReopenMachineCellsRequest, _ ...grpc.CallOption) (*machinedv1.ReopenMachineCellsResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, "ReopenMachineCells:"+req.GetName())
-	f.reopenReqs = append(f.reopenReqs, req.GetName())
-	return &machinedv1.ReopenMachineCellsResponse{}, nil
-}
-
 func (f *fakeMachinedClient) RestoreMachine(_ context.Context, req *machinedv1.RestoreMachineRequest, _ ...grpc.CallOption) (*machinedv1.RestoreMachineResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "RestoreMachine:"+req.GetName())
 	f.restoreReqs = append(f.restoreReqs, req)
+	if f.restoreErr != nil {
+		return nil, f.restoreErr
+	}
 	// Real machined requires both the vmstate file and its .machined-meta.json sidecar.
 	stateBytes, err := os.ReadFile(req.GetSnapshotPath())
 	if err != nil {
@@ -270,7 +254,7 @@ func TestMachinedBootAttachesDisks(t *testing.T) {
 		}
 	}
 	fc := newFakeMachinedClient()
-	vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemMigrator{}, t.TempDir()))
+	vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemoryCells{}, t.TempDir()))
 	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-copy") })
 	mach := Machine{ID: "copy", Unit: "hotbed-vm-copy", Dir: dir, ConsoleLog: filepath.Join(dir, "console.log")}
 	spec := LaunchSpec{ID: "copy", CellHostPath: "1/42", VCPUs: 2, MemMiB: 2048, Disks: []Disk{
@@ -319,7 +303,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 			t.Skip("amd64 only")
 		}
 		fc := newFakeMachinedClient()
-		vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemMigrator{}, t.TempDir()))
+		vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemoryCells{}, t.TempDir()))
 		dir := t.TempDir()
 		t.Cleanup(func() { vmm.stopConsole("hotbed-vm-ws-kvm") })
 		_, err := vmm.Boot(ctx, Machine{ID: "ws-kvm", Unit: "hotbed-vm-ws-kvm", Dir: dir, ConsoleLog: filepath.Join(dir, "console.log")}, LaunchSpec{ID: "ws-kvm", CellHostPath: "1/42", VCPUs: 2, MemMiB: 2048}, Config{KernelPath: kernelPath, GuestdBin: guestdPath, NestedKVM: true})
@@ -332,7 +316,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 	})
 	t.Run("a VM for nested guests boots without exits at PAUSE, or not at all", func(t *testing.T) {
 		boot := func(fc *fakeMachinedClient, id string, disable bool) error {
-			vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemMigrator{}, t.TempDir()))
+			vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemoryCells{}, t.TempDir()))
 			dir := t.TempDir()
 			t.Cleanup(func() { vmm.stopConsole("hotbed-vm-" + id) })
 			_, err := vmm.Boot(ctx, Machine{ID: id, Unit: "hotbed-vm-" + id, Dir: dir, ConsoleLog: filepath.Join(dir, "console.log")},
@@ -367,7 +351,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 	t.Run("linux disables nested virt, leaves DAX window 0, clamps vCPUs, stages external kernel", func(t *testing.T) {
 		fc := newFakeMachinedClient()
 		sockDir := t.TempDir()
-		mem := &fakeMemMigrator{}
+		mem := &fakeMemoryCells{}
 		vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
 		vmDir := t.TempDir()
 		t.Cleanup(func() { vmm.stopConsole("hotbed-vm-ws-lin") })
@@ -596,7 +580,7 @@ func TestMachinedStartRetriesTransientCellBusy(t *testing.T) {
 			}
 			return nil
 		}
-		mem := &fakeMemMigrator{}
+		mem := &fakeMemoryCells{}
 		vmm := NewMachined(fc, imagesDir, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
 		m := Machine{
 			ID:         "sbg67lsw",
@@ -647,7 +631,7 @@ func TestMachinedStartDoesNotRetryNonBusyError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fc := newFakeMachinedClient()
 		fc.startErr = status.Error(codes.InvalidArgument, "Firecracker PUT /actions returned HTTP 400: invalid machine config")
-		mem := &fakeMemMigrator{}
+		mem := &fakeMemoryCells{}
 		vmm := NewMachined(fc, imagesDir, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
 		m := Machine{
 			ID:         "badcfg",
@@ -693,7 +677,7 @@ func TestMachinedStartExhaustedBusyReturnsErrCellBusy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fc := newFakeMachinedClient()
 		fc.startErr = status.Error(codes.FailedPrecondition, "inspecting root cell 0/dg5ya001z3: Errno(EBUSY)")
-		mem := &fakeMemMigrator{}
+		mem := &fakeMemoryCells{}
 		vmm := NewMachined(fc, imagesDir, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
 		m := Machine{
 			ID:         "wedged",
@@ -769,7 +753,7 @@ func TestMachinedBootServesFreshMemorySocketAfterStopAndOnRetries(t *testing.T) 
 		fc := newFakeMachinedClient()
 		var servedDeadlines []time.Duration
 		var sawDeleteBeforeFirstServe bool
-		mem := &fakeMemMigrator{}
+		mem := &fakeMemoryCells{}
 		mem.onServe = func(_, _ string, deadline time.Duration) error {
 			servedDeadlines = append(servedDeadlines, deadline)
 			if len(servedDeadlines) == 1 {
@@ -836,7 +820,7 @@ func TestMachinedBootServesFreshMemorySocketAfterStopAndOnRetries(t *testing.T) 
 }
 
 type deleteHookMemStore struct {
-	fakeMemMigrator
+	fakeMemoryCells
 	deleteFn func(context.Context, string) error
 }
 

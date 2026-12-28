@@ -2528,13 +2528,13 @@ describe("syncing workspace placement reservations (#19275)", () => {
 				}),
 			],
 		});
-		ubu2.hb!.resources!.capabilities = ["cold-migrate"];
+		ubu2.hb!.resources!.capabilities = ["move"];
 		ubu2.hb!.usage!.cpuBusy = 0.85;
 
 		// Target node has NO warm base of the project (cold), yet receiving an
 		// existing CladeFS workspace skips COLD_COST and keeps only MOVE_COST.
 		const vultr = mkVmView("n-vultr", "vultr", 48, 168n);
-		vultr.hb!.resources!.capabilities = ["cold-migrate"];
+		vultr.hb!.resources!.capabilities = ["move"];
 		vultr.bases = [];
 
 		const movable = [
@@ -2545,6 +2545,7 @@ describe("syncing workspace placement reservations (#19275)", () => {
 				arch: "amd64",
 				os: "linux",
 				runtime: "vm" as const,
+				sourceSite: "",
 			},
 		];
 		const mine = new Map([["n-ubu2", { id: "ws-mobile", state: WorkspaceState.IDLE }]]);
@@ -2564,7 +2565,8 @@ describe("syncing workspace placement reservations (#19275)", () => {
 		expect(res.chosen?.moveFrom?.wsId).toBe("ws-mobile");
 		expect(res.runnerUp).toBeUndefined();
 
-		// Cold migration targets accept "cold-migrate" without requiring "live-migrate".
+		// What runs nothing moves to a node that cannot go on with a running VM.
+		vultr.hb!.cladefsIncarnation = 7n;
 		expect(
 			migrationTargetUnfit(vultr, {
 				sourceNodeId: "n-ubu2",
@@ -2595,17 +2597,17 @@ describe("syncing workspace placement reservations (#19275)", () => {
 				}),
 			],
 		});
-		vultr.hb!.resources!.capabilities = ["cold-migrate"];
+		vultr.hb!.resources!.capabilities = ["move"];
 		vultr.hb!.cladefsPeerSite = "vultr-ord";
 		vultr.hb!.usage!.cpuBusy = 0.85;
 
 		const ubu1 = mkVmView("n-ubu1", "ubu1", 16, 18n);
-		ubu1.hb!.resources!.capabilities = ["cold-migrate"];
+		ubu1.hb!.resources!.capabilities = ["move"];
 		ubu1.hb!.cladefsPeerSite = "home-lan";
 		ubu1.hb!.usage!.cpuBusy = 0.3;
 
 		const ubu2 = mkVmView("n-ubu2", "ubu2", 8, 8n);
-		ubu2.hb!.resources!.capabilities = ["cold-migrate"];
+		ubu2.hb!.resources!.capabilities = ["move"];
 		ubu2.hb!.cladefsPeerSite = "home-lan";
 		ubu2.hb!.usage!.cpuBusy = 0.05;
 
@@ -2664,7 +2666,7 @@ describe("syncing workspace placement reservations (#19275)", () => {
 				}),
 			],
 		});
-		ubu1WithWs.hb!.resources!.capabilities = ["cold-migrate"];
+		ubu1WithWs.hb!.resources!.capabilities = ["move"];
 		ubu1WithWs.hb!.cladefsPeerSite = "home-lan";
 		ubu1WithWs.hb!.usage!.cpuBusy = 0.9;
 		const movableSameSite = [
@@ -2759,10 +2761,11 @@ describe("reserved nodes", () => {
 			online: true,
 			tunnelConnected: true,
 			hb: create(HeartbeatRequestSchema, {
+				cladefsIncarnation: 7n,
 				resources: create(ResourcesSchema, {
 					arch: "amd64",
 					runtimes: ["vm"],
-					capabilities: ["cold-migrate"],
+					capabilities: ["move"],
 				}),
 			}),
 		} as unknown as Parameters<typeof migrationTargetUnfit>[0];

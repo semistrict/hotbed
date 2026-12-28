@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,61 +20,118 @@ import (
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/settle"
+	"github.com/semistrict/hotbed/internal/unit"
 	"github.com/semistrict/hotbed/internal/vm"
 )
+
+// The hosts of newMigrationEngines.
+const (
+	testMoveSource = 11
+	testMoveDest   = 12
+)
+
+var testMoveTarget = &pb.MigrationTarget{CladefsIncarnation: testMoveDest, FencingToken: 100}
+
+// suspendingLauncher is a fakeVMLauncher whose VMs can be suspended.
+type suspendingLauncher struct {
+	*fakeVMLauncher
+	mu         sync.Mutex
+	saves      int
+	suspendErr error
+	resumeErr  error
+	resumed    []vm.ResumeSpec
+}
+
+func (l *suspendingLauncher) CanSuspend(vm.Config) bool { return true }
+
+func (l *suspendingLauncher) SaveMemory(context.Context, vm.Machine) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.saves++
+	return nil
+}
+
+func (l *suspendingLauncher) Suspend(context.Context, vm.Machine) ([]byte, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return []byte("the CPUs"), l.suspendErr
+}
+
+func (l *suspendingLauncher) Unsuspend(context.Context, vm.Machine) error { return nil }
+
+func (l *suspendingLauncher) Resume(_ context.Context, m vm.Machine, spec vm.ResumeSpec, _ vm.Config) (vm.Booted, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.resumeErr != nil {
+		return vm.Booted{}, l.resumeErr
+	}
+	l.resumed = append(l.resumed, spec)
+	l.fakeVMLauncher.mu.Lock()
+	l.running[m.Unit] = true
+	l.fakeVMLauncher.mu.Unlock()
+	return vm.Booted{MemoryCell: spec.MemoryCell, VCPUs: spec.VCPUs, MemMiB: spec.MemMiB, CPUTemplate: spec.CPUTemplate}, nil
+}
+
+func (l *suspendingLauncher) failResume(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.resumeErr = err
+}
+
+func (l *suspendingLauncher) resumes() []vm.ResumeSpec {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.resumed)
+}
+
+// moveNode is one of two nodes that share a cladefs bucket.
+type moveNode struct {
+	*Engine
+	vmb  *VMBackend
+	vms  *suspendingLauncher
+	dirs [3]string // the worker's, the backend's and its VMs'
+	dial func(string) guestd.DialFunc
+	inc  uint64
+}
+
+func newMoveNode(t *testing.T, capi *strictVMCladefsClient, inc uint64) *moveNode {
+	t.Helper()
+	n := &moveNode{inc: inc, vms: &suspendingLauncher{fakeVMLauncher: newFakeVMLauncher()}, dial: startFakeGuestdDialer(t)}
+	n.dirs = [3]string{t.TempDir(), t.TempDir(), shortTempDir(t)}
+	n.open(t, capi)
+	return n
+}
+
+// open starts the node's worker, again if it was closed: its VMs ran on.
+func (n *moveNode) open(t *testing.T, capi *strictVMCladefsClient) {
+	t.Helper()
+	n.vmb = newTestVMBackendAt(t, capi, n.vms, n.dirs[1], n.dirs[2], n.dial)
+	n.vmb.link.restarted(n.inc)
+	n.vmb.imagesMu.Lock()
+	n.vmb.baseImages[n.vmb.baseKeyFor(baseimage.Spec{})] = cladefs.CellRef{Tenant: 1, Cell: 999, Version: 1}
+	n.vmb.imagesMu.Unlock()
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+	var err error
+	n.Engine, err = NewEngine(t.Context(), EngineConfig{
+		Dir: n.dirs[0], NodeID: fmt.Sprint("n-", n.inc), Host: fmt.Sprint("host-", n.inc), ControllerNodeID: "ctrl-1",
+		Store: &fake.Store{Root: t.TempDir()}, VM: n.vmb, Units: units, System: fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+}
 
 // newMigrationEngines are the workers on two nodes a workspace moves between,
 // with the source's VM backend and the cladefs server both share.
 func newMigrationEngines(t *testing.T) (srcEng, dstEng *Engine, srcVMB *VMBackend, capi *strictVMCladefsClient) {
 	t.Helper()
-	ctx := t.Context()
-	// Shared fake CladeFS server across source and target engines so TakeCell /
-	// PlaceCell / PromoteEphemeralCell operate on the same cell registry.
 	capi = newStrictVMCladefsClient()
-	srcVMB, _ = newTestVMBackend(t, capi, newFakeVMLauncher())
-	dstVMB, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
-
-	// Seed a provisioned base image so scratch workspaces fork cleanly.
-	srcVMB.imagesMu.Lock()
-	srcVMB.baseImages[srcVMB.baseKeyFor(baseimage.Spec{})] = cladefs.CellRef{Tenant: 1, Cell: 999, Version: 1}
-	srcVMB.imagesMu.Unlock()
-
-	srcUnits := &fake.Units{}
-	dstUnits := &fake.Units{}
-	t.Cleanup(srcUnits.Close)
-	t.Cleanup(dstUnits.Close)
-
-	srcEng, err := NewEngine(ctx, EngineConfig{
-		Dir:              t.TempDir(),
-		NodeID:           "n-src",
-		Host:             "vm-src",
-		ControllerNodeID: "ctrl-1",
-		Store:            &fake.Store{Root: t.TempDir()},
-		VM:               srcVMB,
-		Units:            srcUnits,
-		System:           fake.NewSystem(),
-	})
-	if err != nil {
-		t.Fatalf("NewEngine src: %v", err)
-	}
-	t.Cleanup(func() { srcEng.Close() })
-
-	dstEng, err = NewEngine(ctx, EngineConfig{
-		Dir:              t.TempDir(),
-		NodeID:           "n-dst",
-		Host:             "vm-dst",
-		ControllerNodeID: "ctrl-1",
-		Store:            &fake.Store{Root: t.TempDir()},
-		VM:               dstVMB,
-		Units:            dstUnits,
-		System:           fake.NewSystem(),
-	})
-	if err != nil {
-		t.Fatalf("NewEngine dst: %v", err)
-	}
-	t.Cleanup(func() { dstEng.Close() })
-	return srcEng, dstEng, srcVMB, capi
+	src, dst := newMoveNode(t, capi, testMoveSource), newMoveNode(t, capi, testMoveDest)
+	return src.Engine, dst.Engine, src.vmb, capi
 }
 
 // idleWorkspace makes scratch workspace id on eng, and waits until it is ready:
@@ -92,184 +152,424 @@ func idleWorkspace(t *testing.T, eng *Engine, id string) {
 	})
 }
 
-func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
+// Boot is fakeVMLauncher's, with the VM's memory in a cell, as a VMM that can
+// suspend it has it.
+func (l *suspendingLauncher) Boot(ctx context.Context, m vm.Machine, spec vm.LaunchSpec, cfg vm.Config) (vm.Booted, error) {
+	b, err := l.fakeVMLauncher.Boot(ctx, m, spec, cfg)
+	b.MemoryCell = testMemoryCell
+	return b, err
+}
+
+// memoryCell holds the memory of the VMs that suspendingLauncher boots.
+const memoryCell = 7000
+
+var testMemoryCell = cladefs.FormatCellID(1, memoryCell)
+
+// live makes workspace ws on n, with command id running in its VM.
+func (n *moveNode) live(t *testing.T, ws, id string) {
+	t.Helper()
+	idleWorkspace(t, n.Engine, ws)
+	if _, err := n.vmb.EnsureVM(t.Context(), ws, unit.VMBoot{}); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.workspaces[ws].vmUsed = true
+	n.workspaces[ws].vmBoot = unit.VMBoot{MemMiB: 3000}
+	c := &command{rec: &pb.CommandRecord{Command: &pb.Command{
+		Id: id, WorkspaceId: ws, SessionId: "s-mig", State: running, Runtime: "vm", Tty: true, Filter: &pb.OutputFilter{Grep: []string{"FAIL"}, Tail: 5},
+	}}}
+	n.commands[id] = c
+	n.saveCommand(c, change{what: "started"})
+}
+
+// has reports whether ws, and command id in it, go on on n.
+func (n *moveNode) has(ws, id string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	w, c := n.workspaces[ws], n.commands[id]
+	return w != nil && !w.migrating && w.rec.Move == nil && w.rec.Suspended == nil && c != nil && c.cmd().State == running &&
+		n.vmb.Manager().Get(ws) != nil
+}
+
+// knows reports whether n has a record of ws or of command id.
+func (n *moveNode) knows(ws, id string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.workspaces[ws] != nil || n.commands[id] != nil
+}
+
+// move takes the steps of a move of ws from one node to another as the
+// controller does (migrateWorkspace in migration.ts), after which it is on to
+// if moved. An error is the step's that had it stay.
+func move(ctx context.Context, from, to *moveNode, ws string) (moved bool, err error) {
+	target := &pb.MigrationTarget{CladefsIncarnation: to.inc, FencingToken: 100 * to.inc}
+	stay := func(err error) (bool, error) {
+		res, aerr := from.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws})
+		return res.GetMoved(), errors.Join(err, aerr)
+	}
+	if _, err := from.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws}); err != nil {
+		return false, err
+	}
+	cells, err := from.AllowWorkspacePreCopy(ctx, &pb.AllowWorkspacePreCopyRequest{WorkspaceId: ws, Target: target})
+	if err != nil {
+		return stay(err)
+	}
+	if _, err := to.PreCopyWorkspace(ctx, &pb.PreCopyWorkspaceRequest{Cells: cells.Cells, SourcePeerAddr: "source:1"}); err != nil {
+		return stay(err)
+	}
+	for {
+		var res *pb.ImportWorkspaceMigrationResponse
+		froze, err := from.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, Target: target})
+		if err == nil {
+			res, err = to.ImportWorkspaceMigration(ctx, &pb.ImportWorkspaceMigrationRequest{Payload: froze.Payload, SourcePeerAddr: "source:1"})
+		}
+		if err != nil {
+			if moved, err := stay(err); !moved {
+				return false, err
+			}
+			continue // it can only go on there
+		}
+		if _, err := from.FinalizeWorkspaceMigration(ctx, &pb.FinalizeWorkspaceMigrationRequest{WorkspaceId: ws}); err != nil {
+			return true, err
+		}
+		if res.ResumeError != "" {
+			return true, errors.New(res.ResumeError)
+		}
+		return true, nil
+	}
+}
+
+func cellID(t *testing.T, n *moveNode, ws string) uint64 {
+	t.Helper()
+	ref, _, ok := n.vmb.WorkspaceCell(ws)
+	if !ok {
+		t.Fatalf("%s has no cell", ws)
+	}
+	return ref.Cell
+}
+
+// A workspace moves with its VM and what runs in it, and back.
+func TestRunningWorkspaceMoves(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	srcEng, dstEng, srcVMB, capi := newMigrationEngines(t)
-
-	// 1. Create a scratch workspace on source (idle, no live VM yet).
-	idleWorkspace(t, srcEng, "ws-mig-1")
-
-	// 1b. While a live command is running in a VM on a VMM without live-migration
-	// support, PrepareWorkspaceMigration must refuse (no silent fallback that kills live state).
-	srcEng.mu.Lock()
-	srcEng.commands["cmd-live"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{
-		Id: "cmd-live", WorkspaceId: "ws-mig-1", SessionId: "s-mig", State: running,
-	}}}
-	srcEng.mu.Unlock()
-	if _, err := srcEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-1",
-		FencingToken: 9,
-	}); api.CodeOf(err) != api.CodePlatformNotSupported {
-		t.Fatalf("PrepareWorkspaceMigration with live command on unsupported VMM = %v, want PLATFORM_NOT_SUPPORTED", err)
-	}
-	srcEng.mu.Lock()
-	delete(srcEng.commands, "cmd-live")
-	srcEng.mu.Unlock()
-
-	// 1b-2. While promoteChecking is active (background auto-capture checking
-	// cell own bytes), PrepareWorkspaceMigration returns Conflict instead of
-	// racing promotion.
-	srcEng.mu.Lock()
-	srcEng.workspaces["ws-mig-1"].promoteChecking = true
-	srcEng.mu.Unlock()
-	if _, err := srcEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-1",
-		FencingToken: 9,
-	}); api.CodeOf(err) != api.CodeConflict {
-		t.Fatalf("PrepareWorkspaceMigration while promoteChecking = %v, want CONFLICT", err)
-	}
-	srcEng.mu.Lock()
-	srcEng.workspaces["ws-mig-1"].promoteChecking = false
-	srcEng.mu.Unlock()
-
-	// 1c. Once idle (no live command or open shell), PrepareWorkspaceMigration cleanly
-	// stops any warm idle VM and cold-migrates disk-only without live-migration VMM support.
-	prep1, err := srcEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-1",
-		FencingToken: 10,
-	})
-	if err != nil {
-		t.Fatalf("PrepareWorkspaceMigration (idle warm VM -> cold abort test): %v", err)
-	}
-	if prep1.HasLiveVm {
-		t.Fatalf("HasLiveVm = true for idle workspace, want false")
-	}
-	if srcVMB.Manager().Get("ws-mig-1") != nil {
-		t.Fatalf("expected idle warm VM to be stopped during cold migration prepare")
-	}
-	// Cold migration promotes & uploads the stopped disk cell during Prepare
-	// (5m pre-copy budget) so Freeze only flushes a fast SyncCell delta.
-	if _, isBucket, ok := srcVMB.WorkspaceCell("ws-mig-1"); !ok || !isBucket {
-		t.Fatalf("expected cold PrepareWorkspaceMigration to promote disk cell to bucket-backed (ok=%v isBucket=%v)", ok, isBucket)
-	}
-	if _, err := srcEng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-1",
-		FencingToken: 11,
-	}); err != nil {
-		t.Fatalf("FreezeWorkspaceMigration (abort test): %v", err)
-	}
-	if _, err := srcEng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-1",
-		FencingToken: 12,
-	}); err != nil {
-		t.Fatalf("AbortWorkspaceMigration: %v", err)
-	}
-	gotSrc, err := srcEng.Workspace("ws-mig-1")
-	if err != nil || gotSrc.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
-		t.Fatalf("after abort Workspace = (%+v, %v), want IDLE", gotSrc, err)
+	capi := newStrictVMCladefsClient()
+	src, dst := newMoveNode(t, capi, testMoveSource), newMoveNode(t, capi, testMoveDest)
+	const ws, cmd = "ws-live", "c-live"
+	src.live(t, ws, cmd)
+	disk := cellID(t, src, ws)
+	origin := clone(src.workspaces[ws].ws().CladefsCell.ForkedFrom)
+	if origin.GetCell() == 0 {
+		t.Fatal("the workspace has no origin")
 	}
 
-	// 3. Full cold migration: Prepare -> Freeze -> Import -> Finalize.
-	if _, err := srcEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-1",
-		FencingToken: 20,
-	}); err != nil {
-		t.Fatalf("PrepareWorkspaceMigration: %v", err)
-	}
-	frozen, err := srcEng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-1",
-		FencingToken: 21,
-	})
-	if err != nil {
-		t.Fatalf("FreezeWorkspaceMigration: %v", err)
-	}
-	if frozen.Payload == nil || frozen.Payload.DiskCell == nil || frozen.Payload.DiskCell.Cell == 0 {
-		t.Fatalf("FreezeWorkspaceMigration payload missing DiskCell: %+v", frozen.Payload)
-	}
-
-	// A command it ran with a filter, in a terminal: what its log kept
-	// beside it on the source must be kept beside it on the target, where
-	// queries read it once the engine forgets the command.
-	filter := &pb.OutputFilter{Grep: []string{"FAIL"}, Tail: 5}
-	frozen.Payload.Commands = append(frozen.Payload.Commands, &pb.MigratedCommand{Command: &pb.Command{
-		Id: "c-mig-f", WorkspaceId: "ws-mig-1", State: succeeded, Tty: true, Filter: filter,
-	}})
-
-	imported, err := dstEng.ImportWorkspaceMigration(ctx, &pb.ImportWorkspaceMigrationRequest{
-		Payload:      frozen.Payload,
-		FencingToken: 22,
-	})
-	if err != nil {
-		t.Fatalf("ImportWorkspaceMigration: %v", err)
-	}
-	if lp, err := dstEng.logPath("c-mig-f"); err != nil {
-		t.Fatal(err)
-	} else if got, err := cmdlog.ReadFilter(lp); err != nil || !proto.Equal(got, filter) {
-		t.Errorf("migrated command's filter on the target = %v (%v), want %v", got, err, filter)
-	} else if cols := cmdlog.ReadTTYCols(lp); cols != settle.ScreenCols {
-		t.Errorf("migrated command's terminal width on the target = %d, want %d", cols, settle.ScreenCols)
-	}
-	if imported.Workspace == nil || imported.Workspace.Id != "ws-mig-1" {
-		t.Fatalf("imported workspace = %+v, want ws-mig-1", imported.Workspace)
-	}
-
-	if _, err := srcEng.FinalizeWorkspaceMigration(ctx, &pb.FinalizeWorkspaceMigrationRequest{
-		WorkspaceId: "ws-mig-1",
-	}); err != nil {
-		t.Fatalf("FinalizeWorkspaceMigration: %v", err)
-	}
-
-	// Source no longer has ws-mig-1, and bucket cell was NOT deleted!
-	if _, err := srcEng.Workspace("ws-mig-1"); err == nil {
-		t.Fatal("source still has ws-mig-1 after FinalizeWorkspaceMigration")
-	}
-	capi.mu.Lock()
-	for _, delID := range capi.deleted {
-		if delID == frozen.Payload.DiskCell.Cell {
-			t.Fatalf("FinalizeWorkspaceMigration deleted migrated disk cell %d!", delID)
+	for i, hop := range [][2]*moveNode{{src, dst}, {dst, src}} {
+		from, to := hop[0], hop[1]
+		if moved, err := move(ctx, from, to, ws); err != nil || !moved {
+			t.Fatalf("move %d: moved %v, %v", i, moved, err)
+		}
+		if !to.has(ws, cmd) {
+			t.Fatalf("move %d: it does not go on where it moved to", i)
+		}
+		if from.knows(ws, cmd) || from.vmb.Manager().Get(ws) != nil {
+			t.Errorf("move %d: the node it left has it still", i)
+		}
+		got := to.vms.resumes()
+		if len(got) != 1 || got[0].MemoryCell != testMemoryCell || got[0].CellHostPath != cladefs.FormatCellID(1, disk) || string(got[0].State) != "the CPUs" {
+			t.Errorf("move %d: resumed %+v", i, got)
+		}
+		w := to.workspaces[ws]
+		if c := w.ws().CladefsCell; c.Cell != disk || c.FencingToken != 0 || !proto.Equal(c.ForkedFrom, origin) || w.rec.CaptureBase {
+			t.Errorf("move %d: its disk is now %v (capture %v), want its ephemeral cell %d forked from %v", i, c, w.rec.CaptureBase, disk, origin)
+		}
+		if !w.vmUsed || w.vmBoot.MemMiB != 3000 || w.ws().NodeId != to.cfg.NodeID {
+			t.Errorf("move %d: used %v, boot %+v, node %s", i, w.vmUsed, w.vmBoot, w.ws().NodeId)
+		}
+		// Queries read these from beside the log once the engine forgets it.
+		lp, err := to.logPath(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := cmdlog.ReadFilter(lp); err != nil || got.GetTail() != 5 {
+			t.Errorf("move %d: the command's filter is %v (%v)", i, got, err)
+		}
+		if cols := cmdlog.ReadTTYCols(lp); cols != settle.ScreenCols {
+			t.Errorf("move %d: the command's terminal is %d wide, want %d", i, cols, settle.ScreenCols)
 		}
 	}
-	capi.mu.Unlock()
+	if want := []uint64{disk, memoryCell, disk, memoryCell}; !slices.Equal(sorted(capi.finished), sorted(want)) || !slices.Equal(sorted(capi.preCopied), sorted(want)) {
+		t.Errorf("finished %v and copied ahead %v, want %v", capi.finished, capi.preCopied, want)
+	}
+	if slices.Contains(capi.deleted, disk) || slices.Contains(capi.deleted, memoryCell) {
+		t.Errorf("deleted %v, which has a cell that moved", capi.deleted)
+	}
+}
 
-	// Target owns ws-mig-1 cleanly.
-	gotDst, err := dstEng.Workspace("ws-mig-1")
-	if err != nil {
-		t.Fatalf("target Workspace: %v", err)
+func sorted(s []uint64) []uint64 { return slices.Sorted(slices.Values(s)) }
+
+// An idle workspace moves by its disk alone, and one whose disk is in the
+// bucket by its placements.
+func TestIdleWorkspaceMoves(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	src, dst := newMoveNode(t, capi, testMoveSource), newMoveNode(t, capi, testMoveDest)
+	for _, bucket := range []bool{false, true} {
+		ws := fmt.Sprint("ws-idle-", bucket)
+		idleWorkspace(t, src.Engine, ws)
+		if bucket {
+			src.mu.Lock()
+			rec := src.workspaces[ws].rec
+			rec.CaptureBase, rec.Workspace.CladefsCell.FencingToken = true, 42
+			src.vmb.RestoreWorkspaceCell(ws, rec.Workspace.CladefsCell, true, false)
+			src.mu.Unlock()
+		}
+		if _, err := src.vmb.EnsureVM(ctx, ws, unit.VMBoot{}); err != nil {
+			t.Fatal(err)
+		}
+		if moved, err := move(ctx, src, dst, ws); err != nil || !moved {
+			t.Fatalf("bucket %v: moved %v, %v", bucket, moved, err)
+		}
+		if got := dst.vms.resumes(); len(got) != 0 {
+			t.Errorf("bucket %v: resumed a VM that was idle: %+v", bucket, got)
+		}
+		w := dst.workspaces[ws]
+		_, inBucket, _ := dst.vmb.WorkspaceCell(ws)
+		token := map[bool]uint64{false: 0, true: 100 * testMoveDest}[bucket]
+		if w.migrating || w.rec.CaptureBase != bucket || inBucket != bucket || w.ws().CladefsCell.FencingToken != token {
+			t.Errorf("bucket %v: arrived as %v, in the bucket %v, migrating %v", bucket, w.rec, inBucket, w.migrating)
+		}
+		if src.knows(ws, "") {
+			t.Errorf("bucket %v: the node it left has it still", bucket)
+		}
 	}
-	if gotDst.SessionId != "s-mig" {
-		t.Fatalf("target SessionId = %q, want s-mig", gotDst.SessionId)
+}
+
+// Wherever a move fails, its workspace goes on on one of the nodes, with what
+// ran in it, and the other knows nothing of it.
+func TestMoveThatFailsLeavesOneWorkspace(t *testing.T) {
+	t.Parallel()
+	broken := errors.New("the network is gone")
+	const mem = memoryCell
+	for _, tc := range []struct {
+		name  string
+		moves bool // it ends up on the target
+		fail  func(src, dst *moveNode, capi *strictVMCladefsClient)
+	}{
+		{"suspend", false, func(src, _ *moveNode, _ *strictVMCladefsClient) { src.vms.suspendErr = broken }},
+		{"no cell arrives", false, func(_, _ *moveNode, capi *strictVMCladefsClient) {
+			capi.receiveHook = func(uint64, bool) error { return syscall.ESTALE }
+		}},
+		{"only the memory arrives at first", true, func(_, _ *moveNode, capi *strictVMCladefsClient) {
+			capi.receiveHook = failFirst(func(c uint64, taken bool) bool { return c != mem && !taken }, syscall.ESTALE)
+		}},
+		{"only the disk arrives at first", true, func(_, _ *moveNode, capi *strictVMCladefsClient) {
+			capi.receiveHook = failFirst(func(c uint64, taken bool) bool { return c == mem && !taken }, syscall.ESTALE)
+		}},
+		{"the answers of both are lost", true, func(_, _ *moveNode, capi *strictVMCladefsClient) {
+			capi.receiveHook = failFirst(func(_ uint64, taken bool) bool { return taken }, syscall.ESTALE, syscall.ESTALE)
+		}},
+		{"an answer is lost and asked for again at once", true, func(_, _ *moveNode, capi *strictVMCladefsClient) {
+			capi.receiveHook = failFirst(func(_ uint64, taken bool) bool { return taken }, syscall.ENOTCONN)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			capi := newStrictVMCladefsClient()
+			src, dst := newMoveNode(t, capi, testMoveSource), newMoveNode(t, capi, testMoveDest)
+			src.live(t, "ws", "c")
+			tc.fail(src, dst, capi)
+			moved, err := move(t.Context(), src, dst, "ws")
+			if moved != tc.moves || (err == nil) != tc.moves {
+				t.Fatalf("moved %v, %v; want %v", moved, err, tc.moves)
+			}
+			on, off := src, dst
+			if moved {
+				on, off = dst, src
+			}
+			if !on.has("ws", "c") {
+				t.Error("it does not go on")
+			}
+			if off.knows("ws", "c") || off.vmb.Manager().Get("ws") != nil {
+				t.Error("the other node has it too")
+			}
+			if len(capi.offered) != 0 {
+				t.Errorf("cells are offered still: %d", len(capi.offered))
+			}
+			if slices.Contains(capi.deleted, mem) {
+				t.Error("its memory was deleted")
+			}
+			// It can move again.
+			capi.handoverMu.Lock()
+			capi.receiveHook = nil
+			capi.handoverMu.Unlock()
+			src.vms.suspendErr = nil
+			if moved, err := move(t.Context(), on, off, "ws"); err != nil || !moved || !off.has("ws", "c") {
+				t.Errorf("move it after that: moved %v, %v", moved, err)
+			}
+		})
+	}
+}
+
+// failFirst fails the first receives that match with errs, one each.
+func failFirst(match func(cell uint64, taken bool) bool, errs ...error) func(uint64, bool) error {
+	var mu sync.Mutex
+	return func(cell uint64, taken bool) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(errs) == 0 || !match(cell, taken) {
+			return nil
+		}
+		err := errs[0]
+		errs = errs[1:]
+		return err
+	}
+}
+
+// A VM that cannot go on where it moved to can move back, and go on there.
+func TestVMThatCannotGoOnMovesBack(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	src, dst := newMoveNode(t, capi, testMoveSource), newMoveNode(t, capi, testMoveDest)
+	src.live(t, "ws", "c")
+	dst.vms.failResume(errors.New("not this CPU"))
+	moved, err := move(ctx, src, dst, "ws")
+	if !moved || err == nil || !strings.Contains(err.Error(), "not this CPU") {
+		t.Fatalf("moved %v, %v; want it there with its VM suspended", moved, err)
+	}
+	if src.knows("ws", "c") || dst.has("ws", "c") {
+		t.Fatal("it is on the node it left, or goes on")
+	}
+	dst.mu.Lock()
+	refused := dst.workspaces["ws"].moving()
+	dst.mu.Unlock()
+	if refused == nil {
+		t.Error("work can start in a workspace whose VM is suspended")
+	}
+	if moved, err := move(ctx, dst, src, "ws"); err != nil || !moved || !src.has("ws", "c") || dst.knows("ws", "c") {
+		t.Fatalf("move it back: moved %v, %v", moved, err)
 	}
 
-	// 4. Repeated cold migration back (dst -> src) works seamlessly on the
-	// already-promoted bucket-backed cell.
-	prep2, err := dstEng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-1",
-		FencingToken: 30,
-	})
-	if err != nil || prep2.HasLiveVm {
-		t.Fatalf("second PrepareWorkspaceMigration = (%+v, %v), want cold success", prep2, err)
+	// If it cannot go back either, it loses what ran in it, and not its disk.
+	if moved, err := move(ctx, src, dst, "ws"); !moved || err == nil {
+		t.Fatalf("moved %v, %v", moved, err)
 	}
-	frozen2, err := dstEng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-1",
-		FencingToken: 31,
-	})
-	if err != nil {
-		t.Fatalf("second FreezeWorkspaceMigration: %v", err)
+	disk := cellID(t, dst, "ws")
+	if res, err := dst.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: "ws"}); err != nil || res.Moved {
+		t.Fatalf("have it go on without: %v, %v", res, err)
 	}
-	if _, err := srcEng.ImportWorkspaceMigration(ctx, &pb.ImportWorkspaceMigrationRequest{
-		Payload:      frozen2.Payload,
-		FencingToken: 32,
-	}); err != nil {
-		t.Fatalf("second ImportWorkspaceMigration: %v", err)
+	if !slices.Contains(capi.deleted, memoryCell) || slices.Contains(capi.deleted, disk) {
+		t.Errorf("deleted %v, want the memory, and not the disk %d", capi.deleted, disk)
 	}
-	if _, err := dstEng.FinalizeWorkspaceMigration(ctx, &pb.FinalizeWorkspaceMigrationRequest{
-		WorkspaceId: "ws-mig-1",
-	}); err != nil {
-		t.Fatalf("second FinalizeWorkspaceMigration: %v", err)
+	dst.vms.failResume(nil)
+	if _, err := dst.Exec(ctx, &pb.RunCommandRequest{WorkspaceId: "ws", Args: []string{"true"}}); err != nil {
+		t.Errorf("run in it then: %v", err)
 	}
-	if gotBack, err := srcEng.Workspace("ws-mig-1"); err != nil || gotBack.SessionId != "s-mig" {
-		t.Fatalf("after round-trip srcEng.Workspace = (%+v, %v), want s-mig", gotBack, err)
+}
+
+// A worker that dies while a workspace moves goes on with it as it finds it
+// once it is back: here, or as the other node's.
+func TestMoveOutlivesItsWorkers(t *testing.T) {
+	t.Parallel()
+	target := &pb.MigrationTarget{CladefsIncarnation: testMoveDest, FencingToken: 100}
+	for _, arrived := range []bool{false, true} {
+		t.Run(fmt.Sprint("arrived ", arrived), func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			capi := newStrictVMCladefsClient()
+			src, dst := newMoveNode(t, capi, testMoveSource), newMoveNode(t, capi, testMoveDest)
+			src.live(t, "ws", "c")
+			if _, err := src.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: "ws"}); err != nil {
+				t.Fatal(err)
+			}
+			froze, err := src.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: "ws", Target: target})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := src.ReleaseWorkspace(ctx, "ws"); api.CodeOf(err) != api.CodeConflict {
+				t.Errorf("release it as it moves: %v, want CONFLICT", err)
+			}
+			if _, err := src.FinalizeWorkspaceMigration(ctx, &pb.FinalizeWorkspaceMigrationRequest{WorkspaceId: "ws"}); api.CodeOf(err) != api.CodeConflict {
+				t.Errorf("finalize it before it moved: %v, want CONFLICT", err)
+			}
+			take := &pb.ImportWorkspaceMigrationRequest{Payload: froze.Payload}
+			if arrived {
+				// It dies before its VM could go on.
+				dst.vms.failResume(errors.New("the worker is going"))
+				if _, err := dst.ImportWorkspaceMigration(ctx, take); err != nil {
+					t.Fatal(err)
+				}
+				dst.Close()
+				dst.vms.failResume(nil)
+				dst.open(t, capi)
+			}
+			src.Close()
+			src.open(t, capi)
+			if src.has("ws", "c") {
+				t.Fatal("it goes on while it may be the other node's")
+			}
+
+			if !arrived {
+				src.reapStaleMigrations()
+				eventuallyTrue(t, "it to go on on its source", func() bool { return src.has("ws", "c") })
+				if _, err := dst.ImportWorkspaceMigration(ctx, take); err == nil || dst.knows("ws", "c") {
+					t.Errorf("import it once it was taken back: %v", err)
+				}
+				return
+			}
+			if res, err := src.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: "ws"}); err != nil || !res.Moved {
+				t.Fatalf("abort it once it moved: %v, %v", res, err)
+			}
+			again, err := src.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: "ws", Target: target})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				res, err := dst.ImportWorkspaceMigration(ctx, &pb.ImportWorkspaceMigrationRequest{Payload: again.Payload})
+				if err != nil || res.ResumeError != "" || len(res.Commands) != 1 || !dst.has("ws", "c") {
+					t.Fatalf("import it again: %v, %v", res, err)
+				}
+			}
+			if n := len(dst.vms.resumes()); n != 1 {
+				t.Errorf("resumed it %d times", n)
+			}
+			for range 2 {
+				if _, err := src.FinalizeWorkspaceMigration(ctx, &pb.FinalizeWorkspaceMigrationRequest{WorkspaceId: "ws"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if src.knows("ws", "c") {
+				t.Error("the node it left has it still")
+			}
+		})
+	}
+}
+
+// What cannot move with its VM is refused before that is suspended, and goes on.
+func TestWhatCannotMove(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	src := newMoveNode(t, capi, testMoveSource)
+	src.live(t, "ws", "c")
+
+	_, err := src.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: "ws", ColdOnly: true})
+	if e := api.FromConnect(err); e == nil || e.Code != api.CodeConflict || !e.Retryable {
+		t.Errorf("prepare it cold only: %v, want a retryable CONFLICT", err)
+	}
+	if !src.has("ws", "c") {
+		t.Fatal("it does not go on")
+	}
+
+	inst := *src.vmb.Manager().Get("ws")
+	inst.NestedKVM = true
+	src.vmb.Manager().SeedInstanceForTest(&inst)
+	if _, err := src.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: "ws"}); api.CodeOf(err) != api.CodePlatformNotSupported {
+		t.Errorf("prepare a VM that may run VMs: %v, want PLATFORM_NOT_SUPPORTED", err)
+	}
+	if !src.has("ws", "c") {
+		t.Fatal("it does not go on")
 	}
 }
 
@@ -323,8 +623,7 @@ func TestPrepareWorkspaceMigrationWaitsForRetiringVM(t *testing.T) {
 	done := make(chan res, 1)
 	go func() {
 		prep, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-			WorkspaceId:  "ws-retire",
-			FencingToken: 42,
+			WorkspaceId: "ws-retire",
 		})
 		done <- res{prep, err}
 	}()
@@ -376,8 +675,7 @@ func TestPrepareWorkspaceMigrationWaitsForRetiringVM(t *testing.T) {
 	cctx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
 	defer cancel()
 	if _, err := eng.PrepareWorkspaceMigration(cctx, &pb.PrepareWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-retire",
-		FencingToken: 43,
+		WorkspaceId: "ws-retire",
 	}); err == nil {
 		t.Fatal("PrepareWorkspaceMigration with canceled ctx succeeded, want error")
 	}
@@ -430,8 +728,7 @@ func TestMigrationRejectsConcurrentExecSyncAndOpenShell(t *testing.T) {
 	w.syncing = true
 	eng.mu.Unlock()
 	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-guard",
-		FencingToken: 1,
+		WorkspaceId: "ws-mig-guard",
 	}); api.CodeOf(err) != api.CodeConflict {
 		t.Fatalf("PrepareWorkspaceMigration while syncing = %v, want CONFLICT", err)
 	}
@@ -441,8 +738,7 @@ func TestMigrationRejectsConcurrentExecSyncAndOpenShell(t *testing.T) {
 
 	// 2. Prepare migration (marks w.migrating = true).
 	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-mig-guard",
-		FencingToken: 2,
+		WorkspaceId: "ws-mig-guard",
 	}); err != nil {
 		t.Fatalf("PrepareWorkspaceMigration: %v", err)
 	}
@@ -513,36 +809,34 @@ func TestReapStaleMigrationsAbortsOrphanedPrepare(t *testing.T) {
 	idleWorkspace(t, eng, "ws-stale-mig")
 
 	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-		WorkspaceId:  "ws-stale-mig",
-		FencingToken: 10,
+		WorkspaceId: "ws-stale-mig",
 	}); err != nil {
 		t.Fatalf("PrepareWorkspaceMigration: %v", err)
 	}
 
-	// Active migrationOp must never be reaped even past the timeout.
+	// A step under way must never be reaped even past the timeout.
 	eng.mu.Lock()
 	w := eng.workspaces["ws-stale-mig"]
-	w.migrationOp = true
+	w.migrationOps++
 	eng.mu.Unlock()
 	now = now.Add(stalePreparedMigrationAfter + 5*time.Second)
-	eng.reapStaleMigrations(ctx)
+	eng.reapStaleMigrations()
 	eng.mu.Lock()
 	stillMigrating := w.migrating
-	w.migrationOp = false
+	w.migrationOps--
 	eng.mu.Unlock()
 	if !stillMigrating {
-		t.Fatal("reapStaleMigrations aborted while migrationOp was active")
+		t.Fatal("reapStaleMigrations aborted while a step was active")
 	}
 
 	// Once idle past stalePreparedMigrationAfter, reapStaleMigrations aborts it
 	// so Exec and restartHold are unblocked.
-	eng.reapStaleMigrations(ctx)
-	eng.mu.Lock()
-	afterReap := w.migrating
-	eng.mu.Unlock()
-	if afterReap {
-		t.Fatal("reapStaleMigrations did not clear orphaned prepared migration")
-	}
+	eng.reapStaleMigrations()
+	eventuallyTrue(t, "the orphaned move to be aborted", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return !w.migrating
+	})
 	if cmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
 		WorkspaceId: "ws-stale-mig",
 		Args:        []string{"echo", "recovered"},
@@ -562,11 +856,7 @@ func TestFrozenWorkspaceTakesNothingNew(t *testing.T) {
 	eng, _, _, _ := newMigrationEngines(t)
 	eng.SetShellServer(NewShellServer(eng))
 	const ws = "ws-mig-busy"
-	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
-		Id: ws, SessionId: "s-mig", Agent: "agent-1", Project: &pb.HostedProject{Name: "scratch"},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	idleWorkspace(t, eng, ws)
 	_, pub := genTestKey(t)
 	changes := map[string]func() error{
 		"run": func() error {
@@ -592,10 +882,10 @@ func TestFrozenWorkspaceTakesNothingNew(t *testing.T) {
 	}
 	const moving = "workspace " + ws + " is migrating to another node; retry shortly"
 
-	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
+	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2}); err != nil {
+	if _, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, Target: testMoveTarget}); err != nil {
 		t.Fatal(err)
 	}
 	for what, do := range changes {
@@ -608,7 +898,7 @@ func TestFrozenWorkspaceTakesNothingNew(t *testing.T) {
 		t.Errorf("the source kept commands it refused: %v", got)
 	}
 
-	if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
+	if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws}); err != nil {
 		t.Fatal(err)
 	}
 	for what, do := range changes {
@@ -628,27 +918,23 @@ func TestWorkspaceWithAShellOpenDoesNotMove(t *testing.T) {
 	ctx := t.Context()
 	eng, _, _, _ := newMigrationEngines(t)
 	const ws = "ws-mig-shell"
-	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
-		Id: ws, SessionId: "s-mig", Agent: "agent-1", Project: &pb.HostedProject{Name: "scratch"},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	idleWorkspace(t, eng, ws)
 	done := make(chan struct{})
 	close(done)
 	eng.mu.Lock()
 	eng.shells["cmd-shell"] = fakeShell("cmd-shell", ws, func() {}, done)
 	eng.mu.Unlock()
-	prepare := func(token uint64) error {
-		_, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: token})
+	prepare := func() error {
+		_, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws})
 		return err
 	}
-	if err := prepare(1); api.CodeOf(err) != api.CodeConflict || !strings.Contains(err.Error(), "has a shell open (cmd-shell)") {
+	if err := prepare(); api.CodeOf(err) != api.CodeConflict || !strings.Contains(err.Error(), "has a shell open (cmd-shell)") {
 		t.Errorf("prepare with a shell open = %v, want CONFLICT naming it", err)
 	}
 	eng.mu.Lock()
 	delete(eng.shells, "cmd-shell")
 	eng.mu.Unlock()
-	if err := prepare(2); err != nil {
+	if err := prepare(); err != nil {
 		t.Errorf("prepare once it closed = %v", err)
 	}
 }
@@ -660,12 +946,8 @@ func TestFreezeAbortedAsItWaitsStaysAborted(t *testing.T) {
 	ctx := t.Context()
 	eng, _, _, _ := newMigrationEngines(t)
 	const ws = "ws-mig-late"
-	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
-		Id: ws, SessionId: "s-mig", Agent: "agent-1", Project: &pb.HostedProject{Name: "scratch"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
+	idleWorkspace(t, eng, ws)
+	if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws}); err != nil {
 		t.Fatal(err)
 	}
 	eng.mu.Lock()
@@ -679,11 +961,11 @@ func TestFreezeAbortedAsItWaitsStaysAborted(t *testing.T) {
 	w.sync.Lock() // a sync under way
 	froze := make(chan error, 1)
 	go func() {
-		_, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2})
+		_, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, Target: testMoveTarget})
 		froze <- err
 	}()
 	eventuallyTrue(t, "the freeze to refuse changes", func() bool { return refusal() != nil })
-	if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
+	if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws}); err != nil {
 		t.Fatal(err)
 	}
 	w.sync.Unlock()
@@ -693,246 +975,4 @@ func TestFreezeAbortedAsItWaitsStaysAborted(t *testing.T) {
 	if err := refusal(); err != nil {
 		t.Errorf("after the abort the workspace refuses changes: %v", err)
 	}
-}
-
-type fakeLiveMigratorLauncher struct {
-	*fakeVMLauncher
-	freezeErr    error
-	precopyCalls atomic.Int32
-	freezeCalls  atomic.Int32
-	abortCalls   atomic.Int32
-}
-
-func (l *fakeLiveMigratorLauncher) SupportsLiveMigration(vm.Config) bool { return true }
-func (l *fakeLiveMigratorLauncher) PromoteMemoryCell(context.Context, string, uint64) error {
-	return nil
-}
-func (l *fakeLiveMigratorLauncher) SyncMemoryCell(context.Context, string) error { return nil }
-func (l *fakeLiveMigratorLauncher) PreCopySnapshot(context.Context, vm.Machine, vm.Booted) (vm.PersistedMemory, error) {
-	l.precopyCalls.Add(1)
-	return vm.PersistedMemory{Tenant: 1, Cell: 100, Version: 1}, nil
-}
-func (l *fakeLiveMigratorLauncher) FreezeForMigration(context.Context, vm.Machine, vm.Booted) (vm.FrozenVMState, error) {
-	l.freezeCalls.Add(1)
-	if l.freezeErr != nil {
-		return vm.FrozenVMState{}, l.freezeErr
-	}
-	return vm.FrozenVMState{
-		VMStateBytes: []byte("state"),
-		Memory:       vm.PersistedMemory{Tenant: 1, Cell: 100, Version: 2},
-	}, nil
-}
-func (l *fakeLiveMigratorLauncher) AbortFrozenMigration(context.Context, vm.Machine, vm.Booted) error {
-	l.abortCalls.Add(1)
-	return nil
-}
-func (l *fakeLiveMigratorLauncher) RestoreMigrated(context.Context, vm.Machine, vm.RestoreSpec, vm.Config) (vm.Booted, error) {
-	return vm.Booted{}, nil
-}
-
-// Regression test for two live-migration abort bugs observed on ubu1:
-//  1. A nested-KVM VM booting between Prepare and Freeze must be refused cleanly
-//     with PLATFORM_NOT_SUPPORTED before pausing, and AbortWorkspaceMigration
-//     must not call AbortFrozenMigration on the still-running VM.
-//  2. Any FreezeForMigration failure (which resumes the VM internally) must not
-//     trigger AbortFrozenMigration on AbortWorkspaceMigration; only an actually
-//     suspended VM (FreezeForMigration succeeded) should invoke it.
-func TestFreezeNestedKVMOrFailedVMFreezeAbortsCleanly(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-
-	newEngineWithMigrator := func(t *testing.T, lm *fakeLiveMigratorLauncher) (*Engine, *VMBackend) {
-		t.Helper()
-		capi := newStrictVMCladefsClient()
-		vmb, _ := newTestVMBackend(t, capi, lm)
-		vmb.imagesMu.Lock()
-		vmb.baseImages[vmb.baseKeyFor(baseimage.Spec{})] = cladefs.CellRef{Tenant: 1, Cell: 999, Version: 1}
-		vmb.imagesMu.Unlock()
-		units := &fake.Units{}
-		t.Cleanup(units.Close)
-		eng, err := NewEngine(ctx, EngineConfig{
-			Dir:              t.TempDir(),
-			NodeID:           "n-src",
-			Host:             "vm-src",
-			ControllerNodeID: "ctrl-1",
-			Store:            &fake.Store{Root: t.TempDir()},
-			VM:               vmb,
-			Units:            units,
-			System:           fake.NewSystem(),
-		})
-		if err != nil {
-			t.Fatalf("NewEngine: %v", err)
-		}
-		t.Cleanup(func() { eng.Close() })
-		return eng, vmb
-	}
-
-	seedRunningVM := func(lm *fakeLiveMigratorLauncher, vmb *VMBackend, ws string, nestedKVM bool) {
-		unitName := "hotbed-vm-" + ws
-		lm.mu.Lock()
-		lm.running[unitName] = true
-		lm.mu.Unlock()
-		vmb.Manager().SeedInstanceForTest(&vm.Instance{
-			ID:         ws,
-			UnitName:   unitName,
-			VCPUs:      4,
-			MemMiB:     4096,
-			MemoryCell: "1/100",
-			NestedKVM:  nestedKVM,
-		})
-	}
-
-	t.Run("nested KVM booted between Prepare and Freeze aborts without reopening running VM", func(t *testing.T) {
-		t.Parallel()
-		lm := &fakeLiveMigratorLauncher{fakeVMLauncher: newFakeVMLauncher()}
-		eng, vmb := newEngineWithMigrator(t, lm)
-		const ws = "ws-kvm-late"
-		idleWorkspace(t, eng, ws)
-		if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
-			t.Fatalf("PrepareWorkspaceMigration: %v", err)
-		}
-		seedRunningVM(lm, vmb, ws, true)
-
-		_, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2})
-		if api.CodeOf(err) != api.CodePlatformNotSupported {
-			t.Fatalf("FreezeWorkspaceMigration(nested KVM) = %v, want PLATFORM_NOT_SUPPORTED", err)
-		}
-		if got := lm.freezeCalls.Load(); got != 0 {
-			t.Fatalf("FreezeForMigration called %d times for nested KVM VM, want 0", got)
-		}
-		if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
-			t.Fatalf("AbortWorkspaceMigration: %v", err)
-		}
-		if got := lm.abortCalls.Load(); got != 0 {
-			t.Fatalf("AbortFrozenMigration called %d times for still-running nested KVM VM, want 0", got)
-		}
-	})
-
-	t.Run("failed FreezeForMigration does not call AbortFrozenMigration on abort", func(t *testing.T) {
-		t.Parallel()
-		lm := &fakeLiveMigratorLauncher{
-			fakeVMLauncher: newFakeVMLauncher(),
-			freezeErr:      errors.New("snapshot failed before suspend"),
-		}
-		eng, vmb := newEngineWithMigrator(t, lm)
-		const ws = "ws-freeze-err"
-		idleWorkspace(t, eng, ws)
-		if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
-			t.Fatalf("PrepareWorkspaceMigration: %v", err)
-		}
-		seedRunningVM(lm, vmb, ws, false)
-
-		if _, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2}); err == nil {
-			t.Fatal("FreezeWorkspaceMigration succeeded, want error")
-		}
-		if got := lm.freezeCalls.Load(); got != 1 {
-			t.Fatalf("FreezeForMigration calls = %d, want 1", got)
-		}
-		if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
-			t.Fatalf("AbortWorkspaceMigration: %v", err)
-		}
-		if got := lm.abortCalls.Load(); got != 0 {
-			t.Fatalf("AbortFrozenMigration called %d times after failed freeze, want 0", got)
-		}
-	})
-
-	t.Run("succeeded FreezeForMigration calls AbortFrozenMigration on abort", func(t *testing.T) {
-		t.Parallel()
-		lm := &fakeLiveMigratorLauncher{fakeVMLauncher: newFakeVMLauncher()}
-		eng, vmb := newEngineWithMigrator(t, lm)
-		const ws = "ws-freeze-ok"
-		idleWorkspace(t, eng, ws)
-		if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 1}); err != nil {
-			t.Fatalf("PrepareWorkspaceMigration: %v", err)
-		}
-		seedRunningVM(lm, vmb, ws, false)
-
-		if _, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 2}); err != nil {
-			t.Fatalf("FreezeWorkspaceMigration: %v", err)
-		}
-		if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
-			t.Fatalf("AbortWorkspaceMigration: %v", err)
-		}
-		if got := lm.abortCalls.Load(); got != 1 {
-			t.Fatalf("AbortFrozenMigration calls = %d, want 1", got)
-		}
-	})
-
-	t.Run("cold-only Prepare refuses busy workspace without live pre-copy or nested-KVM error", func(t *testing.T) {
-		t.Parallel()
-		for _, nestedKVM := range []bool{false, true} {
-			lm := &fakeLiveMigratorLauncher{fakeVMLauncher: newFakeVMLauncher()}
-			eng, vmb := newEngineWithMigrator(t, lm)
-			ws := "ws-cold-busy"
-			if nestedKVM {
-				ws = "ws-cold-nested"
-			}
-			idleWorkspace(t, eng, ws)
-			seedRunningVM(lm, vmb, ws, nestedKVM)
-			eng.mu.Lock()
-			eng.commands["cmd-live"] = &command{rec: &pb.CommandRecord{
-				Command: &pb.Command{Id: "cmd-live", WorkspaceId: ws, State: pb.CommandState_COMMAND_STATE_RUNNING},
-			}}
-			eng.mu.Unlock()
-
-			_, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-				WorkspaceId:  ws,
-				FencingToken: 1,
-				ColdOnly:     true,
-			})
-			var ae *api.Error
-			if !errors.As(err, &ae) || ae.Code != api.CodeConflict || !ae.Retryable {
-				t.Fatalf("nested=%v PrepareWorkspaceMigration(cold_only) = %v, want retryable CONFLICT", nestedKVM, err)
-			}
-			if got := lm.precopyCalls.Load(); got != 0 {
-				t.Fatalf("nested=%v PreCopySnapshot calls = %d, want 0", nestedKVM, got)
-			}
-			eng.mu.Lock()
-			migrating := eng.workspaces[ws].migrating
-			eng.mu.Unlock()
-			if migrating {
-				t.Fatalf("nested=%v workspace left migrating after cold-only refusal", nestedKVM)
-			}
-		}
-	})
-
-	t.Run("cold-only Freeze refuses VM that booted after Prepare without suspending it", func(t *testing.T) {
-		t.Parallel()
-		for _, nestedKVM := range []bool{false, true} {
-			lm := &fakeLiveMigratorLauncher{fakeVMLauncher: newFakeVMLauncher()}
-			eng, vmb := newEngineWithMigrator(t, lm)
-			ws := "ws-cold-freeze"
-			if nestedKVM {
-				ws = "ws-cold-freeze-nested"
-			}
-			idleWorkspace(t, eng, ws)
-			if _, err := eng.PrepareWorkspaceMigration(ctx, &pb.PrepareWorkspaceMigrationRequest{
-				WorkspaceId:  ws,
-				FencingToken: 1,
-				ColdOnly:     true,
-			}); err != nil {
-				t.Fatalf("nested=%v PrepareWorkspaceMigration: %v", nestedKVM, err)
-			}
-			seedRunningVM(lm, vmb, ws, nestedKVM)
-
-			_, err := eng.FreezeWorkspaceMigration(ctx, &pb.FreezeWorkspaceMigrationRequest{
-				WorkspaceId:  ws,
-				FencingToken: 2,
-				ColdOnly:     true,
-			})
-			var ae *api.Error
-			if !errors.As(err, &ae) || ae.Code != api.CodeConflict || !ae.Retryable {
-				t.Fatalf("nested=%v FreezeWorkspaceMigration(cold_only) = %v, want retryable CONFLICT", nestedKVM, err)
-			}
-			if got := lm.freezeCalls.Load(); got != 0 {
-				t.Fatalf("nested=%v FreezeForMigration calls = %d, want 0", nestedKVM, got)
-			}
-			if _, err := eng.AbortWorkspaceMigration(ctx, &pb.AbortWorkspaceMigrationRequest{WorkspaceId: ws, FencingToken: 3}); err != nil {
-				t.Fatalf("nested=%v AbortWorkspaceMigration: %v", nestedKVM, err)
-			}
-			if got := lm.abortCalls.Load(); got != 0 {
-				t.Fatalf("nested=%v AbortFrozenMigration calls = %d, want 0", nestedKVM, got)
-			}
-		}
-	})
 }

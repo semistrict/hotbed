@@ -751,6 +751,23 @@ func (s *Service) PrepareWorkspaceMigration(ctx context.Context, req *pb.Prepare
 	return s.E.PrepareWorkspaceMigration(ctx, req)
 }
 
+func (s *Service) AllowWorkspacePreCopy(ctx context.Context, req *pb.AllowWorkspacePreCopyRequest) (*pb.AllowWorkspacePreCopyResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces on this worker")
+	}
+	if err := validateID(req.GetWorkspaceId()); err != nil {
+		return nil, err
+	}
+	return s.E.AllowWorkspacePreCopy(ctx, req)
+}
+
+func (s *Service) PreCopyWorkspace(ctx context.Context, req *pb.PreCopyWorkspaceRequest) (*pb.PreCopyWorkspaceResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces to this worker")
+	}
+	return s.E.PreCopyWorkspace(ctx, req)
+}
+
 func (s *Service) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWorkspaceMigrationRequest) (*pb.FreezeWorkspaceMigrationResponse, error) {
 	if !s.isController(ctx) {
 		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces on this worker")

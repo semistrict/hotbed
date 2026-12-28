@@ -14,6 +14,7 @@ import {
 	AbortWorkspaceMigrationRequestSchema,
 	AbortWorkspaceMigrationResponseSchema,
 	AdmissionSchema,
+	AllowWorkspacePreCopyResponseSchema,
 	AdmissionSignalSchema,
 	CheckpointSchema,
 	CloudNodeState,
@@ -30,11 +31,12 @@ import {
 	HeartbeatRequestSchema,
 	ImportWorkspaceMigrationRequestSchema,
 	ImportWorkspaceMigrationResponseSchema,
-	ListCommandsResponseSchema,
 	ManagedArtifactSchema,
 	MigrationPayloadSchema,
 	NodeSchema,
 	OutputQuerySchema,
+	PreCopyWorkspaceRequestSchema,
+	PreCopyWorkspaceResponseSchema,
 	PrepareWorkspaceMigrationRequestSchema,
 	PrepareWorkspaceMigrationResponseSchema,
 	PushEventsRequestSchema,
@@ -66,15 +68,17 @@ import {
 } from "../src/placement.ts";
 import {
 	capabilitiesCommandsNeed,
-	hasPendingMigrations,
-	KeptLogCopies,
 	migrateWorkspace,
-	PENDING_MIGRATIONS_META_KEY,
 	RECONCILE_RPC_TIMEOUT_MS,
 	RECONCILE_STEP_BUDGET_MS,
 	reconcilePendingMigrations,
-	type PendingMigrationRecord,
 } from "../src/services/migration.ts";
+import { KeptLogCopies } from "../src/services/kept-log-copies.ts";
+import {
+	hasPendingMigrations,
+	PENDING_MIGRATIONS_META_KEY,
+	type PendingMigrationRecord,
+} from "../src/services/pending-migrations.ts";
 import type { TunnelDownMessage, TunnelUpMessage } from "../src/tunnel.ts";
 
 const OWNER_TOKEN = "test-owner-secret";
@@ -128,6 +132,17 @@ function ownerClients() {
 	};
 }
 
+let incarnations = 0n;
+
+/** What a worker says of its cladefsd, for cells to move from it and to it. */
+function cladefsOf(hostname: string) {
+	return {
+		cladefsIncarnation: ++incarnations,
+		cladefsPeerAddr: `${hostname}:9185`,
+		cladefsPeerSite: "home",
+	};
+}
+
 async function joinAndConnectWorker(
 	hostname: string,
 	opts: {
@@ -151,6 +166,7 @@ async function joinAndConnectWorker(
 		workerCluster.heartbeat(
 			create(HeartbeatRequestSchema, {
 				clusterId: joined.clusterId,
+				...cladefsOf(hostname),
 				resources: create(ResourcesSchema, {
 					arch: opts.arch ?? "amd64",
 					os: opts.os ?? "linux",
@@ -158,7 +174,7 @@ async function joinAndConnectWorker(
 					cpus: 8,
 					memoryBytes: 32n * 1024n * 1024n * 1024n,
 					runtimes: opts.runtimes ?? ["vm"],
-					capabilities: opts.capabilities ?? ["snapshots", "http-proxy", "live-migrate"],
+					capabilities: opts.capabilities ?? ["snapshots", "http-proxy", "move", "move-running"],
 				}),
 			}),
 		);
@@ -207,6 +223,7 @@ describe("migration placement rules", () => {
 			runtimes: string[];
 			capabilities: string[];
 			memoryBytes: bigint;
+			site: string;
 		}>,
 	): NodeView {
 		const res = create(ResourcesSchema, {
@@ -218,7 +235,7 @@ describe("migration placement rules", () => {
 			cpus: 8,
 			memoryBytes: over?.memoryBytes ?? 32n * 1024n * 1024n * 1024n,
 			runtimes: over?.runtimes ?? ["vm"],
-			capabilities: over?.capabilities ?? ["live-migrate"],
+			capabilities: over?.capabilities ?? ["move", "move-running"],
 		});
 		return {
 			node: create(NodeSchema, {
@@ -229,7 +246,11 @@ describe("migration placement rules", () => {
 				drainReason: over?.drainReason ?? "",
 				resources: res,
 			}),
-			hb: create(HeartbeatRequestSchema, { resources: res }),
+			hb: create(HeartbeatRequestSchema, {
+				resources: res,
+				cladefsIncarnation: 7n,
+				cladefsPeerSite: over?.site ?? "home",
+			}),
 			online: over?.online ?? true,
 			tunnelConnected: true,
 			bases: [],
@@ -289,7 +310,7 @@ describe("migration placement rules", () => {
 	});
 
 	it("says a command that is to run on needs hotbed-keep of the node it moves to, once it has it", () => {
-		const caps = ["live-migrate", "output-filter", "output-keep"];
+		const caps = ["move", "output-filter", "output-keep"];
 		// Whether it has used hotbed-keep or not: its script may yet.
 		for (const state of [
 			CommandState.RUNNING,
@@ -299,7 +320,7 @@ describe("migration placement rules", () => {
 		]) {
 			const live = create(CommandSchema, { id: "live", state });
 			expect(capabilitiesCommandsNeed([live], caps)).toEqual(["output-keep"]);
-			expect(capabilitiesCommandsNeed([live], ["live-migrate"])).toEqual([]);
+			expect(capabilitiesCommandsNeed([live], ["move"])).toEqual([]);
 		}
 		// One that ended has its output with the controller.
 		const ended = create(CommandSchema, {
@@ -319,9 +340,9 @@ describe("migration placement rules", () => {
 			live: true,
 			requiredCapabilities: ["output-filter"],
 		};
-		const old = makeView("n2", "old-worker", { capabilities: ["live-migrate"] });
+		const old = makeView("n2", "old-worker", { capabilities: ["move", "move-running"] });
 		const upgraded = makeView("n3", "new-worker", {
-			capabilities: ["live-migrate", "output-filter"],
+			capabilities: ["move", "move-running", "output-filter"],
 		});
 		expect(migrationTargetUnfit(old, opts)).toContain("does not support output-filter");
 		expect(migrationTargetUnfit(upgraded, opts)).toBe("");
@@ -330,7 +351,7 @@ describe("migration placement rules", () => {
 		expect(migrationTargetUnfit(old, { ...opts, requiredCapabilities: [] })).toBe("");
 	});
 
-	it("requires live-migrate capability and excludes draining targets", () => {
+	it("requires the capability to move and excludes draining targets", () => {
 		const src = makeView("n1", "src");
 		const old = makeView("n2", "old-worker", { capabilities: ["snapshots"] });
 		const draining = makeView("n3", "draining-box", { draining: true });
@@ -343,7 +364,7 @@ describe("migration placement rules", () => {
 				live: true,
 			}),
 		).toContain("does not support workspace migration yet");
-		// A different-arch/OS node (e.g. macOS arm64) without live-migrate must
+		// A different-arch/OS node (e.g. macOS arm64) without "move" must
 		// report its arch/OS mismatch rather than a misleading "worker upgrade pending".
 		const mac = makeView("n5", "mac", {
 			arch: "arm64",
@@ -375,6 +396,16 @@ describe("migration placement rules", () => {
 				live: true,
 			}).node.hostname,
 		).toBe("good-box");
+	});
+
+	it("moves to a node of another peer site too, but not to one whose cladefsd is down", () => {
+		const opts = { sourceNodeId: "n1", runtime: "vm", arch: "amd64", live: false };
+		// The site says which nodes are near each other, not which can hand cells over.
+		const away = makeView("n2", "away", { site: "cloud" });
+		const down = makeView("n3", "down");
+		down.hb!.cladefsIncarnation = 0n;
+		expect(migrationTargetUnfit(away, opts)).toBe("");
+		expect(migrationTargetUnfit(down, opts)).toContain("does not say that its cladefsd runs");
 	});
 
 	it("allows migration when speculative diskRoomBytes is negative while real disk is healthy, and refuses when disk-free holds", () => {
@@ -635,7 +666,8 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		const dstHost = `dst-${suffix}`;
 		const wsId = { value: "" };
 		const cmdId = { value: "" };
-		const tokens: { prepare?: bigint; freeze?: bigint; import?: bigint; abort?: bigint } = {};
+		let frozen = false;
+		const preCopied: string[] = []; // from where
 		const finalized: string[] = [];
 		const aborted: string[] = [];
 		let failImportOnce = false;
@@ -703,10 +735,15 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 						);
 						break;
 					}
+					case "/hotbed.v1.WorkspaceService/AllowWorkspacePreCopy":
+						reply(
+							AllowWorkspacePreCopyResponseSchema,
+							create(AllowWorkspacePreCopyResponseSchema, { cells: [{ cell: 7n }] }),
+						);
+						break;
 					case "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration": {
 						const req = fromBinary(PrepareWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
-						tokens.prepare = req.fencingToken;
-						tokens.freeze = undefined;
+						frozen = false;
 						reply(
 							PrepareWorkspaceMigrationResponseSchema,
 							create(PrepareWorkspaceMigrationResponseSchema, {
@@ -723,7 +760,8 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 					}
 					case "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration": {
 						const req = fromBinary(FreezeWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
-						tokens.freeze = req.fencingToken;
+						expect(req.target?.cladefsIncarnation).toBeGreaterThan(0n);
+						frozen = true;
 						reply(
 							FreezeWorkspaceMigrationResponseSchema,
 							create(FreezeWorkspaceMigrationResponseSchema, {
@@ -756,7 +794,7 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 					case "/hotbed.v1.WorkspaceService/ReadKeptLog": {
 						const req = fromBinary(ReadKeptLogRequestSchema, decodeBase64(msg.body));
 						const offset = Number(req.offset);
-						const size = tokens.freeze ? keptLog.length : keptAhead;
+						const size = frozen ? keptLog.length : keptAhead;
 						const nextOffset = Math.min(offset + 10, size);
 						reply(
 							ReadKeptLogResponseSchema,
@@ -788,7 +826,6 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 					}
 					case "/hotbed.v1.WorkspaceService/AbortWorkspaceMigration": {
 						const req = fromBinary(AbortWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
-						tokens.abort = req.fencingToken;
 						aborted.push(req.workspaceId);
 						reply(
 							AbortWorkspaceMigrationResponseSchema,
@@ -853,9 +890,16 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 						reply(WriteKeptLogResponseSchema, create(WriteKeptLogResponseSchema));
 						break;
 					}
+					case "/hotbed.v1.WorkspaceService/PreCopyWorkspace": {
+						const req = fromBinary(PreCopyWorkspaceRequestSchema, decodeBase64(msg.body));
+						expect(req.cells).toHaveLength(1);
+						preCopied.push(req.sourcePeerAddr);
+						reply(PreCopyWorkspaceResponseSchema, create(PreCopyWorkspaceResponseSchema));
+						break;
+					}
 					case "/hotbed.v1.WorkspaceService/ImportWorkspaceMigration": {
 						const req = fromBinary(ImportWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
-						tokens.import = req.fencingToken;
+						expect(req.sourcePeerAddr).toBe(`${srcHost}:9185`);
 						keptAtImport = new TextDecoder().decode(keptCopy);
 						if (failImportOnce) {
 							failImportOnce = false;
@@ -943,13 +987,12 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		});
 		expect(ran.id).toBeTruthy();
 
-		// 1. Target failure triggers AbortWorkspaceMigration with a strictly higher re-fencing token.
+		// 1. Target failure has the workspace go on on the source.
 		failImportOnce = true;
 		await expect(
 			clients.workspaces.migrateWorkspace({ workspaceId: created.id, targetNode: dstHost }),
 		).rejects.toThrow(/simulated target restore failure/);
 		expect(aborted).toEqual([created.id]);
-		expect(tokens.abort!).toBeGreaterThan(tokens.import!);
 		expect(finalized).toEqual([]);
 		const keptWhole = new TextDecoder().decode(keptLog);
 		expect(keptAtImport).toBe(keptWhole);
@@ -981,7 +1024,7 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		expect(migrated.targetNode).toBe(dstHost);
 		expect(migrated.live).toBe(true);
 		expect(migrated.commandsMoved).toBe(1);
-		expect(tokens.import!).toBeGreaterThan(tokens.freeze!);
+		expect(preCopied).toEqual([`${srcHost}:9185`, `${srcHost}:9185`]);
 		expect(finalized).toEqual([created.id]);
 		expect(keptAtImport).toBe(keptWhole);
 
@@ -1169,6 +1212,12 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 						}
 						break;
 					}
+					case "/hotbed.v1.WorkspaceService/PreCopyWorkspace": {
+						const req = fromBinary(PreCopyWorkspaceRequestSchema, decodeBase64(msg.body));
+						expect(req.cells).toHaveLength(1);
+						reply(PreCopyWorkspaceResponseSchema, create(PreCopyWorkspaceResponseSchema));
+						break;
+					}
 					case "/hotbed.v1.WorkspaceService/ImportWorkspaceMigration": {
 						if (failTargetImport) {
 							send({
@@ -1251,6 +1300,7 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 			await workerCluster.heartbeat(
 				create(HeartbeatRequestSchema, {
 					clusterId: joined.clusterId,
+					...cladefsOf(cloudNodeHostname),
 					resources: create(ResourcesSchema, {
 						arch: "amd64",
 						os: "linux",
@@ -1258,7 +1308,7 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 						cpus: 6,
 						memoryBytes: 32n * 1024n * 1024n * 1024n,
 						runtimes: ["vm"],
-						capabilities: ["snapshots", "http-proxy", "live-migrate"],
+						capabilities: ["snapshots", "http-proxy", "move", "move-running"],
 					}),
 				}),
 			);
@@ -1302,6 +1352,12 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 						);
 						break;
 					}
+					case "/hotbed.v1.WorkspaceService/AllowWorkspacePreCopy":
+						reply(
+							AllowWorkspacePreCopyResponseSchema,
+							create(AllowWorkspacePreCopyResponseSchema, { cells: [{ cell: 7n }] }),
+						);
+						break;
 					case "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration": {
 						const req = fromBinary(PrepareWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
 						reply(
@@ -1416,8 +1472,8 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		const dstHost = `rec-dst-${suffix}`;
 		let wsId = "";
 		const finalizedOnSrc: string[] = [];
-		const abortedOnSrc: Array<{ id: string; token: bigint }> = [];
-		let dstHasWorkspace = true;
+		const abortedOnSrc: string[] = [];
+		let moved = true;
 
 		const srcWorker = await joinAndConnectWorker(srcHost, {
 			onFrame(msg, send) {
@@ -1457,10 +1513,20 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 					}
 					case "/hotbed.v1.WorkspaceService/AbortWorkspaceMigration": {
 						const req = fromBinary(AbortWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
-						abortedOnSrc.push({ id: req.workspaceId, token: req.fencingToken });
+						abortedOnSrc.push(req.workspaceId);
 						ok(
 							AbortWorkspaceMigrationResponseSchema,
-							create(AbortWorkspaceMigrationResponseSchema),
+							create(AbortWorkspaceMigrationResponseSchema, { moved }),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration": {
+						const req = fromBinary(FreezeWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						ok(
+							FreezeWorkspaceMigrationResponseSchema,
+							create(FreezeWorkspaceMigrationResponseSchema, {
+								payload: { workspace: { id: req.workspaceId }, cells: [{ cell: 7n, moved: true }] },
+							}),
 						);
 						break;
 					}
@@ -1486,26 +1552,23 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 					send({ type: "rpc_end", id: msg.id });
 				};
 				switch (msg.procedure) {
-					case "/hotbed.v1.WorkspaceService/GetWorkspace":
-						if (!dstHasWorkspace) {
-							send({ type: "rpc_err", id: msg.id, code: "NOT_FOUND", message: "no workspace" });
-							return;
-						}
+					case "/hotbed.v1.WorkspaceService/ImportWorkspaceMigration": {
+						const req = fromBinary(ImportWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
 						ok(
-							WorkspaceSchema,
-							create(WorkspaceSchema, {
-								id: wsId,
-								project,
-								sessionId: sess.id,
-								nodeId: `node-${dstHost}`,
-								runtime: "vm",
-								state: WorkspaceState.IDLE,
+							ImportWorkspaceMigrationResponseSchema,
+							create(ImportWorkspaceMigrationResponseSchema, {
+								workspace: {
+									id: req.payload?.workspace?.id,
+									project,
+									sessionId: sess.id,
+									nodeId: `node-${dstHost}`,
+									runtime: "vm",
+									state: WorkspaceState.IDLE,
+								},
 							}),
 						);
 						break;
-					case "/hotbed.v1.WorkspaceService/ListCommands":
-						ok(ListCommandsResponseSchema, create(ListCommandsResponseSchema, { commands: [] }));
-						break;
+					}
 					default:
 						send({
 							type: "rpc_err",
@@ -1547,99 +1610,59 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 				return hasPendingMigrations(store.meta);
 			});
 
-		// Case 1 (#19914): DO reset during phase="importing" AFTER target imported wsId.
-		// Recovery must commit ownership to dst, finalize src, and clear pending journal.
-		dstHasWorkspace = true;
-		await seedPending({
-			workspaceId: wsId,
+		const ownerOf = (id: string) =>
+			runInDurableObject(stub, (instance: ControllerDO) =>
+				(
+					instance as unknown as { store: { workspaces: { ownerOf(id: string): string | null } } }
+				).store.workspaces.ownerOf(id),
+			);
+		const pendingOf = (
+			workspaceId: string,
+			sessionId: string,
+			phase: PendingMigrationRecord["phase"],
+		): PendingMigrationRecord => ({
+			workspaceId,
 			sourceId: srcWorker.nodeId,
 			sourceHost: srcHost,
 			targetId: dstWorker.nodeId,
 			targetHost: dstHost,
-			phase: "importing",
-			sessionId: sess.id,
+			phase,
+			sessionId,
 			startedAt: Date.now() - 2_000,
-			phaseAt: Date.now() - 1_000,
 		});
+
+		// Case 1 (#19914): DO reset AFTER the target took cells of wsId. Recovery
+		// must complete the move, commit ownership to dst and finalize src.
+		await seedPending(pendingOf(wsId, sess.id, "moving"));
 		await runMaint();
 		expect(await checkPending()).toBe(false);
+		expect(abortedOnSrc).toEqual([wsId]);
 		expect(finalizedOnSrc).toEqual([wsId]);
-		expect(abortedOnSrc).toEqual([]);
-		const gotAfterImport = await clients.workspaces.getWorkspace({ id: wsId });
-		expect(gotAfterImport.nodeId).toBe(dstWorker.nodeId);
+		expect(await ownerOf(wsId)).toBe(dstWorker.nodeId);
 
-		// Case 2: DO reset during phase="importing" where target does NOT have wsId yet:
-		// inside the 10s grace window, recovery must NOT abort source prematurely; once
-		// past the grace window, recovery re-fences and aborts source.
+		// Case 2: DO reset before that: the workspace stays on src.
 		const sess2 = await clients.sessions.startSession({ id: `s-rec2-${suffix}`, project });
 		const created2 = await clients.workspaces.createWorkspace({
 			sessionId: sess2.id,
 			placement: { node: srcHost, runtime: "vm" },
 		});
-		const wsId2 = created2.id;
-		dstHasWorkspace = false;
-		await seedPending({
-			workspaceId: wsId2,
-			sourceId: srcWorker.nodeId,
-			sourceHost: srcHost,
-			targetId: dstWorker.nodeId,
-			targetHost: dstHost,
-			phase: "importing",
-			sessionId: sess2.id,
-			startedAt: Date.now() - 2_000,
-			phaseAt: Date.now() - 1_000,
-		});
-		await runMaint();
-		expect(await checkPending()).toBe(true);
-		expect(abortedOnSrc).toEqual([]);
-
-		// Past 10s grace -> re-fence and abort source.
-		await seedPending({
-			workspaceId: wsId2,
-			sourceId: srcWorker.nodeId,
-			sourceHost: srcHost,
-			targetId: dstWorker.nodeId,
-			targetHost: dstHost,
-			phase: "importing",
-			sessionId: sess2.id,
-			startedAt: Date.now() - 20_000,
-			phaseAt: Date.now() - 15_000,
-		});
+		moved = false;
+		await seedPending(pendingOf(created2.id, sess2.id, "moving"));
 		await runMaint();
 		expect(await checkPending()).toBe(false);
-		expect(abortedOnSrc).toHaveLength(1);
-		expect(abortedOnSrc[0].id).toBe(wsId2);
-		expect(abortedOnSrc[0].token).toBeGreaterThan(0n);
+		expect(abortedOnSrc).toEqual([wsId, created2.id]);
+		expect(finalizedOnSrc).toEqual([wsId]);
+		expect(await ownerOf(created2.id)).toBe(srcWorker.nodeId);
 
 		// Case 3: DO reset during phase="finalizing" -> retries FinalizeWorkspaceMigration.
-		await seedPending({
-			workspaceId: wsId,
-			sourceId: srcWorker.nodeId,
-			sourceHost: srcHost,
-			targetId: dstWorker.nodeId,
-			targetHost: dstHost,
-			phase: "finalizing",
-			sessionId: sess.id,
-			startedAt: Date.now() - 5_000,
-			phaseAt: Date.now() - 4_000,
-		});
+		await seedPending(pendingOf(wsId, sess.id, "finalizing"));
 		await runMaint();
 		expect(await checkPending()).toBe(false);
 		expect(finalizedOnSrc).toEqual([wsId, wsId]);
 
 		// Case 4: An actively running in-flight migration in activeMigrations must
 		// NOT block runMaintenance() (otherwise slow pre-copies trip the 45s step timeout).
-		await seedPending({
-			workspaceId: wsId,
-			sourceId: srcWorker.nodeId,
-			sourceHost: srcHost,
-			targetId: dstWorker.nodeId,
-			targetHost: dstHost,
-			phase: "preparing",
-			sessionId: sess.id,
-			startedAt: Date.now(),
-			phaseAt: Date.now(),
-		});
+		await seedPending(pendingOf(wsId, sess.id, "moving"));
 		let releaseInFlight!: () => void;
 		const inFlightPromise = new Promise<void>((resolve) => {
 			releaseInFlight = resolve;
@@ -1699,7 +1722,6 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 					phase: "finalizing",
 					sessionId: "s-hung",
 					startedAt: nowMs - 5_000,
-					phaseAt: nowMs - 4_000,
 				},
 				"ws-fast": {
 					workspaceId: "ws-fast",
@@ -1710,7 +1732,6 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 					phase: "finalizing",
 					sessionId: "s-fast",
 					startedAt: nowMs - 5_000,
-					phaseAt: nowMs - 4_000,
 				},
 			}),
 		);
@@ -1740,7 +1761,9 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 				daemonLogs: {
 					log: () => {},
 				},
+				fleet: { tryGetActive: () => ({}) },
 			},
+			waitUntil: () => {},
 			tunnel: {
 				isConnected: () => true,
 				callUnary: (
@@ -1795,13 +1818,14 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 			node: create(NodeSchema, { id, hostname, online: true }),
 			online: true,
 			hb: create(HeartbeatRequestSchema, {
+				...cladefsOf(hostname),
 				resources: create(ResourcesSchema, {
 					arch: "amd64",
 					os: "linux",
 					cpus: 16,
 					memoryBytes: BigInt(32 * 1024 ** 3),
 					runtimes: ["vm"],
-					capabilities: ["cold-migrate", "live-migrate"],
+					capabilities: ["move", "move-running"],
 				}),
 			}),
 			workspaces: workspaces as never,
@@ -1868,6 +1892,12 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 								liveCommands: 0,
 							}),
 						);
+					}
+					if (proc === "/hotbed.v1.WorkspaceService/AllowWorkspacePreCopy") {
+						return Promise.resolve(create(AllowWorkspacePreCopyResponseSchema));
+					}
+					if (proc === "/hotbed.v1.WorkspaceService/PreCopyWorkspace") {
+						return Promise.resolve(create(PreCopyWorkspaceResponseSchema));
 					}
 					if (proc === "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration") {
 						return Promise.reject(new Error("stop after verifying coldOnly on Freeze"));

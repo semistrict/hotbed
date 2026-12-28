@@ -236,7 +236,7 @@ func (e *Engine) ReadKeptLog(req *pb.ReadKeptLogRequest) (*pb.ReadKeptLogRespons
 		return nil, api.Errorf(api.CodeConflict, "command %s is not moving to another worker", req.CommandId)
 	}
 	w.migratingSince = e.now() // the move goes on (reapStaleMigrations)
-	complete := w.migrationFrozen && !w.migrationOp
+	complete := w.migrationFrozen && w.migrationOps == 0
 	e.mu.Unlock()
 
 	f, err := os.Open(path)
@@ -273,7 +273,9 @@ func (e *Engine) WriteKeptLog(req *pb.WriteKeptLogRequest) (*pb.WriteKeptLogResp
 	_, here := e.commands[req.CommandId]
 	e.mu.Unlock()
 	if here {
-		return nil, api.Errorf(api.CodeConflict, "command %s is on this worker already", req.CommandId)
+		// Its workspace was imported with the whole of it, and the move is
+		// gone through again as the controller never heard so.
+		return &pb.WriteKeptLogResponse{}, nil
 	}
 	if err := cmdlog.AppendChunks(cmdlog.KeptPath(path), req.Chunks); err != nil {
 		return nil, fmt.Errorf("copy command %s's kept log: %w", req.CommandId, err)

@@ -75,8 +75,14 @@ type WorkspaceRecord struct {
 	// R2 (sync + drop local copy instead of deleting) if the workspace is
 	// released or fails before capture completes.
 	PreserveCaptureCell bool `protobuf:"varint,18,opt,name=preserve_capture_cell,json=preserveCaptureCell,proto3" json:"preserve_capture_cell,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// The plans for its cells while it moves to another node, from before the
+	// first is used until the move is over, so that a worker that restarts can
+	// still end it.
+	Move []*CellMove `protobuf:"bytes,19,rep,name=move,proto3" json:"move,omitempty"`
+	// Its VM, while that has no process.
+	Suspended     *SuspendedVM `protobuf:"bytes,20,opt,name=suspended,proto3" json:"suspended,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkspaceRecord) Reset() {
@@ -233,6 +239,20 @@ func (x *WorkspaceRecord) GetPreserveCaptureCell() bool {
 		return x.PreserveCaptureCell
 	}
 	return false
+}
+
+func (x *WorkspaceRecord) GetMove() []*CellMove {
+	if x != nil {
+		return x.Move
+	}
+	return nil
+}
+
+func (x *WorkspaceRecord) GetSuspended() *SuspendedVM {
+	if x != nil {
+		return x.Suspended
+	}
+	return nil
 }
 
 type CommandRecord struct {
@@ -670,7 +690,7 @@ var File_hotbed_v1_worker_proto protoreflect.FileDescriptor
 
 const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\xa1\b\n" +
+	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\x80\t\n" +
 	"\x0fWorkspaceRecord\x122\n" +
 	"\tworkspace\x18\x01 \x01(\v2\x14.hotbed.v1.WorkspaceR\tworkspace\x12\x16\n" +
 	"\x06volume\x18\x02 \x01(\tR\x06volume\x12#\n" +
@@ -693,7 +713,9 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x12failed_step_hashes\x18\x0f \x03(\v20.hotbed.v1.WorkspaceRecord.FailedStepHashesEntryR\x10failedStepHashes\x12;\n" +
 	"\aprepare\x18\x10 \x01(\v2!.hotbed.v1.CreateWorkspaceRequestR\aprepare\x12Q\n" +
 	"\rprepare_heads\x18\x11 \x03(\v2,.hotbed.v1.WorkspaceRecord.PrepareHeadsEntryR\fprepareHeads\x122\n" +
-	"\x15preserve_capture_cell\x18\x12 \x01(\bR\x13preserveCaptureCell\x1a=\n" +
+	"\x15preserve_capture_cell\x18\x12 \x01(\bR\x13preserveCaptureCell\x12'\n" +
+	"\x04move\x18\x13 \x03(\v2\x13.hotbed.v1.CellMoveR\x04move\x124\n" +
+	"\tsuspended\x18\x14 \x01(\v2\x16.hotbed.v1.SuspendedVMR\tsuspended\x1a=\n" +
 	"\x0fStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aC\n" +
@@ -783,10 +805,12 @@ var file_hotbed_v1_worker_proto_goTypes = []any{
 	nil,                            // 7: hotbed.v1.BaseBuildRecord.HeadsEntry
 	(*Workspace)(nil),              // 8: hotbed.v1.Workspace
 	(*CreateWorkspaceRequest)(nil), // 9: hotbed.v1.CreateWorkspaceRequest
-	(*Command)(nil),                // 10: hotbed.v1.Command
-	(*KeptState)(nil),              // 11: hotbed.v1.KeptState
-	(*HostedProject)(nil),          // 12: hotbed.v1.HostedProject
-	(*CladefsCell)(nil),            // 13: hotbed.v1.CladefsCell
+	(*CellMove)(nil),               // 10: hotbed.v1.CellMove
+	(*SuspendedVM)(nil),            // 11: hotbed.v1.SuspendedVM
+	(*Command)(nil),                // 12: hotbed.v1.Command
+	(*KeptState)(nil),              // 13: hotbed.v1.KeptState
+	(*HostedProject)(nil),          // 14: hotbed.v1.HostedProject
+	(*CladefsCell)(nil),            // 15: hotbed.v1.CladefsCell
 }
 var file_hotbed_v1_worker_proto_depIdxs = []int32{
 	8,  // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
@@ -794,17 +818,19 @@ var file_hotbed_v1_worker_proto_depIdxs = []int32{
 	4,  // 2: hotbed.v1.WorkspaceRecord.failed_step_hashes:type_name -> hotbed.v1.WorkspaceRecord.FailedStepHashesEntry
 	9,  // 3: hotbed.v1.WorkspaceRecord.prepare:type_name -> hotbed.v1.CreateWorkspaceRequest
 	5,  // 4: hotbed.v1.WorkspaceRecord.prepare_heads:type_name -> hotbed.v1.WorkspaceRecord.PrepareHeadsEntry
-	10, // 5: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
-	6,  // 6: hotbed.v1.CommandRecord.setup_step_hashes:type_name -> hotbed.v1.CommandRecord.SetupStepHashesEntry
-	11, // 7: hotbed.v1.CommandRecord.kept_state:type_name -> hotbed.v1.KeptState
-	12, // 8: hotbed.v1.BaseBuildRecord.project:type_name -> hotbed.v1.HostedProject
-	7,  // 9: hotbed.v1.BaseBuildRecord.heads:type_name -> hotbed.v1.BaseBuildRecord.HeadsEntry
-	13, // 10: hotbed.v1.BaseBuildRecord.cell:type_name -> hotbed.v1.CladefsCell
-	11, // [11:11] is the sub-list for method output_type
-	11, // [11:11] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	10, // 5: hotbed.v1.WorkspaceRecord.move:type_name -> hotbed.v1.CellMove
+	11, // 6: hotbed.v1.WorkspaceRecord.suspended:type_name -> hotbed.v1.SuspendedVM
+	12, // 7: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
+	6,  // 8: hotbed.v1.CommandRecord.setup_step_hashes:type_name -> hotbed.v1.CommandRecord.SetupStepHashesEntry
+	13, // 9: hotbed.v1.CommandRecord.kept_state:type_name -> hotbed.v1.KeptState
+	14, // 10: hotbed.v1.BaseBuildRecord.project:type_name -> hotbed.v1.HostedProject
+	7,  // 11: hotbed.v1.BaseBuildRecord.heads:type_name -> hotbed.v1.BaseBuildRecord.HeadsEntry
+	15, // 12: hotbed.v1.BaseBuildRecord.cell:type_name -> hotbed.v1.CladefsCell
+	13, // [13:13] is the sub-list for method output_type
+	13, // [13:13] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_hotbed_v1_worker_proto_init() }

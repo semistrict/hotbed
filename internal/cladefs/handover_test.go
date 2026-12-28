@@ -38,3 +38,39 @@ func TestNewHandoverWantsTwoHosts(t *testing.T) {
 		}
 	}
 }
+
+func TestNewBucketHandoverWantsAHigherPlacement(t *testing.T) {
+	cell := CellRef{Tenant: 1, Cell: 2}
+	h, err := NewBucketHandover(cell, 3, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.plan().GetCells()[0]; got.GetSourceToken() != 3 || got.GetTargetToken() != 4 || got.GetSourceIncarnation() != 0 || got.GetTargetIncarnation() != 0 {
+		t.Errorf("the plan names %v, want the placements 3 and 4 and no hosts", got)
+	}
+	for _, tokens := range [][2]uint64{{4, 4}, {4, 3}, {4, 0}, {0, 0}} {
+		if h, err := NewBucketHandover(cell, tokens[0], tokens[1]); err == nil {
+			t.Errorf("planned a %v", h)
+		}
+	}
+}
+
+func TestHandoverValidateRefusesWhatIsNoPlan(t *testing.T) {
+	good, err := NewHandover(CellRef{Tenant: 1, Cell: 2}, 3, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, spoil := range map[string]func(*Handover){
+		"no cell":                func(h *Handover) { h.Cell = 0 },
+		"no secret":              func(h *Handover) { h.Secret = nil },
+		"a short secret":         func(h *Handover) { h.Secret = h.Secret[:31] },
+		"both hosts and tokens":  func(h *Handover) { h.SourceToken, h.TargetToken = 5, 6 },
+		"neither host nor token": func(h *Handover) { h.Source, h.Target = 0, 0 },
+	} {
+		h := good
+		spoil(&h)
+		if err := h.Validate(); err == nil {
+			t.Errorf("%s: took it for a plan: %v", name, h)
+		}
+	}
+}

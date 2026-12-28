@@ -82,49 +82,43 @@ type Booted struct {
 	CPUTemplate string
 }
 
-// PersistedMemory describes a guest memory cell version captured by
-// SnapshotMachine when persisting through cladefsd's ServeMemory backend.
-type PersistedMemory struct {
-	Tenant    uint64 `json:"tenant"`
-	Cell      uint64 `json:"cell"`
-	Version   uint64 `json:"version"`
-	Committed uint64 `json:"committed,omitempty"`
-	Ephemeral bool   `json:"ephemeral"`
-	Error     string `json:"error,omitempty"`
+// SuspendedVM is a VM without its process: what Manager.Suspend leaves of one,
+// for Manager.Resume to go on from, on this host or on one that its cells were
+// handed over to. Its memory is in MemoryCell, which is the holder's to delete,
+// and goes with the disk as it was: once the disk is written to again, it is of
+// no use.
+type SuspendedVM struct {
+	State       []byte // the VMM's, of the CPUs and devices
+	MemoryCell  string // TENANT/CELL
+	VCPUs       int
+	MemMiB      int
+	CPUTemplate string
 }
 
-// FrozenVMState is the state captured by LiveMigrator.FreezeForMigration while
-// the source VM remains paused for abort-safe live migration.
-type FrozenVMState struct {
-	VMStateBytes []byte
-	Memory       PersistedMemory
-}
-
-// RestoreSpec describes a live-migrated VM to restore on a target node.
-type RestoreSpec struct {
+// ResumeSpec is a suspended VM to go on with, and the disk it goes on on.
+type ResumeSpec struct {
+	SuspendedVM
 	ID            string
-	CellHostPath  string // taken TENANT/CELL disk cell on the target node
+	CellHostPath  string // its disk cell, TENANT/CELL
 	CladefsVMSock string
-	VMStateBytes  []byte
-	MemTenant     uint64
-	MemCell       uint64
-	MemVersion    uint64
-	VCPUs         int
-	MemMiB        int
-	CPUTemplate   string
 	DisableNet    bool
 }
 
-// LiveMigrator is an optional VMM capability supporting live VM migration via
-// machined's snapshot/restore RPCs and cladefs shared-bucket cells.
-type LiveMigrator interface {
-	SupportsLiveMigration(cfg Config) bool
-	PromoteMemoryCell(ctx context.Context, cellID string, token uint64) error
-	SyncMemoryCell(ctx context.Context, cellID string) error
-	PreCopySnapshot(ctx context.Context, m Machine, b Booted) (PersistedMemory, error)
-	FreezeForMigration(ctx context.Context, m Machine, b Booted) (FrozenVMState, error)
-	AbortFrozenMigration(ctx context.Context, m Machine, b Booted) error
-	RestoreMigrated(ctx context.Context, m Machine, spec RestoreSpec, cfg Config) (Booted, error)
+// Suspender is an optional VMM capability: to keep a VM's CPUs and memory
+// without its process, in a cladefs memory cell, and go on from them.
+type Suspender interface {
+	CanSuspend(cfg Config) bool
+	// SaveMemory writes the running VM's memory to its cell, pausing it
+	// meanwhile, so that Suspend has only what changed since to write.
+	SaveMemory(ctx context.Context, m Machine) error
+	// Suspend pauses the VM, writes its memory to its cell and returns the
+	// rest of its state. The VM runs on if it fails, and stays paused if not:
+	// Stop ends it then, or Unsuspend has it run on.
+	Suspend(ctx context.Context, m Machine) (state []byte, err error)
+	Unsuspend(ctx context.Context, m Machine) error
+	// Resume starts a process for the VM that spec says and has it run on. It
+	// deletes nothing of spec's if it fails.
+	Resume(ctx context.Context, m Machine, spec ResumeSpec, cfg Config) (Booted, error)
 }
 
 // MemoryCellStore creates, serves, and deletes standalone ephemeral cladefs
@@ -133,13 +127,4 @@ type MemoryCellStore interface {
 	CreateMemoryCell(ctx context.Context, memBytes uint64) (cellID string, err error)
 	ServeMemoryCell(ctx context.Context, cellID, socketPath string, connectDeadline time.Duration) error
 	DeleteMemoryCell(ctx context.Context, cellID string) error
-}
-
-// MemoryCellMigrator extends MemoryCellStore with bucket promotion, sync, and
-// version forking for cross-node live VM migration.
-type MemoryCellMigrator interface {
-	MemoryCellStore
-	PromoteMemoryCell(ctx context.Context, cellID string, token uint64) error
-	SyncMemoryCell(ctx context.Context, cellID string) error
-	ForkMemoryVersion(ctx context.Context, tenant, cell, version uint64) (cellID string, err error)
 }

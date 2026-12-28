@@ -6,6 +6,8 @@ import { ErrorCode, hotbedError, type HotbedError } from "../src/errors.ts";
 import { CIMemoryQueue } from "../src/placement.ts";
 import {
 	AbortWorkspaceMigrationResponseSchema,
+	AllowWorkspacePreCopyResponseSchema,
+	PreCopyWorkspaceResponseSchema,
 	AdmissionSchema,
 	AdmissionSignalSchema,
 	CladefsCellSchema,
@@ -102,6 +104,13 @@ function deferred() {
 	const promise = new Promise<{ ws?: Workspace; err?: unknown }>((r) => (resolve = r));
 	return { promise, resolve };
 }
+
+/** What a worker's heartbeat says of its cladefsd, for cells to move from it and to it. */
+const movable = {
+	cladefsIncarnation: 7n,
+	cladefsPeerAddr: "10.0.0.7:9185",
+	cladefsPeerSite: "home",
+};
 
 describe("discardRacedWorkspace", () => {
 	it("aborts the loser and releases what it made as background work the response does not wait for", async () => {
@@ -1888,13 +1897,14 @@ describe("session and command listing skip tunnel polls for released workspaces 
 			online: true,
 			tunnelConnected: true,
 			hb: create(HeartbeatRequestSchema, {
+				...movable,
 				resources: create(ResourcesSchema, {
 					os: "linux",
 					arch: "amd64",
 					cpus,
 					memoryBytes: ramGiB * GiB,
 					runtimes: ["vm"],
-					capabilities: ["cold-migrate", "live-migrate"],
+					capabilities: ["move", "move-running"],
 				}),
 				usage: create(NodeUsageSchema, { cpuBusy }),
 			}),
@@ -1958,11 +1968,16 @@ describe("session and command listing skip tunnel polls for released workspaces 
 					if (proc.endsWith("/AbortWorkspaceMigration")) {
 						return create(AbortWorkspaceMigrationResponseSchema, {});
 					}
+					if (proc.endsWith("/AllowWorkspacePreCopy")) {
+						return create(AllowWorkspacePreCopyResponseSchema);
+					}
+					if (proc.endsWith("/PreCopyWorkspace")) {
+						return create(PreCopyWorkspaceResponseSchema);
+					}
 					if (proc.endsWith("/FreezeWorkspaceMigration")) {
 						return create(FreezeWorkspaceMigrationResponseSchema, {
 							payload: create(MigrationPayloadSchema, {
 								workspace: wsProto,
-								diskCell: create(CladefsCellSchema, { tenant: 1n, cell: 42n, arch: "amd64" }),
 							}),
 						});
 					}
@@ -2007,8 +2022,9 @@ describe("session and command listing skip tunnel polls for released workspaces 
 							online: true,
 						}),
 						hb: create(HeartbeatRequestSchema, {
+							...movable,
 							resources: create(ResourcesSchema, {
-								capabilities: ["cold-migrate", "live-migrate"],
+								capabilities: ["move", "move-running"],
 							}),
 						}),
 					}),
@@ -2064,6 +2080,8 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		expect(moved.placement?.reason).toContain("moved workspace ws-mobile from ubu2 to vultr");
 		expect(rpcLog.map((r) => `${r.node}:${r.proc.split("/").pop()}`)).toEqual([
 			"n-ubu2:PrepareWorkspaceMigration",
+			"n-ubu2:AllowWorkspacePreCopy",
+			"n-vultr:PreCopyWorkspace",
 			"n-ubu2:FreezeWorkspaceMigration",
 			"n-vultr:ImportWorkspaceMigration",
 			"n-ubu2:FinalizeWorkspaceMigration",
@@ -2214,13 +2232,14 @@ describe("session and command listing skip tunnel polls for released workspaces 
 			online: true,
 			tunnelConnected: true,
 			hb: create(HeartbeatRequestSchema, {
+				...movable,
 				resources: create(ResourcesSchema, {
 					os: "linux",
 					arch: "amd64",
 					cpus,
 					memoryBytes: 16n << 30n,
 					runtimes: ["vm"],
-					capabilities: ["cold-migrate", "live-migrate"],
+					capabilities: ["move", "move-running"],
 				}),
 				usage: create(NodeUsageSchema, { cpuBusy }),
 			}),
@@ -2358,6 +2377,12 @@ describe("session and command listing skip tunnel polls for released workspaces 
 					if (proc.endsWith("/AbortWorkspaceMigration")) {
 						return create(AbortWorkspaceMigrationResponseSchema, {});
 					}
+					if (proc.endsWith("/AllowWorkspacePreCopy")) {
+						return create(AllowWorkspacePreCopyResponseSchema);
+					}
+					if (proc.endsWith("/PreCopyWorkspace")) {
+						return create(PreCopyWorkspaceResponseSchema);
+					}
 					if (proc.endsWith("/FreezeWorkspaceMigration")) {
 						if (holdMigrationFreeze) {
 							freezeEntered();
@@ -2368,7 +2393,6 @@ describe("session and command listing skip tunnel polls for released workspaces 
 						return create(FreezeWorkspaceMigrationResponseSchema, {
 							payload: create(MigrationPayloadSchema, {
 								workspace: wsProto,
-								diskCell: create(CladefsCellSchema, { tenant: 1n, cell: 42n, arch: "amd64" }),
 								commands: freezeReturnsLateCommand
 									? [
 											create(MigratedCommandSchema, {
@@ -2421,8 +2445,9 @@ describe("session and command listing skip tunnel polls for released workspaces 
 							online: true,
 						}),
 						hb: create(HeartbeatRequestSchema, {
+							...movable,
 							resources: create(ResourcesSchema, {
-								capabilities: ["cold-migrate", "live-migrate"],
+								capabilities: ["move", "move-running"],
 							}),
 						}),
 					}),
@@ -2622,19 +2647,20 @@ describe("session and command listing skip tunnel polls for released workspaces 
 					cpus,
 					memoryBytes: ramGiB * GiB,
 					runtimes: ["vm"],
-					capabilities: ["cold-migrate", "live-migrate"],
+					capabilities: ["move", "move-running"],
 				}),
 			}),
 			online,
 			tunnelConnected,
 			hb: create(HeartbeatRequestSchema, {
+				...movable,
 				resources: create(ResourcesSchema, {
 					arch: "amd64",
 					os: "linux",
 					cpus,
 					memoryBytes: ramGiB * GiB,
 					runtimes: ["vm"],
-					capabilities: ["cold-migrate", "live-migrate"],
+					capabilities: ["move", "move-running"],
 				}),
 				usage: create(NodeUsageSchema, { cpuBusy: 0.05, memoryUsedBytes: 1n * GiB }),
 			}),
@@ -2687,11 +2713,16 @@ describe("session and command listing skip tunnel polls for released workspaces 
 							hasLiveVm: false,
 						});
 					}
+					if (proc.endsWith("/AllowWorkspacePreCopy")) {
+						return create(AllowWorkspacePreCopyResponseSchema);
+					}
+					if (proc.endsWith("/PreCopyWorkspace")) {
+						return create(PreCopyWorkspaceResponseSchema);
+					}
 					if (proc.endsWith("/FreezeWorkspaceMigration")) {
 						return create(FreezeWorkspaceMigrationResponseSchema, {
 							payload: create(MigrationPayloadSchema, {
 								workspace: wsProto,
-								diskCell: create(CladefsCellSchema, { tenant: 1n, cell: 77n, arch: "amd64" }),
 							}),
 						});
 					}
@@ -2740,8 +2771,9 @@ describe("session and command listing skip tunnel polls for released workspaces 
 							online: id === "n-vultr" ? vultrOnline : ubu2Online,
 						}),
 						hb: create(HeartbeatRequestSchema, {
+							...movable,
 							resources: create(ResourcesSchema, {
-								capabilities: ["cold-migrate", "live-migrate"],
+								capabilities: ["move", "move-running"],
 							}),
 						}),
 					}),

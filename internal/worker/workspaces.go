@@ -454,6 +454,11 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 			e.mu.Unlock()
 			return api.Errorf(api.CodeNotFound, "no workspace %s on this node", id)
 		}
+		if err := w.cutOver(); err != nil {
+			// Some of its cells may be another node's by now.
+			e.mu.Unlock()
+			return err
+		}
 		if w.releasing {
 			done := w.releaseDone
 			e.mu.Unlock()

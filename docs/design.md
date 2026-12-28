@@ -371,6 +371,20 @@ while `host`-runtime workspaces run directly on macOS.
   that is uploaded, and publishes the copy as the project's new shared base in the background (or on demand via `hotbed workspace capture` /
   `--capture-base`). Workspaces also support durable CladeFS snapshots (`hotbed workspace snapshot`)
   and live VM migration across compatible nodes (`hotbed workspace migrate`, `hotbed node drain`).
+- **Moving a workspace.** A workspace moves by cladefs's hand-over (`internal/cladefs/handover.go`):
+  the target's `cladefsd` copies the disk's cell, and a running VM's memory cell, straight from the
+  source's, at the peer address the source has (`cladefs_peer_addr`); without one its workspaces
+  stay, as none goes through the bucket instead. cladefs hands cells over only within one
+  `[peers].site`, which is therefore the same on every node (`hostunit.CladefsSite`); hotbed's own
+  `cladefs_peer_site` only makes moves between nodes far apart cost more. The source worker makes
+  the plans, whose secrets are never logged, and keeps them with the workspace until the move is
+  settled. The controller leads (`cf-controller/src/services/workspace-move.ts`): prepare on the
+  source; copy ahead while the VM runs on; freeze, which suspends the VM and offers the cells;
+  import on the target; commit; finalize, which removes the source's old copies. When a step fails,
+  the source is asked to abort, and its answer alone decides: either the workspace is the source's
+  again, or a cell has already moved and the move only goes forward. While no answer comes, the move
+  stays pending and the workspace takes no new work, so that it never runs on two nodes. A VM that
+  cannot resume on the target is moved back.
 - **Shared base rootfs image (`internal/baseimage`).** Each worker pulls a minimal Debian OCI
   rootfs (`public.ecr.aws/debian/debian:trixie-slim`) for its architecture, provisions it once with
   core build utilities (`git`, `gh`, `curl`, `build-essential`, `pkg-config`, `python3`), compiler

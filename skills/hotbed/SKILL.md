@@ -475,7 +475,8 @@ base64 -d | tar x`): a run's output is for reading, and is cut at `--max-output`
   and `hotbed workspace snapshot-rm ID` list, inspect, and delete durable workspace snapshots.
 - `hotbed workspace migrate [WS_ID] [--to NODE]` live-migrates a workspace — including its running
   VM, live jobs, and sandboxes — from its current node to another compatible node (or lets the
-  controller pick when `--to` is omitted).
+  controller pick when `--to` is omitted). The target copies it straight from its node, which needs
+  a peer address (`cladefs_peer_addr`) for that.
 - `hotbed node drain NODE [--to TARGET] [--reason TEXT] [--no-cordon]` cordons any node (bare-metal
   or cloud) so no new work is placed on it and live-migrates all active workspaces off it;
   `hotbed node uncordon NODE` re-enables placement on it. `hotbed cloud destroy HOST` automatically

@@ -45,6 +45,8 @@ var nodeProtocol = []string{
 	"/hotbed.v1.WorkspaceService/RelayCloudRequest",
 	// Controller-to-worker RPCs: orchestrated by WorkspaceService.MigrateWorkspace and ClusterService.DrainNode.
 	"/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration",
+	"/hotbed.v1.WorkspaceService/AllowWorkspacePreCopy",
+	"/hotbed.v1.WorkspaceService/PreCopyWorkspace",
 	"/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration",
 	"/hotbed.v1.WorkspaceService/ImportWorkspaceMigration",
 	"/hotbed.v1.WorkspaceService/FinalizeWorkspaceMigration",

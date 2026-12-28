@@ -58,6 +58,12 @@ message WorkspaceRecord {
   // R2 (sync + drop local copy instead of deleting) if the workspace is
   // released or fails before capture completes.
   bool preserve_capture_cell = 18;
+  // The plans for its cells while it moves to another node, from before the
+  // first is used until the move is over, so that a worker that restarts can
+  // still end it.
+  repeated CellMove move = 19;
+  // Its VM, while that has no process.
+  SuspendedVM suspended = 20;
 }
 
 message CommandRecord {

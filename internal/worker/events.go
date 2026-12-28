@@ -107,14 +107,15 @@ func (e *Engine) saveBase(b *pb.Base, ch change) {
 }
 
 // saveWorkspace records a workspace's new state. Call with e.mu held.
-func (e *Engine) saveWorkspace(w *workspace, ch change) {
+func (e *Engine) saveWorkspace(w *workspace, ch change) (saved bool) {
 	ev := e.newEvent(ch)
 	ev.Change = &pb.Event_Workspace{Workspace: &pb.WorkspaceChange{What: ch.what, Workspace: clone(w.ws()), Detail: ch.detail}}
-	e.write("workspace", w.ws().Id, w.rec, ev)
+	saved = e.write("workspace", w.ws().Id, w.rec, ev)
 	if ev.Seq > 0 && w.ws().CreatedSeq == 0 {
 		w.ws().NodeEpoch = e.db.epoch
 		w.ws().CreatedSeq = ev.Seq
 	}
+	return saved
 }
 
 // saveCommand records a command's new state. Call with e.mu held.
@@ -242,8 +243,9 @@ func (e *Engine) isDirty() bool { return e.dirtyGen != e.savedGen }
 // write commits a record (nil deletes it) with its event, wakes whoever
 // watches the engine, and has the event pushed soon. Call with e.mu held:
 // events are numbered in the order the engine made the changes.
-func (e *Engine) write(kind, id string, rec proto.Message, ev *pb.Event) {
-	if err := e.db.commit(kind, id, rec, ev); err != nil {
+func (e *Engine) write(kind, id string, rec proto.Message, ev *pb.Event) (saved bool) {
+	err := e.db.commit(kind, id, rec, ev)
+	if err != nil {
 		// Neither the record nor its event is written (a full disk): the
 		// controller gets the state as the engine has it instead.
 		slog.Error("save "+kind, kind, id, "err", err)
@@ -251,6 +253,7 @@ func (e *Engine) write(kind, id string, rec proto.Message, ev *pb.Event) {
 	}
 	e.notify()
 	e.changed()
+	return err == nil
 }
 
 // Epoch names the worker's database.

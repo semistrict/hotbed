@@ -32,25 +32,21 @@ import (
 )
 
 type strictVMCladefsClient struct {
-	cladefsdv1.CladefsdClient
-	mu              sync.Mutex
-	cells           map[uint64]bool
-	activePromos    map[uint64]bool
-	cellTokens      map[uint64]uint64
-	cellOwn         map[uint64]uint64
-	cellCharged     map[uint64]uint64
-	daemonToken     uint64
-	forkReqs        []*cladefsdv1.ForkCellRequest
-	createReqs      []*cladefsdv1.CreateCellRequest
-	preparePromoReq []*cladefsdv1.PrepareEphemeralPromotionRequest
-	abortPromoReqs  []*cladefsdv1.AbortEphemeralPromotionRequest
-	promoteReqs     []*cladefsdv1.PromoteEphemeralCellRequest
-	versionReqs     []*cladefsdv1.MakeVersionRequest
-	deleted         []uint64
-	dropped         []uint64
-	nextCellID      uint64
-	nextVersion     uint64
-	forkHook        func(context.Context, *cladefsdv1.ForkCellRequest) error
+	fakeHandovers
+	mu          sync.Mutex
+	cells       map[uint64]bool
+	cellTokens  map[uint64]uint64
+	cellOwn     map[uint64]uint64
+	cellCharged map[uint64]uint64
+	daemonToken uint64
+	forkReqs    []*cladefsdv1.ForkCellRequest
+	createReqs  []*cladefsdv1.CreateCellRequest
+	versionReqs []*cladefsdv1.MakeVersionRequest
+	deleted     []uint64
+	dropped     []uint64
+	nextCellID  uint64
+	nextVersion uint64
+	forkHook    func(context.Context, *cladefsdv1.ForkCellRequest) error
 	// createHook, versionHook and dropHook, when set, run before CreateCell,
 	// MakeVersion and DropCell; an error they return is the call's.
 	createHook  func(context.Context, *cladefsdv1.CreateCellRequest) error
@@ -60,11 +56,10 @@ type strictVMCladefsClient struct {
 
 func newStrictVMCladefsClient() *strictVMCladefsClient {
 	return &strictVMCladefsClient{
-		cells:        map[uint64]bool{},
-		activePromos: map[uint64]bool{},
-		cellTokens:   map[uint64]uint64{},
-		daemonToken:  1,
-		nextCellID:   10,
+		cells:       map[uint64]bool{},
+		cellTokens:  map[uint64]uint64{},
+		daemonToken: 1,
+		nextCellID:  10,
 	}
 }
 
@@ -135,47 +130,9 @@ func (c *strictVMCladefsClient) MakeVersion(ctx context.Context, req *cladefsdv1
 	return &cladefsdv1.MakeVersionResponse{Version: c.nextVersion}, nil
 }
 
-func (c *strictVMCladefsClient) PrepareEphemeralPromotion(_ context.Context, req *cladefsdv1.PrepareEphemeralPromotionRequest, _ ...grpc.CallOption) (*cladefsdv1.PrepareEphemeralPromotionResponse, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.preparePromoReq = append(c.preparePromoReq, req)
-	if c.activePromos[req.GetCell()] {
-		return nil, syscall.EBUSY
-	}
-	c.activePromos[req.GetCell()] = true
-	return &cladefsdv1.PrepareEphemeralPromotionResponse{}, nil
-}
-
-func (c *strictVMCladefsClient) PromoteEphemeralCell(_ context.Context, req *cladefsdv1.PromoteEphemeralCellRequest, _ ...grpc.CallOption) (*cladefsdv1.PromoteEphemeralCellResponse, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.promoteReqs = append(c.promoteReqs, req)
-	delete(c.activePromos, req.GetCell())
-	tok := req.GetToken()
-	if tok == 0 {
-		tok = c.daemonToken
-	}
-	c.cellTokens[req.GetCell()] = tok
-	return &cladefsdv1.PromoteEphemeralCellResponse{}, nil
-}
-
-func (c *strictVMCladefsClient) AbortEphemeralPromotion(_ context.Context, req *cladefsdv1.AbortEphemeralPromotionRequest, _ ...grpc.CallOption) (*cladefsdv1.AbortEphemeralPromotionResponse, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.abortPromoReqs = append(c.abortPromoReqs, req)
-	if !c.activePromos[req.GetCell()] {
-		return nil, status.Error(codes.NotFound, "Errno(ENOENT)")
-	}
-	delete(c.activePromos, req.GetCell())
-	return &cladefsdv1.AbortEphemeralPromotionResponse{}, nil
-}
-
 func (c *strictVMCladefsClient) DeleteCell(_ context.Context, req *cladefsdv1.DeleteCellRequest, _ ...grpc.CallOption) (*cladefsdv1.DeleteCellResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.activePromos[req.GetCell()] {
-		return nil, syscall.EBUSY
-	}
 	c.deleted = append(c.deleted, req.GetCell())
 	delete(c.cells, req.GetCell())
 	return &cladefsdv1.DeleteCellResponse{}, nil
@@ -377,12 +334,18 @@ func startFakeGuestdCopying(t *testing.T, copyDisk guestd.CopyDiskFunc) func(str
 func newTestVMBackend(t *testing.T, api *strictVMCladefsClient, fl vm.VMM) (*VMBackend, string) {
 	t.Helper()
 	tmp := t.TempDir()
-	runDir, err := os.MkdirTemp("/tmp", "hb-vmrun-")
+	return newTestVMBackendAt(t, api, fl, tmp, shortTempDir(t), startFakeGuestdDialer(t)), filepath.Join(tmp, "cells")
+}
+
+// shortTempDir is a t.TempDir whose path leaves room for a socket's name.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "hb-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
-	return newTestVMBackendAt(t, api, fl, tmp, runDir, startFakeGuestdDialer(t)), filepath.Join(tmp, "cells")
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 // newTestVMBackendAt is a VM backend whose worker directory is workerDir and

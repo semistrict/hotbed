@@ -752,7 +752,7 @@ func (e *Engine) step(ctx context.Context) {
 	e.checkVMHungTasks(ctx)
 	e.checkWedgedVMs(ctx)
 	e.retireVMs(ctx)
-	e.reapStaleMigrations(ctx)
+	e.reapStaleMigrations()
 	e.releaseSpentThrowaways()
 	e.maybeStartPendingFreshens(ctx)
 	e.forget()
