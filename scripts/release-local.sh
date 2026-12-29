@@ -443,19 +443,18 @@ DEPLOY_OUT="${OUT_DIR}/deploy.out"
   HOTBED_GIT_COMMIT="${SHA}" \
   HOTBED_BUILD_SHA256SUMS="${SUMS_CONTENT}" \
     cf deploy --force --tag "build-${BUILD_NUM}" --message "build-${BUILD_NUM} (${SHA})"
-) | tee "$DEPLOY_OUT"
+) 2>&1 | tee "$DEPLOY_OUT"
 
-# Parse the newly uploaded Version ID directly from `cf deploy` output so we
-# never race Cloudflare's eventually-consistent `deployments list` and roll back
-# to the previous build.
-VID="$(sed -n 's/.*Current Version ID:[[:space:]]*\([0-9a-f-]\{36\}\).*/\1/p' "$DEPLOY_OUT" | tail -n 1)"
-if [[ -z "$VID" ]]; then
-  VID="$(cf workers deployments list --worker "$WORKER" | jq -r '.deployments[0].versions[0].version_id')"
-fi
-if [[ -z "$VID" || "$VID" == "null" ]]; then
-  echo "release-local.sh: failed to resolve deployed version_id for ${WORKER}" >&2
-  exit 1
-fi
+# Resolve the newly uploaded Version ID from `cf deploy` output (captured with
+# 2>&1, ANSI-stripped) or by matching the exact build-N tag/message in
+# `cf workers versions list` — never falling back to `deployments[0]` (#20829).
+VID="$(
+  bash "${ROOT}/scripts/resolve-worker-version.sh" \
+    --worker "$WORKER" \
+    --tag "build-${BUILD_NUM}" \
+    --message "build-${BUILD_NUM} (${SHA})" \
+    --deploy-log "$DEPLOY_OUT"
+)"
 cf workers deployments create \
   --worker "$WORKER" \
   --strategy percentage \

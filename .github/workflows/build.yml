@@ -409,9 +409,16 @@ jobs:
         run: |
           set -euo pipefail
           export HOTBED_BUILD_SHA256SUMS="$(cat .release-meta/SHA256SUMS)"
-          cf deploy --force --tag "build-${{ github.run_number }}" --message "build-${{ github.run_number }} (${{ github.sha }})"
-          VID=$(cf workers deployments list --worker hotbed-controller | jq -r '.deployments[0].versions[0].version_id')
-          test -n "$VID" && test "$VID" != "null"
+          DEPLOY_OUT="$(mktemp)"
+          trap 'rm -f "$DEPLOY_OUT"' EXIT
+          cf deploy --force --tag "build-${{ github.run_number }}" --message "build-${{ github.run_number }} (${{ github.sha }})" 2>&1 | tee "$DEPLOY_OUT"
+          VID="$(
+            bash ../scripts/resolve-worker-version.sh \
+              --worker hotbed-controller \
+              --tag "build-${{ github.run_number }}" \
+              --message "build-${{ github.run_number }} (${{ github.sha }})" \
+              --deploy-log "$DEPLOY_OUT"
+          )"
           cf workers deployments create \
             --worker hotbed-controller \
             --strategy percentage \
