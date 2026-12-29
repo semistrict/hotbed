@@ -368,7 +368,7 @@ func TestSessionWithSyncedCheckout(t *testing.T) {
 	// A run in a checkout of the repo syncs it first: it sees the agent's
 	// edits, the base's build and caches, in the fork.
 	c.chdir(agent)
-	code, stdout, stderr := c.hotbed("run", "-s", S, "-r", "app", "--", "sh", "-c", `cat src/lib.txt src/new.txt target/src/keep.txt "$XDG_CACHE_HOME/marker"`)
+	code, stdout, stderr := c.hotbed("run", "-s", S, "-r", "app", "-d", "read synced files", "--", "sh", "-c", `cat src/lib.txt src/new.txt target/src/keep.txt "$XDG_CACHE_HOME/marker"`)
 	if code != 0 || stdout != "edited\nnew\nkeep\nwarm\n" || !strings.Contains(stderr, "synced 2 changed files") {
 		t.Fatalf("run: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
@@ -496,11 +496,11 @@ func TestRemoteOnlyWorkspace(t *testing.T) {
 		{"sh", "-c", "printf 'remote\\n' > src/lib.txt"},
 		{"git", "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-qam", "remote edit"},
 	} {
-		if code, out, errOut := c.hotbed(append([]string{"run", "-s", "brave-otter", "-r", "app", "--"}, args...)...); code != 0 {
+		if code, out, errOut := c.hotbed(append([]string{"run", "-s", "brave-otter", "-r", "app", "-d", "remote edit", "--"}, args...)...); code != 0 {
 			t.Fatalf("run %v: exit %d %q %q", args, code, out, errOut)
 		}
 	}
-	code, stdout, _ := c.hotbed("run", "-s", "brave-otter", "-r", "app", "--", "git", "log", "-1", "--format=%s")
+	code, stdout, _ := c.hotbed("run", "-s", "brave-otter", "-r", "app", "-d", "check remote commit", "--", "git", "log", "-1", "--format=%s")
 	if code != 0 || stdout != "remote edit\n" {
 		t.Errorf("git log in the workspace: exit %d, %q", code, stdout)
 	}
@@ -601,7 +601,7 @@ func TestAttachedRunKeepsSessionAlive(t *testing.T) {
 	go func() {
 		d := c.cli
 		d.stdin, d.stdout, d.stderr = strings.NewReader(""), w, io.Discard
-		code := run(t.Context(), []string{"run", "-s", "busy-elk", "-r", "app", "--", "sh", "-c", "echo started; " + waitFor(flag, "echo finished")}, d)
+		code := run(t.Context(), []string{"run", "-s", "busy-elk", "-r", "app", "-d", "keepalive test", "--", "sh", "-c", "echo started; " + waitFor(flag, "echo finished")}, d)
 		w.Close()
 		done <- code
 	}()
@@ -812,7 +812,7 @@ var loopback = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
 // runs counts the lines a step appended to a file in the workspace's cache.
 func (c *cluster) runs(session, file string) int {
 	c.t.Helper()
-	code, out, stderr := c.hotbed("run", "-s", session, "-r", "app", "--", "sh", "-c", `cat "$XDG_CACHE_HOME/`+file+`" 2>/dev/null || true`)
+	code, out, stderr := c.hotbed("run", "-s", session, "-r", "app", "-d", "count step runs", "--", "sh", "-c", `cat "$XDG_CACHE_HOME/`+file+`" 2>/dev/null || true`)
 	if code != 0 {
 		c.t.Fatalf("count %s: exit %d: %s", file, code, stderr)
 	}
@@ -975,12 +975,12 @@ func TestRunSyncsAndRunsTheStepsItsCheckoutAdds(t *testing.T) {
 	c.chdir(agent)
 
 	write(t, filepath.Join(agent, ".hotbed/steps/10-count.sh"), `mkdir -p "$XDG_DATA_HOME" && echo ran >> "$XDG_DATA_HOME/count"`+"\n")
-	code, out, stderr := c.hotbed("run", "-s", "keen-elk", "--", "sh", "-c", `cat "$XDG_DATA_HOME/count"`)
+	code, out, stderr := c.hotbed("run", "-s", "keen-elk", "-d", "read step count", "--", "sh", "-c", `cat "$XDG_DATA_HOME/count"`)
 	if code != 0 || out != "ran\n" {
 		t.Fatalf("run with a new step: exit %d, %q (stderr %q); want the step run first", code, out, stderr)
 	}
 	write(t, filepath.Join(agent, "src/lib.txt"), "edited\n")
-	if code, out, _ := c.hotbed("run", "-s", "keen-elk", "--", "sh", "-c", `cat "$XDG_DATA_HOME/count"`); code != 0 || out != "ran\n" {
+	if code, out, _ := c.hotbed("run", "-s", "keen-elk", "-d", "recheck step count", "--", "sh", "-c", `cat "$XDG_DATA_HOME/count"`); code != 0 || out != "ran\n" {
 		t.Errorf("run with the step unchanged: exit %d, %q; want it not run again", code, out)
 	}
 	if setups := c.commandsOfKind("keen-elk", "setup"); len(setups) != 1 || setups[0].Argv != "setup app/10-count" {
@@ -1002,13 +1002,13 @@ func TestExistingWorkspaceRunsANewStepBeforeItsNextRun(t *testing.T) {
 	c.addRepo(upstream(t))
 	c.ok(nil, "session", "start", "keen-elk")
 	before := c.workspace("keen-elk", nil)
-	if code, _, _ := c.hotbed("run", "-s", "keen-elk", "-r", "app", "--", "sh", "-c", "echo mine > kept.txt"); code != 0 {
+	if code, _, _ := c.hotbed("run", "-s", "keen-elk", "-r", "app", "-d", "write workspace file", "--", "sh", "-c", "echo mine > kept.txt"); code != 0 {
 		t.Fatalf("writing into the workspace: exit %d", code)
 	}
 
 	project := &pb.Project{}
 	c.ok(project, "step", "set", "-p", "app", "tool", "--", `mkdir -p "$HOTBED_BIN" && printf '#!/bin/sh\necho tool works\n' > "$HOTBED_BIN/tool" && chmod +x "$HOTBED_BIN/tool"`)
-	if code, out, _ := c.hotbed("run", "-s", "keen-elk", "-r", "app", "--", "sh", "-c", "tool && cat kept.txt"); code != 0 || out != "tool works\nmine\n" {
+	if code, out, _ := c.hotbed("run", "-s", "keen-elk", "-r", "app", "-d", "run tool and read file", "--", "sh", "-c", "tool && cat kept.txt"); code != 0 || out != "tool works\nmine\n" {
 		t.Errorf("run after a new step: exit %d, %q; want the tool and the workspace's own file", code, out)
 	}
 	after := c.workspace("keen-elk", nil)
@@ -1071,7 +1071,7 @@ func TestCommandsHaveTheirOwnTmp(t *testing.T) {
 	c.ok(nil, "step", "set", "-p", "app", "litter", "--every-pull", "--", `mkdir "$TMPDIR/litter" && cd "$TMPDIR/litter" && seq 1 3000 | xargs touch`)
 	c.ok(nil, "session", "start", "tidy-owl")
 	ws := c.workspace("tidy-owl", nil)
-	code, out, _ := c.hotbed("run", "-s", "tidy-owl", "-r", "app", "--", "sh", "-c", `echo "$HOTBED_COMMAND"; echo "$TMPDIR"; ls -ld "$TMPDIR" | cut -c1-10; ls -ld "$(dirname "$TMPDIR")/run" | cut -c1-10; ls "$(dirname "$(dirname "$TMPDIR")")"; echo store > "$TMPDIR/store"`)
+	code, out, _ := c.hotbed("run", "-s", "tidy-owl", "-r", "app", "-d", "check command tmpdir", "--", "sh", "-c", `echo "$HOTBED_COMMAND"; echo "$TMPDIR"; ls -ld "$TMPDIR" | cut -c1-10; ls -ld "$(dirname "$TMPDIR")/run" | cut -c1-10; ls "$(dirname "$(dirname "$TMPDIR")")"; echo store > "$TMPDIR/store"`)
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if code != 0 || len(lines) != 5 {
 		t.Fatalf("run: exit %d, %q", code, out)

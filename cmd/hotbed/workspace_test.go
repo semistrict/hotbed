@@ -246,7 +246,7 @@ func TestWorkspaceDownload(t *testing.T) {
 	}
 	c.chdir(agent)
 	// A command makes a file of its own, 2 MiB of a pattern, beside them.
-	if code, out, errOut := c.hotbed("run", "-s", S, "-r", "app", "--mem", "1G", "--", "sh", "-c",
+	if code, out, errOut := c.hotbed("run", "-s", S, "-r", "app", "-d", "generate test file", "--mem", "1G", "--", "sh", "-c",
 		`awk 'BEGIN { for (i = 0; i < 131072; i++) printf "%015d\n", i }' > made.txt`); code != 0 {
 		t.Fatalf("run: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
@@ -440,6 +440,16 @@ func TestCaptureResumeCommandFormattingAndHint(t *testing.T) {
 	if got != want {
 		t.Fatalf("formatCaptureResumeCmd =\n  %s\nwant:\n  %s", got, want)
 	}
+
+	// Attached runs with a description (required for commands >20 chars) must
+	// preserve -d in the resume command too.
+	cmd.Description = "build release chrome"
+	gotWithDesc := formatCaptureResumeCmd(cmd, "cap-1234abcd", []string{"bash", "-c", "ninja -C out/Release chrome"})
+	wantWithDesc := "hotbed run --resume-capture cap-1234abcd -r browsish --no-sync --wait 0 -d 'build release chrome' --kind build --vm-cpus 16 --vm-mem 32G --env 'FOO=bar baz' -- bash -c 'ninja -C out/Release chrome'"
+	if gotWithDesc != wantWithDesc {
+		t.Fatalf("formatCaptureResumeCmd(with desc) =\n  %s\nwant:\n  %s", gotWithDesc, wantWithDesc)
+	}
+	cmd.Description = ""
 
 	var stderr bytes.Buffer
 	ws := &pb.Workspace{

@@ -13427,7 +13427,8 @@ type Command struct {
 	// every candidate node weighed.
 	Placement *PlacementDecision `protobuf:"bytes,37,opt,name=placement,proto3" json:"placement,omitempty"`
 	// Short text description of what this command does (required for detached /
-	// long-running commands; also used to generate a readable command ID slug).
+	// long-running commands and commands longer than 20 characters; also used to
+	// generate a readable command ID slug).
 	Description string `protobuf:"bytes,38,opt,name=description,proto3" json:"description,omitempty"`
 	// Latest live status text and completion percentage reported by the command
 	// via HOTBED_PROGRESS_URL.
@@ -14145,7 +14146,8 @@ type RunCommandRequest struct {
 	// project's shared base.
 	NoCapture bool `protobuf:"varint,16,opt,name=no_capture,json=noCapture,proto3" json:"no_capture,omitempty"`
 	// Short text description of what this command does (required for detached /
-	// long-running commands; also used to generate a readable command ID slug).
+	// long-running commands and commands longer than 20 characters; also used to
+	// generate a readable command ID slug).
 	Description string `protobuf:"bytes,17,opt,name=description,proto3" json:"description,omitempty"`
 	// What of its output is shown: its whole output is kept all the same.
 	Filter        *OutputFilter `protobuf:"bytes,18,opt,name=filter,proto3" json:"filter,omitempty"`

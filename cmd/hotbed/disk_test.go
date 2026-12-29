@@ -19,7 +19,7 @@ import (
 // what the project's next workspaces are expected to need.
 func (c *cluster) forkDiskPeak(s string) int64 {
 	c.t.Helper()
-	code, _, stderr := c.hotbed("run", "-s", s, "-r", "app", "--fork", "--", "sh", "-c", "head -c 3145728 /dev/zero > big")
+	code, _, stderr := c.hotbed("run", "-s", s, "-r", "app", "--fork", "-d", "write 3 MiB file", "--", "sh", "-c", "head -c 3145728 /dev/zero > big")
 	if code != 0 {
 		c.t.Fatalf("run --fork: exit %d, stderr %q", code, stderr)
 	}

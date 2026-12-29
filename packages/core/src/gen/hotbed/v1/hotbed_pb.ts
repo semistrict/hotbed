@@ -6209,7 +6209,8 @@ export type Command = Message<"hotbed.v1.Command"> & {
 
   /**
    * Short text description of what this command does (required for detached /
-   * long-running commands; also used to generate a readable command ID slug).
+   * long-running commands and commands longer than 20 characters; also used to
+   * generate a readable command ID slug).
    *
    * @generated from field: string description = 38;
    */
@@ -6607,7 +6608,8 @@ export type RunCommandRequest = Message<"hotbed.v1.RunCommandRequest"> & {
 
   /**
    * Short text description of what this command does (required for detached /
-   * long-running commands; also used to generate a readable command ID slug).
+   * long-running commands and commands longer than 20 characters; also used to
+   * generate a readable command ID slug).
    *
    * @generated from field: string description = 17;
    */

@@ -226,7 +226,7 @@ func ridesOut(t *testing.T, logs bool) {
 		}()
 	} else {
 		go func() {
-			code, out, stderr := c.hotbed(append([]string{"run", "-s", "tidy-owl", "-r", "app", "--"}, script...)...)
+			code, out, stderr := c.hotbed(append([]string{"run", "-s", "tidy-owl", "-r", "app", "-d", "worker restart test", "--"}, script...)...)
 			done <- result{code, out, stderr}
 		}()
 	}
@@ -276,7 +276,7 @@ func TestWorkerUpgradesWhileACommandRunsWhichRunsOnThroughTheRestart(t *testing.
 	runDone := make(chan result, 1)
 	script := []string{"sh", "-c", `echo started; while [ ! -e "$1" ]; do sleep 0.05; done; echo finished`, "sh", filepath.Join(string(g), "go")}
 	go func() {
-		code, out, stderr := c.hotbed(append([]string{"run", "-s", "drain-fox", "-r", "app", "--"}, script...)...)
+		code, out, stderr := c.hotbed(append([]string{"run", "-s", "drain-fox", "-r", "app", "-d", "worker upgrade test", "--"}, script...)...)
 		runDone <- result{code, out, stderr}
 	}()
 
@@ -348,7 +348,7 @@ func TestRunRecoversWhenControllerRestartsMidSubmit(t *testing.T) {
 		"sh", filepath.Join(string(g), "go"), logFile,
 	}
 	go func() {
-		code, out, stderr := c.hotbed(append([]string{"run", "-s", "submit-fox", "-r", "app", "--"}, script...)...)
+		code, out, stderr := c.hotbed(append([]string{"run", "-s", "submit-fox", "-r", "app", "-d", "mid-submit restart", "--"}, script...)...)
 		runDone <- result{code, out, stderr}
 	}()
 

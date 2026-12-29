@@ -21,10 +21,10 @@ func TestRunForkRunsInAThrowawayWorkspace(t *testing.T) {
 	c.ok(nil, "session", "start", "fork-elk")
 	ws := c.workspace("fork-elk", nil)
 
-	if code, _, stderr := c.hotbed("run", "-s", "fork-elk", "-r", "app", "--", "sh", "-c", "echo session > mark"); code != 0 {
+	if code, _, stderr := c.hotbed("run", "-s", "fork-elk", "-r", "app", "-d", "mark session workspace", "--", "sh", "-c", "echo session > mark"); code != 0 {
 		t.Fatalf("run in the session's workspace: exit %d, stderr %q", code, stderr)
 	}
-	code, out, stderr := c.hotbed("run", "-s", "fork-elk", "-r", "app", "--fork", "--", "sh", "-c", "cat mark 2>/dev/null || echo none; echo fork > mark")
+	code, out, stderr := c.hotbed("run", "-s", "fork-elk", "-r", "app", "--fork", "-d", "check throwaway mark", "--", "sh", "-c", "cat mark 2>/dev/null || echo none; echo fork > mark")
 	if code != 0 || out != "none\n" {
 		t.Fatalf("run --fork: exit %d, out %q (stderr %q); want it to see none of the session's workspace", code, out, stderr)
 	}

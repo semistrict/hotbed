@@ -568,7 +568,7 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `--vm-mem` |  | Memory its VM's guest sees, such as 16G; 0 for all usable host RAM. It sizes the VM only, as vm_cpus does. vm runtime only. |
 | `--mem` |  | Memory it holds at its peak, such as 10G: reserved for it as it is admitted. |
 | `--no-capture` |  | Opt this command out of triggering an auto-capture of its workspace as the project's shared base. |
-| `-d`, `--description` |  | Short text description of what this command does (required for detached / long-running commands; also used to generate a readable command ID slug). |
+| `-d`, `--description` |  | Short text description of what this command does (required for detached / long-running commands and commands longer than 20 characters; also used to generate a readable command ID slug). |
 | `--grep` |  | Only lines matching one of these RE2 regular expressions, with --context lines around each. Repeatable. |
 | `--exclude` |  | Not lines matching one of these RE2 regular expressions, as grep -v: never shown, as matches or as context. Repeatable. |
 | `--ignore-case` |  | Match grep and exclude ignoring case. |

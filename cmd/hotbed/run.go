@@ -35,7 +35,7 @@ type commandFlags struct {
 	KeepIdle    bool     `help:"Keep the command running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after 5 minutes: for one that rightly holds much memory while idle."`
 	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: all usable host CPUs, up to 64 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
 	VMMem       string   `name:"vm-mem" default:"0" help:"Memory its VM's guest sees, such as 16G (default: up to 32G of usable host RAM, scaled up automatically when --mem or estimated memory exceeds it). It sizes the VM only, as --vm-cpus does. vm runtime only."`
-	Description string   `name:"description" short:"d" help:"Short text description of what this command does (required for --detach / long-running commands; displayed in ps/poll/cockpit and used to generate the command's ID slug)."`
+	Description string   `name:"description" short:"d" help:"Short text description of what this command does (required for --detach / long-running commands and for commands longer than 20 characters; displayed in ps/poll/cockpit and used to generate the command's ID slug)."`
 }
 
 // filterFlags are a run's output filter (pb.OutputFilter), given beside
@@ -188,9 +188,15 @@ func (f commandFlags) request(args []string, example string, attached bool) (*pb
 	if err != nil {
 		return nil, err
 	}
-	if !attached && desc == "" {
-		return nil, api.Errorf(api.CodeInvalidArgs, "a detached (long-running) command needs --description (-d): a short text description of what it does").
-			WithSuggestion(`pass -d "short description" (e.g. -d "run integration tests" or -d "vite dev server")`)
+	if desc == "" {
+		if !attached {
+			return nil, api.Errorf(api.CodeInvalidArgs, "a detached (long-running) command needs --description (-d): a short text description of what it does").
+				WithSuggestion(`pass -d "short description" (e.g. -d "run integration tests" or -d "vite dev server")`)
+		}
+		if n := worker.CommandLineLen(args); n > worker.MaxUndescribedCommandLen {
+			return nil, api.Errorf(api.CodeInvalidArgs, "command is %d characters (over %d) and needs --description (-d): a short text description of what it does", n, worker.MaxUndescribedCommandLen).
+				WithSuggestion(`pass -d "short description" (e.g. -d "run integration tests" or -d "build release binary")`)
+		}
 	}
 	vmMem, err := parseSize(f.VMMem)
 	if err != nil {
@@ -799,12 +805,12 @@ func formatCaptureResumeCmd(c *runCmd, capID string, args []string) string {
 	}
 	if c.Detach {
 		parts = append(parts, "--detach")
-		if c.Description != "" {
-			parts = append(parts, "-d", shellQuoteArg(c.Description))
-		}
 		if c.Mem != "" {
 			parts = append(parts, "--mem", shellQuoteArg(c.Mem))
 		}
+	}
+	if c.Description != "" {
+		parts = append(parts, "-d", shellQuoteArg(c.Description))
 	}
 	if c.Kind != "" {
 		parts = append(parts, "--kind", shellQuoteArg(c.Kind))

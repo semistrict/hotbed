@@ -148,7 +148,7 @@ func TestAttachRunOutlivesAStreamThatDiesSilently(t *testing.T) {
 			d.stdout, d.stderr = &stdout, &stderr
 			done := make(chan int, 1)
 			go func() {
-				done <- run(t.Context(), []string{"run", "-s", "hushed-elk", "-r", "app", "--", "sh", "-c", script}, d)
+				done <- run(t.Context(), []string{"run", "-s", "hushed-elk", "-r", "app", "-d", "silent stream test", "--", "sh", "-c", script}, d)
 			}()
 			c.eventually("the run's first output", func() bool {
 				return strings.Contains(stdout.String(), "before\n")

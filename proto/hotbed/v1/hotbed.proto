@@ -2746,7 +2746,8 @@ message Command {
   // every candidate node weighed.
   PlacementDecision placement = 37;
   // Short text description of what this command does (required for detached /
-  // long-running commands; also used to generate a readable command ID slug).
+  // long-running commands and commands longer than 20 characters; also used to
+  // generate a readable command ID slug).
   string description = 38;
   // Latest live status text and completion percentage reported by the command
   // via HOTBED_PROGRESS_URL.
@@ -2872,7 +2873,8 @@ message RunCommandRequest {
   // project's shared base.
   bool no_capture = 16 [(param) = {name: "no-capture"}];
   // Short text description of what this command does (required for detached /
-  // long-running commands; also used to generate a readable command ID slug).
+  // long-running commands and commands longer than 20 characters; also used to
+  // generate a readable command ID slug).
   string description = 17 [(param) = {
     name: "description"
     short: "d"

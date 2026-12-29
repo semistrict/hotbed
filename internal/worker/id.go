@@ -8,12 +8,16 @@ import (
 	"unicode/utf8"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/shell"
 )
 
 const (
 	// MaxCommandDescriptionLen is the maximum rune length of a command's short
 	// text description.
 	MaxCommandDescriptionLen = 120
+	// MaxUndescribedCommandLen is the maximum rune length of a command line
+	// (shell.Join(args)) that may run without --description (-d).
+	MaxUndescribedCommandLen = 20
 	// MaxCommandSlugLen is the maximum length of the slug prefix derived from a
 	// command's description before the random suffix.
 	MaxCommandSlugLen = 16
@@ -38,10 +42,16 @@ func validateID(id string) error {
 	return nil
 }
 
+// CommandLineLen returns the displayed rune length of a command's argv as
+// stored in Command.Argv (shell.Join).
+func CommandLineLen(args []string) int {
+	return utf8.RuneCountInString(shell.Join(args))
+}
+
 // ValidateDescription trims and validates a command's optional short text
 // description. Empty (or whitespace-only) input returns ("", nil); callers that
-// require a description (such as detached/long-running commands) reject empty
-// strings themselves.
+// require a description (such as detached/long-running commands or commands
+// longer than MaxUndescribedCommandLen) reject empty strings themselves.
 func ValidateDescription(raw string) (string, error) {
 	desc := strings.TrimSpace(raw)
 	if desc == "" {

@@ -588,6 +588,9 @@ func (c *logsCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			qcancel()
 			if werr == nil && ws.GetCaptureId() != "" && ws.GetCaptureBase() {
 				resume := "hotbed run --resume-capture " + ws.GetCaptureId()
+				if cmd.Description != "" {
+					resume += " -d " + shellQuoteArg(cmd.Description)
+				}
 				if cmd.Argv != "" {
 					resume += " -- " + cmd.Argv
 				}

@@ -80,7 +80,7 @@ func sortedCheckpoint(cp *pb.Checkpoint) *pb.Checkpoint {
 
 // started is the ID of the command an attached run started, from its
 // stderr.
-var started = regexp.MustCompile(`hotbed: (\S+) running in `)
+var started = regexp.MustCompile(`hotbed: ([A-Za-z0-9_-]+)(?: \([^)]*\))? running in `)
 
 func (c *cluster) runAttached(session string, args ...string) (id string, code int) {
 	c.t.Helper()

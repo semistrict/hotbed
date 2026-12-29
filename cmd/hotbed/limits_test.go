@@ -66,7 +66,7 @@ func TestSoftLimitPausesAndWaitingResumes(t *testing.T) {
 	c.ok(nil, "session", "start", "slow-ox")
 	c.workspace("slow-ox", nil)
 
-	code, stdout, stderr := c.hotbed("run", "-s", "slow-ox", "-r", "app", "--soft-limit", "1s", "--",
+	code, stdout, stderr := c.hotbed("run", "-s", "slow-ox", "-r", "app", "-d", "soft limit pause test", "--soft-limit", "1s", "--",
 		"sh", "-c", "echo start; while [ ! -e go ]; do sleep 0.1; done; echo done; exit 5")
 	m := started.FindStringSubmatch(stderr)
 	if m == nil {
@@ -112,7 +112,7 @@ func TestSoftLimitCountsAgainFromEachWait(t *testing.T) {
 	c.addRepo(upstream(t))
 	c.ok(nil, "session", "start", "keen-gnu")
 	c.workspace("keen-gnu", nil)
-	id, code := c.runWith("keen-gnu", []string{"--soft-limit", "2s"}, "sh", "-c", "while :; do echo tick; sleep 0.1; done")
+	id, code := c.runWith("keen-gnu", []string{"-d", "tick loop", "--soft-limit", "2s"}, "sh", "-c", "while :; do echo tick; sleep 0.1; done")
 	if code != exitPaused {
 		t.Fatalf("run past its soft limit: exit %d, want 124", code)
 	}
@@ -206,7 +206,7 @@ func TestHardLimitStopsAPausedCommand(t *testing.T) {
 		d := c.cli
 		d.stdin, d.stdout, d.stderr = strings.NewReader(""), out, &stderr
 		code := run(t.Context(), []string{
-			"run", "-s", "lost-elk", "-r", "app",
+			"run", "-s", "lost-elk", "-r", "app", "-d", "hard limit test",
 			"--soft-limit", "10s", "--hard-limit", "10m",
 			"--", "sh", "-c", "echo ready; exec sleep 300",
 		}, d)

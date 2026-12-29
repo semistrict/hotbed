@@ -42,7 +42,7 @@ hotbed run -- go vet ./...                       # quick work: placed on a node,
 hotbed run --detach -d "cargo nextest suite" --mem 8G -- cargo nextest run  # long work: describe it, say what it needs, and report live progress via $HOTBED_PROGRESS_URL
 hotbed poll                                      # what happened since the last poll: commands ended, answers, reviews (up to 2 min)
 hotbed run --grep 'FAIL|panicked|test result' --tail 40 -- cargo test   # want a summary back? give hotbed the filter
-hotbed run -- bash -c 'hotbed-keep make 2>&1 | tail -3; hotbed-keep ./bench.sh 2>&1 | grep round'   # several commands, a filter each? hotbed-keep before each keeps all it wrote
+hotbed run -d "build and bench" -- bash -c 'hotbed-keep make 2>&1 | tail -3; hotbed-keep ./bench.sh 2>&1 | grep round'   # several commands, a filter each? hotbed-keep before each keeps all it wrote
 hotbed output CMD --grep 'FAIL|panicked' -C 3    # read its output, kept whole: --unfiltered for all of a filtered run's, --kept 2 for all its second hotbed-keep kept
 hotbed session priority high --approved 'yes, bump it'   # nodes full and this can't wait? ask the user first: ahead of every other session's work
 hotbed session end                               # ends session and reminds you to save any lessons learned
@@ -262,7 +262,7 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   its own, and pipe on as before.
 
   ```sh
-  hotbed run -- bash -c '
+  hotbed run -d "build, bench, and report" -- bash -c '
     set -o pipefail
     hotbed-keep make 2>&1 | tail -3
     hotbed-keep perf record -a -- ./bench.sh 2>&1 | grep -E "round|host:"
@@ -284,7 +284,8 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
 - `--detach` is for **long** work and dev servers: it prints the command (with its ID) as an
   envelope and returns at once. It requires `--description` (`-d`, a short single-line description
   of what it does, displayed in `ps`, `poll`, and the cockpit and used to generate the command's
-  slug ID such as `cargo-nextest-k4m9`; optional on attached runs too). Say what it needs: `--mem 8G` (the memory it holds at its peak,
+  slug ID such as `cargo-nextest-k4m9`; also required on attached runs when the command is longer
+  than 20 characters, and optional on shorter attached runs). Say what it needs: `--mem 8G` (the memory it holds at its peak,
   reserved for it) and `--expect 20m` (how long it should take); its end sets both beside what it
   took. Without `--mem`, the newest earlier run of the same command line in the project gives it;
   with neither, the run is refused. In a VM its output goes **to a terminal**: tools draw progress

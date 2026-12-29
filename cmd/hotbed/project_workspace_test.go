@@ -49,7 +49,7 @@ func TestProjectWorkspaceHasEveryRepo(t *testing.T) {
 	// Outside any checkout, a run starts in /work, beside every repo and
 	// what the steps built there.
 	c.chdir(t.TempDir())
-	if code, out, errOut := c.hotbed("run", "-s", S, "--", "sh", "-c", "ls; cat linked.txt"); code != 0 || out != "app\nlib\nlinked.txt\nbase\nlib\n" {
+	if code, out, errOut := c.hotbed("run", "-s", S, "-d", "list and read linked", "--", "sh", "-c", "ls; cat linked.txt"); code != 0 || out != "app\nlib\nlinked.txt\nbase\nlib\n" {
 		t.Fatalf("run outside a checkout: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 
@@ -59,7 +59,7 @@ func TestProjectWorkspaceHasEveryRepo(t *testing.T) {
 	gitIn(t, filepath.Dir(agent), "clone", "--quiet", lib, agent)
 	write(t, filepath.Join(agent, "src/lib.txt"), "lib edited\n")
 	c.chdir(agent)
-	code, out, errOut := c.hotbed("run", "-s", S, "--", "sh", "-c", `basename "$PWD"; cat src/lib.txt ../app/src/lib.txt`)
+	code, out, errOut := c.hotbed("run", "-s", S, "-d", "read lib and app", "--", "sh", "-c", `basename "$PWD"; cat src/lib.txt ../app/src/lib.txt`)
 	if code != 0 || out != "lib\nlib edited\nbase\n" || !strings.Contains(errOut, "synced 1 changed files") {
 		t.Fatalf("run from lib's checkout: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}

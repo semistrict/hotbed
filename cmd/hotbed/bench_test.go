@@ -103,7 +103,7 @@ func TestBenchOnANodeThatTakesNoMeasurementsFails(t *testing.T) {
 func TestBenchRunsIsolated(t *testing.T) {
 	t.Parallel()
 	c, iso := benchCluster(t)
-	code, out, stderr := c.hotbed("run", "-s", "tidy-owl", "-r", "app", "--bench", "--", "sh", "-c", "echo measured")
+	code, out, stderr := c.hotbed("run", "-s", "tidy-owl", "-r", "app", "--bench", "-d", "isolated bench", "--", "sh", "-c", "echo measured")
 	if code != 0 || out != "measured\n" {
 		t.Fatalf("run --bench: exit %d, %q, stderr %q", code, out, stderr)
 	}

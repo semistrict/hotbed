@@ -66,7 +66,7 @@ func TestAttachRidesOutWorkerRestartMidCommand(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- run(t.Context(), []string{"run", "-s", "steady-elk", "-r", "app", "--", "sh", "-c", script}, d)
+		done <- run(t.Context(), []string{"run", "-s", "steady-elk", "-r", "app", "-d", "worker restart test", "--", "sh", "-c", script}, d)
 	}()
 
 	// Wait until the attached run has streamed output emitted before the restart.
@@ -163,7 +163,7 @@ func TestAttachFollowLogGivesUpAfterFollowRideOut(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- run(t.Context(), []string{"run", "-s", "gone-elk", "-r", "app", "--", "sh", "-c", script}, d)
+		done <- run(t.Context(), []string{"run", "-s", "gone-elk", "-r", "app", "-d", "follow rideout test", "--", "sh", "-c", script}, d)
 	}()
 
 	c.eventually("pre-halt output", func() bool {

@@ -240,7 +240,7 @@ export const QUICKSTART_STEPS: readonly QuickstartStep[] = [
     snippets: () => [
       {
         label: "Core daily loop",
-        code: `hotbed session start\nhotbed run -- go test -race ./internal/...\nhotbed run --detach -d "full test suite" --mem 8G --expect 15m -- go test -race ./...\nhotbed poll\nhotbed output full-test-suite-a1b2 --grep 'FAIL|panic' -C 3\nhotbed session end`,
+        code: `hotbed session start\nhotbed run -d "internal race tests" -- go test -race ./internal/...\nhotbed run --detach -d "full test suite" --mem 8G --expect 15m -- go test -race ./...\nhotbed poll\nhotbed output full-test-suite-a1b2 --grep 'FAIL|panic' -C 3\nhotbed session end`,
       },
     ],
     links: [
@@ -268,11 +268,11 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
     commands: [
       {
         label: "Session start, quick check, and detached full suite with progress",
-        code: `hotbed session start\nhotbed run -- cargo test -p cladefs-core lease_renewal\n\n# Long suite: detach, declare peak RAM & expected duration, report live progress\nhotbed run --detach -d "nextest full suite" --mem 8G --expect 20m -- \\\n  bash -c 'curl -fsS --max-time 2 "$HOTBED_PROGRESS_URL" -d "{\"status\":\"Running nextest\",\"percent\":10}" >/dev/null || true; cargo nextest run'\n\n# Wait for completion and inspect failures without re-running\nhotbed poll\nhotbed output nextest-full-suite-k4m9 --grep 'FAIL|panicked' -C 5`,
+        code: `hotbed session start\nhotbed run -d "lease renewal test" -- cargo test -p cladefs-core lease_renewal\n\n# Long suite: detach, declare peak RAM & expected duration, report live progress\nhotbed run --detach -d "nextest full suite" --mem 8G --expect 20m -- \\\n  bash -c 'curl -fsS --max-time 2 "$HOTBED_PROGRESS_URL" -d "{\"status\":\"Running nextest\",\"percent\":10}" >/dev/null || true; cargo nextest run'\n\n# Wait for completion and inspect failures without re-running\nhotbed poll\nhotbed output nextest-full-suite-k4m9 --grep 'FAIL|panicked' -C 5`,
       },
       {
         label: "Side-by-side throwaway check & downloading build artifacts",
-        code: `hotbed run --fork -- cargo clippy --all-targets -- -D warnings\nhotbed workspace download app/target/release/myapp -o ./dist`,
+        code: `hotbed run --fork -d "clippy all targets" -- cargo clippy --all-targets -- -D warnings\nhotbed workspace download app/target/release/myapp -o ./dist`,
       },
     ],
     habits: [

@@ -6,7 +6,7 @@ Use hotbed itself to build, test, and verify hotbed actively while working on th
 
 ```sh
 hotbed session start                        # prints active memories and binds to T3CODE_THREAD_ID / worktree
-hotbed run --kind test --wait 0 --soft-limit 30m -- go test -race -timeout 20m -parallel 4 ./...
+hotbed run -d "full go race tests" --kind test --wait 0 --soft-limit 30m -- go test -race -timeout 20m -parallel 4 ./...
 hotbed session end
 ```
 

@@ -214,7 +214,7 @@ func TestRunWithoutACheckoutStaysInItsWorkspace(t *testing.T) {
 	const S = "calm-elk"
 	c.ok(nil, "session", "start", S)
 	c.load(map[string]float64{"mini": 0.9})
-	if node, _ := c.ranOn(S, "", "--", "sh", "-c", "echo remote > src/lib.txt"); node != "asahimbp" {
+	if node, _ := c.ranOn(S, "", "-d", "write remote edit", "--", "sh", "-c", "echo remote > src/lib.txt"); node != "asahimbp" {
 		t.Fatalf("first run went to %s, want asahimbp, the idle node", node)
 	}
 	c.load(map[string]float64{"asahimbp": 1})

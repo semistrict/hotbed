@@ -504,7 +504,7 @@ jobs:
 		t.Errorf("ci covers printed %q (exit %d)", out, code)
 	}
 
-	_, e := c.fails("run", "-s", sess.Id, "-r", "app", "--", "sh", "-c", "cat 'src/lib.txt'")
+	_, e := c.fails("run", "-s", sess.Id, "-r", "app", "-d", "read lib via sh", "--", "sh", "-c", "cat 'src/lib.txt'")
 	if e.Code != api.CodeCIRunsThis || !strings.Contains(e.Message, `workflow build, job "check" (step #1 "Read the library"), on every pull request`) ||
 		!strings.Contains(e.Suggestion, "hotbed ci trigger build --job check --event pull_request") || !strings.Contains(e.Suggestion, "--allow-ci-step") {
 		t.Fatalf("run of CI's step = %+v, want CI_RUNS_THIS naming the job and what to do", e)

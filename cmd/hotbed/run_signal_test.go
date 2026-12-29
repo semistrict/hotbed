@@ -109,7 +109,7 @@ func TestRunClientTerminationLeavesJobRunningUnlessInteractiveCtrlC(t *testing.T
 			codeCh := make(chan int, 1)
 			go func() {
 				codeCh <- run(ctx, []string{
-					"run", "-s", session, "-r", "app",
+					"run", "-s", session, "-r", "app", "-d", "signal test",
 					"--wait", tc.waitFlag, "--soft-limit", "0",
 					"--", "sh", "-c", "echo ready; while [ ! -e finish ]; do sleep 0.05; done; echo finished; exit 7",
 				}, d)

@@ -35,7 +35,7 @@ func (c *cluster) runInBackground(session string, args ...string) (string, <-cha
 	c.t.Helper()
 	done := make(chan ran, 1)
 	go func() {
-		code, stdout, stderr := c.hotbed(append([]string{"run", "-s", session, "-r", "app", "--"}, args...)...)
+		code, stdout, stderr := c.hotbed(append([]string{"run", "-s", session, "-r", "app", "-d", "background test", "--"}, args...)...)
 		done <- ran{code, stdout, stderr}
 	}()
 	var id string

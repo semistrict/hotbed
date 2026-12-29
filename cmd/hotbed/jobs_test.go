@@ -32,7 +32,7 @@ func TestRunDetachesAfterItsWaitAndOutputReadsItAll(t *testing.T) {
 	c.workspace("slow-owl", nil)
 
 	script := `for i in $(seq 1 300); do echo line $i; done; echo error: boom; sleep 60`
-	code, out, stderr := c.hotbed("run", "-s", "slow-owl", "-r", "app", "--wait", "3s", "--max-output", "200", "--", "sh", "-c", script)
+	code, out, stderr := c.hotbed("run", "-s", "slow-owl", "-r", "app", "-d", "slow detach test", "--wait", "3s", "--max-output", "200", "--", "sh", "-c", script)
 	if code != exitDetached {
 		t.Fatalf("run past its wait: exit %d, want %d; stdout %q stderr %q", code, exitDetached, out, stderr)
 	}
@@ -111,7 +111,7 @@ func TestRunWithinItsWaitPrintsItAll(t *testing.T) {
 	c.addRepo(upstream(t))
 	c.ok(nil, "session", "start", "fast-owl")
 	c.workspace("fast-owl", nil)
-	code, out, stderr := c.hotbed("run", "-s", "fast-owl", "-r", "app", "--", "sh", "-c", "seq 1 3; exit 3")
+	code, out, stderr := c.hotbed("run", "-s", "fast-owl", "-r", "app", "-d", "quick seq exit", "--", "sh", "-c", "seq 1 3; exit 3")
 	if code != 3 || out != "1\n2\n3\n" {
 		t.Fatalf("quick run: exit %d, stdout %q (stderr %q), want 3 and all of it", code, out, stderr)
 	}
@@ -126,7 +126,7 @@ func TestRunEnvValuesAreTakenWhole(t *testing.T) {
 	c.addRepo(upstream(t))
 	c.ok(nil, "session", "start", "comma-owl")
 	c.workspace("comma-owl", nil)
-	code, out, stderr := c.hotbed("run", "-s", "comma-owl", "-r", "app",
+	code, out, stderr := c.hotbed("run", "-s", "comma-owl", "-r", "app", "-d", "print env vars",
 		"--env", "GROUPS=io,metadata,build", "--env", "ONE=1", "--", "sh", "-c", `echo "$GROUPS|$ONE"`)
 	if code != 0 || out != "io,metadata,build|1\n" {
 		t.Fatalf("run --env with commas: exit %d, stdout %q (stderr %q), want io,metadata,build|1", code, out, stderr)
@@ -285,6 +285,68 @@ func TestDetachedRunsRequireDescriptionAndUseSlugID(t *testing.T) {
 	attRe := regexp.MustCompile(`hotbed: (quick-check-[a-z2-7]{4}) \(Quick Check\) running in `)
 	if !attRe.MatchString(attErr) {
 		t.Fatalf("attached run stderr = %q, want match %s", attErr, attRe)
+	}
+}
+
+// Attached commands longer than 20 characters (shell-joined argv) also require
+// -d / --description, while commands of 20 characters or fewer do not.
+func TestLongCommandsRequireDescription(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "long-elk")
+
+	// 21-character command without -d is refused before creating a workspace.
+	code, e := c.fails("run", "-s", "long-elk", "-r", "app", "--", "echo", "1234567890123456")
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
+		t.Fatalf("21-char command without description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
+	}
+
+	// Whitespace-only -d is also refused for >20-char commands.
+	code, e = c.fails("run", "-s", "long-elk", "-r", "app", "-d", "   ", "--", "echo", "1234567890123456")
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
+		t.Fatalf("21-char command with blank description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
+	}
+
+	// Multi-arg shell command crossing 20 chars is refused without -d.
+	code, e = c.fails("run", "-s", "long-elk", "-r", "app", "--", "sh", "-c", "echo hello world")
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
+		t.Fatalf("long shell command without description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
+	}
+
+	// None of the refused runs should have created a workspace.
+	var sessList pb.ListSessionsResponse
+	c.ok(&sessList, "session", "ls")
+	for _, s := range sessList.Sessions {
+		if s.Id == "long-elk" && len(s.Workspaces) != 0 {
+			t.Fatalf("refused long commands created %d workspaces (%v), want 0", len(s.Workspaces), s.Workspaces)
+		}
+	}
+
+	// Exactly 20 characters succeeds without -d ("echo 123456789012345" = 20 chars).
+	if code, out, stderr := c.hotbed("run", "-s", "long-elk", "-r", "app", "--", "echo", "123456789012345"); code != exitOK || out != "123456789012345\n" {
+		t.Fatalf("20-char command without description: exit %d out=%q stderr=%q", code, out, stderr)
+	}
+
+	// Multi-byte UTF-8: 20 runes ("echo 'ééééééééééééé'" = 20 runes) succeeds without -d;
+	// 21 runes ("echo 'éééééééééééééé'" = 21 runes) requires -d.
+	thirteenE := strings.Repeat("é", 13)
+	if code, out, stderr := c.hotbed("run", "-s", "long-elk", "-r", "app", "--", "echo", thirteenE); code != exitOK || out != thirteenE+"\n" {
+		t.Fatalf("20-rune command without description: exit %d out=%q stderr=%q", code, out, stderr)
+	}
+	code, e = c.fails("run", "-s", "long-elk", "-r", "app", "--", "echo", strings.Repeat("é", 14))
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
+		t.Fatalf("21-rune command without description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
+	}
+
+	// Passing -d allows the >20-char command and uses a slug ID.
+	code, out, stderr := c.hotbed("run", "-s", "long-elk", "-r", "app", "-d", "Echo Long Greeting", "--", "sh", "-c", "echo hello world")
+	if code != exitOK || out != "hello world\n" {
+		t.Fatalf("long command with -d: exit %d out=%q stderr=%q", code, out, stderr)
+	}
+	slugRe := regexp.MustCompile(`hotbed: (echo-long-[a-z2-7]{4}) \(Echo Long Greeting\) running in `)
+	if !slugRe.MatchString(stderr) {
+		t.Fatalf("long command with -d stderr = %q, want match %s", stderr, slugRe)
 	}
 }
 
@@ -645,7 +707,7 @@ func TestRunPrintsAllOfItsOutputToAPipeByDefault(t *testing.T) {
 	c.addRepo(upstream(t))
 	c.ok(nil, "session", "start", "pipe-fox")
 	c.workspace("pipe-fox", nil)
-	code, out, stderr := c.hotbed("run", "-s", "pipe-fox", "-r", "app", "--",
+	code, out, stderr := c.hotbed("run", "-s", "pipe-fox", "-r", "app", "-d", "emit 1000 rows", "--",
 		"sh", "-c", `i=1; while [ $i -le 1000 ]; do printf 'row-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' "$i"; i=$((i+1)); done`)
 	if code != exitOK || strings.Contains(stderr, "truncated") {
 		t.Fatalf("run to a pipe: exit %d, stderr %q; want it whole", code, stderr)
@@ -664,7 +726,7 @@ func TestRunMaxOutputZeroAndLogsResumeOnRetryableStreamBreak(t *testing.T) {
 	c.workspace("wide-fox", nil)
 
 	// 64 KiB of deterministic lines (> defaultMaxOutput = 32 KiB).
-	code, out, stderr := c.hotbed("run", "-s", "wide-fox", "-r", "app", "--max-output", "0", "--",
+	code, out, stderr := c.hotbed("run", "-s", "wide-fox", "-r", "app", "-d", "emit 64k output", "--max-output", "0", "--",
 		"sh", "-c", `i=1; while [ $i -le 1000 ]; do printf 'row-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' "$i"; i=$((i+1)); done`)
 	if code != exitOK {
 		t.Fatalf("run --max-output 0: exit %d, stderr %q", code, stderr)

@@ -45,7 +45,7 @@ func TestRunKeepsWhatEachCommandInsideItWrote(t *testing.T) {
 	t.Parallel()
 	c := keptCluster(t, "keep-owl")
 
-	code, out, stderr := c.hotbed("run", "-s", "keep-owl", "-r", "app", "--", "bash", "-c", threeFilters)
+	code, out, stderr := c.hotbed("run", "-s", "keep-owl", "-r", "app", "-d", "three kept filters", "--", "bash", "-c", threeFilters)
 	if want := "built in 3s\nhost: ubu2\nround 1 ok\n5\n"; code != 4 || out != want {
 		t.Fatalf("exit %d, stdout %q; want the script's own 4 and %q (stderr %q)", code, out, want, stderr)
 	}
@@ -131,7 +131,7 @@ func TestMCPOutputReadsWhatARunKept(t *testing.T) {
 	c.ok(&current, "session", "current")
 	c.workspace(current.ID, nil)
 
-	code, _, stderr := c.hotbed("run", "-s", current.ID, "-r", "app", "--", "sh", "-c", "hotbed-keep sh -c 'echo why; exit 1' 2>&1 | grep nothing; hotbed-keep true")
+	code, _, stderr := c.hotbed("run", "-s", current.ID, "-r", "app", "-d", "kept mcp check", "--", "sh", "-c", "hotbed-keep sh -c 'echo why; exit 1' 2>&1 | grep nothing; hotbed-keep true")
 	if code != exitOK {
 		t.Fatalf("run: exit %d (stderr %q), want its last command's 0", code, stderr)
 	}

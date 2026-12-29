@@ -32,7 +32,7 @@ func TestRunFilterShowsWhatItMatchesAndKeepsAll(t *testing.T) {
 	c.workspace("sift-owl", nil)
 
 	script := `echo ok 1; echo FAIL a; echo "thread x panicked, here"; echo ok 2; exit 2`
-	code, out, stderr := c.hotbed("run", "-s", "sift-owl", "-r", "app", "--grep", "FAIL", "--grep", "panicked, here", "--", "sh", "-c", script)
+	code, out, stderr := c.hotbed("run", "-s", "sift-owl", "-r", "app", "-d", "filtered test", "--grep", "FAIL", "--grep", "panicked, here", "--", "sh", "-c", script)
 	if code != 2 {
 		t.Fatalf("filtered run: exit %d, want the command's 2; stdout %q stderr %q", code, out, stderr)
 	}
@@ -93,7 +93,7 @@ func TestRunFilterThatMatchesNothingSaysSo(t *testing.T) {
 	c.ok(nil, "session", "start", "miss-owl")
 	c.workspace("miss-owl", nil)
 
-	code, out, stderr := c.hotbed("run", "-s", "miss-owl", "-r", "app", "--grep", "test result:", "--", "sh", "-c", "echo running 3 tests; echo PASS a; echo PASS b")
+	code, out, stderr := c.hotbed("run", "-s", "miss-owl", "-r", "app", "-d", "passing tests", "--grep", "test result:", "--", "sh", "-c", "echo running 3 tests; echo PASS a; echo PASS b")
 	if code != exitOK {
 		t.Fatalf("exit %d, want 0: a filter never fails a run; stdout %q stderr %q", code, out, stderr)
 	}
@@ -145,7 +145,7 @@ func TestLossyPipeIsRefused(t *testing.T) {
 
 	const lossy, fixed = "seq 1 5 2>&1 | grep 3 | head -1", "hotbed-keep seq 1 5 2>&1 | grep 3 | head -1"
 	run := func(flags ...string) []string {
-		return append([]string{"run", "-s", "pipe-owl", "-r", "app"}, flags...)
+		return append([]string{"run", "-s", "pipe-owl", "-r", "app", "-d", "pipe check"}, flags...)
 	}
 	add := func(flags ...string) []string {
 		return append([]string{"schedule", "add", "nightly", "-r", "app", "--cron", nightly}, flags...)
@@ -266,7 +266,7 @@ func TestMCPOutputTakesFilters(t *testing.T) {
 	c.ok(&current, "session", "current")
 	c.workspace(current.ID, nil)
 
-	code, _, stderr := c.hotbed("run", "-s", current.ID, "-r", "app", "--grep", "FAIL", "--", "sh", "-c", "echo ok; echo FAIL a; echo warn b; echo FAIL c")
+	code, _, stderr := c.hotbed("run", "-s", current.ID, "-r", "app", "-d", "mcp filter test", "--grep", "FAIL", "--", "sh", "-c", "echo ok; echo FAIL a; echo warn b; echo FAIL c")
 	if code != exitOK {
 		t.Fatalf("run: exit %d (stderr %q)", code, stderr)
 	}

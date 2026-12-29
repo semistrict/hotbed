@@ -69,3 +69,23 @@ func TestNewCommandID(t *testing.T) {
 		t.Fatalf("NewCommandID(\"\") = %q, want match %s", plain, plainRe)
 	}
 }
+
+func TestCommandLineLen(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		args []string
+		want int
+	}{
+		{[]string{"true"}, 4},
+		{[]string{"cargo", "test", "--release"}, 20},
+		{[]string{"echo", "1234567890123456"}, 21},
+		{[]string{"sh", "-c", "echo ok"}, 15},          // sh -c 'echo ok'
+		{[]string{"sh", "-c", "echo hello world"}, 24}, // sh -c 'echo hello world'
+		{[]string{"echo", strings.Repeat("é", 15)}, 22}, // echo 'éé...é' (quotes + 15 runes)
+	}
+	for _, tc := range cases {
+		if got := CommandLineLen(tc.args); got != tc.want {
+			t.Errorf("CommandLineLen(%q) = %d, want %d", tc.args, got, tc.want)
+		}
+	}
+}

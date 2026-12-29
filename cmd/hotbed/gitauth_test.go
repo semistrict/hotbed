@@ -226,11 +226,11 @@ func TestCentralizedGitAuthCLIAndEndToEndMultiNode(t *testing.T) {
 
 	// 7. End-to-end across BOTH worker nodes: HTTPS git, SSH proxy git, AND worker fake `gh` (REST + GraphQL)!
 	for node, arch := range map[string]string{"asahimbp": "arm64", "mini": "amd64"} {
-		code, out, stderr := c.hotbed("run", "-s", "auth-sess", "-r", "hotbed", "--arch", arch, "--", "git", "ls-remote", "origin", "HEAD")
+		code, out, stderr := c.hotbed("run", "-s", "auth-sess", "-r", "hotbed", "--arch", arch, "-d", "https ls-remote", "--", "git", "ls-remote", "origin", "HEAD")
 		if code != 0 || !strings.Contains(out, "HEAD") {
 			t.Fatalf("HTTPS git on %s failed (code=%d): out=%q err=%q", node, code, out, stderr)
 		}
-		code, out, stderr = c.hotbed("run", "-s", "auth-sess", "-r", "hotbed", "--arch", arch, "--", "git", "ls-remote", sshURL, "HEAD")
+		code, out, stderr = c.hotbed("run", "-s", "auth-sess", "-r", "hotbed", "--arch", arch, "-d", "ssh ls-remote", "--", "git", "ls-remote", sshURL, "HEAD")
 		if code != 0 || !strings.Contains(out, "HEAD") {
 			t.Fatalf("SSH proxy git on %s failed (code=%d): out=%q err=%q", node, code, out, stderr)
 		}
@@ -238,11 +238,11 @@ func TestCentralizedGitAuthCLIAndEndToEndMultiNode(t *testing.T) {
 		if code != 0 || !strings.Contains(out, "semistrict") {
 			t.Fatalf("worker gh auth status on %s failed (code=%d): out=%q err=%q", node, code, out, stderr)
 		}
-		code, out, stderr = c.hotbed("run", "-s", "auth-sess", "-r", "hotbed", "--arch", arch, "--", "gh", "api", "--hostname", "github.com", "/user")
+		code, out, stderr = c.hotbed("run", "-s", "auth-sess", "-r", "hotbed", "--arch", arch, "-d", "gh api user", "--", "gh", "api", "--hostname", "github.com", "/user")
 		if code != 0 || !strings.Contains(out, `"semistrict"`) {
 			t.Fatalf("worker gh api /user on %s failed (code=%d): out=%q err=%q", node, code, out, stderr)
 		}
-		code, out, stderr = c.hotbed("run", "-s", "auth-sess", "-r", "hotbed", "--arch", arch, "--", "gh", "api", "--hostname", "github.com", "graphql", "-f", "query=query { viewer { login } }")
+		code, out, stderr = c.hotbed("run", "-s", "auth-sess", "-r", "hotbed", "--arch", arch, "-d", "gh api graphql", "--", "gh", "api", "--hostname", "github.com", "graphql", "-f", "query=query { viewer { login } }")
 		if code != 0 || !strings.Contains(out, `"semistrict"`) {
 			t.Fatalf("worker gh api graphql on %s failed (code=%d): out=%q err=%q", node, code, out, stderr)
 		}
