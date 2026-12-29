@@ -20,6 +20,7 @@ import (
 	"os/user"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +62,10 @@ const defaultFalsimShardMemBytes int64 = 4 << 30
 const falsimMergeMemReserveBytes int64 = 2 << 30
 
 const maxRetainedFalsimDone = 64
+
+// defaultFalsimWarmCacheMaxBytes caps the worker-level persistent warm-root
+// snapshot cache shared across L0 Falsim runs under <workerDir>/falsim-warm-cache.
+const defaultFalsimWarmCacheMaxBytes int64 = 8 << 30
 
 // FalsimRunSpec is the locked-down execution specification handed to a
 // FalsimRunner on L0.
@@ -691,6 +696,25 @@ func (e *Engine) runFalsimShard(
 	}
 	defer func() { _ = os.RemoveAll(runDir) }()
 
+	// Share a bounded persistent warm-root cache across runs via
+	// $FALSIM_HOME/cache/warm-roots -> <workerDir>/falsim-warm-cache so
+	// consecutive and concurrent runs with the same content-addressed BLAKE3 key
+	// skip cold guest boot while keeping clusters/ recordings and locks isolated.
+	var warmCacheDir string
+	if e.cfg.Dir != "" {
+		warmCacheDir = filepath.Join(e.cfg.Dir, "falsim-warm-cache")
+		homeCacheDir := filepath.Join(homeDir, "cache")
+		if err := os.MkdirAll(warmCacheDir, 0o755); err == nil &&
+			e.chownForFalsim(warmCacheDir) == nil &&
+			os.MkdirAll(homeCacheDir, 0o755) == nil &&
+			e.chownForFalsim(homeCacheDir) == nil {
+			if err := os.Symlink(warmCacheDir, filepath.Join(homeCacheDir, "warm-roots")); err == nil {
+				extraRWPaths = append(extraRWPaths, warmCacheDir)
+				defer pruneFalsimWarmCache(warmCacheDir, defaultFalsimWarmCacheMaxBytes, 10*time.Minute)
+			}
+		}
+	}
+
 	// Resolve cladefs-snap:// rootfs references in spec_json into per-run
 	// read-only NBD Unix sockets backed by host cladefsd.ReadVersion.
 	rewrittenSpec, nbdServers, nbdToSnap, err := e.prepareFalsimSpecAndNBD(ctx, req.GetSpecJson(), req.GetResolvedRootfs(), nbdDir)
@@ -1188,7 +1212,8 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 					cleanup()
 					return nil, nil, nil, fmt.Errorf("open cladefs snapshot %s: %w", rootVal, err)
 				}
-				cached := nbd.NewCachedReader(rawReader, nbd.DefaultChunkSize, nbd.DefaultMaxCacheBytes)
+				scope := fmt.Sprintf("%d/%d@%d", c.GetTenant(), c.GetCell(), c.GetVersion())
+				cached := e.falsimNBDCacheFor(scope, rawReader)
 				srv, err := nbd.NewServer(nbd.Export{Name: "", Reader: cached})
 				if err != nil {
 					cleanup()
@@ -2070,6 +2095,90 @@ func archiveFailureRecordings(clustersDir string) ([]byte, error) {
 		return nil, err
 	}
 	return out.Bytes(), nil
+}
+
+// falsimNBDCacheFor returns a BlockReader sharing the worker's bounded global
+// NBD LRU chunk cache across concurrent shards and consecutive runs.
+func (e *Engine) falsimNBDCacheFor(scope string, base nbd.BlockReader) nbd.BlockReader {
+	e.mu.Lock()
+	if e.falsimNBDCache == nil {
+		e.falsimNBDCache = nbd.NewSharedCache(nbd.DefaultChunkSize, nbd.DefaultSharedCacheBytes)
+	}
+	sc := e.falsimNBDCache
+	e.mu.Unlock()
+	return sc.Reader(scope, base)
+}
+
+// pruneFalsimWarmCache keeps dir under maxBytes by removing oldest cached
+// warm-root directories first. Entries younger than minAge and active `.tmp-*`
+// staging dirs younger than 1 hour are spared so concurrent shards are never
+// disturbed mid-boot.
+func pruneFalsimWarmCache(dir string, maxBytes int64, minAge time.Duration) {
+	if dir == "" || maxBytes <= 0 {
+		return
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	type item struct {
+		path  string
+		size  int64
+		mtime time.Time
+	}
+	var kept []item
+	var total int64
+	for _, ent := range ents {
+		p := filepath.Join(dir, ent.Name())
+		info, ierr := ent.Info()
+		if ierr != nil {
+			continue
+		}
+		if strings.HasPrefix(ent.Name(), ".tmp-") {
+			if now.Sub(info.ModTime()) > time.Hour {
+				_ = os.RemoveAll(p)
+			}
+			continue
+		}
+		sz, latest := dirSizeAndLatestMtime(p, info.ModTime())
+		total += sz
+		if now.Sub(latest) >= minAge {
+			kept = append(kept, item{path: p, size: sz, mtime: latest})
+		}
+	}
+	if total <= maxBytes {
+		return
+	}
+	slices.SortFunc(kept, func(a, b item) int {
+		return a.mtime.Compare(b.mtime)
+	})
+	for _, it := range kept {
+		if total <= maxBytes {
+			break
+		}
+		if err := os.RemoveAll(it.path); err == nil {
+			total -= it.size
+		}
+	}
+}
+
+func dirSizeAndLatestMtime(path string, fallback time.Time) (int64, time.Time) {
+	var total int64
+	latest := fallback
+	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
+		if err != nil || info == nil {
+			return nil
+		}
+		if info.ModTime().After(latest) {
+			latest = info.ModTime()
+		}
+		if info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total, latest
 }
 
 // Ensure compile-time check for syscall usage on Unix.

@@ -160,3 +160,70 @@ func TestFileReader(t *testing.T) {
 		t.Fatalf("FileReader mismatch")
 	}
 }
+
+func TestSharedCacheCrossRunSharingAndEviction(t *testing.T) {
+	t.Parallel()
+	imgA := make([]byte, 128<<10)
+	imgB := make([]byte, 128<<10)
+	_, _ = rand.Read(imgA)
+	_, _ = rand.Read(imgB)
+
+	vrA := &fakeVersionReader{data: imgA}
+	vrB := &fakeVersionReader{data: imgB}
+	rawA1, err := OpenCladefsReader(t.Context(), vrA, 0, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawA2, err := OpenCladefsReader(t.Context(), vrA, 0, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawB, err := OpenCladefsReader(t.Context(), vrB, 0, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 64 KiB chunks, 128 KiB total budget (fits 2 chunks across all scopes).
+	sc := NewSharedCache(64<<10, 128<<10)
+	rA1 := sc.Reader("0/1@1", rawA1)
+	rA2 := sc.Reader("0/1@1", rawA2)
+	rB := sc.Reader("0/2@1", rawB)
+
+	buf := make([]byte, 4096)
+	if _, err := rA1.ReadAt(t.Context(), buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, imgA[:4096]) {
+		t.Fatal("imgA read mismatch")
+	}
+	callsAfterFirst := vrA.calls.Load()
+
+	// Second independent reader for the same immutable scope hits shared cache (0 new reads!).
+	if _, err := rA2.ReadAt(t.Context(), buf, 1024); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, imgA[1024:1024+4096]) {
+		t.Fatal("imgA shared-cache read mismatch")
+	}
+	if vrA.calls.Load() != callsAfterFirst {
+		t.Fatalf("expected 0 extra backend reads on shared cache hit, got %d -> %d", callsAfterFirst, vrA.calls.Load())
+	}
+
+	// Different scope is isolated and global byte budget is enforced.
+	if _, err := rB.ReadAt(t.Context(), buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, imgB[:4096]) {
+		t.Fatal("imgB read mismatch")
+	}
+	if _, err := rB.ReadAt(t.Context(), buf, 64<<10); err != nil {
+		t.Fatal(err)
+	}
+	if sc.LenBytes() > 128<<10 {
+		t.Fatalf("shared cache exceeded cap: %d > %d", sc.LenBytes(), 128<<10)
+	}
+	sc.Purge()
+	if sc.LenBytes() != 0 {
+		t.Fatalf("expected 0 bytes after Purge, got %d", sc.LenBytes())
+	}
+}

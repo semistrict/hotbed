@@ -245,7 +245,13 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 				})
 			}
 
-			// Write expected report/repro/html files.
+			// Write expected report/repro/html files + sentinel into persistent warm-roots cache.
+			warmEntry := filepath.Join(spec.RunDir, "home", "cache", "warm-roots", "key-abc")
+			if err := os.MkdirAll(warmEntry, 0o755); err != nil {
+				t.Errorf("mkdir warm-roots entry: %v", err)
+			} else if err := os.WriteFile(filepath.Join(warmEntry, "root.kf"), []byte("warm"), 0o644); err != nil {
+				t.Errorf("write warm-roots entry: %v", err)
+			}
 			outDir := filepath.Join(spec.RunDir, "out")
 			_ = os.WriteFile(filepath.Join(outDir, "report.json"), []byte(`{"name":"test","total_branches":50,"passed":50,"failed":0,"features":120}`), 0o644)
 			_ = os.WriteFile(filepath.Join(outDir, "report.html"), []byte(`<html>report</html>`), 0o644)
@@ -338,6 +344,9 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 			}
 			if _, err := os.Stat(runDir); !os.IsNotExist(err) {
 				t.Fatalf("expected runDir %s wiped after completion", runDir)
+			}
+			if _, err := os.Stat(filepath.Join(eng.cfg.Dir, "falsim-warm-cache", "key-abc", "root.kf")); err != nil {
+				t.Fatalf("expected warm-root cache entry to persist across runDir cleanup: %v", err)
 			}
 			eng.mu.Lock()
 			activeShards := len(eng.falsimShards)
@@ -612,7 +621,7 @@ func TestCommitWorkerFalsimRootfsColdUsesHelperVM(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if applyCalls != 1 || !gotFormat || gotTag != rootfsHelperDiskTag || !bytes.Equal(gotPayload, payload) {
+	if applyCalls != 1 || gotFormat || gotTag != rootfsHelperDiskTag || !bytes.Equal(gotPayload, payload) {
 		t.Fatalf("unexpected helper VM call: calls=%d format=%v tag=%q payload=%q", applyCalls, gotFormat, gotTag, gotPayload)
 	}
 
@@ -635,5 +644,46 @@ func TestCommitWorkerFalsimRootfsColdUsesHelperVM(t *testing.T) {
 	capi.mu.Unlock()
 	if ephStill || tgtStill {
 		t.Fatalf("expected dropRootfsHelper to delete both cells, still present: eph=%v tgt=%v", ephStill, tgtStill)
+	}
+}
+
+func TestPruneFalsimWarmCache(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Now()
+
+	writeEntry := func(name string, size int, age time.Duration) string {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f := filepath.Join(p, "root.kf")
+		if err := os.WriteFile(f, bytes.Repeat([]byte("x"), size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-age)
+		_ = os.Chtimes(f, ts, ts)
+		_ = os.Chtimes(p, ts, ts)
+		return p
+	}
+
+	old1 := writeEntry("key-old-1", 4000, 3*time.Hour)
+	old2 := writeEntry("key-old-2", 4000, 2*time.Hour)
+	fresh := writeEntry("key-fresh", 4000, 2*time.Minute)
+	activeTmp := writeEntry(".tmp-active", 4000, 2*time.Minute)
+	staleTmp := writeEntry(".tmp-stale", 4000, 2*time.Hour)
+
+	// Budget 9000 bytes, minAge 10m: must remove staleTmp and old1, keep old2, fresh, and activeTmp.
+	pruneFalsimWarmCache(dir, 9000, 10*time.Minute)
+
+	for _, gone := range []string{old1, staleTmp} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be pruned", filepath.Base(gone))
+		}
+	}
+	for _, kept := range []string{old2, fresh, activeTmp} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to remain, err=%v", filepath.Base(kept), err)
+		}
 	}
 }

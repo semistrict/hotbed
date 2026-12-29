@@ -387,6 +387,7 @@ type Engine struct {
 	falsimReadVerStore   *cladefs.Store
 	falsimReadVerOK      bool
 	falsimReadVerProbing bool
+	falsimNBDCache       *nbd.SharedCache
 	// resumed is the base builds the last restart left running, which
 	// NewEngine carries on once the engine is up.
 	resumed []resumedBaseBuild
