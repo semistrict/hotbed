@@ -21,10 +21,24 @@ const firecrackerDeviceMemoryTop = 0x7fffffffff + 1 - guestAddressProbeBytes
 
 // KVM ioctls (linux/kvm.h).
 const (
-	kvmCreateVM            = 0xae01     // _IO(KVMIO, 0x01)
-	kvmSetUserMemoryRegion = 0x4020ae46 // _IOW(KVMIO, 0x46, struct kvm_userspace_memory_region)
-	guestAddressProbeBytes = 2 << 20
+	kvmCreateVM             = 0xae01     // _IO(KVMIO, 0x01)
+	kvmGetSupportedCPUID    = 0xc008ae05 // _IOWR(KVMIO, 0x05, struct kvm_cpuid2)
+	kvmSetUserMemoryRegion  = 0x4020ae46 // _IOW(KVMIO, 0x46, struct kvm_userspace_memory_region)
+	guestAddressProbeBytes  = 2 << 20
+	falsimExtrasAddressBits = 39 // falsim-vmm::EXTRAS_ADDRESS_BITS on x86_64
 )
+
+// KVMCPUIDEntry2 matches struct kvm_cpuid_entry2 in <linux/kvm.h>.
+type KVMCPUIDEntry2 struct {
+	Function uint32
+	Index    uint32
+	Flags    uint32
+	Eax      uint32
+	Ebx      uint32
+	Ecx      uint32
+	Edx      uint32
+	Padding  [3]uint32
+}
 
 type kvmUserspaceMemoryRegion struct {
 	Slot          uint32
@@ -89,4 +103,138 @@ func physicalAddressBits() string {
 		}
 	}
 	return "address sizes unknown"
+}
+
+// CheckFalsimL0CPU reports whether this host's KVM exposes the CPU features and
+// physical address bits required by Falsim's default fixed x86-64-v3 / v3-compat
+// CPU model (matching falsim-vmm/src/cpu.rs and extras_for). Non-amd64 Linux
+// hosts use the host CPU model and return nil (#20827).
+func CheckFalsimL0CPU() error {
+	if runtime.GOARCH != "amd64" {
+		return nil
+	}
+	entries, err := kvmSupportedCPUID(kvmDevicePath)
+	if err != nil {
+		return err
+	}
+	return checkFalsimL0CPUID(entries)
+}
+
+func kvmSupportedCPUID(dev string) ([]KVMCPUIDEntry2, error) {
+	kvm, err := os.OpenFile(dev, os.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", dev, err)
+	}
+	defer kvm.Close()
+
+	var small struct {
+		Nent    uint32
+		Padding uint32
+		Entries [256]KVMCPUIDEntry2
+	}
+	small.Nent = uint32(len(small.Entries))
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, kvm.Fd(), kvmGetSupportedCPUID, uintptr(unsafe.Pointer(&small)))
+	if errno == 0 {
+		n := min(int(small.Nent), len(small.Entries))
+		out := make([]KVMCPUIDEntry2, n)
+		copy(out, small.Entries[:n])
+		return out, nil
+	}
+	if errno != unix.E2BIG {
+		return nil, fmt.Errorf("KVM_GET_SUPPORTED_CPUID on %s: %w", dev, errno)
+	}
+
+	var large struct {
+		Nent    uint32
+		Padding uint32
+		Entries [1024]KVMCPUIDEntry2
+	}
+	large.Nent = uint32(len(large.Entries))
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, kvm.Fd(), kvmGetSupportedCPUID, uintptr(unsafe.Pointer(&large)))
+	if errno != 0 {
+		return nil, fmt.Errorf("KVM_GET_SUPPORTED_CPUID on %s: %w", dev, errno)
+	}
+	n := min(int(large.Nent), len(large.Entries))
+	out := make([]KVMCPUIDEntry2, n)
+	copy(out, large.Entries[:n])
+	return out, nil
+}
+
+func cpuidBitMask(bits ...uint) uint32 {
+	var m uint32
+	for _, b := range bits {
+		m |= 1 << b
+	}
+	return m
+}
+
+// Feature masks matching falsim-vmm/src/cpu.rs (Features::V3 and COMPAT_HIDDEN).
+var (
+	falsimV3Leaf1ECX = cpuidBitMask(0, 1, 9, 12, 13, 19, 20, 22, 23, 25, 26, 28, 29)
+	falsimV3Leaf1EDX = cpuidBitMask(0, 1, 2, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 19, 23, 24, 25, 26)
+	falsimV3Leaf7EBX = cpuidBitMask(0, 3, 5, 7, 8, 9, 10)
+	falsimV3Ext1ECX  = cpuidBitMask(0, 5, 8)
+	falsimV3Ext1EDX  = cpuidBitMask(11, 20, 26, 29)
+
+	// Bits v3-compat hides, so a host lacking only these still runs without --cpu host.
+	falsimCompatHiddenLeaf7EBX = uint32(1 << 9) // ERMS
+	falsimCompatHiddenExt1ECX  = uint32(1 << 8) // PREFETCHW
+)
+
+func checkFalsimL0CPUID(entries []KVMCPUIDEntry2) error {
+	find := func(fn uint32) (KVMCPUIDEntry2, bool) {
+		for _, e := range entries {
+			if e.Function == fn && e.Index == 0 {
+				return e, true
+			}
+		}
+		return KVMCPUIDEntry2{}, false
+	}
+
+	leaf1, ok := find(0x1)
+	if !ok {
+		return fmt.Errorf("KVM supported CPUID has no leaf 1")
+	}
+	leaf7, _ := find(0x7)
+	ext1, _ := find(0x80000001)
+
+	lackLeaf1ECX := falsimV3Leaf1ECX &^ leaf1.Ecx
+	lackLeaf1EDX := falsimV3Leaf1EDX &^ leaf1.Edx
+	lackLeaf7EBX := falsimV3Leaf7EBX &^ leaf7.Ebx
+	lackExt1ECX := falsimV3Ext1ECX &^ ext1.Ecx
+	lackExt1EDX := falsimV3Ext1EDX &^ ext1.Edx
+
+	// Accept both full x86-64-v3 and v3-compat (missing only ERMS / PREFETCHW).
+	if lackLeaf1ECX != 0 ||
+		lackLeaf1EDX != 0 ||
+		(lackLeaf7EBX&^falsimCompatHiddenLeaf7EBX) != 0 ||
+		(lackExt1ECX&^falsimCompatHiddenExt1ECX) != 0 ||
+		lackExt1EDX != 0 {
+		var parts []string
+		for _, reg := range []struct {
+			name string
+			bits uint32
+		}{
+			{"leaf 1 ECX", lackLeaf1ECX},
+			{"leaf 1 EDX", lackLeaf1EDX},
+			{"leaf 7 EBX", lackLeaf7EBX},
+			{"leaf 0x80000001 ECX", lackExt1ECX},
+			{"leaf 0x80000001 EDX", lackExt1EDX},
+		} {
+			if reg.bits != 0 {
+				parts = append(parts, fmt.Sprintf("%s bits %#x", reg.name, reg.bits))
+			}
+		}
+		return fmt.Errorf("this CPU lacks the x86-64-v3 model's %s", strings.Join(parts, ", "))
+	}
+
+	addrLeaf, ok := find(0x80000008)
+	if !ok {
+		return fmt.Errorf("KVM supported CPUID has no leaf 0x80000008")
+	}
+	physBits := addrLeaf.Eax & 0xff
+	if physBits < falsimExtrasAddressBits {
+		return fmt.Errorf("this CPU reaches %d physical address bits, where the x86-64-v3 model needs %d", physBits, falsimExtrasAddressBits)
+	}
+	return nil
 }

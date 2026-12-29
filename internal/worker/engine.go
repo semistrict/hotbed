@@ -263,6 +263,8 @@ type EngineConfig struct {
 	FalsimVersionReader nbd.VersionReader
 	// FalsimRootfsBuilder overrides CommitWorkerFalsimRootfs (tests).
 	FalsimRootfsBuilder func(ctx context.Context, req *pb.WorkerCommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error)
+	// FalsimL0CPUCheck overrides vm.CheckFalsimL0CPU for L0 capability gating (tests).
+	FalsimL0CPUCheck func() error
 }
 
 func (e *Engine) streamKeepalive() time.Duration {
@@ -387,6 +389,8 @@ type Engine struct {
 	falsimReadVerStore   *cladefs.Store
 	falsimReadVerOK      bool
 	falsimReadVerProbing bool
+	falsimCPUChecked     bool
+	falsimCPUErr         error
 	falsimNBDCache       *nbd.SharedCache
 	falsimWarmMu         sync.RWMutex
 	// resumed is the base builds the last restart left running, which

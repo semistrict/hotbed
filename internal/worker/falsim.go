@@ -34,6 +34,7 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/nbd"
 	"github.com/semistrict/hotbed/internal/unit"
+	"github.com/semistrict/hotbed/internal/vm"
 )
 
 // CapFalsimL0 is the worker capability advertised when this bare-metal Linux
@@ -201,11 +202,35 @@ func hasKVMAccessFor(userName string) bool {
 	return true
 }
 
+// falsimL0CPUReadyLocked verifies that the host CPU supports Falsim's default
+// fixed x86-64-v3 / v3-compat model and caches the result on e. Call with e.mu held.
+func (e *Engine) falsimL0CPUReadyLocked() error {
+	if e.cfg.FalsimL0CPUCheck == nil && e.cfg.FalsimRunner != nil {
+		return nil
+	}
+	if !e.falsimCPUChecked {
+		check := e.cfg.FalsimL0CPUCheck
+		if check == nil {
+			check = vm.CheckFalsimL0CPU
+		}
+		err := check()
+		if err == nil || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrPermission)) {
+			e.falsimCPUChecked = true
+			e.falsimCPUErr = err
+		}
+		if err != nil {
+			slog.Warn("disabling falsim-l0 capability: host CPU incompatible with fixed x86-64-v3 model", "err", err)
+		}
+		return err
+	}
+	return e.falsimCPUErr
+}
+
 // falsimL0ReadyLocked reports whether this node can accept L0 Falsim runs.
 // Call with e.mu held.
 func (e *Engine) falsimL0ReadyLocked() bool {
 	if e.cfg.FalsimRunner != nil {
-		return true
+		return e.falsimL0CPUReadyLocked() == nil
 	}
 	if goruntime.GOOS != "linux" {
 		return false
@@ -214,7 +239,10 @@ func (e *Engine) falsimL0ReadyLocked() bool {
 	if art.bin == "" || art.kernel == "" || art.initrd == "" {
 		return false
 	}
-	return hasKVMAccessFor(e.cfg.User)
+	if !hasKVMAccessFor(e.cfg.User) {
+		return false
+	}
+	return e.falsimL0CPUReadyLocked() == nil
 }
 
 // falsimRootfsReadyLocked reports whether this worker implements
@@ -493,6 +521,17 @@ func (e *Engine) StartWorkerFalsimShard(ctx context.Context, req *pb.WorkerStart
 	shardIdx := req.GetShardIndex()
 	if shardIdx < 0 || shardIdx >= shardCount {
 		return nil, api.Errorf(api.CodeInvalidArgs, "shard_index %d out of range [0, %d)", shardIdx, shardCount)
+	}
+
+	// Verify host CPU compatibility before registering a shard so incompatible
+	// hosts (e.g. non-x86-64-v3 CPUs) fail fast instead of spawning a doomed unit (#20827).
+	if e.cfg.FalsimRunner == nil || e.cfg.FalsimL0CPUCheck != nil {
+		e.mu.Lock()
+		cpuErr := e.falsimL0CPUReadyLocked()
+		e.mu.Unlock()
+		if cpuErr != nil {
+			return nil, api.Errorf(api.CodePlatformNotSupported, "host CPU cannot run L0 Falsim: %v", cpuErr)
+		}
 	}
 
 	// Verify managed artifacts are present (unless an override provides them)

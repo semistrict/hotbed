@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
@@ -730,5 +732,90 @@ func TestPrepareFalsimSpecRejectsStaleRootHash(t *testing.T) {
 	_, _, _, err := eng.prepareFalsimSpecAndNBD(t.Context(), spec, resolved, t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "does not match resolved snapshot") {
 		t.Fatalf("expected root_hash mismatch error, got %v", err)
+	}
+}
+
+func TestFalsimL0CPUCheckGatesCapabilityAndAdmission(t *testing.T) {
+	calls := 0
+	runnerCalled := false
+	eng := &Engine{
+		cfg: EngineConfig{
+			Dir:   t.TempDir(),
+			Host:  "ubu2",
+			Store: &fake.Store{Root: t.TempDir()},
+			FalsimRunner: &fakeFalsimRunner{
+				runFunc: func(context.Context, FalsimRunSpec) error {
+					runnerCalled = true
+					return nil
+				},
+			},
+			FalsimVersionReader: &fakeFalsimVersionReader{data: make([]byte, 4096)},
+			FalsimL0CPUCheck: func() error {
+				calls++
+				return errors.New("this CPU lacks the x86-64-v3 model's leaf 7 EBX bits 0x600")
+			},
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 16 << 30},
+	}
+
+	// Heartbeat must NOT advertise falsim-l0 or falsim-snap-read on incompatible CPUs (#20827).
+	hb1 := eng.Heartbeat("cl-1")
+	if hasCap(hb1.GetResources().GetCapabilities(), CapFalsimL0) {
+		t.Fatalf("expected %s omitted from heartbeat on incompatible CPU, got %v", CapFalsimL0, hb1.GetResources().GetCapabilities())
+	}
+	if hasCap(hb1.GetResources().GetCapabilities(), CapFalsimSnapRead) {
+		t.Fatalf("expected %s omitted from heartbeat on incompatible CPU, got %v", CapFalsimSnapRead, hb1.GetResources().GetCapabilities())
+	}
+
+	// Repeated heartbeats and shard admission must reuse the cached CPU check result.
+	_ = eng.Heartbeat("cl-1")
+	_, err := eng.StartWorkerFalsimShard(t.Context(), &pb.WorkerStartFalsimShardRequest{
+		RunId:    "fsim-cpufail",
+		Kind:     "explore",
+		SpecJson: `{"name":"test","nodes":[]}`,
+	})
+	var apiErr *api.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != api.CodePlatformNotSupported {
+		t.Fatalf("expected PlatformNotSupported error, got %v", err)
+	}
+	if !strings.Contains(apiErr.Message, "leaf 7 EBX bits 0x600") {
+		t.Fatalf("expected missing CPU bits in error, got %q", apiErr.Message)
+	}
+	if runnerCalled {
+		t.Fatal("FalsimRunner should not be invoked when CPU check fails")
+	}
+	if calls != 1 {
+		t.Fatalf("FalsimL0CPUCheck called %d times, want 1 (cached)", calls)
+	}
+
+	// Transient permission errors must not be cached permanently.
+	permCalls := 0
+	eng2 := &Engine{
+		cfg: EngineConfig{
+			Dir:          t.TempDir(),
+			Host:         "ubu1",
+			Store:        &fake.Store{Root: t.TempDir()},
+			FalsimRunner: &fakeFalsimRunner{runFunc: func(context.Context, FalsimRunSpec) error { return nil }},
+			FalsimL0CPUCheck: func() error {
+				permCalls++
+				if permCalls == 1 {
+					return os.ErrPermission
+				}
+				return nil
+			},
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 16 << 30},
+	}
+	if hasCap(eng2.Heartbeat("cl-1").GetResources().GetCapabilities(), CapFalsimL0) {
+		t.Fatal("expected falsim-l0 omitted while /dev/kvm returns permission denied")
+	}
+	if !hasCap(eng2.Heartbeat("cl-1").GetResources().GetCapabilities(), CapFalsimL0) {
+		t.Fatal("expected falsim-l0 advertised once transient /dev/kvm error resolves")
+	}
+	if !hasCap(eng2.Heartbeat("cl-1").GetResources().GetCapabilities(), CapFalsimL0) {
+		t.Fatal("expected falsim-l0 to stay advertised on cached success")
+	}
+	if permCalls != 2 {
+		t.Fatalf("permCalls = %d, want 2 (retried after transient EPERM, then cached)", permCalls)
 	}
 }
