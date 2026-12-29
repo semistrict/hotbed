@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -113,6 +114,10 @@ type Store struct {
 	closer   io.Closer
 	vmSock   string
 	nextRoot atomic.Uint64
+
+	rawConnMu     sync.Mutex
+	rawConn       *grpc.ClientConn
+	readVersionFn func(ctx context.Context, tenant, cell, version, offset uint64, length uint32) ([]byte, uint64, error)
 }
 
 // Open connects to cladefsd at cfg.ControlSock, checks health, ensures any
@@ -202,10 +207,18 @@ func NewStore(ctx context.Context, cfg Config, api cladefsdv1.CladefsdClient, he
 
 // Close closes the underlying gRPC connection.
 func (s *Store) Close() error {
-	if s.closer != nil {
-		return s.closer.Close()
+	s.rawConnMu.Lock()
+	rc := s.rawConn
+	s.rawConn = nil
+	s.rawConnMu.Unlock()
+	var err1 error
+	if rc != nil {
+		err1 = rc.Close()
 	}
-	return nil
+	if s.closer != nil {
+		return errors.Join(err1, s.closer.Close())
+	}
+	return err1
 }
 
 // VMSock returns the VM socket path Firecracker should connect to.
@@ -421,6 +434,11 @@ func (s *Store) importImageWithFS(ctx context.Context, imagePath string, capByte
 	}
 	ver, err := s.MakeVersionAndSync(ctx, imp.GetTenant(), imp.GetCell(), 0)
 	if err != nil {
+		// Clean up the newly created cell with a bounded context independent of
+		// request cancellation so failed/cancelled imports never leak cells.
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		_ = s.DeleteCell(cleanCtx, imp.GetTenant(), imp.GetCell())
+		cancel()
 		return CellRef{}, err
 	}
 	return CellRef{

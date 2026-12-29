@@ -349,6 +349,7 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 	}
 	gitAuth := hotbedv1connect.NewGitAuthServiceClient(ctrlConn)
 	cfAuthClient := hotbedv1connect.NewCloudflareAuthServiceClient(ctrlConn)
+	falsimClient := hotbedv1connect.NewFalsimServiceClient(ctrlConn)
 	cfAuthHTTP := &http.Client{Transport: followTransport, Timeout: 5 * time.Minute}
 
 	ecfg := EngineConfig{
@@ -360,6 +361,9 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 			HTTPClient:        cfAuthHTTP,
 			Client:            cfAuthClient,
 		},
+		ControllerURL: ctrlBaseURL,
+		FalsimClient:  falsimClient,
+		FalsimHTTPClient: cfAuthHTTP,
 		Inspector: inspector, Profiler: prof,
 		Units: hostUnits(), System: hostSystem(effCfg.Slice),
 		DaemonLogs: dlogs, ControllerNodeID: effCfg.ControllerNodeID, RequireController: true,

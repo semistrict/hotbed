@@ -45,6 +45,7 @@ import {
 	ClusterService,
 	DaemonLogLevel,
 	FailureWatchService,
+	FalsimService,
 	GitAuthService,
 	IssueService,
 	MemoryService,
@@ -86,6 +87,7 @@ import {
 	type GitHubWebhookDeliveryResult,
 } from "./services/ci.ts";
 import { createFailureWatchService } from "./services/failure-watches.ts";
+import { createFalsimService, type FalsimServiceWithMaintenance } from "./services/falsim.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
 import { createMemoryService } from "./services/memories.ts";
@@ -249,6 +251,8 @@ const SLOW_RPC_EXEMPT_PATHS = new Set<string>([
 	"/hotbed.v1.CloudService/DestroyCloudNode",
 	"/hotbed.v1.GitAuthService/CompleteGitHubLogin",
 	"/hotbed.v1.CloudflareAuthService/CompleteCloudflareLogin",
+	"/hotbed.v1.FalsimService/StartFalsimRun",
+	"/hotbed.v1.FalsimService/CommitFalsimRootfs",
 ]);
 const CLUSTER_ID_META_KEY = "cluster_id";
 const ORG_ID_META_KEY = "org_id";
@@ -299,6 +303,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private boardSvc!: BoardServiceBundle;
 	private cloudSvc!: CloudServiceBundle;
 	private cfAuthSvc!: CloudflareAuthServiceBundle;
+	private falsimSvc!: FalsimServiceWithMaintenance;
 	private dispatcher!: ConnectFetchDispatcher;
 	private cachedPublicOrigin: string | null = null;
 	private scheduledAlarmAt: number | null = null;
@@ -515,6 +520,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			},
 		});
 		this.cfAuthSvc = createCloudflareAuthService(this.ctrl);
+		this.falsimSvc = createFalsimService(
+			this.ctrl,
+			ciArtifactSigningSecret(this.env),
+			this.env.GC_BUCKET,
+		);
 		const services = {
 			cluster: createClusterService(
 				this.ctrl,
@@ -533,6 +543,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			review: createReviewService(this.ctrl, this.boardSvc),
 			issue: createIssueService(this.ctrl, this.boardSvc),
 			gitAuth: createGitAuthService(this.ctrl),
+			falsim: this.falsimSvc,
 		};
 		this.dispatcher = createConnectFetchDispatcher((router) => {
 			router.service(ClusterService, services.cluster);
@@ -552,6 +563,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			router.service(CloudflareAuthService, this.cfAuthSvc.impl);
 			router.service(BoardService, this.boardSvc.impl);
 			router.service(CIService, ciSvc.impl);
+			router.service(FalsimService, services.falsim);
 		});
 	}
 
@@ -567,6 +579,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.boardSvc.store.hasPendingWork(this.ctrl.now()) ||
 			this.store.cloud.hasLive() ||
 			this.ciRunner.hasActiveWork() ||
+			this.store.falsim.hasActiveRuns() ||
 			hasReachablePendingMigrations(this.ctrl);
 		if (hasActiveWork) return ACTIVE_ALARM_MS;
 		const hasIdleWork =
@@ -646,6 +659,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				name: "reconcile cloud nodes",
 				level: DaemonLogLevel.ERROR,
 				fn: () => this.cloudSvc.reconcile(),
+			},
+			{
+				name: "reconcile falsim runs",
+				level: DaemonLogLevel.WARN,
+				fn: () => this.falsimSvc.reconcileActiveRuns(),
 			},
 			{
 				name: "refresh GitHub builds",
@@ -1247,6 +1265,19 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			"SELECT tenant, cell FROM workspace_captures WHERE deleted_at IS NULL AND cell != '0'",
 		)) {
 			add(r.tenant, r.cell);
+		}
+		for (const r of sql.exec(
+			"SELECT tenant, cell FROM falsim_rootfs_snapshots WHERE deleted_at IS NULL AND cell != '0'",
+		)) {
+			add(r.tenant, r.cell);
+		}
+		for (const r of sql.exec(
+			"SELECT spec_json FROM falsim_runs WHERE state IN ('queued', 'running', 'merging')",
+		)) {
+			if (typeof r.spec_json !== "string") continue;
+			for (const ref of this.store.falsim.referencedCellsForSpec(r.spec_json)) {
+				add(ref.tenant, ref.cell);
+			}
 		}
 		for (const r of sql.exec(
 			`SELECT json_extract(doc, '$.cladefsCell.tenant') AS tenant,

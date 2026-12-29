@@ -74,6 +74,9 @@ const (
 	GuestServiceReconfigureNetworkProcedure = "/guestd.v1.GuestService/ReconfigureNetwork"
 	// GuestServiceCopyDiskProcedure is the procedure name of the GuestService's CopyDisk RPC.
 	GuestServiceCopyDiskProcedure = "/guestd.v1.GuestService/CopyDisk"
+	// GuestServiceApplyRootfsDeltaProcedure is the procedure name of the GuestService's
+	// ApplyRootfsDelta RPC.
+	GuestServiceApplyRootfsDeltaProcedure = "/guestd.v1.GuestService/ApplyRootfsDelta"
 	// GuestServiceShutdownProcedure is the procedure name of the GuestService's Shutdown RPC.
 	GuestServiceShutdownProcedure = "/guestd.v1.GuestService/Shutdown"
 )
@@ -247,6 +250,13 @@ var (
 			Procedure:  GuestServiceCopyDiskProcedure,
 		}
 	})
+	guestServiceApplyRootfsDeltaSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeClient,
+			Schema:     v1.File_guestd_v1_guestd_proto.Services().ByName("GuestService").Methods().ByName("ApplyRootfsDelta"),
+			Procedure:  GuestServiceApplyRootfsDeltaProcedure,
+		}
+	})
 	guestServiceShutdownSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -310,6 +320,11 @@ type GuestServiceClient interface {
 	// (internal/disksync). It answers once the copy is unmounted, so complete on
 	// its disk.
 	CopyDisk(context.Context, *v1.CopyDiskRequest) (*v1.CopyDiskResponse, error)
+	// ApplyRootfsDelta mounts an attached ext4 extra disk (formatting it as clean
+	// ext4 when format_ext4 is true), extracts a streamed tar delta of changed
+	// files/symlinks/directories, removes delete_paths, syncs, and cleanly
+	// unmounts the filesystem so the cell can be versioned read-only.
+	ApplyRootfsDelta(context.Context) (GuestServiceApplyRootfsDeltaClientStream, error)
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -432,6 +447,36 @@ func (s GuestServiceDownloadFilesClientStream) Close() error {
 	return s.stream.Close()
 }
 
+// GuestServiceApplyRootfsDeltaClientStream is the client stream for the GuestService's
+// ApplyRootfsDelta RPC.
+type GuestServiceApplyRootfsDeltaClientStream struct {
+	stream connect.ClientStream
+}
+
+// SendHeaders opens the stream and flushes the request headers without a message. The first Send or
+// Receive does this implicitly.
+func (s GuestServiceApplyRootfsDeltaClientStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a request message to the server.
+func (s GuestServiceApplyRootfsDeltaClientStream) Send(req *v1.ApplyRootfsDeltaRequest) error {
+	return s.stream.Send(req)
+}
+
+// CloseAndReceive closes the request side of the stream and returns the single response message. It
+// reads the stream to completion to release its resources.
+func (s GuestServiceApplyRootfsDeltaClientStream) CloseAndReceive() (*v1.ApplyRootfsDeltaResponse, error) {
+	if err := s.stream.CloseSend(); err != nil {
+		return nil, err
+	}
+	var res v1.ApplyRootfsDeltaResponse
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 // GuestServiceHandler is an implementation of the guestd.v1.GuestService service.
 type GuestServiceHandler interface {
 	// Health returns guest kernel, architecture, and runtime metadata.
@@ -485,6 +530,11 @@ type GuestServiceHandler interface {
 	// (internal/disksync). It answers once the copy is unmounted, so complete on
 	// its disk.
 	CopyDisk(context.Context, *v1.CopyDiskRequest) (*v1.CopyDiskResponse, error)
+	// ApplyRootfsDelta mounts an attached ext4 extra disk (formatting it as clean
+	// ext4 when format_ext4 is true), extracts a streamed tar delta of changed
+	// files/symlinks/directories, removes delete_paths, syncs, and cleanly
+	// unmounts the filesystem so the cell can be versioned read-only.
+	ApplyRootfsDelta(context.Context, GuestServiceApplyRootfsDeltaServerStream) (*v1.ApplyRootfsDeltaResponse, error)
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -515,6 +565,7 @@ func RegisterGuestServiceHandler(server *connect.Server, svc GuestServiceHandler
 		connect.Method{Spec: guestServiceDeleteFileSpec(), Handler: adapter.deleteFile},
 		connect.Method{Spec: guestServiceReconfigureNetworkSpec(), Handler: adapter.reconfigureNetwork},
 		connect.Method{Spec: guestServiceCopyDiskSpec(), Handler: adapter.copyDisk},
+		connect.Method{Spec: guestServiceApplyRootfsDeltaSpec(), Handler: adapter.applyRootfsDelta},
 		connect.Method{Spec: guestServiceShutdownSpec(), Handler: adapter.shutdown},
 	)
 }
@@ -594,6 +645,21 @@ func (s GuestServiceDownloadFilesServerStream) SendHeaders() error {
 // Send sends a response message to the client.
 func (s GuestServiceDownloadFilesServerStream) Send(res *v11.FileArchiveChunk) error {
 	return s.stream.Send(res)
+}
+
+// GuestServiceApplyRootfsDeltaServerStream is the server stream for the GuestService's
+// ApplyRootfsDelta RPC.
+type GuestServiceApplyRootfsDeltaServerStream struct {
+	stream connect.ServerStream
+}
+
+// Receive returns the next request message from the client.
+func (s GuestServiceApplyRootfsDeltaServerStream) Receive() (*v1.ApplyRootfsDeltaRequest, error) {
+	var req v1.ApplyRootfsDeltaRequest
+	if err := s.stream.Receive(&req); err != nil {
+		return nil, err
+	}
+	return &req, nil
 }
 
 // UnimplementedGuestServiceHandler returns CodeUnimplemented from all methods.
@@ -685,6 +751,10 @@ func (UnimplementedGuestServiceHandler) ReconfigureNetwork(context.Context, *v1.
 
 func (UnimplementedGuestServiceHandler) CopyDisk(context.Context, *v1.CopyDiskRequest) (*v1.CopyDiskResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.CopyDisk is not implemented")
+}
+
+func (UnimplementedGuestServiceHandler) ApplyRootfsDelta(context.Context, GuestServiceApplyRootfsDeltaServerStream) (*v1.ApplyRootfsDeltaResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.ApplyRootfsDelta is not implemented")
 }
 
 func (UnimplementedGuestServiceHandler) Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error) {
@@ -869,6 +939,14 @@ func (c *guestServiceClient) CopyDisk(ctx context.Context, req *v1.CopyDiskReque
 		return nil, err
 	}
 	return &res, nil
+}
+
+func (c *guestServiceClient) ApplyRootfsDelta(ctx context.Context) (GuestServiceApplyRootfsDeltaClientStream, error) {
+	stream, err := c.client.CallClientStream(ctx, guestServiceApplyRootfsDeltaSpec())
+	if err != nil {
+		return GuestServiceApplyRootfsDeltaClientStream{}, err
+	}
+	return GuestServiceApplyRootfsDeltaClientStream{stream: stream}, nil
 }
 
 func (c *guestServiceClient) Shutdown(ctx context.Context, req *v1.ShutdownRequest) (*v1.ShutdownResponse, error) {
@@ -1119,6 +1197,14 @@ func (h guestServiceHandler) copyDisk(ctx context.Context, _ connect.Spec, strea
 		return err
 	}
 	res, err := h.svc.CopyDisk(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h guestServiceHandler) applyRootfsDelta(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	res, err := h.svc.ApplyRootfsDelta(ctx, GuestServiceApplyRootfsDeltaServerStream{stream: stream})
 	if err != nil {
 		return err
 	}

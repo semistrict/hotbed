@@ -421,6 +421,68 @@ func (c *ConfigSyncer) Reconcile(ctx context.Context, eng *Engine, reply *pb.Hea
 		}
 	}
 
+	// Sync managed L0 falsim artifacts atomically as one consistent set on Linux
+	// only (non-disruptive: staged & activated together without restarting cladefsd
+	// or draining running VMs). Never install Linux binaries on macOS workers (#8094).
+	if goruntime.GOOS == "linux" && c.Artifacts != nil {
+		sys := remote.GetSystem()
+		binArt := sys.GetFalsim()[arch]
+		kernArt := sys.GetFalsimKernel()[arch]
+		initrdArt := sys.GetFalsimInitrd()[arch]
+		hasAllPins := binArt != nil && len(strings.TrimSpace(binArt.GetSha256())) == 64 &&
+			kernArt != nil && len(strings.TrimSpace(kernArt.GetSha256())) == 64 &&
+			initrdArt != nil && len(strings.TrimSpace(initrdArt.GetSha256())) == 64
+		if hasAllPins {
+			var fBin, fKernel, fInitrd string
+			var stageErr error
+			if p, err := c.Artifacts.EnsureFalsim(ctx, arch, binArt); err != nil {
+				slog.Warn("sync managed falsim binary failed", "arch", arch, "version", binArt.GetVersion(), "err", err)
+				stageErr = err
+			} else {
+				fBin = p
+			}
+			if stageErr == nil {
+				if p, err := c.Artifacts.EnsureFalsimKernel(ctx, arch, kernArt); err != nil {
+					slog.Warn("sync managed falsim kernel failed", "arch", arch, "version", kernArt.GetVersion(), "err", err)
+					stageErr = err
+				} else {
+					fKernel = p
+				}
+			}
+			if stageErr == nil {
+				if p, err := c.Artifacts.EnsureFalsimInitrd(ctx, arch, initrdArt); err != nil {
+					slog.Warn("sync managed falsim initrd failed", "arch", arch, "version", initrdArt.GetVersion(), "err", err)
+					stageErr = err
+				} else {
+					fInitrd = p
+				}
+			}
+			// Activate all three together atomically only when the complete set staged cleanly.
+			if stageErr == nil {
+				bundle := FalsimActiveBundle{
+					Bin:     fBin,
+					Kernel:  fKernel,
+					Initrd:  fInitrd,
+					Version: binArt.GetVersion(),
+				}
+				if serr := c.Artifacts.SaveActiveFalsimBundle(arch, bundle); serr != nil {
+					slog.Warn("persist active falsim bundle failed", "arch", arch, "err", serr)
+				} else {
+					dstBin := cmp.Or(strings.TrimSpace(sys.GetFalsimBin()), defaultFalsimBin)
+					_ = syncFileAtomically(fBin, dstBin, binArt.GetSha256(), 0o755)
+					if eng != nil {
+						eng.setManagedFalsimArtifacts(fBin, fKernel, fInitrd, binArt.GetVersion())
+					}
+				}
+			}
+		} else {
+			_ = c.Artifacts.ClearActiveFalsimBundle(arch)
+			if eng != nil {
+				eng.clearManagedFalsimArtifacts()
+			}
+		}
+	}
+
 	if RequiresConfigRestart(curApplied, desired) {
 		slog.Info("controller worker config requires restart to apply structural changes")
 		return true

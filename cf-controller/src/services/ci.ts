@@ -767,6 +767,14 @@ export function placementFromRunsOn(runsOn: string): RunsOnPlacement {
 		};
 	}
 	const isArm = low.includes("arm64") || low.includes("aarch64") || low.includes("-arm");
+	if (low.includes("hotbed-falsim")) {
+		return {
+			os: "linux",
+			arch: isArm ? "arm64" : "amd64",
+			runtime: "vm",
+			baseImage: "",
+		};
+	}
 	if (low.includes("ubuntu-24.04") || low.includes("ubuntu-latest")) {
 		return {
 			os: "",

@@ -4589,6 +4589,11 @@ export function createWorkspaceService(
 		importWorkspaceMigration: stepOfMove("ImportWorkspaceMigration"),
 		finalizeWorkspaceMigration: stepOfMove("FinalizeWorkspaceMigration"),
 		abortWorkspaceMigration: stepOfMove("AbortWorkspaceMigration"),
+		startWorkerFalsimShard: stepOfMove("StartWorkerFalsimShard"),
+		getWorkerFalsimShard: stepOfMove("GetWorkerFalsimShard"),
+		cancelWorkerFalsimShard: stepOfMove("CancelWorkerFalsimShard"),
+		mergeWorkerFalsimReports: stepOfMove("MergeWorkerFalsimReports"),
+		commitWorkerFalsimRootfs: stepOfMove("CommitWorkerFalsimRootfs"),
 	};
 
 	return {

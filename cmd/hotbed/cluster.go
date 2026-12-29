@@ -41,6 +41,7 @@ type clients struct {
 	board      hotbedv1connect.BoardServiceClient
 	skills     hotbedv1connect.SkillServiceClient
 	ci         hotbedv1connect.CIServiceClient
+	falsim     hotbedv1connect.FalsimServiceClient
 }
 
 // callController has the command call the controller at addr, riding out
@@ -156,6 +157,7 @@ func (f controllerClient) clients(hc *http.Client) (clients, error) {
 		board:      hotbedv1connect.NewBoardServiceClient(conn),
 		skills:     hotbedv1connect.NewSkillServiceClient(conn),
 		ci:         hotbedv1connect.NewCIServiceClient(conn),
+		falsim:     hotbedv1connect.NewFalsimServiceClient(conn),
 	}, nil
 }
 

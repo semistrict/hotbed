@@ -759,6 +759,12 @@ service WorkspaceService {
   // syncs it to the shared bucket, and returns the resulting CladefsCell.
   // Called only by the controller on behalf of ClusterService.EnsureOSBaseImage.
   rpc ImportOSBaseImage(ImportOSBaseImageRequest) returns (ImportOSBaseImageResponse);
+  // Controller-to-worker L0 Falsim execution RPCs (orchestrated by FalsimService).
+  rpc StartWorkerFalsimShard(WorkerStartFalsimShardRequest) returns (WorkerFalsimShardStatus);
+  rpc GetWorkerFalsimShard(WorkerGetFalsimShardRequest) returns (WorkerFalsimShardStatus);
+  rpc CancelWorkerFalsimShard(WorkerCancelFalsimShardRequest) returns (WorkerFalsimShardStatus);
+  rpc MergeWorkerFalsimReports(WorkerMergeFalsimReportsRequest) returns (WorkerMergeFalsimReportsResponse);
+  rpc CommitWorkerFalsimRootfs(WorkerCommitFalsimRootfsRequest) returns (FalsimRootfsSnapshot);
 }
 
 message RelayCloudRequestRequest {
@@ -818,6 +824,9 @@ message Resources {
   // check (e.g. "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=117:stepping=2").
   // Empty on older workers that do not report it yet.
   string cpu_fingerprint = 14;
+  // Managed L0 Falsim binary version staged on this worker when the "falsim-l0"
+  // capability is active; empty otherwise.
+  string falsim_version = 15;
 }
 
 // CladefsCell identifies a cladefsd cell (and optionally an uploaded version)
@@ -1228,9 +1237,8 @@ message WorkerVMConfig {
   optional bool nested_kvm = 27;
 }
 
-// Controller-managed host system runtime components (cladefsd, firecracker)
-// applied only by an explicit `hotbed system upgrade` operation because
-// restarting cladefsd terminates running VMs.
+// Controller-managed host system runtime components (cladefsd, firecracker,
+// falsim) applied by `hotbed system upgrade` and automatic Linux sync.
 message WorkerSystemConfig {
   // Managed cladefsd binaries keyed by GOARCH ("amd64", "arm64").
   map<string, ManagedArtifact> cladefsd = 1;
@@ -1242,6 +1250,14 @@ message WorkerSystemConfig {
   optional string cladefsd_service = 4;
   // Host install path for firecracker (default "/usr/local/bin/firecracker").
   optional string firecracker_bin = 5;
+  // Managed L0 falsim static binaries keyed by GOARCH ("amd64", "arm64").
+  map<string, ManagedArtifact> falsim = 6;
+  // Managed L0 falsim guest kernels (vmlinux/Image) keyed by GOARCH.
+  map<string, ManagedArtifact> falsim_kernel = 7;
+  // Managed L0 falsim guest initrds keyed by GOARCH.
+  map<string, ManagedArtifact> falsim_initrd = 8;
+  // Host install path for managed falsim binary (default "/usr/local/bin/falsim").
+  optional string falsim_bin = 9;
 }
 
 // Controller-managed base freshen throttling and safety caps.
@@ -1427,6 +1443,11 @@ message WorkerUpgradeSystemRequest {
   // after draining, wiping, and installing binaries, so the controller can wipe
   // shared bucket/controller state before restarting the fleet.
   bool stop_only = 10;
+  // Managed L0 falsim artifacts (non-disruptive: installed live without restarting cladefsd).
+  ManagedArtifact falsim = 11;
+  ManagedArtifact falsim_kernel = 12;
+  ManagedArtifact falsim_initrd = 13;
+  string falsim_bin = 14;
 }
 
 message NodeSystemUpgrade {
@@ -1449,6 +1470,15 @@ message NodeSystemUpgrade {
   bool restarted_cladefsd = 16;
   uint64 cladefs_incarnation = 17;
   string error = 18;
+  string falsim_version = 19;
+  string falsim_sha256 = 20;
+  bool falsim_updated = 21;
+  string falsim_kernel_version = 22;
+  string falsim_kernel_sha256 = 23;
+  bool falsim_kernel_updated = 24;
+  string falsim_initrd_version = 25;
+  string falsim_initrd_sha256 = 26;
+  bool falsim_initrd_updated = 27;
 }
 
 message UpgradeSystemResponse {
@@ -13287,4 +13317,372 @@ message D7Thread {
   string url = 3;
   // legacy, d7 or unresolved. Only confirmed threads receive a D7 URL.
   string provider = 4;
+}
+
+// ---- L0 bare-metal Falsim simulation & CladeFS snapshot rootfs --------
+
+service FalsimService {
+  // StartFalsimRun places and launches a Falsim exploration or single cluster
+  // run on one or more bare-metal L0 KVM workers (spreading shards across
+  // distinct "falsim-l0" nodes when shards > 1).
+  rpc StartFalsimRun(StartFalsimRunRequest) returns (FalsimRun);
+  // GetFalsimRun returns a Falsim run's state, shard progress, summary, and
+  // archived R2 artifact descriptors.
+  rpc GetFalsimRun(GetFalsimRunRequest) returns (FalsimRun) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // ListFalsimRuns lists recent Falsim runs (optionally filtered by project or state).
+  rpc ListFalsimRuns(ListFalsimRunsRequest) returns (ListFalsimRunsResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // CancelFalsimRun stops all active shards of a running Falsim run.
+  rpc CancelFalsimRun(CancelFalsimRunRequest) returns (FalsimRun);
+  // PlanFalsimRootfs compares a file manifest against the latest immutable
+  // CladeFS rootfs snapshot for (project, name) and returns only the files
+  // that changed (or up_to_date=true on exact match).
+  rpc PlanFalsimRootfs(PlanFalsimRootfsRequest) returns (PlanFalsimRootfsResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // CommitFalsimRootfs records a committed immutable CladeFS rootfs snapshot
+  // (or delegates to an L0 worker to import/update the CladeFS disk cell).
+  rpc CommitFalsimRootfs(CommitFalsimRootfsRequest) returns (FalsimRootfsSnapshot);
+  // GetFalsimRootfs resolves a snapshot ID (fsnap-...) or latest (project, name)
+  // to its immutable CladeFS cell version and content digest.
+  rpc GetFalsimRootfs(GetFalsimRootfsRequest) returns (FalsimRootfsSnapshot) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // ListFalsimRootfs lists immutable CladeFS rootfs snapshots.
+  rpc ListFalsimRootfs(ListFalsimRootfsRequest) returns (ListFalsimRootfsResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // DeleteFalsimRootfs removes a rootfs snapshot record and deletes its
+  // backing CladeFS cell when unreferenced.
+  rpc DeleteFalsimRootfs(DeleteFalsimRootfsRequest) returns (DeleteFalsimRootfsResponse);
+  // ReportFalsimShardStatus is called by workers to push live shard progress,
+  // completion, and uploaded artifact metadata back to the controller.
+  rpc ReportFalsimShardStatus(ReportFalsimShardStatusRequest) returns (ReportFalsimShardStatusResponse);
+}
+
+// Optional per-run overrides for the L0 falsim binary, guest kernel, or initrd
+// so PRs in semistrict/falsim can test unreleased builds directly on L0.
+message FalsimArtifactOverride {
+  ManagedArtifact falsim = 1;
+  ManagedArtifact kernel = 2;
+  ManagedArtifact initrd = 3;
+}
+
+// One archived file produced by a Falsim run (report.json, report.html,
+// repro.json, coverage.json, or failure recordings tarball) stored in R2.
+message FalsimArtifact {
+  string name = 1;
+  string content_type = 2;
+  int64 size_bytes = 3;
+  string sha256 = 4;
+  // Controller-relative download path (/falsim-artifacts/<run_id>/<name>).
+  string path = 5;
+}
+
+// Live progress telemetry streamed from an L0 falsim process.
+message FalsimProgress {
+  int64 branches = 1;
+  int64 passed = 2;
+  int64 failed = 3;
+  double branches_per_sec = 4;
+  int64 features = 5;
+  int64 elapsed_ms = 6;
+  string status = 7;
+  int64 updated_at = 8;
+}
+
+// One file entry in an incremental CladeFS ext4 rootfs manifest.
+message FalsimRootfsEntry {
+  // Clean relative path inside the rootfs (no leading slash, e.g. "bin/cladefsd").
+  string path = 1;
+  // Lowercase hex SHA-256 of file contents (empty for directories/symlinks).
+  string sha256 = 2;
+  // POSIX mode bits (e.g. 0755 = 493).
+  uint32 mode = 3;
+  int64 size = 4;
+  // Symlink target when entry is a symlink; empty otherwise.
+  string symlink = 5;
+  // True for directories.
+  bool is_dir = 6;
+}
+
+// An immutable CladeFS disk-cell snapshot used as a read-only Falsim rootfs.
+message FalsimRootfsSnapshot {
+  string id = 1;
+  string project = 2;
+  string name = 3;
+  // Canonical reference accepted in Falsim node specs: "cladefs-snap://<id>".
+  string root_ref = 4;
+  // Immutable content digest passed as NodeSpecFile.root_hash.
+  string root_hash = 5;
+  CladefsCell cell = 6;
+  int64 size_bytes = 7;
+  string base_snapshot_id = 8;
+  int32 file_count = 9;
+  int64 created_at = 10;
+  string created_by = 11;
+  // "ext4" (managed incremental ext4 cell), "erofs", or "raw-ext4".
+  string image_format = 12;
+  // Nominal cell capacity in MiB.
+  int32 size_mib = 13;
+}
+
+message PlanFalsimRootfsRequest {
+  string project = 1;
+  string name = 2;
+  int32 size_mib = 3;
+  repeated FalsimRootfsEntry files = 4;
+  // Optional raw image format ("erofs" or "ext4") when requesting an R2 staging
+  // upload URL for a raw image publish.
+  string raw_image_format = 5;
+}
+
+message PlanFalsimRootfsResponse {
+  bool up_to_date = 1;
+  // Populated when up_to_date is true.
+  FalsimRootfsSnapshot snapshot = 2;
+  // Populated when up_to_date is false and a prior snapshot exists to fork.
+  string base_snapshot_id = 3;
+  CladefsCell base_cell = 4;
+  // Relative paths that must be uploaded in the delta tar.
+  repeated string upload_paths = 5;
+  // Relative paths removed since base_snapshot_id.
+  repeated string delete_paths = 6;
+  // Deterministic SHA-256 digest of the canonical manifest.
+  string manifest_sha256 = 7;
+  // Pre-signed R2 staging upload URL & token so large delta tars or raw images
+  // stream directly to R2 instead of crossing the 16 MiB unary worker tunnel.
+  string upload_url = 8;
+  string upload_token = 9;
+}
+
+message CommitFalsimRootfsRequest {
+  string project = 1;
+  string name = 2;
+  int32 size_mib = 3;
+  string base_snapshot_id = 4;
+  repeated FalsimRootfsEntry files = 5;
+  repeated string delete_paths = 6;
+  string manifest_sha256 = 7;
+  // When the worker already built and synced the CladeFS cell locally (e.g.
+  // via the in-VM bridge), it passes the resulting immutable cell directly.
+  CladefsCell cell = 8;
+  int64 size_bytes = 9;
+  // Optional inline tar payload (bounded to <= 4 MiB; larger payloads must use
+  // payload_url / payload_token from PlanFalsimRootfs).
+  bytes tar_data = 10;
+  // Optional raw image format ("ext4" or "erofs") when importing a raw image.
+  string raw_image_format = 11;
+  // Optional node preference when the controller delegates building to a worker.
+  string node = 12;
+  string arch = 13;
+  // Staged R2 payload URL and HMAC token (from PlanFalsimRootfs).
+  string payload_url = 14;
+  string payload_token = 15;
+}
+
+message WorkerCommitFalsimRootfsRequest {
+  string project = 1;
+  string name = 2;
+  int32 size_mib = 3;
+  string base_snapshot_id = 4;
+  CladefsCell base_cell = 5;
+  repeated string delete_paths = 6;
+  bytes tar_data = 7;
+  string raw_image_format = 8;
+  uint64 fencing_token = 9;
+  string payload_url = 10;
+  string payload_token = 11;
+}
+
+message GetFalsimRootfsRequest {
+  // Snapshot ID ("fsnap-...") or "cladefs-snap://fsnap-...".
+  string id = 1;
+  // Alternative lookup by latest snapshot for (project, name).
+  string project = 2;
+  string name = 3;
+}
+
+message ListFalsimRootfsRequest {
+  string project = 1;
+  string name = 2;
+  int32 limit = 3;
+}
+
+message ListFalsimRootfsResponse {
+  repeated FalsimRootfsSnapshot snapshots = 1;
+}
+
+message DeleteFalsimRootfsRequest {
+  string id = 1;
+}
+
+message DeleteFalsimRootfsResponse {
+  string id = 1;
+  bool deleted = 2;
+}
+
+message StartFalsimRunRequest {
+  string project = 1;
+  string session_id = 2;
+  // "explore" (default) or "run".
+  string kind = 3;
+  // Self-contained Falsim ClusterSpecFile JSON.
+  string spec_json = 4;
+  // ExploreRequestParams JSON (for kind="explore") or run options JSON.
+  string options_json = 5;
+  // Pre-extracted guest probe names (replaces sites_from ELF scanning on L0).
+  repeated string known_probes = 6;
+  // Number of parallel shards across L0 workers (default 1; 0 means 1).
+  int32 shards = 7;
+  // Target CPU architecture (default "amd64").
+  string arch = 8;
+  // Optional pinned target node hostname/ID.
+  string node = 9;
+  // Requested memory reservation per shard in bytes (0 = worker default).
+  int64 mem_bytes = 10;
+  // Requested CPU parallelism hint per shard (0 = auto).
+  int32 cpus = 11;
+  // Hard wall-clock timeout in seconds (0 = derived from options/default).
+  int32 timeout_seconds = 12;
+  // Optional custom falsim/kernel/initrd artifacts for testing unreleased builds.
+  FalsimArtifactOverride override = 13;
+  bool want_report_html = 14;
+  bool want_repro = 15;
+}
+
+message FalsimShard {
+  int32 shard_index = 1;
+  int32 shard_count = 2;
+  string node_id = 3;
+  string hostname = 4;
+  // "queued", "running", "completed", "failed", "cancelled".
+  string state = 5;
+  FalsimProgress progress = 6;
+  repeated FalsimArtifact artifacts = 7;
+  string error = 8;
+  int64 started_at = 9;
+  int64 finished_at = 10;
+}
+
+message FalsimRun {
+  string id = 1;
+  string project = 2;
+  string session_id = 3;
+  string kind = 4;
+  // "queued", "running", "merging", "completed", "failed", "cancelled".
+  string state = 5;
+  int32 shards_requested = 6;
+  string arch = 7;
+  FalsimProgress progress = 8;
+  // Compact JSON summary extracted from the final report (branches, passed, failed, etc.).
+  string summary_json = 9;
+  repeated FalsimArtifact artifacts = 10;
+  repeated FalsimShard shards = 11;
+  string error = 12;
+  int64 created_at = 13;
+  int64 started_at = 14;
+  int64 finished_at = 15;
+  string created_by = 16;
+  // Scoped download token for /falsim-artifacts/<id>/<name> (populated on Get/Start).
+  string artifact_token = 17;
+}
+
+message GetFalsimRunRequest {
+  string id = 1;
+}
+
+message ListFalsimRunsRequest {
+  string project = 1;
+  string session_id = 2;
+  string state = 3;
+  int32 limit = 4;
+}
+
+message ListFalsimRunsResponse {
+  repeated FalsimRun runs = 1;
+}
+
+message CancelFalsimRunRequest {
+  string id = 1;
+}
+
+// Resolved rootfs snapshot passed from controller to L0 worker so the worker
+// can serve the exact immutable CladeFS version over read-only NBD without
+// an extra round-trip.
+message ResolvedFalsimRootfs {
+  string root_ref = 1;
+  string root_hash = 2;
+  CladefsCell cell = 3;
+  int64 size_bytes = 4;
+}
+
+message WorkerStartFalsimShardRequest {
+  string run_id = 1;
+  int32 shard_index = 2;
+  int32 shard_count = 3;
+  string kind = 4;
+  string spec_json = 5;
+  string options_json = 6;
+  repeated string known_probes = 7;
+  int64 mem_bytes = 8;
+  int32 cpus = 9;
+  int32 timeout_seconds = 10;
+  FalsimArtifactOverride override = 11;
+  bool want_report_html = 12;
+  bool want_repro = 13;
+  repeated ResolvedFalsimRootfs resolved_rootfs = 14;
+  // Base URL and signed HMAC bearer token for uploading shard artifacts to R2.
+  string artifact_upload_base_url = 15;
+  string artifact_token = 16;
+}
+
+message WorkerGetFalsimShardRequest {
+  string run_id = 1;
+  int32 shard_index = 2;
+}
+
+message WorkerCancelFalsimShardRequest {
+  string run_id = 1;
+  int32 shard_index = 2;
+  string reason = 3;
+}
+
+message WorkerFalsimShardStatus {
+  string run_id = 1;
+  int32 shard_index = 2;
+  string state = 3;
+  FalsimProgress progress = 4;
+  repeated FalsimArtifact artifacts = 5;
+  string summary_json = 6;
+  string error = 7;
+  int64 started_at = 8;
+  int64 finished_at = 9;
+}
+
+message ReportFalsimShardStatusRequest {
+  WorkerFalsimShardStatus status = 1;
+}
+
+message ReportFalsimShardStatusResponse {}
+
+message WorkerMergeFalsimReportsRequest {
+  string run_id = 1;
+  string artifact_base_url = 2;
+  string artifact_token = 3;
+  repeated string shard_report_names = 4;
+  repeated string shard_coverage_names = 5;
+  repeated string shard_repro_names = 6;
+  bool want_report_html = 7;
+  bool want_repro = 8;
+  FalsimArtifactOverride override = 9;
+}
+
+message WorkerMergeFalsimReportsResponse {
+  repeated FalsimArtifact artifacts = 1;
+  string summary_json = 2;
+  string error = 3;
 }

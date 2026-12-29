@@ -149,6 +149,7 @@ type cli struct {
 	Profile   profileCmd   `cmd:"" help:"Query continuous eBPF profiles for a command or node."`
 	Workspace workspaceCmd `cmd:"" help:"Inspect, copy files, snapshot, capture, migrate, or release workspaces."`
 	Step      stepCmd      `cmd:"" help:"Manage repository setup steps that keep warm bases up to date."`
+	Falsim    falsimCmd    `cmd:"" help:"Run L0 bare-metal Falsim simulations and manage immutable CladeFS rootfs snapshots."`
 	Board     boardCmd     `cmd:"" help:"Project message board and leased DAG task queue."`
 	UI        uiCmd        `cmd:"" help:"Open the controller's cockpit UI in the default browser."`
 	Login     loginCmd     `cmd:"" help:"Sign in to a Hotbed controller via one-time device code."`

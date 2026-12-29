@@ -211,9 +211,10 @@ func (e *Engine) isIdleForAutoSystemUpgrade() bool {
 	}
 	e.mu.Lock()
 	act := e.activityLocked()
+	activeFalsim := len(e.falsimShards) + e.falsimMerges + e.falsimRootfsOps
 	e.mu.Unlock()
 	return act.commands == 0 && act.lasting == 0 && act.shells == 0 &&
-		act.bases == 0 && act.freshens == 0 && act.forks == 0 && act.captures == 0
+		act.bases == 0 && act.freshens == 0 && act.forks == 0 && act.captures == 0 && activeFalsim == 0
 }
 
 func (e *Engine) waitSystemUpgradeIdle(ctx context.Context, reason string) {

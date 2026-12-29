@@ -148,6 +148,7 @@ func (e *Engine) registerProgress(c *command) {
 		e.progress.Mount(tok, "cache", e.guardTransfer(c.cacheSession))
 	}
 	e.registerKept(c)
+	e.registerFalsimBridge(c)
 }
 
 // A guest command survives worker re-exec, but its in-flight Bazel HTTP

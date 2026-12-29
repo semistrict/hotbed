@@ -1,0 +1,162 @@
+package nbd
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+type fakeVersionReader struct {
+	data  []byte
+	calls atomic.Int64
+}
+
+func (f *fakeVersionReader) ReadVersion(_ context.Context, _, _, _, offset uint64, length uint32) ([]byte, uint64, error) {
+	f.calls.Add(1)
+	capBytes := uint64(len(f.data))
+	if length == 0 {
+		return nil, capBytes, nil
+	}
+	if offset >= capBytes {
+		return nil, capBytes, nil
+	}
+	end := min(offset+uint64(length), capBytes)
+	out := make([]byte, end-offset)
+	copy(out, f.data[offset:end])
+	return out, capBytes, nil
+}
+
+func TestServerReadOnlyAndCache(t *testing.T) {
+	t.Parallel()
+	img := make([]byte, 256<<10+123) // non-chunk-aligned size
+	if _, err := rand.Read(img); err != nil {
+		t.Fatal(err)
+	}
+	vr := &fakeVersionReader{data: img}
+	raw, err := OpenCladefsReader(t.Context(), vr, 0, 42, 7)
+	if err != nil {
+		t.Fatalf("OpenCladefsReader: %v", err)
+	}
+	if vr.calls.Load() != 1 {
+		t.Fatalf("expected 1 probe call, got %d", vr.calls.Load())
+	}
+	cached := NewCachedReader(raw, 64<<10, 1<<20)
+
+	srv, err := NewServer(Export{Name: "rootfs", Reader: cached})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	// Use a short socket path inside /tmp to avoid Unix sun_path limits.
+	sockDir, err := os.MkdirTemp("/tmp", "hb-nbd-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "root.nbd")
+	if err := srv.ListenUnix(sock, -1, -1, 0o600); err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Concurrent clients reading overlapping ranges verify singleflight + cache.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			export := ""
+			if worker%2 == 1 {
+				export = "rootfs"
+			}
+			c, err := DialUnix(t.Context(), sock, export)
+			if err != nil {
+				t.Errorf("worker %d DialUnix: %v", worker, err)
+				return
+			}
+			defer c.Close()
+			if c.Size() != int64(len(img)) {
+				t.Errorf("worker %d size = %d, want %d", worker, c.Size(), len(img))
+			}
+			if !c.ReadOnly() {
+				t.Errorf("worker %d expected ReadOnly=true", worker)
+			}
+			// Read across chunk boundaries + tail.
+			for _, span := range [][2]int{{0, 4096}, {60000, 12000}, {len(img) - 500, 500}} {
+				buf := make([]byte, span[1])
+				if _, err := c.ReadAt(buf, int64(span[0])); err != nil {
+					t.Errorf("worker %d ReadAt(%d, %d): %v", worker, span[0], span[1], err)
+					return
+				}
+				if !bytes.Equal(buf, img[span[0]:span[0]+span[1]]) {
+					t.Errorf("worker %d mismatch at %d..%d", worker, span[0], span[0]+span[1])
+					return
+				}
+			}
+			// Write must be refused with NBD_EPERM and stream must remain usable.
+			errno, err := c.WriteAt([]byte("nope"), 0)
+			if err != nil {
+				t.Errorf("worker %d WriteAt transport err: %v", worker, err)
+				return
+			}
+			if errno != errPerm {
+				t.Errorf("worker %d WriteAt errno = %d, want %d (EPERM)", worker, errno, errPerm)
+			}
+			// Out-of-bounds read must fail cleanly without dropping connection.
+			bad := make([]byte, 16)
+			if _, err := c.ReadAt(bad, int64(len(img))-4); err == nil {
+				t.Errorf("worker %d expected out-of-bounds read error", worker)
+			}
+			// Stream still works after rejected write and invalid read.
+			check := make([]byte, 64)
+			if _, err := c.ReadAt(check, 1024); err != nil {
+				t.Errorf("worker %d post-error ReadAt: %v", worker, err)
+			} else if !bytes.Equal(check, img[1024:1088]) {
+				t.Errorf("worker %d post-error data mismatch", worker)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// 1 probe + at most 4 chunks touched (chunks 0, 1, 4 — chunk 2 & 3 untouched!).
+	if got := vr.calls.Load(); got > 5 {
+		t.Fatalf("expected <= 5 ReadVersion calls with caching, got %d", got)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("expected socket %s to be unlinked on Close", sock)
+	}
+}
+
+func TestFileReader(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "img.raw")
+	want := bytes.Repeat([]byte("cladefs-falsim"), 500)
+	if err := os.WriteFile(p, want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenFileReader(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.Size() != int64(len(want)) {
+		t.Fatalf("size = %d, want %d", r.Size(), len(want))
+	}
+	got := make([]byte, 100)
+	n, err := r.ReadAt(t.Context(), got, 77)
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	if n != 100 || !bytes.Equal(got, want[77:177]) {
+		t.Fatalf("FileReader mismatch")
+	}
+}

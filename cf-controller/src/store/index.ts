@@ -17,6 +17,7 @@ import { CloudflareCredentialStore } from "./cloudflare-credentials.ts";
 import { CommandStore } from "./commands.ts";
 import { DaemonLogStore } from "./daemon-logs.ts";
 import { FailureWatchStore } from "./failure-watches.ts";
+import { FalsimStore } from "./falsim.ts";
 import { FleetStore } from "./fleet.ts";
 import { FreshenStore } from "./freshens.ts";
 import { GitCredentialStore } from "./git-credentials.ts";
@@ -80,6 +81,7 @@ export class ControllerStore {
 	readonly captures: CaptureStore;
 	readonly ci: CIStore;
 	readonly failureWatches: FailureWatchStore;
+	readonly falsim: FalsimStore;
 
 	constructor(storage: DurableObjectStorage, db: DrizzleSqliteDODatabase<typeof dbSchema>) {
 		const sql = new SqlKernel(storage, db);
@@ -140,6 +142,7 @@ export class ControllerStore {
 		this.snapshots = new SnapshotStore(sql);
 		this.ci = new CIStore(sql);
 		this.failureWatches = new FailureWatchStore(sql, this.d7.events, this.meta);
+		this.falsim = new FalsimStore(sql);
 		// Hooked here, where every end of a run passes, not at the many places
 		// that end one.
 		this.schedules.setOnRunEnded((run) => {
@@ -178,6 +181,7 @@ export class ControllerStore {
 			this.cladefs.wipeAll();
 			this.snapshots.wipeAll();
 			this.captures.wipeAll();
+			this.falsim.wipeAllRootfs();
 			this.meta.deletePrefix("os-base-image:");
 			this.kernel.exec("DELETE FROM gc_cell_usage");
 		});

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,14 +24,17 @@ import (
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cfauth"
 	"github.com/semistrict/hotbed/internal/cicache"
+	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/cladefsconf"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/cmdprogress"
 	"github.com/semistrict/hotbed/internal/daemonlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/inspect"
 	"github.com/semistrict/hotbed/internal/kept"
+	"github.com/semistrict/hotbed/internal/nbd"
 	"github.com/semistrict/hotbed/internal/profiler"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
@@ -246,6 +250,19 @@ type EngineConfig struct {
 	// DisableNativeHost suppresses the automatic native host runtime on darwin
 	// (used in multi-node placement tests that need a node without "host").
 	DisableNativeHost bool
+	// ControllerURL is the controller's base HTTP URL (used for falsim artifact
+	// upload/download and bridge proxying).
+	ControllerURL string
+	// FalsimClient calls controller FalsimService RPCs (status reporting + in-VM bridge).
+	FalsimClient hotbedv1connect.FalsimServiceClient
+	// FalsimHTTPClient is used by L0 Falsim shards for R2 artifact PUT/GET.
+	FalsimHTTPClient *http.Client
+	// FalsimRunner overrides locked-down systemd-run L0 falsim execution (tests).
+	FalsimRunner FalsimRunner
+	// FalsimVersionReader overrides cladefsd.ReadVersion for NBD snapshot rootfs (tests).
+	FalsimVersionReader nbd.VersionReader
+	// FalsimRootfsBuilder overrides CommitWorkerFalsimRootfs (tests).
+	FalsimRootfsBuilder func(ctx context.Context, req *pb.WorkerCommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error)
 }
 
 func (e *Engine) streamKeepalive() time.Duration {
@@ -358,6 +375,18 @@ type Engine struct {
 	baseBuilds map[string]*pb.BaseBuildRecord
 	// baseDemands counts preparing workspaces per full recipe, guarded by mu.
 	baseDemands map[baseDemandKey]*baseDemand
+	// Managed L0 falsim artifacts, active shards/merges/rootfs ops, and bounded
+	// terminal status cache, guarded by mu.
+	falsimArt            falsimArtifacts
+	falsimShards         map[string]*falsimShardState
+	falsimDone           map[string]*pb.WorkerFalsimShardStatus
+	falsimDoneOrder      []string
+	falsimMerges         int
+	falsimRootfsOps      int
+	falsimAuxMemBytes    int64
+	falsimReadVerStore   *cladefs.Store
+	falsimReadVerOK      bool
+	falsimReadVerProbing bool
 	// resumed is the base builds the last restart left running, which
 	// NewEngine carries on once the engine is up.
 	resumed []resumedBaseBuild

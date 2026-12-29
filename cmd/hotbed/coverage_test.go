@@ -60,6 +60,13 @@ var nodeProtocol = []string{
 	// The hotbed daemon's own calls (internal/t3bridge/launch.go).
 	"/hotbed.v1.FailureWatchService/ClaimThreadLaunch",
 	"/hotbed.v1.FailureWatchService/ReportThreadLaunch",
+	// Controller-to-worker and worker-to-controller L0 Falsim orchestration RPCs.
+	"/hotbed.v1.WorkspaceService/StartWorkerFalsimShard",
+	"/hotbed.v1.WorkspaceService/GetWorkerFalsimShard",
+	"/hotbed.v1.WorkspaceService/CancelWorkerFalsimShard",
+	"/hotbed.v1.WorkspaceService/MergeWorkerFalsimReports",
+	"/hotbed.v1.WorkspaceService/CommitWorkerFalsimRootfs",
+	"/hotbed.v1.FalsimService/ReportFalsimShardStatus",
 }
 
 var cliCalls sync.Map // procedure -> struct{}

@@ -839,3 +839,38 @@ func (s *Service) ImportOSBaseImage(ctx context.Context, req *pb.ImportOSBaseIma
 	}
 	return &pb.ImportOSBaseImageResponse{Cell: cell}, nil
 }
+
+func (s *Service) StartWorkerFalsimShard(ctx context.Context, req *pb.WorkerStartFalsimShardRequest) (*pb.WorkerFalsimShardStatus, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may start L0 falsim shards on this worker")
+	}
+	return s.E.StartWorkerFalsimShard(ctx, req)
+}
+
+func (s *Service) GetWorkerFalsimShard(ctx context.Context, req *pb.WorkerGetFalsimShardRequest) (*pb.WorkerFalsimShardStatus, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may inspect L0 falsim shards on this worker")
+	}
+	return s.E.GetWorkerFalsimShard(ctx, req)
+}
+
+func (s *Service) CancelWorkerFalsimShard(ctx context.Context, req *pb.WorkerCancelFalsimShardRequest) (*pb.WorkerFalsimShardStatus, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may cancel L0 falsim shards on this worker")
+	}
+	return s.E.CancelWorkerFalsimShard(ctx, req)
+}
+
+func (s *Service) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMergeFalsimReportsRequest) (*pb.WorkerMergeFalsimReportsResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may merge falsim reports on this worker")
+	}
+	return s.E.MergeWorkerFalsimReports(ctx, req)
+}
+
+func (s *Service) CommitWorkerFalsimRootfs(ctx context.Context, req *pb.WorkerCommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may commit falsim rootfs cells on this worker")
+	}
+	return s.E.CommitWorkerFalsimRootfs(ctx, req)
+}
