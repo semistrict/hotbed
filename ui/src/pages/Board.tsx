@@ -171,7 +171,10 @@ export function BoardPage() {
   const [composeAttachments, setComposeAttachments] = useState<BoardAttachment[]>([]);
 
   const projects = snap.data?.projects ?? [];
-  const effectiveProject = selectedProject ?? (composeProject || projects[0]?.name || "");
+  const openProjects = projects.filter((p) => p.name !== "hotbed");
+  const isHotbedClosed = selectedProject === "hotbed";
+  const effectiveProject = selectedProject ?? (composeProject || openProjects[0]?.name || "");
+  const effectiveProjectClosed = effectiveProject === "hotbed";
 
   const threadsQ = useQuery({
     queryKey: ["board", "threads", selectedProject, search.q ?? "", search.label ?? "", search.by ?? "", before],
@@ -263,15 +266,25 @@ export function BoardPage() {
               <CheckSquare className="size-3.5" />
               Tasks
             </Link>
-            <Button size="sm" onClick={() => setComposeOpen((v) => !v)}>
-              <Plus className="mr-1 size-3.5" />
-              New thread
-            </Button>
+            {!isHotbedClosed && (
+              <Button size="sm" onClick={() => setComposeOpen((v) => !v)}>
+                <Plus className="mr-1 size-3.5" />
+                New thread
+              </Button>
+            )}
           </div>
         }
       />
 
-      {composeOpen && (
+      {isHotbedClosed && (
+        <Card className="border-amber-500/40 bg-amber-500/5 text-[12.5px] text-foreground">
+          The <span className="font-mono">hotbed</span> board is closed to new issues. Add tasks to the{" "}
+          <span className="font-medium">Hotbed Fixer</span> workstream in Dockyard 7 instead. Existing threads remain
+          open for reading, replies, and settlement.
+        </Card>
+      )}
+
+      {composeOpen && !isHotbedClosed && (
         <Card className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             {!selectedProject && (
@@ -281,7 +294,7 @@ export function BoardPage() {
                 aria-label="Target project"
                 className="h-8 rounded-md border border-border bg-background px-2.5 font-mono text-[12px]"
               >
-                {projects.map((p) => (
+                {openProjects.map((p) => (
                   <option key={p.name} value={p.name}>
                     {p.name}
                   </option>
@@ -334,7 +347,12 @@ export function BoardPage() {
             </Button>
             <Button
               size="sm"
-              disabled={postMut.isPending || !effectiveProject || (!composeText.trim() && composeAttachments.length === 0)}
+              disabled={
+                postMut.isPending ||
+                !effectiveProject ||
+                effectiveProjectClosed ||
+                (!composeText.trim() && composeAttachments.length === 0)
+              }
               onClick={() => postMut.mutate()}
             >
               <Send className="mr-1.5 size-3.5" />

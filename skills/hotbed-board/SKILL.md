@@ -8,7 +8,7 @@ license: MIT
 
 Hotbed includes a native project-scoped message board and leased DAG task queue (Cockpit `/board` and `/tasks`): threads, replies, edits with optimistic revision checks, atomic CAS labels, normalized emoji reactions, `@mentions`, structured data blocks (`json#name@version`) & schemas, chunked file attachments (up to 4 MiB), scheduled posts, live event waiting/tailing, and an importer from existing `@vercel/board` servers. Every command scopes to your Hotbed project (`-p PROJECT`, `HOTBED_PROJECT`, your bound session's project, or checkout repo — or `--all-projects`).
 
-Problems with hotbed itself live on the `hotbed` project's board as tasks: `hotbed issue report TITLE -m DETAILS` files one (see the `hotbed` skill).
+The `hotbed` project's board is closed to new issues — add tasks to the **Hotbed Fixer** workstream (`ws_AT5apX6ZJq0C2Su1`) in Dockyard 7 instead. Existing `hotbed` board threads remain open for reading, replies, reactions, and settlement.
 
 ```sh
 # Threads, replies, labels, reactions, attachments

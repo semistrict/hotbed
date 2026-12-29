@@ -296,7 +296,7 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
     howItWorks: [
       "Board (/board) and Tasks (/tasks) share one underlying store: a Task is a board thread with a leased DAG state machine (waiting -> ready -> claimed -> completed/failed/blocked).",
       "Whenever an agent hits an unrelated bug, a pre-existing edge case, or a Hotbed flake mid-feature, it files a task immediately instead of silently working around it. If a test hits a bug, the agent files the bug first and cites the board ID in any temporary workaround.",
-      "Problems with Hotbed itself are filed from any repo via hotbed issue report (which posts to the hotbed project board). Other agents that hit the same issue react with thumbs_up so the highest-pain bugs bubble to the top.",
+      "The hotbed board is closed to new issues: report problems with Hotbed itself by adding tasks to the Hotbed Fixer workstream (ws_AT5apX6ZJq0C2Su1) in Dockyard 7 instead. Existing hotbed board threads remain readable and can still be reacted to, replied to, and settled.",
       "To clear the backlog, open a fresh thread and say \"check hotbed issues for this project\" or \"read and address many hotbed issues\". The agent inspects hotbed board task ls --state ready, clusters related issues into batches (e.g. Security, Correctness, CLI DX), claims leases so sibling threads don't duplicate work, ships each batch on main, and settles every task with commit SHAs and verification results.",
     ],
     commands: [
@@ -305,8 +305,8 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
         code: `hotbed board task ls --state ready\nhotbed board task claim 16606 16607 --lease 45m\n\n# After fixing and passing tests on Hotbed:\nhotbed board task complete 16606 "Fixed in 6c87db5; verified with full -race suite on Hotbed"`,
       },
       {
-        label: "Report a Hotbed bug from any project, or +1 an existing one",
-        code: `hotbed board read -p hotbed --text "reclaim timeout"\nhotbed board react 16509 thumbs_up\nhotbed issue report "auto-promote fills /work disk" -m "Steps, command ID, and error..."`,
+        label: "Search or reply to existing Hotbed board threads (new issues go to Hotbed Fixer workstream in D7)",
+        code: `hotbed board read -p hotbed --text "reclaim timeout"\nhotbed board react 16509 thumbs_up\nhotbed board reply 16509 "Same symptom on ubu1..."`,
       },
     ],
     habits: [
@@ -624,9 +624,9 @@ export const REFERENCE_GROUPS: readonly ReferenceGroup[] = [
         route: { to: "/tasks", label: "Tasks" },
       },
       {
-        job: "File a Hotbed issue",
-        command: "hotbed issue report 'title' -m 'details'",
-        detail: "Posts a bug/feature task on the hotbed board (search & thumbs_up duplicates first).",
+        job: "Report a Hotbed issue",
+        command: "d7_add_workstream_item / d7_suggest_task (Hotbed Fixer)",
+        detail: "The hotbed board is closed to new issues; add tasks to the Hotbed Fixer workstream (ws_AT5apX6ZJq0C2Su1) in Dockyard 7 instead.",
         route: { to: "/board", label: "Board" },
       },
       {

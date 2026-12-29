@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -9,52 +8,53 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
-// Agents report problems with hotbed itself as tasks on the hotbed
-// project's board, and a session's start tells them to search that board
-// and +1 one already there before reporting.
+// The hotbed board is closed to new issues: session start tells agents to add
+// tasks to the Hotbed Fixer workstream in Dockyard 7 instead, and issue report
+// plus new-thread/task/schedule writes on project hotbed fail with
+// PLATFORM_NOT_SUPPORTED pointing there.
 func TestIssues(t *testing.T) {
 	t.Parallel()
 	c := newControllerOnly(t)
 	c.addRepo(upstream(t))
 	var sess pb.Session
 	c.ok(&sess, "session", "start", "sore-elk")
-	for _, want := range []string{"hotbed board read -p hotbed --text WORD", "hotbed board react ID thumbs_up", "hotbed issue report TITLE"} {
+	for _, want := range []string{"hotbed board is closed to new issues", "Hotbed Fixer workstream", "hotbed board read -p hotbed --text WORD"} {
 		if !strings.Contains(sess.GetReminder(), want) {
 			t.Errorf("session start reminder %q, want it to say %q", sess.GetReminder(), want)
 		}
 	}
 
-	// Without a hotbed project there is no board to report to.
-	if code, e := c.fails("issue", "report", "-s", "sore-elk", "logs -f misses the last line"); code != exitError || e.Code != api.CodeNotFound || !strings.Contains(e.Message, "project hotbed") {
-		t.Fatalf("report with no hotbed project: exit %d, %+v; want NOT_FOUND naming project hotbed", code, e)
-	}
 	c.ok(nil, "project", "add", "hotbed")
+	c.ok(nil, "project", "add", "demo")
 
-	var reported pb.BoardTaskResult
-	c.ok(&reported, "issue", "report", "-s", "sore-elk", "run --wait counts time queued", "-m", "a run queued 2m was detached before it started")
-	task := reported.GetTask()
-	if task.GetProject() != "hotbed" || task.GetText() != "# run --wait counts time queued\n\na run queued 2m was detached before it started" ||
-		task.GetLabels()["type"] != "bug" || task.GetTask().GetState() != pb.BoardTaskState_BOARD_TASK_STATE_READY ||
-		task.GetBy().GetSessionId() != "sore-elk" {
-		t.Fatalf("report = %v", &reported)
-	}
-	if want := fmt.Sprintf("%s/board/%d", c.cockpit().base, task.GetId()); task.GetCockpitUrl() != want {
-		t.Errorf("issue links to %q, want %s", task.GetCockpitUrl(), want)
-	}
-
-	code, text, stderr := c.hotbed("issue", "report", "-s", "sore-elk", "--type", "feature", "no way to wait on a queued run")
-	if want := "  hotbed  type=feature\n" + c.cockpit().base + "/board/"; code != exitOK || !strings.HasPrefix(text, "board #") || !strings.Contains(text, want) {
-		t.Fatalf("issue report text: exit %d, %q (stderr %q), want board #ID then %q", code, text, stderr, want)
+	assertClosed := func(args ...string) {
+		t.Helper()
+		code, e := c.fails(args...)
+		if code != exitError || e.Code != api.CodePlatformNotSupported {
+			t.Fatalf("hotbed %s: exit %d, %+v; want PLATFORM_NOT_SUPPORTED", strings.Join(args, " "), code, e)
+		}
+		if !strings.Contains(e.Message, "closed to new issues") || !strings.Contains(e.Message, "Hotbed Fixer workstream") {
+			t.Errorf("hotbed %s message = %q, want closed-to-new-issues + Hotbed Fixer workstream", strings.Join(args, " "), e.Message)
+		}
+		if !strings.Contains(e.Suggestion, "Hotbed Fixer workstream") {
+			t.Errorf("hotbed %s suggestion = %q, want Hotbed Fixer workstream", strings.Join(args, " "), e.Suggestion)
+		}
 	}
 
-	// Another agent finds it on the board by its words, as the reminder says.
-	var found pb.ListBoardThreadsResponse
-	c.ok(&found, "board", "read", "-p", "hotbed", "--text", "COUNTS time")
-	if len(found.Threads) != 1 || found.Threads[0].GetMessage().GetId() != task.GetId() {
-		t.Fatalf("board read --text = %v, want only #%d", found.Threads, task.GetId())
-	}
+	assertClosed("issue", "report", "-s", "sore-elk", "run --wait counts time queued", "-m", "details")
+	assertClosed("board", "post", "-p", "hotbed", "new thread on hotbed")
+	assertClosed("board", "task", "create", "-p", "hotbed", "new task on hotbed")
+	assertClosed("board", "schedule", "add", "-p", "hotbed", "--in", "60s", "scheduled thread on hotbed")
 
-	if code, e := c.fails("issue", "report", "-s", "sore-elk", "two\nlines"); code != exitError || e.Code != api.CodeInvalidArgs {
-		t.Errorf("two-line title: exit %d, %+v; want INVALID_ARGS", code, e)
+	// Other project boards remain open for new posts and tasks.
+	var demoPost pb.BoardMessageResult
+	c.ok(&demoPost, "board", "post", "-p", "demo", "still open on demo")
+	if demoPost.GetMessage().GetProject() != "demo" {
+		t.Fatalf("demo post = %v", &demoPost)
+	}
+	var demoTask pb.BoardTaskResult
+	c.ok(&demoTask, "board", "task", "create", "-p", "demo", "task on demo")
+	if demoTask.GetTask().GetProject() != "demo" {
+		t.Fatalf("demo task = %v", &demoTask)
 	}
 }

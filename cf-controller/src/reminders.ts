@@ -1,7 +1,7 @@
 // The reminders the controller appends to its answers to agents.
 import type { MemoryBriefing, Project, Review, Reviewer } from "./gen/hotbed/v1/hotbed_pb.ts";
 import type { UnresolvedReview } from "./store/reviews.ts";
-import { ISSUE_PROJECT } from "./services/issues.ts";
+import { HOTBED_FIXER_WORKSTREAM_ID, ISSUE_PROJECT } from "./services/issues.ts";
 
 export interface ReviewDefaults {
 	provider: string;
@@ -65,12 +65,12 @@ export function memorySavingReminder(): string {
 }
 
 /**
- * How an agent reports a problem with hotbed itself, once, and counts its
- * own hitting of one already reported: all on ISSUE_PROJECT's board.
+ * How an agent reports a problem with hotbed itself: the hotbed board is
+ * closed to new issues; add tasks to the Hotbed Fixer workstream in Dockyard 7.
  */
 export function issueReminder(): string {
 	const p = ISSUE_PROJECT;
-	return `Hotbed infra failing, wedging, stalling, or forcing a workaround (stuck draining, memory holds, timeouts, refused placements, setup-step failures, bugs, or misleading errors)? Report it AUTOMATICALLY without waiting for the user to ask — never silently work around it: search \`hotbed board read -p ${p} --text WORD\` first; if already filed, +1 it (\`hotbed board react ID thumbs_up\`) and reply with your details (\`hotbed board reply ID "..."\`); otherwise run \`hotbed issue report TITLE -m DETAILS\` (files a task on the ${p} board).`;
+	return `Hotbed infra failing, wedging, stalling, or forcing a workaround (stuck draining, memory holds, timeouts, refused placements, setup-step failures, bugs, or misleading errors)? Report it AUTOMATICALLY without waiting for the user to ask — never silently work around it: the ${p} board is closed to new issues — add a task to the Hotbed Fixer workstream (${HOTBED_FIXER_WORKSTREAM_ID}) in Dockyard 7 instead (\`d7_add_workstream_item\` or \`d7_suggest_task\`). Existing ${p} board threads remain readable (\`hotbed board read -p ${p} --text WORD\`) and can still be +1'd (\`hotbed board react ID thumbs_up\`) or replied to (\`hotbed board reply ID "..."\`).`;
 }
 
 export function compilerCacheReminder(): string {

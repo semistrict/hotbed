@@ -44,7 +44,10 @@ export function TasksPage() {
   const [forActor, setForActor] = useState("");
   const [needsText, setNeedsText] = useState("");
 
-  const effectiveProject = selectedProject ?? (composeProject || projects[0]?.name || "");
+  const openProjects = projects.filter((p) => p.name !== "hotbed");
+  const isHotbedClosed = selectedProject === "hotbed";
+  const effectiveProject = selectedProject ?? (composeProject || openProjects[0]?.name || "");
+  const effectiveProjectClosed = effectiveProject === "hotbed";
   const submitCreate = () => {
     createMut.mutate(
       { project: effectiveProject, text, labels, forActor, needs: needsText },
@@ -72,14 +75,24 @@ export function TasksPage() {
             : "Project-scoped DAG task queue across all Hotbed projects."
         }
         right={
-          <Button size="sm" onClick={() => setComposeOpen((v) => !v)}>
-            <Plus className="mr-1 size-3.5" />
-            New task
-          </Button>
+          !isHotbedClosed ? (
+            <Button size="sm" onClick={() => setComposeOpen((v) => !v)}>
+              <Plus className="mr-1 size-3.5" />
+              New task
+            </Button>
+          ) : undefined
         }
       />
 
-      {composeOpen && (
+      {isHotbedClosed && (
+        <Card className="border-amber-500/40 bg-amber-500/5 text-[12.5px] text-foreground">
+          The <span className="font-mono">hotbed</span> board is closed to new issues. Add tasks to the{" "}
+          <span className="font-medium">Hotbed Fixer</span> workstream in Dockyard 7 instead. Existing tasks remain open
+          for replies and settlement.
+        </Card>
+      )}
+
+      {composeOpen && !isHotbedClosed && (
         <Card className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             {!selectedProject && (
@@ -89,7 +102,7 @@ export function TasksPage() {
                 aria-label="Target project"
                 className="h-8 rounded-md border border-border bg-background px-2.5 font-mono text-[12px]"
               >
-                {projects.map((p) => (
+                {openProjects.map((p) => (
                   <option key={p.name} value={p.name}>
                     {p.name}
                   </option>
@@ -127,7 +140,11 @@ export function TasksPage() {
             <Button variant="ghost" size="sm" onClick={() => setComposeOpen(false)}>
               Cancel
             </Button>
-            <Button size="sm" disabled={createMut.isPending || !effectiveProject || !text.trim()} onClick={submitCreate}>
+            <Button
+              size="sm"
+              disabled={createMut.isPending || !effectiveProject || effectiveProjectClosed || !text.trim()}
+              onClick={submitCreate}
+            >
               <Send className="mr-1.5 size-3.5" />
               Create task
             </Button>

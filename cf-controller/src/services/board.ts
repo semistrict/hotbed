@@ -27,6 +27,7 @@ import { listedProject } from "../project-scope.ts";
 import { MAX_WAIT_MS, type ControllerContext } from "../context.ts";
 import { ErrorCode, fromUnknownError, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
+import { assertBoardOpenForNewIssues } from "./issues.ts";
 
 function sanitizeHandlePart(raw: string): string {
 	const cleaned = raw
@@ -279,6 +280,7 @@ export function createBoardService(
 			});
 			const re = Number(req.re);
 			const project = re > 0 ? "" : resolveWriteProject(req.project, sessionProject, req.remote);
+			assertBoardOpenForNewIssues(project, re);
 			const res = store.postMessage({
 				project,
 				re,
@@ -552,6 +554,7 @@ export function createBoardService(
 			});
 			const re = Number(req.re);
 			const project = re > 0 ? "" : resolveWriteProject(req.project, sessionProject, req.remote);
+			assertBoardOpenForNewIssues(project, re);
 			const res = store.createSchedule({
 				project,
 				re,
@@ -608,6 +611,7 @@ export function createBoardService(
 			});
 			const re = Number(req.re);
 			const project = re > 0 ? "" : resolveWriteProject(req.project, sessionProject, req.remote);
+			assertBoardOpenForNewIssues(project, re);
 			const res = store.createTask({
 				project,
 				re,
@@ -640,6 +644,7 @@ export function createBoardService(
 				t3codeThreadId: req.t3codeThreadId,
 			});
 			const project = resolveWriteProject(req.project, sessionProject, req.remote);
+			assertBoardOpenForNewIssues(project);
 			const res = store.batchCreateTasks({
 				project,
 				tasks: req.tasks,

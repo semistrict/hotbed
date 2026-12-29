@@ -74392,11 +74392,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"auth cf rmX\x01b\x11deleted {{.name}}\x12\x7f\n" +
 	"\x12ProxyCloudflareAPI\x12$.hotbed.v1.ProxyCloudflareAPIRequest\x1a%.hotbed.v1.ProxyCloudflareAPIResponse\"\x1c\x82\xb5\x18\x18\n" +
 	"\vauth cf apib\t{{.body}}\x1aQ\x82\xb5\x18M\n" +
-	"\aauth cf\x12BManage centralized Cloudflare credentials delegated to workspaces.2\xb9\x02\n" +
-	"\fIssueService\x12\xf6\x01\n" +
-	"\vReportIssue\x12\x1d.hotbed.v1.ReportIssueRequest\x1a\x1a.hotbed.v1.BoardTaskResult\"\xab\x01\x82\xb5\x18\xa6\x01\n" +
+	"\aauth cf\x12BManage centralized Cloudflare credentials delegated to workspaces.2\xbc\x02\n" +
+	"\fIssueService\x12\xf9\x01\n" +
+	"\vReportIssue\x12\x1d.hotbed.v1.ReportIssueRequest\x1a\x1a.hotbed.v1.BoardTaskResult\"\xae\x01\x82\xb5\x18\xa9\x01\n" +
 	"\fissue report\x18\x01b\x93\x01{{with .task}}board #{{.id}}  {{.project}}{{with .labels}}{{with index . \"type\"}}  type={{.}}{{end}}{{end}}{{with .cockpitUrl}}\n" +
-	"{{.}}{{end}}{{end}}\x1a0\x82\xb5\x18,\n" +
+	"{{.}}{{end}}{{end}}\x80\x01\x01\x1a0\x82\xb5\x18,\n" +
 	"\x05issue\x12#Report problems with hotbed itself.2\xb7\x1d\n" +
 	"\rMemoryService\x12\x80\x05\n" +
 	"\rProposeMemory\x12\x1f.hotbed.v1.ProposeMemoryRequest\x1a\x11.hotbed.v1.Memory\"\xba\x04\x82\xb5\x18\x86\x02\n" +

@@ -132,24 +132,17 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   node is offline it fails retryably rather than start over; `--arch` (or `--node` when you
   genuinely need one host) naming another node starts a fresh workspace there.
 
-## Problems with hotbed itself: issues
+## Problems with hotbed itself: Hotbed Fixer workstream
 
-When hotbed itself fails you (a bug, a missing capability, an error that misleads you), say so,
-once. Issues are tasks on the board of the `hotbed` project: search it first, and +1 one already
-there rather than report it again. Its 👍s are how the user sees what costs agents most.
+The `hotbed` board is closed to new issues (and `hotbed issue report` is disabled). When hotbed itself fails you (a bug, a missing capability, an error that misleads you), add a task to the **Hotbed Fixer** workstream (`ws_AT5apX6ZJq0C2Su1`) in Dockyard 7 instead (`d7_add_workstream_item` or `d7_suggest_task`).
+
+Existing `hotbed` board threads remain readable and can still be reacted to, replied to, and settled:
 
 ```sh
-hotbed board search -p hotbed "counts time"         # threads whose text holds the phrase (any case)
-hotbed board react 14526 thumbs_up                 # you hit it too
-hotbed board reply 14526 "same, on vm1: ..."        # if what you saw adds to it
-hotbed issue report "run --wait counts time queued" -m "what you did, what happened, what you expected; the command and error"
-hotbed issue report --type feature "no way to wait on a queued run" -m "..."   # a missing capability
+hotbed board search -p hotbed "counts time"         # search existing threads on the hotbed board
+hotbed board react 14526 thumbs_up                 # +1 an existing thread
+hotbed board reply 14526 "same, on vm1: ..."        # add details to an existing thread
 ```
-
-`issue report` files a task (labelled `type=bug`, or the `--type` given) on the `hotbed` board,
-written as your session. Work around it meanwhile, and say so in your reply. From there it is an
-ordinary board task: claim it to fix it, and say what fixed it (its commits, how it was verified)
-when you complete it or in a reply (see the `hotbed-board` skill).
 
 ## Keeping a session alive
 

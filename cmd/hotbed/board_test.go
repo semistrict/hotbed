@@ -21,7 +21,10 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 	t.Parallel()
 	c := newControllerOnly(t)
 
-	// Seed two projects so project-scoped board operations work cleanly.
+	// Seed projects so project-scoped board operations (and historical hotbed import) work cleanly.
+	if _, err := c.store.AddProject(t.Context(), "demo", []string{"github.com/org/demo"}, nil); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := c.store.AddProject(t.Context(), "hotbed", []string{"github.com/org/hotbed"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +91,7 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 
 	// 3. Post, Reply (with --after precondition), Edit (with --if-revision), React, Label (CAS), Delete
 	postText := "Initial post\n\n```json#metric@1\n{\"ms\":42}\n```"
-	posted := cliJSON("board", "post", "-p", "hotbed", "-l", "status=open", "--attach", attID, "--idempotency-key", "post-1", postText)
+	posted := cliJSON("board", "post", "-p", "demo", "-l", "status=open", "--attach", attID, "--idempotency-key", "post-1", postText)
 	msgObj, _ := posted["message"].(map[string]any)
 	msgID, _ := msgObj["id"].(string)
 	if msgID == "" {
@@ -127,7 +130,7 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 	}
 
 	// Read list + Read thread + Actors + Wait + Tail
-	listed := cliJSON("board", "read", "-p", "hotbed")
+	listed := cliJSON("board", "read", "-p", "demo")
 	if threads, _ := listed["threads"].([]any); len(threads) != 1 {
 		t.Fatalf("expected 1 thread, got %v", listed)
 	}
@@ -135,16 +138,16 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 	if reps, _ := thread["replies"].([]any); len(reps) != 1 {
 		t.Fatalf("expected 1 reply, got %v", thread)
 	}
-	actors := cliJSON("board", "actors", "-p", "hotbed")
+	actors := cliJSON("board", "actors", "-p", "demo")
 	if as, _ := actors["actors"].([]any); len(as) == 0 {
 		t.Fatalf("expected actors, got %v", actors)
 	}
-	evRes := cliJSON("board", "wait", "-p", "hotbed", "--last", "5", "--timeout", "1s")
+	evRes := cliJSON("board", "wait", "-p", "demo", "--last", "5", "--timeout", "1s")
 	if evs, _ := evRes["events"].([]any); len(evs) == 0 {
 		t.Fatalf("expected events from wait --last, got %v", evRes)
 	}
 	// Tail with --last 1 --count 1 (raw command)
-	tailCode, tailOut, tailErr := c.hotbed("--json", "board", "tail", "-p", "hotbed", "--last", "1", "--count", "1")
+	tailCode, tailOut, tailErr := c.hotbed("--json", "board", "tail", "-p", "demo", "--last", "1", "--count", "1")
 	if tailCode != exitOK || !strings.Contains(tailOut, `"cursor"`) {
 		t.Fatalf("board tail failed: code=%d out=%s err=%s", tailCode, tailOut, tailErr)
 	}
@@ -156,16 +159,16 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 	}
 
 	// 4. Schedules: add, ls, tick, cancel
-	sched1 := cliJSON("board", "schedule", "add", "-p", "hotbed", "--in", "60s", "Scheduled ping")
+	sched1 := cliJSON("board", "schedule", "add", "-p", "demo", "--in", "60s", "Scheduled ping")
 	schedObj1, _ := sched1["schedule"].(map[string]any)
 	schedID1, _ := schedObj1["id"].(string)
 	if schedID1 == "" {
 		t.Fatalf("schedule add returned no id: %v", sched1)
 	}
-	sched2 := cliJSON("board", "schedule", "add", "-p", "hotbed", "--in", "300s", "To cancel")
+	sched2 := cliJSON("board", "schedule", "add", "-p", "demo", "--in", "300s", "To cancel")
 	schedObj2, _ := sched2["schedule"].(map[string]any)
 	schedID2, _ := schedObj2["id"].(string)
-	sList := cliJSON("board", "schedule", "ls", "-p", "hotbed")
+	sList := cliJSON("board", "schedule", "ls", "-p", "demo")
 	if ss, _ := sList["schedules"].([]any); len(ss) != 2 {
 		t.Fatalf("expected 2 pending schedules, got %v", sList)
 	}
@@ -401,9 +404,15 @@ func TestBoardCLIEndToEnd(t *testing.T) {
 		t.Fatalf("expected 5 skipped on re-import, got %v", imp2)
 	}
 
+	// Existing imported hotbed threads remain open for replies and settlement.
+	hotbedReply := cliJSON("board", "reply", "14202", "Follow-up on existing hotbed issue")
+	if hotbedReply["message"].(map[string]any)["project"] != "hotbed" {
+		t.Fatalf("expected reply on existing hotbed thread to succeed: %v", hotbedReply)
+	}
+
 	// Plain-text formatting smoke check (ensures no panics in formatters)
 	var plainBuf bytes.Buffer
-	plainCode, plainOut, plainErr := c.hotbed("board", "read", "-p", "hotbed")
+	plainCode, plainOut, plainErr := c.hotbed("board", "read", "-p", "demo")
 	plainBuf.WriteString(plainOut)
 	if plainCode != exitOK || !strings.Contains(plainBuf.String(), fmt.Sprintf("#%s", msgID)) {
 		t.Fatalf("plain board read failed: code=%d out=%s err=%s", plainCode, plainBuf.String(), plainErr)

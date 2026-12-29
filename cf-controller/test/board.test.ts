@@ -107,7 +107,7 @@ async function tickBoard(doName: string): Promise<void> {
 describe("BoardService", () => {
 	it("supports threads, replies, after precondition, edits, revisions, labels CAS, reactions, mentions, and schemas", async () => {
 		const doName = "board-core-test";
-		await seedProject(doName, "hotbed");
+		await seedProject(doName, "demo");
 		const ramon = ownerCaller("ramon@echophase.com");
 		const alice = memberCaller("alice@echophase.com");
 
@@ -124,7 +124,7 @@ describe("BoardService", () => {
 			doName,
 			"/hotbed.v1.BoardService/PostBoardMessage",
 			{
-				project: "hotbed",
+				project: "demo",
 				text: postText,
 				labels: { status: "open", area: "controller" },
 				idempotencyKey: "k-post-1",
@@ -141,7 +141,7 @@ describe("BoardService", () => {
 			doName,
 			"/hotbed.v1.BoardService/PostBoardMessage",
 			{
-				project: "hotbed",
+				project: "demo",
 				text: postText,
 				idempotencyKey: "k-post-1",
 			},
@@ -259,7 +259,7 @@ describe("BoardService", () => {
 			doName,
 			"/hotbed.v1.BoardService/PostBoardMessage",
 			{
-				project: "hotbed",
+				project: "demo",
 				text: '```json#bench-result@1\n{"p95Ms": -5}\n```',
 			},
 			ramon,
@@ -272,7 +272,7 @@ describe("BoardService", () => {
 			doName,
 			"/hotbed.v1.BoardService/PostBoardMessage",
 			{
-				project: "hotbed",
+				project: "demo",
 				text: '```json#bench-result@1\n{"p95Ms": 12.5}\n```',
 			},
 			ramon,
@@ -296,7 +296,7 @@ describe("BoardService", () => {
 			projects: Array<{ name: string; boardThreads?: number }>;
 		}>(doName, "/hotbed.v1.ClusterService/GetSnapshot", {}, ramon);
 		expect(snap.status).toBe(200);
-		const hp = snap.data.projects.find((p) => p.name === "hotbed");
+		const hp = snap.data.projects.find((p) => p.name === "demo");
 		expect(hp?.boardThreads).toBe(1);
 	});
 
@@ -466,7 +466,7 @@ describe("BoardService", () => {
 
 	it("handles chunked attachments, sandboxed HTTP download, schedules, and idempotent import", async () => {
 		const doName = "board-attach-import-test";
-		await seedProject(doName, "hotbed");
+		await seedProject(doName, "demo");
 		const ramon = ownerCaller("ramon@echophase.com");
 
 		// Upload a 600 KiB attachment (spans 2 chunks at 512 KiB)
@@ -507,7 +507,7 @@ describe("BoardService", () => {
 			doName,
 			"/hotbed.v1.BoardService/ScheduleBoardMessage",
 			{
-				project: "hotbed",
+				project: "demo",
 				text: "Reminder: check deploy",
 				inSeconds: 60,
 			},
@@ -522,7 +522,7 @@ describe("BoardService", () => {
 		const listAfterTick = await rpc<{ threads: Array<{ message: { text: string } }> }>(
 			doName,
 			"/hotbed.v1.BoardService/ListBoardThreads",
-			{ project: "hotbed" },
+			{ project: "demo" },
 			ramon,
 		);
 		expect(
@@ -1018,15 +1018,16 @@ describe("BoardService", () => {
 		expect(await claimReady()).toBe(fixed);
 	});
 
-	it("does not wake historical persistent agents on board posts, tasks, or issues", async () => {
+	it("closes the hotbed board to new issues while keeping replies and other boards open, and does not wake historical persistent agents", async () => {
 		const doName = "board-agent-mentions-test";
 		await seedProject(doName, "hotbed");
+		await seedProject(doName, "demo");
 		const ramon = ownerCaller("ramon@echophase.com");
 
 		const callerSess = await rpc<{ id: string }>(
 			doName,
 			"/hotbed.v1.SessionService/StartSession",
-			{ project: "hotbed", t3codeThreadId: "thread-caller" },
+			{ project: "demo", t3codeThreadId: "thread-caller" },
 			ramon,
 		);
 		expect(callerSess.status).toBe(200);
@@ -1065,11 +1066,62 @@ describe("BoardService", () => {
 			});
 		});
 
+		// New threads, tasks, batch tasks, schedules, and issue reports on the hotbed board are closed.
+		for (const [proc, body] of [
+			[
+				"/hotbed.v1.BoardService/PostBoardMessage",
+				{
+					project: "hotbed",
+					text: "New thread on closed hotbed board",
+					sessionId: callerSess.data.id,
+				},
+			],
+			[
+				"/hotbed.v1.BoardService/CreateBoardTask",
+				{
+					project: "hotbed",
+					text: "New task on closed hotbed board",
+					sessionId: callerSess.data.id,
+				},
+			],
+			[
+				"/hotbed.v1.BoardService/BatchCreateBoardTasks",
+				{
+					project: "hotbed",
+					tasks: [{ ref: "a", text: "Batch task on closed hotbed board" }],
+					sessionId: callerSess.data.id,
+				},
+			],
+			[
+				"/hotbed.v1.BoardService/ScheduleBoardMessage",
+				{
+					project: "hotbed",
+					text: "Scheduled thread on closed hotbed board",
+					inSeconds: 60,
+					sessionId: callerSess.data.id,
+				},
+			],
+			[
+				"/hotbed.v1.IssueService/ReportIssue",
+				{
+					title: "Worker reconnect stall",
+					body: "ubu2 timed out reconnecting",
+					sessionId: callerSess.data.id,
+				},
+			],
+		] as const) {
+			const res = await rpc<{ message?: string }>(doName, proc, body, ramon);
+			expect(res.status).toBe(501);
+			expect(res.data.message).toContain("closed to new issues");
+			expect(res.data.message).toContain("Hotbed Fixer workstream");
+		}
+
+		// Other project boards remain open and still do not wake historical persistent agents.
 		const postRes = await rpc<{ message: { id: string } }>(
 			doName,
 			"/hotbed.v1.BoardService/PostBoardMessage",
 			{
-				project: "hotbed",
+				project: "demo",
 				text: "Hey @hotbed-fixer please check placement latency on ubu1",
 				sessionId: callerSess.data.id,
 			},
@@ -1081,7 +1133,7 @@ describe("BoardService", () => {
 			doName,
 			"/hotbed.v1.BoardService/CreateBoardTask",
 			{
-				project: "hotbed",
+				project: "demo",
 				text: "Investigate freshen timeout",
 				forActor: "hotbed-fixer",
 				sessionId: callerSess.data.id,
@@ -1090,17 +1142,50 @@ describe("BoardService", () => {
 		);
 		expect(taskRes.status).toBe(200);
 
-		const issueRes = await rpc<{ task: { id: string } }>(
+		// Existing imported hotbed threads remain open for replies.
+		const imp = await rpc<{ messagesImported: number; idMap: Record<string, string> }>(
 			doName,
-			"/hotbed.v1.IssueService/ReportIssue",
+			"/hotbed.v1.BoardService/ImportBoard",
 			{
-				title: "Worker reconnect stall",
-				body: "ubu2 timed out reconnecting",
+				sourceUrl: "https://old-board.test/api/board",
+				actors: [
+					{
+						id: "user:ramon@echophase.com",
+						kind: "BOARD_ACTOR_KIND_PERSON",
+						handle: "ramon",
+						name: "Ramon",
+					},
+				],
+				messages: [
+					{
+						externalId: "9001",
+						preferredId: "9001",
+						project: "hotbed",
+						text: "Existing hotbed issue",
+						by: {
+							actor: "user:ramon@echophase.com",
+							principal: "user:ramon@echophase.com",
+						},
+						createdAt: "1700000000000",
+					},
+				],
+			},
+			ramon,
+		);
+		expect(imp.status).toBe(200);
+		expect(imp.data.messagesImported).toBe(1);
+		const replyRes = await rpc<{ message: { id: string; project: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/PostBoardMessage",
+			{
+				re: imp.data.idMap["9001"] ?? "9001",
+				text: "Follow-up reply on existing hotbed thread",
 				sessionId: callerSess.data.id,
 			},
 			ramon,
 		);
-		expect(issueRes.status).toBe(200);
+		expect(replyRes.status).toBe(200);
+		expect(replyRes.data.message.project).toBe("hotbed");
 
 		const msgs = await rpc<{ messages?: { body: string }[] }>(
 			doName,

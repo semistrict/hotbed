@@ -1,15 +1,30 @@
 import type { ServiceImpl } from "@connectrpc/connect";
-import { create } from "@bufbuild/protobuf";
-import { BoardTaskResultSchema, IssueService } from "../gen/hotbed/v1/hotbed_pb.ts";
-import { getCaller } from "../connect-adapter.ts";
+import type { IssueService } from "../gen/hotbed/v1/hotbed_pb.ts";
 import type { ControllerContext } from "../context.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
-import { resolveBoardIdentity, type BoardServiceBundle } from "./board.ts";
+import type { BoardServiceBundle } from "./board.ts";
 
-/** The project whose board holds the problems reported with hotbed itself. */
+/** The project whose board historically held problems reported with hotbed itself. */
 export const ISSUE_PROJECT = "hotbed";
 
-const MAX_TITLE = 200;
+/** The Dockyard 7 workstream replacing new issues on the hotbed board. */
+export const HOTBED_FIXER_WORKSTREAM_ID = "ws_AT5apX6ZJq0C2Su1";
+
+export function hotbedBoardClosedError() {
+	return hotbedError(
+		ErrorCode.PlatformNotSupported,
+		"the hotbed board is closed to new issues; add tasks to the Hotbed Fixer workstream instead",
+	).withSuggestion(
+		`add a task to the Hotbed Fixer workstream (${HOTBED_FIXER_WORKSTREAM_ID}) in Dockyard 7 (d7_add_workstream_item or d7_suggest_task); existing hotbed board threads remain open for reading, replies, and settlement`,
+	);
+}
+
+/** Rejects creating new top-level threads, tasks, or schedules on the closed hotbed board. */
+export function assertBoardOpenForNewIssues(project: string, re = 0): void {
+	if (re === 0 && project === ISSUE_PROJECT) {
+		throw hotbedBoardClosedError();
+	}
+}
 
 /** A reported issue's board text: its title as the heading, then its body. */
 export function issueText(title: string, body: string): string {
@@ -17,53 +32,12 @@ export function issueText(title: string, body: string): string {
 }
 
 export function createIssueService(
-	ctrl: ControllerContext,
-	board: Pick<BoardServiceBundle, "store" | "wakeProjects">,
+	_ctrl: ControllerContext,
+	_board: Pick<BoardServiceBundle, "store" | "wakeProjects">,
 ): ServiceImpl<typeof IssueService> {
 	return {
-		reportIssue(req, ctx) {
-			const title = req.title.trim();
-			if (!title)
-				throw hotbedError(ErrorCode.InvalidArgs, "an issue needs a title: one line, what is wrong");
-			if (title.length > MAX_TITLE || title.includes("\n")) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`a title is one line of at most ${MAX_TITLE} characters`,
-				).withSuggestion("put the rest in the body: -m DETAILS");
-			}
-			if (!ctrl.store.projects.has(ISSUE_PROJECT)) {
-				throw hotbedError(
-					ErrorCode.NotFound,
-					`issues go to the board of project ${ISSUE_PROJECT}, which this controller does not have`,
-				).withSuggestion(
-					`add it: hotbed project add ${ISSUE_PROJECT} https://github.com/semistrict/hotbed`,
-				);
-			}
-			const caller = getCaller(ctx.values);
-			const { identity } = resolveBoardIdentity(ctrl, caller, {
-				sessionId: req.sessionId,
-			});
-			const text = issueText(title, req.body.trim());
-			const res = board.store.createTask({
-				project: ISSUE_PROJECT,
-				re: 0,
-				text,
-				labels: { type: req.type.trim() || "bug" },
-				attachmentIds: [],
-				idempotencyKey: "",
-				needs: [],
-				forActor: "",
-				claim: false,
-				leaseSeconds: 0,
-				identity,
-				nowMs: ctrl.now(),
-			});
-			board.wakeProjects([res.project]);
-			return create(BoardTaskResultSchema, {
-				task: res.task,
-				mentions: res.mentions,
-				outcome: res.outcome,
-			});
+		reportIssue() {
+			throw hotbedBoardClosedError();
 		},
 	};
 }

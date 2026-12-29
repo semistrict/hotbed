@@ -8283,15 +8283,13 @@ service IssueService {
     name: "issue"
     help: "Report problems with hotbed itself."
   };
-  // Report a problem with hotbed itself: what you did, what happened, what
-  // you expected, and the command or error. It becomes a task on the hotbed
-  // project's board. Search the board first (hotbed board read -p hotbed
-  // --text WORD): one already there is +1'd (hotbed board react ID
-  // thumbs_up), not reported again.
+  // Disabled: the hotbed board is closed to new issues; add tasks to the
+  // Hotbed Fixer workstream in Dockyard 7 instead.
   rpc ReportIssue(ReportIssueRequest) returns (BoardTaskResult) {
     option (command) = {
       name: "issue report"
       session: true
+      disabled: true
       format: "{{with .task}}board #{{.id}}  {{.project}}{{with .labels}}{{with index . \"type\"}}  type={{.}}{{end}}{{end}}{{with .cockpitUrl}}\n{{.}}{{end}}{{end}}"
     };
   }

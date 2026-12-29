@@ -7470,11 +7470,8 @@ var (
 
 // IssueServiceClient is a client for the hotbed.v1.IssueService service.
 type IssueServiceClient interface {
-	// Report a problem with hotbed itself: what you did, what happened, what
-	// you expected, and the command or error. It becomes a task on the hotbed
-	// project's board. Search the board first (hotbed board read -p hotbed
-	// --text WORD): one already there is +1'd (hotbed board react ID
-	// thumbs_up), not reported again.
+	// Disabled: the hotbed board is closed to new issues; add tasks to the
+	// Hotbed Fixer workstream in Dockyard 7 instead.
 	ReportIssue(context.Context, *v1.ReportIssueRequest) (*v1.BoardTaskResult, error)
 }
 
@@ -7486,11 +7483,8 @@ func NewIssueServiceClient(client *connect.Client) IssueServiceClient {
 
 // IssueServiceHandler is an implementation of the hotbed.v1.IssueService service.
 type IssueServiceHandler interface {
-	// Report a problem with hotbed itself: what you did, what happened, what
-	// you expected, and the command or error. It becomes a task on the hotbed
-	// project's board. Search the board first (hotbed board read -p hotbed
-	// --text WORD): one already there is +1'd (hotbed board react ID
-	// thumbs_up), not reported again.
+	// Disabled: the hotbed board is closed to new issues; add tasks to the
+	// Hotbed Fixer workstream in Dockyard 7 instead.
 	ReportIssue(context.Context, *v1.ReportIssueRequest) (*v1.BoardTaskResult, error)
 }
 

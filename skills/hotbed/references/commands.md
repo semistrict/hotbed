@@ -1289,22 +1289,6 @@ Proxy a Cloudflare v4 API request through the controller using its stored creden
 | `--body` |  | Optional request body (e.g. JSON for POST/PUT/PATCH). |
 | `-H`, `--header` |  | Additional request headers as "Key: Value" (Authorization/Cookie are ignored). |
 
-## `issue`
-
-Report problems with hotbed itself.
-
-### `hotbed issue report TITLE`
-
-Report a problem with hotbed itself: what you did, what happened, what you expected, and the command or error. It becomes a task on the hotbed project's board. Search the board first (hotbed board read -p hotbed --text WORD): one already there is +1'd (hotbed board react ID thumbs_up), not reported again.
-
-*MCP tool: `issue_report` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `TITLE` |  | One line: what is wrong. |
-| `-m`, `--body` |  | What you did, what happened, what you expected; the command and error. |
-| `--type` |  | Its kind, the task's type label: bug (when empty), or feature for a missing capability. |
-
 ## `memory`
 
 Cross-agent memories shared across sessions and machines.
