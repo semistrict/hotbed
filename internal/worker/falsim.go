@@ -316,6 +316,7 @@ func (e *Engine) drainFalsimWork(ctx context.Context) error {
 		busy := len(e.falsimShards) + e.falsimMerges + e.falsimRootfsOps
 		e.mu.Unlock()
 		if busy == 0 {
+			e.closeFalsimNBDCache()
 			return nil
 		}
 		select {
@@ -696,23 +697,31 @@ func (e *Engine) runFalsimShard(
 	}
 	defer func() { _ = os.RemoveAll(runDir) }()
 
-	// Share a bounded persistent warm-root cache across runs via
-	// $FALSIM_HOME/cache/warm-roots -> <workerDir>/falsim-warm-cache so
-	// consecutive and concurrent runs with the same content-addressed BLAKE3 key
-	// skip cold guest boot while keeping clusters/ recordings and locks isolated.
-	var warmCacheDir string
+	// Share a bounded persistent warm-root cache and a stable FALSIM_DISK_DIR
+	// across runs so Falsim's BLAKE3 warm-root key (which hashes home.disks())
+	// hits across distinct run IDs while keeping clusters/ recordings and locks
+	// isolated per run (#8232, #8233, #8236).
+	var warmCacheDir, diskScratchDir string
 	if e.cfg.Dir != "" {
 		warmCacheDir = filepath.Join(e.cfg.Dir, "falsim-warm-cache")
+		diskScratchDir = filepath.Join(e.cfg.Dir, "falsim-disks")
 		homeCacheDir := filepath.Join(homeDir, "cache")
-		if err := os.MkdirAll(warmCacheDir, 0o755); err == nil &&
-			e.chownForFalsim(warmCacheDir) == nil &&
-			os.MkdirAll(homeCacheDir, 0o755) == nil &&
-			e.chownForFalsim(homeCacheDir) == nil {
-			if err := os.Symlink(warmCacheDir, filepath.Join(homeCacheDir, "warm-roots")); err == nil {
-				extraRWPaths = append(extraRWPaths, warmCacheDir)
-				defer pruneFalsimWarmCache(warmCacheDir, defaultFalsimWarmCacheMaxBytes, 10*time.Minute)
+		for _, d := range []string{warmCacheDir, diskScratchDir, homeCacheDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				e.finishFalsimShard(st, "failed", nil, "", fmt.Errorf("mkdir persistent falsim dir %s: %w", d, err))
+				return
+			}
+			if err := e.chownForFalsim(d); err != nil {
+				e.finishFalsimShard(st, "failed", nil, "", fmt.Errorf("chown persistent falsim dir %s: %w", d, err))
+				return
 			}
 		}
+		warmLink := filepath.Join(homeCacheDir, "warm-roots")
+		if err := os.Symlink(warmCacheDir, warmLink); err != nil {
+			e.finishFalsimShard(st, "failed", nil, "", fmt.Errorf("symlink warm-root cache %s -> %s: %w", warmLink, warmCacheDir, err))
+			return
+		}
+		extraRWPaths = append(extraRWPaths, warmCacheDir, diskScratchDir)
 	}
 
 	// Resolve cladefs-snap:// rootfs references in spec_json into per-run
@@ -776,6 +785,9 @@ func (e *Engine) runFalsimShard(
 		"FALSIM_BIN=" + art.bin,
 		"TMPDIR=" + tmpDir,
 	}
+	if diskScratchDir != "" {
+		env = append(env, "FALSIM_DISK_DIR="+diskScratchDir)
+	}
 
 	var lastPush time.Time
 	onProgress := func(p *pb.FalsimProgress) {
@@ -806,6 +818,9 @@ func (e *Engine) runFalsimShard(
 		stdoutPath = reportPath
 	}
 	unitName := fmt.Sprintf("hotbed-falsim-%s-s%d", req.GetRunId(), shardIdx)
+	if warmCacheDir != "" {
+		e.falsimWarmMu.RLock()
+	}
 	runErr := runner.Run(ctx, FalsimRunSpec{
 		UnitName:     unitName,
 		Slice:        cmp.Or(e.cfg.Slice, unit.DefaultSlice),
@@ -823,6 +838,15 @@ func (e *Engine) runFalsimShard(
 		CPUWeight:    100,
 		OnProgress:   onProgress,
 	})
+	if warmCacheDir != "" {
+		e.falsimWarmMu.RUnlock()
+		// Prune only when TryLock succeeds (guaranteed zero active shards using
+		// .inputs or <key>.lock, #8233).
+		if e.falsimWarmMu.TryLock() {
+			pruneFalsimWarmCache(warmCacheDir, defaultFalsimWarmCacheMaxBytes)
+			e.falsimWarmMu.Unlock()
+		}
+	}
 
 	// Archive produced artifacts (report.json, report.html, repro.json,
 	// coverage.json, and any failure recordings in FALSIM_HOME/clusters/) even
@@ -1231,9 +1255,11 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 			}
 			node["root"] = sockURI
 			if res.GetRootHash() != "" {
-				if existing, _ := node["root_hash"].(string); existing == "" {
-					node["root_hash"] = res.GetRootHash()
+				if existing, _ := node["root_hash"].(string); existing != "" && existing != res.GetRootHash() {
+					cleanup()
+					return nil, nil, nil, api.Errorf(api.CodeInvalidArgs, "node root_hash %q does not match resolved snapshot %s (%q)", existing, rootVal, res.GetRootHash())
 				}
+				node["root_hash"] = res.GetRootHash()
 			}
 		}
 	}
@@ -2109,11 +2135,24 @@ func (e *Engine) falsimNBDCacheFor(scope string, base nbd.BlockReader) nbd.Block
 	return sc.Reader(scope, base)
 }
 
-// pruneFalsimWarmCache keeps dir under maxBytes by removing oldest cached
-// warm-root directories first. Entries younger than minAge and active `.tmp-*`
-// staging dirs younger than 1 hour are spared so concurrent shards are never
-// disturbed mid-boot.
-func pruneFalsimWarmCache(dir string, maxBytes int64, minAge time.Duration) {
+// closeFalsimNBDCache cancels and joins all in-flight shared NBD reads so
+// cladefsd upgrades never race detached ReadVersion RPCs (#8234).
+func (e *Engine) closeFalsimNBDCache() {
+	e.mu.Lock()
+	sc := e.falsimNBDCache
+	e.falsimNBDCache = nil
+	e.mu.Unlock()
+	if sc != nil {
+		sc.Close()
+	}
+}
+
+// pruneFalsimWarmCache keeps dir under maxBytes when NO Falsim shards are
+// active (caller must hold e.falsimWarmMu write lock, #8233). It removes
+// leftover .tmp-* staging dirs and orphaned .lock files, preserves .inputs
+// while any warm-root entry remains, removes <key>.lock together with <key>,
+// and orders eviction by latest access/modification time (#8238).
+func pruneFalsimWarmCache(dir string, maxBytes int64) {
 	if dir == "" || maxBytes <= 0 {
 		return
 	}
@@ -2121,57 +2160,99 @@ func pruneFalsimWarmCache(dir string, maxBytes int64, minAge time.Duration) {
 	if err != nil {
 		return
 	}
-	now := time.Now()
 	type item struct {
-		path  string
-		size  int64
-		mtime time.Time
+		name    string
+		path    string
+		lock    string
+		size    int64
+		lastUse time.Time
 	}
-	var kept []item
-	var total int64
+	presentDirs := make(map[string]bool)
 	for _, ent := range ents {
-		p := filepath.Join(dir, ent.Name())
+		name := ent.Name()
+		if name == ".inputs" || strings.HasPrefix(name, ".tmp-") || strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		if ent.IsDir() {
+			presentDirs[name] = true
+		}
+	}
+
+	var entries []item
+	var total int64
+	var inputsPath string
+	var inputsSize int64
+	for _, ent := range ents {
+		name := ent.Name()
+		p := filepath.Join(dir, name)
 		info, ierr := ent.Info()
 		if ierr != nil {
 			continue
 		}
-		if strings.HasPrefix(ent.Name(), ".tmp-") {
-			if now.Sub(info.ModTime()) > time.Hour {
-				_ = os.RemoveAll(p)
+		switch {
+		case strings.HasPrefix(name, ".tmp-"):
+			// Safe because caller holds exclusive falsimWarmMu (zero active shards).
+			_ = os.RemoveAll(p)
+		case name == ".inputs":
+			sz, _ := dirSizeAndLatestUse(p, fileLatestUseTime(info))
+			inputsPath = p
+			inputsSize = sz
+			total += sz
+		case strings.HasSuffix(name, ".lock"):
+			key := strings.TrimSuffix(name, ".lock")
+			if !presentDirs[key] {
+				_ = os.Remove(p)
 			}
-			continue
-		}
-		sz, latest := dirSizeAndLatestMtime(p, info.ModTime())
-		total += sz
-		if now.Sub(latest) >= minAge {
-			kept = append(kept, item{path: p, size: sz, mtime: latest})
+		default:
+			sz, latest := dirSizeAndLatestUse(p, fileLatestUseTime(info))
+			lockPath := filepath.Join(dir, name+".lock")
+			if linfo, lerr := os.Stat(lockPath); lerr == nil {
+				if lt := fileLatestUseTime(linfo); lt.After(latest) {
+					latest = lt
+				}
+			}
+			total += sz
+			entries = append(entries, item{
+				name:    name,
+				path:    p,
+				lock:    lockPath,
+				size:    sz,
+				lastUse: latest,
+			})
 		}
 	}
 	if total <= maxBytes {
 		return
 	}
-	slices.SortFunc(kept, func(a, b item) int {
-		return a.mtime.Compare(b.mtime)
+	slices.SortFunc(entries, func(a, b item) int {
+		return a.lastUse.Compare(b.lastUse)
 	})
-	for _, it := range kept {
+	remaining := len(entries)
+	for _, it := range entries {
 		if total <= maxBytes {
 			break
 		}
 		if err := os.RemoveAll(it.path); err == nil {
+			_ = os.Remove(it.lock)
 			total -= it.size
+			remaining--
 		}
+	}
+	// Only remove shared sealed .inputs when no warm-root entries remain.
+	if remaining == 0 && inputsPath != "" && total > maxBytes && inputsSize > 0 {
+		_ = os.RemoveAll(inputsPath)
 	}
 }
 
-func dirSizeAndLatestMtime(path string, fallback time.Time) (int64, time.Time) {
+func dirSizeAndLatestUse(path string, fallback time.Time) (int64, time.Time) {
 	var total int64
 	latest := fallback
 	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
 		if err != nil || info == nil {
 			return nil
 		}
-		if info.ModTime().After(latest) {
-			latest = info.ModTime()
+		if ut := fileLatestUseTime(info); ut.After(latest) {
+			latest = ut
 		}
 		if info.Mode().IsRegular() {
 			total += info.Size()

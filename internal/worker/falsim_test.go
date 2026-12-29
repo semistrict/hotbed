@@ -245,6 +245,17 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 				})
 			}
 
+			// Verify FALSIM_DISK_DIR is set to the stable worker-level falsim-disks dir (#8232).
+			hasDiskDir := false
+			for _, kv := range spec.Env {
+				if strings.HasPrefix(kv, "FALSIM_DISK_DIR=") && strings.HasSuffix(kv, "/falsim-disks") {
+					hasDiskDir = true
+					break
+				}
+			}
+			if !hasDiskDir {
+				t.Errorf("expected stable FALSIM_DISK_DIR in env, got %v", spec.Env)
+			}
 			// Write expected report/repro/html files + sentinel into persistent warm-roots cache.
 			warmEntry := filepath.Join(spec.RunDir, "home", "cache", "warm-roots", "key-abc")
 			if err := os.MkdirAll(warmEntry, 0o755); err != nil {
@@ -652,7 +663,7 @@ func TestPruneFalsimWarmCache(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 
-	writeEntry := func(name string, size int, age time.Duration) string {
+	writeEntry := func(name string, size int, modAge, accessAge time.Duration, withLock bool) string {
 		p := filepath.Join(dir, name)
 		if err := os.MkdirAll(p, 0o755); err != nil {
 			t.Fatal(err)
@@ -661,29 +672,63 @@ func TestPruneFalsimWarmCache(t *testing.T) {
 		if err := os.WriteFile(f, bytes.Repeat([]byte("x"), size), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		ts := now.Add(-age)
-		_ = os.Chtimes(f, ts, ts)
-		_ = os.Chtimes(p, ts, ts)
+		atime := now.Add(-accessAge)
+		mtime := now.Add(-modAge)
+		_ = os.Chtimes(f, atime, mtime)
+		_ = os.Chtimes(p, atime, mtime)
+		if withLock {
+			lp := filepath.Join(dir, name+".lock")
+			if err := os.WriteFile(lp, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(lp, atime, mtime)
+		}
 		return p
 	}
 
-	old1 := writeEntry("key-old-1", 4000, 3*time.Hour)
-	old2 := writeEntry("key-old-2", 4000, 2*time.Hour)
-	fresh := writeEntry("key-fresh", 4000, 2*time.Minute)
-	activeTmp := writeEntry(".tmp-active", 4000, 2*time.Minute)
-	staleTmp := writeEntry(".tmp-stale", 4000, 2*time.Hour)
+	// #8238: hotOld was created 4h ago but accessed 1m ago -> must survive ahead of coldNewer (created 1h ago, never re-read).
+	hotOld := writeEntry("key-hot-old", 4000, 4*time.Hour, 1*time.Minute, true)
+	coldNewer := writeEntry("key-cold-newer", 4000, 1*time.Hour, 1*time.Hour, true)
+	inputsDir := writeEntry(".inputs", 2000, 5*time.Hour, 5*time.Hour, false)
+	staleTmp := writeEntry(".tmp-leftover", 4000, 1*time.Minute, 1*time.Minute, false)
+	orphanLock := filepath.Join(dir, "key-gone.lock")
+	if err := os.WriteFile(orphanLock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-	// Budget 9000 bytes, minAge 10m: must remove staleTmp and old1, keep old2, fresh, and activeTmp.
-	pruneFalsimWarmCache(dir, 9000, 10*time.Minute)
+	// Budget 7000 bytes (inputs=2000 + hotOld=4000 = 6000 <= 7000):
+	// must remove staleTmp, orphanLock, and coldNewer (+ its lock),
+	// while keeping hotOld (+ its lock) and .inputs (#8233, #8238).
+	pruneFalsimWarmCache(dir, 7000)
 
-	for _, gone := range []string{old1, staleTmp} {
+	for _, gone := range []string{coldNewer, coldNewer + ".lock", staleTmp, orphanLock} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {
 			t.Fatalf("expected %s to be pruned", filepath.Base(gone))
 		}
 	}
-	for _, kept := range []string{old2, fresh, activeTmp} {
+	for _, kept := range []string{hotOld, hotOld + ".lock", inputsDir} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("expected %s to remain, err=%v", filepath.Base(kept), err)
 		}
+	}
+}
+
+func TestPrepareFalsimSpecRejectsStaleRootHash(t *testing.T) {
+	t.Parallel()
+	eng := &Engine{
+		cfg: EngineConfig{
+			Dir:                 t.TempDir(),
+			FalsimVersionReader: &fakeFalsimVersionReader{data: make([]byte, 4096)},
+		},
+	}
+	spec := `{"name":"s","nodes":[{"name":"n1","root":"cladefs-snap://fsnap-b","root_hash":"sha256:old-snapshot-a"}]}`
+	resolved := []*pb.ResolvedFalsimRootfs{{
+		RootRef:  "cladefs-snap://fsnap-b",
+		RootHash: "sha256:new-snapshot-b",
+		Cell:     &pb.CladefsCell{Tenant: 0, Cell: 9, Version: 2},
+	}}
+	_, _, _, err := eng.prepareFalsimSpecAndNBD(t.Context(), spec, resolved, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "does not match resolved snapshot") {
+		t.Fatalf("expected root_hash mismatch error, got %v", err)
 	}
 }
