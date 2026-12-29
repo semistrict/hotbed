@@ -160,3 +160,186 @@ func TestFileReader(t *testing.T) {
 		t.Fatalf("FileReader mismatch")
 	}
 }
+
+func TestSharedCacheCrossRunSharingAndEviction(t *testing.T) {
+	t.Parallel()
+	imgA := make([]byte, 128<<10)
+	imgB := make([]byte, 128<<10)
+	_, _ = rand.Read(imgA)
+	_, _ = rand.Read(imgB)
+
+	vrA := &fakeVersionReader{data: imgA}
+	vrB := &fakeVersionReader{data: imgB}
+	rawA1, err := OpenCladefsReader(t.Context(), vrA, 0, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawA2, err := OpenCladefsReader(t.Context(), vrA, 0, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawB, err := OpenCladefsReader(t.Context(), vrB, 0, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 64 KiB chunks, 128 KiB total budget (fits 2 chunks across all scopes).
+	sc := NewSharedCache(64<<10, 128<<10)
+	rA1 := sc.Reader("0/1@1", rawA1)
+	rA2 := sc.Reader("0/1@1", rawA2)
+	rB := sc.Reader("0/2@1", rawB)
+
+	buf := make([]byte, 4096)
+	if _, err := rA1.ReadAt(t.Context(), buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, imgA[:4096]) {
+		t.Fatal("imgA read mismatch")
+	}
+	callsAfterFirst := vrA.calls.Load()
+
+	// Second independent reader for the same immutable scope hits shared cache (0 new reads!).
+	if _, err := rA2.ReadAt(t.Context(), buf, 1024); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, imgA[1024:1024+4096]) {
+		t.Fatal("imgA shared-cache read mismatch")
+	}
+	if vrA.calls.Load() != callsAfterFirst {
+		t.Fatalf("expected 0 extra backend reads on shared cache hit, got %d -> %d", callsAfterFirst, vrA.calls.Load())
+	}
+
+	// Different scope is isolated and global byte budget is enforced.
+	if _, err := rB.ReadAt(t.Context(), buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, imgB[:4096]) {
+		t.Fatal("imgB read mismatch")
+	}
+	if _, err := rB.ReadAt(t.Context(), buf, 64<<10); err != nil {
+		t.Fatal(err)
+	}
+	if sc.LenBytes() > 128<<10 {
+		t.Fatalf("shared cache exceeded cap: %d > %d", sc.LenBytes(), 128<<10)
+	}
+	sc.Purge()
+	if sc.LenBytes() != 0 {
+		t.Fatalf("expected 0 bytes after Purge, got %d", sc.LenBytes())
+	}
+
+	// #8235: NewSharedCache must never raise maxBytes above caller's requested cap.
+	small := NewSharedCache(256<<10, 64<<10)
+	rSmall := small.Reader("0/1@1", rawA1)
+	if _, err := rSmall.ReadAt(t.Context(), buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if small.LenBytes() > 64<<10 {
+		t.Fatalf("small cache exceeded requested cap 64 KiB: got %d", small.LenBytes())
+	}
+}
+
+type blockingReader struct {
+	size      int64
+	started   chan struct{}
+	release   chan struct{}
+	canceled  chan struct{}
+	data      []byte
+	startOnce sync.Once
+	cancOnce  sync.Once
+}
+
+func (b *blockingReader) Size() int64 { return b.size }
+
+func (b *blockingReader) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	b.startOnce.Do(func() { close(b.started) })
+	select {
+	case <-b.release:
+		n := copy(p, b.data[off:])
+		return n, nil
+	case <-ctx.Done():
+		b.cancOnce.Do(func() { close(b.canceled) })
+		return 0, ctx.Err()
+	}
+}
+
+// #8234: cancelling one sibling waiter preserves the shared fetch for the
+// other waiter; cancelling the last waiter cancels the backend promptly; and
+// Close() cancels and joins any in-flight fetches.
+func TestSharedCacheSiblingIsolationAndCloseJoin(t *testing.T) {
+	t.Parallel()
+	data := bytes.Repeat([]byte("A"), 64<<10)
+
+	// Case 1: two waiters; cancel waiter 1, release backend -> waiter 2 succeeds.
+	br1 := &blockingReader{
+		size:     int64(len(data)),
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		canceled: make(chan struct{}),
+		data:     data,
+	}
+	sc1 := NewSharedCache(64<<10, 128<<10)
+	r1 := sc1.Reader("s1", br1)
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	errCh1 := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, err := r1.ReadAt(ctx1, buf, 0)
+		errCh1 <- err
+	}()
+	<-br1.started
+
+	errCh2 := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, err := r1.ReadAt(t.Context(), buf, 0)
+		errCh2 <- err
+	}()
+	// Wait until second waiter joins inflight.
+	for {
+		sc1.mu.Lock()
+		fl := sc1.inflight[chunkKey{scope: "s1", chunkIdx: 0}]
+		w := 0
+		if fl != nil {
+			w = fl.waiters
+		}
+		sc1.mu.Unlock()
+		if w == 2 {
+			break
+		}
+	}
+	cancel1()
+	if err := <-errCh1; err != context.Canceled {
+		t.Fatalf("expected waiter 1 canceled, got %v", err)
+	}
+	close(br1.release)
+	if err := <-errCh2; err != nil {
+		t.Fatalf("expected waiter 2 to succeed despite waiter 1 cancel, got %v", err)
+	}
+	sc1.Close()
+
+	// Case 2: single waiter cancels -> backend ctx is cancelled immediately, Close joins.
+	br2 := &blockingReader{
+		size:     int64(len(data)),
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		canceled: make(chan struct{}),
+		data:     data,
+	}
+	sc2 := NewSharedCache(64<<10, 128<<10)
+	r2 := sc2.Reader("s2", br2)
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	done2 := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, err := r2.ReadAt(ctx2, buf, 0)
+		done2 <- err
+	}()
+	<-br2.started
+	cancel2()
+	if err := <-done2; err != context.Canceled {
+		t.Fatalf("expected canceled, got %v", err)
+	}
+	<-br2.canceled
+	sc2.Close()
+}

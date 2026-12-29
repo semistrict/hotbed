@@ -245,7 +245,24 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 				})
 			}
 
-			// Write expected report/repro/html files.
+			// Verify FALSIM_DISK_DIR is set to the stable worker-level falsim-disks dir (#8232).
+			hasDiskDir := false
+			for _, kv := range spec.Env {
+				if strings.HasPrefix(kv, "FALSIM_DISK_DIR=") && strings.HasSuffix(kv, "/falsim-disks") {
+					hasDiskDir = true
+					break
+				}
+			}
+			if !hasDiskDir {
+				t.Errorf("expected stable FALSIM_DISK_DIR in env, got %v", spec.Env)
+			}
+			// Write expected report/repro/html files + sentinel into persistent warm-roots cache.
+			warmEntry := filepath.Join(spec.RunDir, "home", "cache", "warm-roots", "key-abc")
+			if err := os.MkdirAll(warmEntry, 0o755); err != nil {
+				t.Errorf("mkdir warm-roots entry: %v", err)
+			} else if err := os.WriteFile(filepath.Join(warmEntry, "root.kf"), []byte("warm"), 0o644); err != nil {
+				t.Errorf("write warm-roots entry: %v", err)
+			}
 			outDir := filepath.Join(spec.RunDir, "out")
 			_ = os.WriteFile(filepath.Join(outDir, "report.json"), []byte(`{"name":"test","total_branches":50,"passed":50,"failed":0,"features":120}`), 0o644)
 			_ = os.WriteFile(filepath.Join(outDir, "report.html"), []byte(`<html>report</html>`), 0o644)
@@ -338,6 +355,9 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 			}
 			if _, err := os.Stat(runDir); !os.IsNotExist(err) {
 				t.Fatalf("expected runDir %s wiped after completion", runDir)
+			}
+			if _, err := os.Stat(filepath.Join(eng.cfg.Dir, "falsim-warm-cache", "key-abc", "root.kf")); err != nil {
+				t.Fatalf("expected warm-root cache entry to persist across runDir cleanup: %v", err)
 			}
 			eng.mu.Lock()
 			activeShards := len(eng.falsimShards)
@@ -612,7 +632,7 @@ func TestCommitWorkerFalsimRootfsColdUsesHelperVM(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if applyCalls != 1 || !gotFormat || gotTag != rootfsHelperDiskTag || !bytes.Equal(gotPayload, payload) {
+	if applyCalls != 1 || gotFormat || gotTag != rootfsHelperDiskTag || !bytes.Equal(gotPayload, payload) {
 		t.Fatalf("unexpected helper VM call: calls=%d format=%v tag=%q payload=%q", applyCalls, gotFormat, gotTag, gotPayload)
 	}
 
@@ -635,5 +655,80 @@ func TestCommitWorkerFalsimRootfsColdUsesHelperVM(t *testing.T) {
 	capi.mu.Unlock()
 	if ephStill || tgtStill {
 		t.Fatalf("expected dropRootfsHelper to delete both cells, still present: eph=%v tgt=%v", ephStill, tgtStill)
+	}
+}
+
+func TestPruneFalsimWarmCache(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Now()
+
+	writeEntry := func(name string, size int, modAge, accessAge time.Duration, withLock bool) string {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f := filepath.Join(p, "root.kf")
+		if err := os.WriteFile(f, bytes.Repeat([]byte("x"), size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		atime := now.Add(-accessAge)
+		mtime := now.Add(-modAge)
+		_ = os.Chtimes(f, atime, mtime)
+		_ = os.Chtimes(p, atime, mtime)
+		if withLock {
+			lp := filepath.Join(dir, name+".lock")
+			if err := os.WriteFile(lp, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(lp, atime, mtime)
+		}
+		return p
+	}
+
+	// #8238: hotOld was created 4h ago but accessed 1m ago -> must survive ahead of coldNewer (created 1h ago, never re-read).
+	hotOld := writeEntry("key-hot-old", 4000, 4*time.Hour, 1*time.Minute, true)
+	coldNewer := writeEntry("key-cold-newer", 4000, 1*time.Hour, 1*time.Hour, true)
+	inputsDir := writeEntry(".inputs", 2000, 5*time.Hour, 5*time.Hour, false)
+	staleTmp := writeEntry(".tmp-leftover", 4000, 1*time.Minute, 1*time.Minute, false)
+	orphanLock := filepath.Join(dir, "key-gone.lock")
+	if err := os.WriteFile(orphanLock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Budget 7000 bytes (inputs=2000 + hotOld=4000 = 6000 <= 7000):
+	// must remove staleTmp, orphanLock, and coldNewer (+ its lock),
+	// while keeping hotOld (+ its lock) and .inputs (#8233, #8238).
+	pruneFalsimWarmCache(dir, 7000)
+
+	for _, gone := range []string{coldNewer, coldNewer + ".lock", staleTmp, orphanLock} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be pruned", filepath.Base(gone))
+		}
+	}
+	for _, kept := range []string{hotOld, hotOld + ".lock", inputsDir} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to remain, err=%v", filepath.Base(kept), err)
+		}
+	}
+}
+
+func TestPrepareFalsimSpecRejectsStaleRootHash(t *testing.T) {
+	t.Parallel()
+	eng := &Engine{
+		cfg: EngineConfig{
+			Dir:                 t.TempDir(),
+			FalsimVersionReader: &fakeFalsimVersionReader{data: make([]byte, 4096)},
+		},
+	}
+	spec := `{"name":"s","nodes":[{"name":"n1","root":"cladefs-snap://fsnap-b","root_hash":"sha256:old-snapshot-a"}]}`
+	resolved := []*pb.ResolvedFalsimRootfs{{
+		RootRef:  "cladefs-snap://fsnap-b",
+		RootHash: "sha256:new-snapshot-b",
+		Cell:     &pb.CladefsCell{Tenant: 0, Cell: 9, Version: 2},
+	}}
+	_, _, _, err := eng.prepareFalsimSpecAndNBD(t.Context(), spec, resolved, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "does not match resolved snapshot") {
+		t.Fatalf("expected root_hash mismatch error, got %v", err)
 	}
 }

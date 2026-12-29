@@ -110,6 +110,18 @@ func (c *strictVMCladefsClient) CreateCell(ctx context.Context, req *cladefsdv1.
 	return &cladefsdv1.CreateCellResponse{Tenant: req.GetTenant(), Cell: cell}, nil
 }
 
+func (c *strictVMCladefsClient) ImportImage(_ context.Context, req *cladefsdv1.ImportImageRequest, _ ...grpc.CallOption) (*cladefsdv1.ImportImageResponse, error) {
+	if req.GetFilesystem() != cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_RAW {
+		return nil, syscall.ENOTSUP
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.nextCellID++
+	cell := c.nextCellID
+	c.cells[cell] = true
+	return &cladefsdv1.ImportImageResponse{Tenant: req.GetTenant(), Cell: cell}, nil
+}
+
 func (c *strictVMCladefsClient) SyncCell(_ context.Context, _ *cladefsdv1.SyncCellRequest, _ ...grpc.CallOption) (*cladefsdv1.SyncCellResponse, error) {
 	return &cladefsdv1.SyncCellResponse{}, nil
 }
