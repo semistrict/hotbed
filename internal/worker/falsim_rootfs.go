@@ -39,11 +39,14 @@ const (
 // Three modes:
 //  1. Raw image import (raw_image_format != ""): imports a raw ext4/EROFS image
 //     via cladefsd.ImportRawImage.
-//  2. Cold ext4 build (base_cell == nil): imports a tar archive directly into a
-//     fresh ext4 CladeFS cell via cladefsd.ImportImage(EXT4).
+//  2. Cold ext4 build (base_cell == nil): allocates a fresh empty CladeFS disk
+//     cell and formats + extracts the tar inside a locked-down ephemeral
+//     Firecracker helper VM (guestd.ApplyRootfsDelta with format_ext4=true,
+//     avoiding any host e2fsprogs >= 1.47.1 / mke2fs -d - dependency (#20816)),
+//     falling back to cladefsd.ImportImage(EXT4) only on non-VM workers.
 //  3. Incremental ext4 update (base_cell != nil): forks the previous immutable
-//     version, applies ONLY changed/deleted files inside a locked-down ephemeral
-//     Firecracker helper VM (guestd.ApplyRootfsDelta, zero host FUSE/loop mount),
+//     version, applies ONLY changed/deleted files inside the same ephemeral
+//     Firecracker helper VM (format_ext4=false, zero host FUSE/loop mount),
 //     syncs only the dirty extents to R2 via MakeVersionAndSync, and drops the
 //     local copy.
 func (e *Engine) CommitWorkerFalsimRootfs(ctx context.Context, req *pb.WorkerCommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
@@ -167,6 +170,8 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 	var cellRef cladefs.CellRef
 	var err error
 
+	isCold := req.GetBaseCell() == nil || req.GetBaseCell().GetCell() == 0 || req.GetBaseCell().GetVersion() == 0
+
 	switch {
 	case strings.TrimSpace(req.GetRawImageFormat()) != "":
 		if payloadPath == "" {
@@ -184,7 +189,8 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 			return st.DropCell(cctx, cellRef.Tenant, cellRef.Cell)
 		})
 
-	case req.GetBaseCell() == nil || req.GetBaseCell().GetCell() == 0 || req.GetBaseCell().GetVersion() == 0:
+	case isCold && e.cfg.VM == nil:
+		// Non-VM CladeFS backend fallback: relies on host cladefsd / mke2fs >= 1.47.1.
 		if payloadPath == "" {
 			return nil, api.Errorf(api.CodeInvalidArgs, "cold rootfs build requires tar payload")
 		}
@@ -197,37 +203,57 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 		})
 
 	default:
-		// Incremental ext4 update: fork previous immutable version, apply delta
-		// inside a tiny ephemeral Firecracker helper VM, version & sync to R2.
+		// Cold (formatExt4=true) or incremental (formatExt4=false) ext4 build
+		// inside a tiny network-disabled ephemeral Firecracker helper VM,
+		// eliminating host e2fsprogs 1.47.1 / mke2fs -d - version dependency (#20816)
+		// and avoiding host FUSE/loopback mounts of untrusted tarballs.
 		if e.cfg.VM == nil {
 			return nil, api.Errorf(api.CodePlatformNotSupported, "VM backend is required for incremental CladeFS ext4 rootfs updates")
+		}
+		if isCold && payloadPath == "" {
+			return nil, api.Errorf(api.CodeInvalidArgs, "cold rootfs build requires tar payload")
 		}
 		if err := e.reserveFalsimAuxMem(rootfsHelperMemReserveBytes); err != nil {
 			return nil, err
 		}
 		defer e.releaseFalsimAuxMem(rootfsHelperMemReserveBytes)
 
-		base := req.GetBaseCell()
-		baseRef := cladefs.CellRef{
-			Tenant:  base.GetTenant(),
-			Cell:    base.GetCell(),
-			Version: base.GetVersion(),
-		}
-		target, ferr := st.ForkVersion(ctx, baseRef, false)
-		if ferr != nil {
-			return nil, fmt.Errorf("fork base rootfs snapshot %d/%d@%d: %w", baseRef.Tenant, baseRef.Cell, baseRef.Version, ferr)
-		}
-		if tok := req.GetFencingToken(); tok > 0 {
-			if perr := st.PlaceCell(ctx, target.Tenant, target.Cell, tok); perr != nil {
-				cleanupCell("delete-target-after-place-err", func(cctx context.Context) error {
-					return st.DeleteCell(cctx, target.Tenant, target.Cell)
-				})
-				return nil, fmt.Errorf("place forked rootfs cell: %w", perr)
+		var target cladefs.CellRef
+		if isCold {
+			var tokPtr *uint64
+			if tok := req.GetFencingToken(); tok > 0 {
+				tokPtr = &tok
+			}
+			var cerr error
+			target, cerr = st.CreateCell(ctx, capBytes, tokPtr, 0)
+			if cerr != nil {
+				return nil, fmt.Errorf("create empty rootfs cell (%d MiB): %w", sizeMiB, cerr)
+			}
+		} else {
+			base := req.GetBaseCell()
+			baseRef := cladefs.CellRef{
+				Tenant:  base.GetTenant(),
+				Cell:    base.GetCell(),
+				Version: base.GetVersion(),
+			}
+			var ferr error
+			target, ferr = st.ForkVersion(ctx, baseRef, false)
+			if ferr != nil {
+				return nil, fmt.Errorf("fork base rootfs snapshot %d/%d@%d: %w", baseRef.Tenant, baseRef.Cell, baseRef.Version, ferr)
+			}
+			if tok := req.GetFencingToken(); tok > 0 {
+				if perr := st.PlaceCell(ctx, target.Tenant, target.Cell, tok); perr != nil {
+					cleanupCell("delete-target-after-place-err", func(cctx context.Context) error {
+						return st.DeleteCell(cctx, target.Tenant, target.Cell)
+					})
+					return nil, fmt.Errorf("place forked rootfs cell: %w", perr)
+				}
 			}
 		}
 
-		// Pick an already-cached OS base image cell as the helper VM's read-only boot root.
-		helperRoot, rerr := e.cfg.VM.anyCachedBaseImageRef()
+		// Pick an already-cached OS base image cell as the helper VM's read-only
+		// boot root, provisioning/adopting the default base image if needed.
+		helperRoot, rerr := e.ensureHelperBaseImageRef(ctx)
 		if rerr != nil {
 			cleanupCell("delete-target-no-helper-base", func(cctx context.Context) error {
 				return st.DeleteCell(cctx, target.Tenant, target.Cell)
@@ -253,7 +279,7 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 				cleanupCell("delete-target-open-err", func(cctx context.Context) error {
 					return st.DeleteCell(cctx, target.Tenant, target.Cell)
 				})
-				return nil, fmt.Errorf("open delta tar: %w", err)
+				return nil, fmt.Errorf("open rootfs tar: %w", err)
 			}
 			deltaReader = deltaFile
 		} else {
@@ -263,7 +289,11 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 		var rnd [6]byte
 		_, _ = rand.Read(rnd[:])
 		vmID := "rootfs-" + hex.EncodeToString(rnd[:])
-		_, applyErr := e.cfg.VM.applyRootfsDeltaInVM(ctx, vmID, ephemeralRoot, target, false, req.GetDeletePaths(), deltaReader)
+		deletePaths := req.GetDeletePaths()
+		if isCold {
+			deletePaths = nil
+		}
+		_, applyErr := e.cfg.VM.applyRootfsDeltaInVM(ctx, vmID, ephemeralRoot, target, isCold, deletePaths, deltaReader)
 		if deltaFile != nil {
 			_ = deltaFile.Close()
 		}
@@ -274,7 +304,7 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 			cleanupCell("delete-target-after-apply-err", func(cctx context.Context) error {
 				return st.DeleteCell(cctx, target.Tenant, target.Cell)
 			})
-			return nil, fmt.Errorf("apply rootfs delta in helper VM: %w", applyErr)
+			return nil, fmt.Errorf("apply rootfs in helper VM (cold=%v): %w", isCold, applyErr)
 		}
 
 		ver, verr := st.MakeVersionAndSync(ctx, target.Tenant, target.Cell, 0)
@@ -360,6 +390,16 @@ func (e *Engine) downloadFalsimPayloadToFile(ctx context.Context, dir, rawURL, t
 	}
 	ok = true
 	return tmpPath, n, nil
+}
+
+// ensureHelperBaseImageRef returns any already-cached OS base image ref for
+// the helper VM, falling back to adopting/provisioning the worker's default
+// base image so freshly started nodes can build rootfs snapshots too.
+func (e *Engine) ensureHelperBaseImageRef(ctx context.Context) (cladefs.CellRef, error) {
+	if ref, err := e.cfg.VM.anyCachedBaseImageRef(); err == nil {
+		return ref, nil
+	}
+	return e.cfg.VM.EnsureProvisionedBaseImage(ctx, e.cfg.BaseSpec, e.baseProvisioner())
 }
 
 // anyCachedBaseImageRef returns any already-provisioned OS base image version

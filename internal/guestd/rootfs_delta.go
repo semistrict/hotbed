@@ -93,6 +93,11 @@ func applyRootfsDeltaToDir(rootDir string, deletePaths []string, tarReader io.Re
 	defer rootOpen.Close()
 
 	var resp guestdv1.ApplyRootfsDeltaResponse
+	type dirMode struct {
+		rel  string
+		mode os.FileMode
+	}
+	var dirModes []dirMode
 	for _, raw := range deletePaths {
 		rel, err := cleanRelRootfsPath(raw)
 		if err != nil {
@@ -134,13 +139,12 @@ func applyRootfsDeltaToDir(rootDir string, deletePaths []string, tarReader io.Re
 					return nil, fmt.Errorf("remove non-dir %s before mkdir: %w", rel, rerr)
 				}
 			}
-			// Create with 0755 first so child entries can be created, then apply exact mode.
+			// Create with 0755 first so child entries can be created, then apply exact
+			// mode after all entries are extracted (handles read-only 0555 dirs).
 			if err := rootOpen.MkdirAll(rel, 0o755); err != nil {
 				return nil, fmt.Errorf("mkdir %s: %w", rel, err)
 			}
-			if err := rootOpen.Chmod(rel, mode); err != nil {
-				return nil, fmt.Errorf("chmod dir %s: %w", rel, err)
-			}
+			dirModes = append(dirModes, dirMode{rel: rel, mode: mode})
 		case tar.TypeReg, tar.TypeRegA:
 			if parent := filepath.Dir(rel); parent != "." && parent != "" {
 				if fi, lerr := rootOpen.Lstat(parent); lerr == nil && !fi.IsDir() {
@@ -204,6 +208,12 @@ func applyRootfsDeltaToDir(rootDir string, deletePaths []string, tarReader io.Re
 				return nil, fmt.Errorf("hardlink %s -> %s: %w", rel, targetRel, err)
 			}
 			resp.FilesWritten++
+		}
+	}
+	for i := len(dirModes) - 1; i >= 0; i-- {
+		d := dirModes[i]
+		if err := rootOpen.Chmod(d.rel, d.mode); err != nil {
+			return nil, fmt.Errorf("chmod dir %s: %w", d.rel, err)
 		}
 	}
 	return &resp, nil

@@ -141,3 +141,31 @@ func TestApplyRootfsDeltaTypeChangesAndExactModes(t *testing.T) {
 		t.Fatalf("swap-to-file = %q, %v", got, err)
 	}
 }
+
+func TestApplyRootfsDeltaReadOnlyDirBeforeChildren(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{Name: "ro-dir", Mode: 0o555, Typeflag: tar.TypeDir})
+	child := []byte("hello")
+	_ = tw.WriteHeader(&tar.Header{Name: "ro-dir/file.txt", Mode: 0o444, Size: int64(len(child)), Typeflag: tar.TypeReg})
+	_, _ = tw.Write(child)
+	_ = tw.Close()
+
+	if _, err := applyRootfsDeltaToDir(root, nil, &buf); err != nil {
+		t.Fatalf("applyRootfsDeltaToDir with 0555 dir before child: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(root, "ro-dir"), 0o755)
+		_ = os.Chmod(filepath.Join(root, "ro-dir", "file.txt"), 0o644)
+	})
+	fi, err := os.Stat(filepath.Join(root, "ro-dir"))
+	if err != nil || fi.Mode().Perm() != 0o555 {
+		t.Fatalf("ro-dir perm = %04o (%v), want 0555", fi.Mode().Perm(), err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "ro-dir", "file.txt"))
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("ro-dir/file.txt = %q, %v", got, err)
+	}
+}

@@ -27,7 +27,7 @@ func applyAttachedRootfsDelta(ctx context.Context, hdr *guestdv1.ApplyRootfsDelt
 		if _, lookErr := exec.LookPath(mkfs); lookErr != nil {
 			mkfs = "mkfs.ext4"
 		}
-		cmd := exec.CommandContext(ctx, mkfs, "-t", "ext4", "-q", "-F", "-O", "^has_journal", "-E", "lazy_itable_init=0", dev)
+		cmd := exec.CommandContext(ctx, mkfs, "-t", "ext4", "-b", "4096", "-q", "-F", "-O", "^has_journal,^inline_data", "-E", "lazy_itable_init=0,nodiscard", dev)
 		if out, mErr := cmd.CombinedOutput(); mErr != nil {
 			return nil, fmt.Errorf("format ext4 %s: %w (%s)", dev, mErr, strings.TrimSpace(string(out)))
 		}
