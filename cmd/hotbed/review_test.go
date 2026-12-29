@@ -1142,3 +1142,60 @@ func TestReviewFinishRefusedAfterRejectedFindingsAndReopenClosedReview(t *testin
 		t.Fatalf("review 3 after attaching report = state=%v findings=%d", rev3.State, len(rev3.Findings))
 	}
 }
+
+func TestReviewListFiltersAndIncludeFindings(t *testing.T) {
+	t.Parallel()
+	c, _, v := reviewCluster(t)
+	c.chdir(t.TempDir())
+	c.ok(nil, "session", "start", "thread-a", "-p", "test", "--t3code-thread-id", "t3-thread-a")
+	c.ok(nil, "session", "start", "thread-b", "-p", "test", "--t3code-thread-id", "t3-thread-b")
+	c.ok(nil, "session", "start", "rev-sub", "-p", "test", "--t3code-thread-id", "t3-subagent-1")
+	c.chdir(v.dir)
+
+	// Review #1 on branch "work" requested by thread-a, reviewed by rev-sub.
+	r1 := &pb.Review{}
+	c.ok(r1, "review", "request", "-s", "thread-a", "--model", "gemini-4-neon", "--title", "Thread A review")
+	c.ok(nil, "review", "start", fmt.Sprint(r1.Id), "-s", "rev-sub", "--model", "claude-opus-5-5")
+	c.okIn(twoFindings, nil, "review", "findings", fmt.Sprint(r1.Id), "-s", "rev-sub")
+	c.ok(nil, "review", "finish", fmt.Sprint(r1.Id), "-s", "rev-sub", "--summary", "Found two things.")
+
+	// Review #2 on another branch requested by thread-b.
+	gitIn(t, v.dir, "checkout", "-b", "other-branch")
+	write(t, filepath.Join(v.dir, "b.go"), "package a\n\nfunc B() {}\n")
+	gitIn(t, v.dir, "add", "b.go")
+	gitIn(t, v.dir, "commit", "-m", "add b")
+	r2 := &pb.Review{}
+	c.ok(r2, "review", "request", "-s", "thread-b", "--model", "gemini-4-neon", "--title", "Thread B review")
+
+	// Filter by requester thread ID with --include-findings.
+	ls := &pb.ListReviewsResponse{}
+	c.ok(ls, "review", "ls", "--all-projects", "--t3code-thread-id", "t3-thread-a", "--include-findings")
+	if len(ls.Reviews) != 1 || ls.Reviews[0].Id != r1.Id {
+		t.Fatalf("ls --t3code-thread-id t3-thread-a = %v, want only #%d", ls.Reviews, r1.Id)
+	}
+	if len(ls.Reviews[0].Findings) != 2 {
+		t.Fatalf("findings count = %d, want 2", len(ls.Reviews[0].Findings))
+	}
+	if ls.Reviews[0].Findings[0].Locations[0].Excerpt != "" {
+		t.Errorf("compact finding kept excerpt = %q, want stripped", ls.Reviews[0].Findings[0].Locations[0].Excerpt)
+	}
+	if ls.Reviews[0].Findings[0].Locations[0].Path == "" {
+		t.Errorf("compact finding dropped location path")
+	}
+
+	// Filter by reviewer subagent thread ID also finds review #1.
+	c.ok(ls, "review", "ls", "--all-projects", "--t3code-thread-id", "t3-subagent-1")
+	if len(ls.Reviews) != 1 || ls.Reviews[0].Id != r1.Id || len(ls.Reviews[0].Findings) != 0 {
+		t.Fatalf("ls --t3code-thread-id t3-subagent-1 = %v, want #%d without findings", ls.Reviews, r1.Id)
+	}
+
+	// Filter by repo + branch finds only the review on that branch.
+	c.ok(ls, "review", "ls", "--repo", r1.Repo, "--branch", "work", "--include-findings")
+	if len(ls.Reviews) != 1 || ls.Reviews[0].Id != r1.Id || len(ls.Reviews[0].Findings) != 2 {
+		t.Fatalf("ls --repo --branch work = %v, want #%d with 2 findings", ls.Reviews, r1.Id)
+	}
+	c.ok(ls, "review", "ls", "--repo", r2.Repo, "--branch", "other-branch")
+	if len(ls.Reviews) != 1 || ls.Reviews[0].Id != r2.Id {
+		t.Fatalf("ls --repo --branch other-branch = %v, want #%d", ls.Reviews, r2.Id)
+	}
+}

@@ -35235,9 +35235,22 @@ type ListReviewsRequest struct {
 	// Only reviews in this state (repeatable); none for all.
 	States []ReviewState `protobuf:"varint,2,rep,packed,name=states,proto3,enum=hotbed.v1.ReviewState" json:"states,omitempty"`
 	// At most this many, newest first; 0 for all.
-	Limit         int32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Limit int32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	// Only reviews associated with this T3 Code thread (as requester,
+	// implementer, session, or reviewer). Searches all projects unless
+	// --project is explicitly set.
+	T3CodeThreadId string `protobuf:"bytes,7,opt,name=t3code_thread_id,json=t3codeThreadId,proto3" json:"t3code_thread_id,omitempty"`
+	// Only reviews of this repository remote (canonicalized). Searches all
+	// projects unless --project is explicitly set.
+	Repo string `protobuf:"bytes,8,opt,name=repo,proto3" json:"repo,omitempty"`
+	// Only reviews on this git branch. Searches all projects unless --project
+	// is explicitly set.
+	Branch string `protobuf:"bytes,9,opt,name=branch,proto3" json:"branch,omitempty"`
+	// Include each review's findings (without diff excerpts) in the list
+	// response, useful for narrow thread or branch queries.
+	IncludeFindings bool `protobuf:"varint,10,opt,name=include_findings,json=includeFindings,proto3" json:"include_findings,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ListReviewsRequest) Reset() {
@@ -35321,6 +35334,34 @@ func (x *ListReviewsRequest) GetLimit() int32 {
 		return x.Limit
 	}
 	return 0
+}
+
+func (x *ListReviewsRequest) GetT3CodeThreadId() string {
+	if x != nil {
+		return x.T3CodeThreadId
+	}
+	return ""
+}
+
+func (x *ListReviewsRequest) GetRepo() string {
+	if x != nil {
+		return x.Repo
+	}
+	return ""
+}
+
+func (x *ListReviewsRequest) GetBranch() string {
+	if x != nil {
+		return x.Branch
+	}
+	return ""
+}
+
+func (x *ListReviewsRequest) GetIncludeFindings() bool {
+	if x != nil {
+		return x.IncludeFindings
+	}
+	return false
 }
 
 type isListReviewsRequest_Scope interface {
@@ -70310,7 +70351,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	" \x01(\tR\bsubagent\x12F\n" +
 	"\x10t3code_thread_id\x18\v \x01(\tB\x1c\x82\xb5\x18\x18*\x14env:T3CODE_THREAD_ID8\x01R\x0et3codeThreadId\x12/\n" +
 	"\x13implementer_session\x18\f \x01(\tR\x12implementerSession\x12\x1c\n" +
-	"\x05whole\x18\r \x01(\bB\x06\x82\xb5\x18\x02P\x01R\x05whole\"\xb8\x02\n" +
+	"\x05whole\x18\r \x01(\bB\x06\x82\xb5\x18\x02P\x01R\x05whole\"\xe9\x03\n" +
 	"\x12ListReviewsRequest\x127\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTH\x00R\aproject\x12#\n" +
 	"\fall_projects\x18\x04 \x01(\bH\x00R\vallProjects\x12.\n" +
@@ -70319,7 +70360,14 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x06remote\x18\x06 \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x06remote\x12;\n" +
 	"\x06states\x18\x02 \x03(\x0e2\x16.hotbed.v1.ReviewStateB\v\x82\xb5\x18\a\n" +
 	"\x05stateR\x06states\x12\x1d\n" +
-	"\x05limit\x18\x03 \x01(\x05B\a\x82\xb5\x18\x03\x12\x01nR\x05limitB\a\n" +
+	"\x05limit\x18\x03 \x01(\x05B\a\x82\xb5\x18\x03\x12\x01nR\x05limit\x12@\n" +
+	"\x10t3code_thread_id\x18\a \x01(\tB\x16\x82\xb5\x18\x12\n" +
+	"\x10t3code-thread-idR\x0et3codeThreadId\x12\x12\n" +
+	"\x04repo\x18\b \x01(\tR\x04repo\x12\x16\n" +
+	"\x06branch\x18\t \x01(\tR\x06branch\x12A\n" +
+	"\x10include_findings\x18\n" +
+	" \x01(\bB\x16\x82\xb5\x18\x12\n" +
+	"\x10include-findingsR\x0fincludeFindingsB\a\n" +
 	"\x05scope\"B\n" +
 	"\x13ListReviewsResponse\x12+\n" +
 	"\areviews\x18\x01 \x03(\v2\x11.hotbed.v1.ReviewR\areviews\"*\n" +

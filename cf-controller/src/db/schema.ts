@@ -472,6 +472,8 @@ export const reviews = sqliteTable(
 		requestedBy: text("requested_by").notNull(),
 		requestedAt: integer("requested_at").notNull(),
 		updatedAt: integer("updated_at").notNull(),
+		repo: text("repo").notNull().default(""),
+		branch: text("branch").notNull().default(""),
 		doc: text("doc").notNull(),
 	},
 	(t) => [
@@ -485,6 +487,21 @@ export const reviews = sqliteTable(
 		index("reviews_project_requested_at").on(t.projectId, t.requestedAt, t.id),
 		index("reviews_state_requested_at").on(t.state, t.requestedAt, t.id),
 		index("reviews_project_state_requested_at").on(t.projectId, t.state, t.requestedAt, t.id),
+		index("reviews_repo_branch_requested_at").on(t.repo, t.branch, t.requestedAt, t.id),
+	],
+);
+
+export const reviewThreads = sqliteTable(
+	"review_threads",
+	{
+		t3codeThreadId: text("t3code_thread_id").notNull(),
+		reviewId: integer("review_id")
+			.notNull()
+			.references(() => reviews.id, { onDelete: "cascade" }),
+	},
+	(t) => [
+		primaryKey({ columns: [t.t3codeThreadId, t.reviewId] }),
+		index("review_threads_review").on(t.reviewId),
 	],
 );
 

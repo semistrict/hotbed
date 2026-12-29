@@ -322,7 +322,13 @@ export class ReviewStore {
 		project: string,
 		states: ReviewState[],
 		limit: number,
-		opts?: { maxBytes?: number },
+		opts?: {
+			maxBytes?: number;
+			t3codeThreadId?: string;
+			repo?: string;
+			branch?: string;
+			includeFindings?: boolean;
+		},
 	): Review[] {
 		let projectId: number | undefined;
 		if (project) {
@@ -332,12 +338,93 @@ export class ReviewStore {
 		const stateNames = [...new Set(states.map(stateName))];
 		const fetchLimit = limit > 0 ? limit : DEFAULT_UNBOUNDED_REVIEWS_LIMIT;
 		const maxBytes = opts?.maxBytes && opts.maxBytes > 0 ? opts.maxBytes : MAX_LIST_REVIEWS_BYTES;
+		const threadId = opts?.t3codeThreadId?.trim() ?? "";
+		const repo = opts?.repo?.trim() ?? "";
+		const branch = opts?.branch?.trim() ?? "";
 
 		// Phase 1: select the newest candidate IDs strictly from covering
-		// (requested_at, id) indexes so SQLite never scans historical review docs
-		// or builds a temp B-tree sort.
+		// indexes so SQLite never scans historical review docs or builds a
+		// temp B-tree sort.
 		let pickedIds: number[];
-		if (stateNames.length === 0) {
+		if (threadId) {
+			const candidateIds = new Set<number>();
+			for (const row of this.sql.exec(
+				"SELECT review_id FROM review_threads WHERE t3code_thread_id = ?",
+				threadId,
+			)) {
+				candidateIds.add(num(row.review_id));
+			}
+			const sessionIds = this.sessions.idsInThread(threadId, 50);
+			for (const chunk of idChunks(sessionIds)) {
+				for (const row of this.sql.exec(
+					`SELECT r.id FROM reviews r INDEXED BY reviews_requester
+					 WHERE r.requested_by IN (${chunk.ph})`,
+					...chunk.ids,
+				)) {
+					candidateIds.add(num(row.id));
+				}
+			}
+			if (candidateIds.size === 0) return [];
+			const matched: Array<{ id: number; requestedAt: number }> = [];
+			for (const chunk of idChunks([...candidateIds])) {
+				const where = [`r.id IN (${chunk.ph})`];
+				const params: (string | number | bigint | Uint8Array | null)[] = [...chunk.ids];
+				if (projectId !== undefined) {
+					where.push("r.project_id = ?");
+					params.push(projectId);
+				}
+				if (stateNames.length > 0) {
+					where.push(`r.state IN (${stateNames.map(() => "?").join(", ")})`);
+					params.push(...stateNames);
+				}
+				if (repo) {
+					where.push("r.repo = ?");
+					params.push(repo);
+				}
+				if (branch) {
+					where.push("r.branch = ?");
+					params.push(branch);
+				}
+				for (const row of this.sql.exec(
+					`SELECT r.id, r.requested_at FROM reviews r WHERE ${where.join(" AND ")}`,
+					...params,
+				)) {
+					matched.push({ id: num(row.id), requestedAt: num(row.requested_at) });
+				}
+			}
+			matched.sort((a, b) => b.requestedAt - a.requestedAt || b.id - a.id);
+			pickedIds = matched.slice(0, fetchLimit).map((c) => c.id);
+		} else if (repo || branch) {
+			pickedIds = [];
+			const where: string[] = [];
+			const params: (string | number | bigint | Uint8Array | null)[] = [];
+			if (repo) {
+				where.push("r.repo = ?");
+				params.push(repo);
+			}
+			if (branch) {
+				where.push("r.branch = ?");
+				params.push(branch);
+			}
+			if (projectId !== undefined) {
+				where.push("r.project_id = ?");
+				params.push(projectId);
+			}
+			if (stateNames.length > 0) {
+				where.push(`r.state IN (${stateNames.map(() => "?").join(", ")})`);
+				params.push(...stateNames);
+			}
+			params.push(fetchLimit);
+			const indexedBy = repo ? " INDEXED BY reviews_repo_branch_requested_at" : "";
+			for (const row of this.sql.exec(
+				`SELECT r.id FROM reviews r${indexedBy}
+				 WHERE ${where.join(" AND ")}
+				 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
+				...params,
+			)) {
+				pickedIds.push(num(row.id));
+			}
+		} else if (stateNames.length === 0) {
 			pickedIds = [];
 			const cur =
 				projectId !== undefined
@@ -452,6 +539,9 @@ export class ReviewStore {
 			}
 		}
 		this.attachCountsBatch(reviews);
+		if (opts?.includeFindings) {
+			this.attachCompactFindingsBatch(reviews, Math.max(0, maxBytes - totalBytes));
+		}
 		return reviews;
 	}
 
@@ -1199,6 +1289,49 @@ export class ReviewStore {
 		}
 	}
 
+	private attachCompactFindingsBatch(reviews: Review[], maxBytes: number): void {
+		if (reviews.length === 0 || maxBytes <= 0) return;
+		const byId = new Map<number, Review>();
+		for (const r of reviews) {
+			r.findings = [];
+			byId.set(r.id, r);
+		}
+		let usedBytes = 0;
+		let capped = false;
+		for (const chunk of idChunks([...byId.keys()])) {
+			if (capped) break;
+			for (const fr of this.sql.exec(
+				`SELECT id, review_id, doc FROM review_findings
+				 WHERE review_id IN (${chunk.ph})
+				 ORDER BY review_id, id`,
+				...chunk.ids,
+			)) {
+				const r = byId.get(num(fr.review_id));
+				if (!r) continue;
+				const f = unmarshal(FindingSchema, str(fr.doc));
+				f.id = num(fr.id);
+				f.reviewId = r.id;
+				f.failureScenario = "";
+				for (const loc of f.locations) loc.excerpt = "";
+				if (f.fix) {
+					for (const loc of f.fix.locations) loc.excerpt = "";
+				}
+				const estBytes =
+					128 +
+					utf8Encoder.encode(f.title).byteLength +
+					utf8Encoder.encode(f.summary).byteLength +
+					utf8Encoder.encode(f.decided?.reason ?? "").byteLength +
+					f.locations.length * 64;
+				if (usedBytes + estBytes > maxBytes) {
+					capped = true;
+					break;
+				}
+				usedBytes += estBytes;
+				r.findings.push(f);
+			}
+		}
+	}
+
 	private writeDoc(r: Review): string {
 		const stored = clone(ReviewSchema, r);
 		stored.project = "";
@@ -1214,12 +1347,29 @@ export class ReviewStore {
 		for (const rv of stored.reviewers) rv.findingsCount = 0;
 		const doc = marshal(ReviewSchema, stored);
 		this.sql.exec(
-			"UPDATE reviews SET state = ?, updated_at = ?, doc = ? WHERE id = ?",
+			"UPDATE reviews SET state = ?, updated_at = ?, repo = ?, branch = ?, doc = ? WHERE id = ?",
 			stateName(r.state),
 			r.updatedAt,
+			r.repo,
+			r.branch,
 			doc,
 			r.id,
 		);
+		const threadIds = new Set<string>();
+		if (r.requested?.t3codeThreadId) threadIds.add(r.requested.t3codeThreadId);
+		if (r.implementer?.t3codeThreadId) threadIds.add(r.implementer.t3codeThreadId);
+		if (r.started?.t3codeThreadId) threadIds.add(r.started.t3codeThreadId);
+		for (const rv of r.reviewers) {
+			if (rv.t3codeThreadId) threadIds.add(rv.t3codeThreadId);
+		}
+		this.sql.exec("DELETE FROM review_threads WHERE review_id = ?", r.id);
+		for (const tid of threadIds) {
+			this.sql.exec(
+				"INSERT OR IGNORE INTO review_threads (t3code_thread_id, review_id) VALUES (?, ?)",
+				tid,
+				r.id,
+			);
+		}
 		this.countsCache = null;
 		return doc;
 	}

@@ -630,9 +630,23 @@ export function createReviewService(
 			if (req.limit < 0) {
 				throw hotbedError(ErrorCode.InvalidArgs, `limit ${req.limit}: give 0 for all, or how many`);
 			}
-			const project = listedProject(ctrl, req);
+			const t3codeThreadId = req.t3codeThreadId.trim();
+			const repo = canonicalRemote(req.repo);
+			const branch = req.branch.trim();
+			const hasDirectFilter = Boolean(t3codeThreadId || repo || branch);
+			const project =
+				req.scope.case === "project"
+					? listedProject(ctrl, req)
+					: hasDirectFilter
+						? ""
+						: listedProject(ctrl, req);
 			return create(ListReviewsResponseSchema, {
-				reviews: ctrl.store.reviews.list(project, req.states, req.limit),
+				reviews: ctrl.store.reviews.list(project, req.states, req.limit, {
+					t3codeThreadId,
+					repo,
+					branch,
+					includeFindings: req.includeFindings,
+				}),
 			});
 		},
 

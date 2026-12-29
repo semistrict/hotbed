@@ -7214,6 +7214,19 @@ message ListReviewsRequest {
   repeated ReviewState states = 2 [(param) = {name: "state"}];
   // At most this many, newest first; 0 for all.
   int32 limit = 3 [(param) = {short: "n"}];
+  // Only reviews associated with this T3 Code thread (as requester,
+  // implementer, session, or reviewer). Searches all projects unless
+  // --project is explicitly set.
+  string t3code_thread_id = 7 [(param) = {name: "t3code-thread-id"}];
+  // Only reviews of this repository remote (canonicalized). Searches all
+  // projects unless --project is explicitly set.
+  string repo = 8;
+  // Only reviews on this git branch. Searches all projects unless --project
+  // is explicitly set.
+  string branch = 9;
+  // Include each review's findings (without diff excerpts) in the list
+  // response, useful for narrow thread or branch queries.
+  bool include_findings = 10 [(param) = {name: "include-findings"}];
 }
 
 message ListReviewsResponse {

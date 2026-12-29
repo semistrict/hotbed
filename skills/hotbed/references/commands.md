@@ -816,6 +816,10 @@ A project's reviews (default: this session's project, or the one holding this ch
 | `--all-projects` |  | Every project's reviews. |
 | `--state` |  | Only reviews in this state (repeatable); none for all. |
 | `-n`, `--limit` |  | At most this many, newest first; 0 for all. |
+| `--t3code-thread-id` |  | Only reviews associated with this T3 Code thread (as requester, implementer, session, or reviewer). Searches all projects unless --project is explicitly set. |
+| `--repo` |  | Only reviews of this repository remote (canonicalized). Searches all projects unless --project is explicitly set. |
+| `--branch` |  | Only reviews on this git branch. Searches all projects unless --project is explicitly set. |
+| `--include-findings` |  | Include each review's findings (without diff excerpts) in the list response, useful for narrow thread or branch queries. |
 
 ### `hotbed review show ID`
 
