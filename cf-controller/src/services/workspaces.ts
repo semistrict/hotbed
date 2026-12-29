@@ -129,6 +129,7 @@ import {
 	nodeFitsOnline,
 	supportsGuestKvm,
 	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
+	FAILED_MIGRATION_COOLDOWN_MS,
 	MIGRATION_COOLDOWN_MS,
 	type Candidate,
 	type CIPlacementWait,
@@ -152,6 +153,7 @@ import {
 } from "../store/index.ts";
 import type { SharedBaseWithMeta } from "../store/cladefs.ts";
 import { migrateWorkspace, reconcilePendingMigration } from "./migration.ts";
+import { AUTO_PRECOPY_TIMEOUT_MS } from "./workspace-move.ts";
 import {
 	hasPendingMigration,
 	pendingMigrations,
@@ -1789,6 +1791,9 @@ export function createWorkspaceService(
 					const migPromise = migrateWorkspace(ctrl, mig.wsId, {
 						targetNode: node.view.node.id,
 						coldOnly: true,
+						preCopyTimeoutMs: mig.explicit
+							? undefined
+							: (ctrl.autoMigrationPreCopyTimeoutMs ?? AUTO_PRECOPY_TIMEOUT_MS),
 						signal: migAbort.signal,
 					}).then(
 						() => {
@@ -1814,6 +1819,7 @@ export function createWorkspaceService(
 							migPromise.then(() => {
 								if (migErr !== undefined) {
 									ctrl.releaseNodeClaim?.(mig.wsId);
+									ctrl.noteWorkspaceMigrationFailed?.(mig.wsId, node.view.node.id, ctrl.now());
 									ctrl.store.daemonLogs?.log(
 										DaemonLogLevel.WARN,
 										"automatic workspace migration failed in background; keeping workspace on source",
@@ -1871,6 +1877,7 @@ export function createWorkspaceService(
 						lastErr = err;
 						continue;
 					}
+					ctrl.noteWorkspaceMigrationFailed?.(mig.wsId, node.view.node.id, ctrl.now());
 					ctrl.store.daemonLogs?.log(
 						DaemonLogLevel.WARN,
 						"automatic workspace migration skipped; keeping workspace on source",
@@ -2049,6 +2056,9 @@ export function createWorkspaceService(
 			explicit,
 			recentlyMoved:
 				ctrl.wasWorkspaceMigratedRecently?.(w.id, ctrl.now(), MIGRATION_COOLDOWN_MS) ?? false,
+			failedTargets: explicit
+				? undefined
+				: ctrl.failedMigrationTargets?.(w.id, ctrl.now(), FAILED_MIGRATION_COOLDOWN_MS),
 		};
 		if (!sourceView.online || !sourceView.hb) {
 			return { kind: "transient", target, reason: "source-offline" };
@@ -2194,19 +2204,29 @@ export function createWorkspaceService(
 							`workspace ${explicitWsId} is ${wsArch}, not --arch ${req.placement.arch}`,
 						).withSuggestion("drop --arch: -w selects the workspace");
 					}
-					const moveAssess = assessMovableWorkspace(
-						targetRow,
-						found,
-						sourceView,
-						unmovableWs,
-						true,
-					);
-					const structuralTarget = moveAssess.kind !== "unmovable" ? moveAssess.target : null;
 					const eff = req.placement
 						? clone(PlacementSchema, req.placement)
 						: create(PlacementSchema);
 					if (!eff.runtime && wsRuntime) eff.runtime = wsRuntime;
 					if (!eff.arch && wsRuntime !== "host" && wsArch) eff.arch = wsArch;
+					// Only bypass automatic move size caps and failed-target cooldowns
+					// for `-w` when the caller explicitly asked for another `--node` or
+					// the workspace's current node cannot satisfy the request (e.g.
+					// draining, `--mem`, `--vm-cpus`, `--kvm`). When the source node
+					// already fits, moving a >8 GiB workspace for mild CPU load balancing
+					// stalls `hotbed run` for 5+ minutes (#20830).
+					const sourceFitsOnline =
+						Boolean(sourceView) &&
+						(!eff.node || eff.node === sourceHost) &&
+						nodeFitsOnline(sourceView!, eff, p.hosts, requiredCapability);
+					const moveAssess = assessMovableWorkspace(
+						targetRow,
+						found,
+						sourceView,
+						unmovableWs,
+						!sourceFitsOnline,
+					);
+					const structuralTarget = moveAssess.kind !== "unmovable" ? moveAssess.target : null;
 					if (eff.node && eff.node !== sourceHost) {
 						const namedView = nvs.find((nv) => nv.node.hostname === eff.node);
 						if (!namedView) {

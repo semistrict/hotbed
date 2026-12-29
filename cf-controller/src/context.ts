@@ -219,11 +219,22 @@ export class ControllerContext {
 	 */
 	migrationProgressWaitMs?: number;
 	/**
+	 * Optional override for the pre-copy timeout of opportunistic automatic
+	 * cold migrations (tests only; default AUTO_PRECOPY_TIMEOUT_MS = 2m).
+	 */
+	autoMigrationPreCopyTimeoutMs?: number;
+	/**
 	 * Last completed migration timestamp per workspace (unix ms) so automatic
 	 * placement applies soft anti-ping-pong hysteresis for a few minutes after a
 	 * move instead of bouncing a workspace across nodes on minor load noise.
 	 */
 	private readonly recentMigrations = new Map<string, number>();
+	/**
+	 * Recent failed automatic migration attempts keyed by `${wsId}\0${targetNodeId}`
+	 * -> unix ms, so a stalled/failed move is not immediately retried on the next
+	 * `hotbed run` (#20830).
+	 */
+	private readonly failedMigrations = new Map<string, number>();
 	/**
 	 * Cutover gates held while a workspace is frozen during migration so
 	 * incoming /proxy and /ws/pipe requests wait for ownership cutover instead
@@ -531,6 +542,33 @@ export class ControllerContext {
 			return false;
 		}
 		return true;
+	}
+
+	noteWorkspaceMigrationFailed(wsId: string, targetNodeId: string, nowMs: number): void {
+		if (!wsId || !targetNodeId) return;
+		this.failedMigrations.set(`${wsId}\0${targetNodeId}`, nowMs);
+		if (this.failedMigrations.size > 512) {
+			const cutoff = nowMs - 15 * 60_000;
+			for (const [key, at] of this.failedMigrations) {
+				if (at < cutoff) this.failedMigrations.delete(key);
+			}
+		}
+	}
+
+	failedMigrationTargets(wsId: string, nowMs: number, windowMs: number): Set<string> {
+		const out = new Set<string>();
+		if (!wsId) return out;
+		const prefix = `${wsId}\0`;
+		for (const [key, at] of this.failedMigrations) {
+			if (nowMs - at >= windowMs) {
+				this.failedMigrations.delete(key);
+				continue;
+			}
+			if (key.startsWith(prefix)) {
+				out.add(key.slice(prefix.length));
+			}
+		}
+		return out;
 	}
 
 	beginWorkspaceSync(wsId: string, nodeId: string): (ok: boolean) => void {

@@ -3162,4 +3162,261 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		expect(ready.id).toBe("ws-7mif");
 		expect(ready.nodeId).toBe("n-ubu2");
 	});
+
+	it("keeps oversized explicit -w workspaces on a fit source node and cools down failed auto-migration targets (#20830)", async () => {
+		const GiB = 1024n * 1024n * 1024n;
+		const ubu1Node = create(NodeSchema, {
+			id: "n-ubu1",
+			hostname: "ubu1",
+			online: true,
+		});
+		const ubu2Node = create(NodeSchema, {
+			id: "n-ubu2",
+			hostname: "ubu2",
+			online: true,
+		});
+		const wsRow = {
+			id: "ws-5nqq",
+			session: "neat-gerbil",
+			project: "falsim",
+			node: "n-ubu1",
+			released: false,
+			throwaway: false,
+		};
+		const wsProto = create(WorkspaceSchema, {
+			id: "ws-5nqq",
+			sessionId: "neat-gerbil",
+			project: "falsim",
+			nodeId: "n-ubu1",
+			runtime: "vm",
+			state: WorkspaceState.IDLE,
+			exclusiveBytes: 12n * GiB,
+		});
+		const metaStore = new Map<string, string>();
+		const failedMigrations = new Map<string, number>();
+		const waitUntilPromises: Promise<unknown>[] = [];
+		let nowMs = 1_798_542_000_000;
+		let ubu1CpuBusy = 0.7;
+		let preCopyCalls = 0;
+		let lastPreCopyTimeout = 0;
+
+		const mkView = (
+			node: ReturnType<typeof create<typeof NodeSchema>>,
+			cpus: number,
+			memGiB: bigint,
+			cpuBusy: number,
+			incarnation: bigint,
+			peerAddr: string,
+		) => ({
+			node,
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				cladefsIncarnation: incarnation,
+				cladefsPeerAddr: peerAddr,
+				cladefsPeerSite: "home-lan",
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					os: "linux",
+					cpus,
+					memoryBytes: memGiB * GiB,
+					runtimes: ["vm"],
+					capabilities: ["move", "vm-kvm"],
+				}),
+				usage: create(NodeUsageSchema, {
+					cpuBusy,
+					memoryUsedBytes: 2n * GiB,
+				}),
+			}),
+			workspaces: wsRow.node === node.id ? [wsProto] : [],
+			commands: [],
+			bases: [],
+		});
+
+		const activeMigrations = new Set<string>();
+		const activeMigrationPromises = new Map<string, Promise<void>>();
+		const ctrl = {
+			now: () => nowMs,
+			placementWaitCapMs: 500,
+			maxQueueWaitMs: 60_000,
+			migrationProgressWaitMs: 25,
+			autoMigrationPreCopyTimeoutMs: 50,
+			cladefsTenantId: 1n,
+			creatingWS: new Map(),
+			sessionRaces: new Map(),
+			activeMigrations,
+			activeMigrationPromises,
+			capacityWaiters: newWaiters(),
+			nodeChanges: new Wakeups(),
+			capacityChanges: new Wakeups(),
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({ ...n, online: true }),
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			isWorkspaceBusyInController: () => false,
+			wasWorkspaceMigratedRecently: () => false,
+			noteWorkspaceMigrated: () => {},
+			noteWorkspaceMigrationFailed: (wsId: string, targetId: string, at: number) => {
+				failedMigrations.set(`${wsId}\0${targetId}`, at);
+			},
+			failedMigrationTargets: (wsId: string, at: number, windowMs: number) => {
+				const out = new Set<string>();
+				for (const [k, t] of failedMigrations) {
+					if (at - t < windowMs && k.startsWith(`${wsId}\0`)) {
+						out.add(k.slice(wsId.length + 1));
+					}
+				}
+				return out;
+			},
+			waitUntil: (p: Promise<unknown>) => {
+				waitUntilPromises.push(p);
+			},
+			readonlyViews: () => [
+				mkView(ubu1Node, 16, 18n, ubu1CpuBusy, 11n, "10.0.0.1:7000"),
+				mkView(ubu2Node, 8, 8n, 0.02, 22n, "10.0.0.2:7000"),
+			],
+			beginMigrationCutover: () => () => {},
+			reserveNodeClaim: () => {},
+			releaseNodeClaim: () => {},
+			pendingNodeClaimBytes: () => ({ memoryBytes: 0n, diskBytes: 0n }),
+			workers: { appendEvents: async () => {} },
+			tunnel: {
+				isConnected: () => true,
+				callUnary: async (
+					_nodeId: string,
+					_host: string,
+					proc: string,
+					_in: unknown,
+					_req: unknown,
+					_out: unknown,
+					timeoutMs: number,
+				) => {
+					if (proc.endsWith("/CreateWorkspace")) {
+						return create(WorkspaceSchema, { ...wsProto, nodeId: _nodeId });
+					}
+					if (proc.endsWith("/PrepareWorkspaceMigration")) {
+						return create(PrepareWorkspaceMigrationResponseSchema, {
+							workspaceId: wsProto.id,
+							hasLiveVm: false,
+						});
+					}
+					if (proc.endsWith("/AllowWorkspacePreCopy")) {
+						return create(AllowWorkspacePreCopyResponseSchema, { cells: [] });
+					}
+					if (proc.endsWith("/PreCopyWorkspace")) {
+						preCopyCalls++;
+						lastPreCopyTimeout = timeoutMs;
+						await new Promise((r) => setTimeout(r, 40));
+						throw hotbedError(ErrorCode.WorkerUnreachable, "ubu2 disconnected", {
+							retryable: true,
+						});
+					}
+					if (proc.endsWith("/AbortWorkspaceMigration")) {
+						return create(AbortWorkspaceMigrationResponseSchema, { moved: false });
+					}
+					if (proc.endsWith("/GetWorkspace")) {
+						return create(WorkspaceSchema, { ...wsProto });
+					}
+					throw new Error(`unexpected worker call: ${proc}`);
+				},
+			},
+			store: {
+				meta: {
+					get: (k: string) => metaStore.get(k) ?? null,
+					set: (k: string, v: string) => metaStore.set(k, v),
+					delete: (k: string) => metaStore.delete(k),
+				},
+				fleet: {
+					get: (id: string) => ({ node: id === "n-ubu1" ? ubu1Node : ubu2Node }),
+					tryGetActive: (id: string) =>
+						id === "n-ubu1"
+							? mkView(ubu1Node, 16, 18n, ubu1CpuBusy, 11n, "10.0.0.1:7000")
+							: mkView(ubu2Node, 8, 8n, 0.02, 22n, "10.0.0.2:7000"),
+					addPlacement: () => {},
+				},
+				sessions: {
+					live: (id: string) =>
+						create(SessionSchema, {
+							id,
+							project: "falsim",
+							agent: "agent",
+							workspaceIds: [wsRow.id],
+						}),
+					projectsFor: () => new Map([["neat-gerbil", "falsim"]]),
+					touch: () => {},
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/falsim"] }),
+					listRepos: () => [
+						create(RepoSchema, {
+							id: "falsim",
+							url: "https://github.com/semistrict/falsim.git",
+						}),
+					],
+				},
+				workspaces: {
+					get: (id: string) => {
+						if (id !== wsRow.id) throw hotbedError(ErrorCode.NotFound, `no workspace ${id}`);
+						return { ...wsRow };
+					},
+					ofSession: () => [{ ...wsRow }],
+					released: () => new Set<string>(),
+					diskEstimate: () => 0n,
+				},
+				nodeState: {
+					migrateWorkspaceState: (_wsId: string, _from: string, to: string) => {
+						wsRow.node = to;
+						wsProto.nodeId = to;
+					},
+				},
+				cladefs: {
+					hasSharedBase: () => false,
+					latestSharedBaseWithMeta: () => undefined,
+					nextFencingToken: () => 301n,
+				},
+				workerConfigs: { get: () => null },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const { helpers } = createWorkspaceService(ctrl);
+
+		// 1. Explicit -w with 12 GiB exclusive data on a fit source node (ubu1)
+		//    stays on ubu1 without attempting a slow transfer to ubu2.
+		const explicitReq = create(CreateWorkspaceRequestSchema, {
+			id: "ws-5nqq",
+			sessionId: "neat-gerbil",
+			repo: "falsim",
+			syncDir: "/repo",
+			placement: create(PlacementSchema, { memoryEstimateBytes: 4n * GiB }),
+			waitForCapacity: true,
+		});
+		const kept = await helpers.createWorkspaceInternal(explicitReq, "mac");
+		expect(kept.id).toBe("ws-5nqq");
+		expect(kept.nodeId).toBe("n-ubu1");
+		expect(preCopyCalls).toBe(0);
+
+		// 2. A smaller workspace (1 GiB) on overloaded ubu1 attempts an opportunistic
+		//    move using the bounded autoMigrationPreCopyTimeoutMs; when it fails in
+		//    background, the failed target is cooled down so the next run stays on ubu1
+		//    instead of repeatedly stalling on ubu1 -> ubu2.
+		wsProto.exclusiveBytes = 1n * GiB;
+		ubu1CpuBusy = 0.95;
+		await expect(helpers.createWorkspaceInternal(explicitReq, "mac")).rejects.toMatchObject({
+			code: ErrorCode.NodesBusy,
+			retryable: true,
+			message: expect.stringContaining("moving workspace ws-5nqq from ubu1 to ubu2"),
+		});
+		await Promise.all(waitUntilPromises);
+		expect(preCopyCalls).toBe(1);
+		expect(lastPreCopyTimeout).toBeLessThanOrEqual(50);
+
+		// Immediately retrying -w ws-5nqq must NOT start another ubu1 -> ubu2 transfer.
+		const afterFail = await helpers.createWorkspaceInternal(explicitReq, "mac");
+		expect(afterFail.id).toBe("ws-5nqq");
+		expect(afterFail.nodeId).toBe("n-ubu1");
+		expect(preCopyCalls).toBe(1);
+	});
 });

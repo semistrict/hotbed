@@ -34,6 +34,12 @@ const PREPARE_TIMEOUT_MS = 5 * 60_000;
  * nothing more is asked of (stalePreCopyAfter).
  */
 const PRECOPY_TIMEOUT_MS = 15 * 60_000;
+/**
+ * Bounded pre-copy timeout for opportunistic automatic placement moves (where
+ * the source node still fits the run) so a slow transfer aborts cleanly and
+ * falls back to source rather than stalling `hotbed run` for 5-15m (#20830).
+ */
+export const AUTO_PRECOPY_TIMEOUT_MS = 90_000;
 const FREEZE_TIMEOUT_MS = 2 * 60_000;
 const IMPORT_TIMEOUT_MS = 2 * 60_000;
 
@@ -192,21 +198,37 @@ export class WorkspaceMove {
 	 * Copies most of the workspace while it is in use, so that it stands still
 	 * for only as long as the rest takes: again and again if its VM runs.
 	 */
-	async copyAhead(live: boolean): Promise<void> {
+	async copyAhead(live: boolean, preCopyTimeoutMs = PRECOPY_TIMEOUT_MS): Promise<void> {
 		const { workspaceId } = this.rec;
-		const end = Date.now() + PRECOPY_TIMEOUT_MS;
+		const end = Date.now() + preCopyTimeoutMs;
 		for (let pass = 1; ; pass++) {
+			const remaining = end - Date.now();
+			if (remaining <= 0) {
+				throw hotbedError(
+					ErrorCode.WorkerUnreachable,
+					`pre-copy of workspace ${workspaceId} to ${this.rec.targetHost} exceeded ${Math.round(preCopyTimeoutMs / 1000)}s budget`,
+					{ retryable: true },
+				);
+			}
 			const { cells } = await this.call(
 				this.source,
 				steps.allowWorkspacePreCopy,
 				{ workspaceId, target: this.plan() },
-				FREEZE_TIMEOUT_MS,
+				Math.min(FREEZE_TIMEOUT_MS, remaining),
 			);
+			const copyRemaining = end - Date.now();
+			if (copyRemaining <= 0) {
+				throw hotbedError(
+					ErrorCode.WorkerUnreachable,
+					`pre-copy of workspace ${workspaceId} to ${this.rec.targetHost} exceeded ${Math.round(preCopyTimeoutMs / 1000)}s budget`,
+					{ retryable: true },
+				);
+			}
 			const { copiedBytes } = await this.call(
 				this.target,
 				steps.preCopyWorkspace,
 				{ cells, sourcePeerAddr: this.sourcePeerAddr() },
-				Math.max(end - Date.now(), 1),
+				copyRemaining,
 			);
 			if (!live || pass === PRECOPY_PASSES || copiedBytes <= PRECOPY_ENOUGH_BYTES) return;
 		}
@@ -373,6 +395,7 @@ export class WorkspaceMove {
 	async complete(opts: {
 		live: boolean;
 		coldOnly?: boolean;
+		preCopyTimeoutMs?: number;
 		check?: FrozenCheck;
 	}): Promise<ImportWorkspaceMigrationResponse> {
 		const logs = new KeptLogCopies(this.ctrl, this.source, this.target, this.signal);
@@ -380,7 +403,7 @@ export class WorkspaceMove {
 		try {
 			let imported: ImportWorkspaceMigrationResponse;
 			try {
-				await this.copyAhead(opts.live);
+				await this.copyAhead(opts.live, opts.preCopyTimeoutMs);
 				await logs.copyAhead(this.keptCommands());
 				endCutover = this.ctrl.beginMigrationCutover(this.rec.workspaceId);
 				imported = await this.cutOver(opts.coldOnly ?? false, logs, opts.check);

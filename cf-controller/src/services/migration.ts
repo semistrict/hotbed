@@ -51,6 +51,8 @@ export interface MigrateWorkspaceOptions {
 	 * a running workload.
 	 */
 	coldOnly?: boolean;
+	/** Optional cap on pre-copy duration before aborting cleanly back to source. */
+	preCopyTimeoutMs?: number;
 	signal?: AbortSignal;
 }
 
@@ -240,6 +242,7 @@ async function migrate(
 	const imported = await move.complete({
 		live: prep.hasLiveVm,
 		coldOnly,
+		preCopyTimeoutMs: opts.preCopyTimeoutMs,
 		check(payload) {
 			if (coldOnly && (payload.commands.length > 0 || payload.vm !== undefined)) {
 				throw becameBusy("during");

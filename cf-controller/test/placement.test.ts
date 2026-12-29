@@ -2838,5 +2838,102 @@ describe("automatic workspace migration size caps (#20731)", () => {
 		expect(canReceiveMove(ubu2, { ...baseMove, exclusiveBytes: 30n * GiB, explicit: true })).toBe(
 			true,
 		);
+
+		// Failed-target cooldown skips a target that recently failed an automatic
+		// migration, while forced explicit moves still reach it (#20830).
+		const failedTargets = new Set(["n-ubu2"]);
+		expect(canReceiveMove(ubu2, { ...baseMove, failedTargets })).toBe(false);
+		expect(canReceiveMove(vultr, { ...baseMove, failedTargets })).toBe(true);
+		expect(canReceiveMove(ubu2, { ...baseMove, failedTargets, explicit: true })).toBe(true);
+	});
+
+	it("scales move cost with exclusive workspace size so multi-GiB workspaces stay on fit source nodes (#20830)", () => {
+		const mkNode = (
+			id: string,
+			host: string,
+			cpus: number,
+			memGiB: bigint,
+			cpuBusy: number,
+			workspaces: ReturnType<typeof create<typeof WorkspaceSchema>>[] = [],
+		) =>
+			({
+				node: { id, hostname: host },
+				online: true,
+				tunnelConnected: true,
+				hb: create(HeartbeatRequestSchema, {
+					cladefsPeerSite: "home-lan",
+					resources: create(ResourcesSchema, {
+						arch: "amd64",
+						os: "linux",
+						cpus,
+						memoryBytes: memGiB * GiB,
+						runtimes: ["vm"],
+						capabilities: ["move"],
+					}),
+					usage: create(NodeUsageSchema, { cpuBusy, memoryUsedBytes: 2n * GiB }),
+				}),
+				bases: [],
+				workspaces,
+				commands: [],
+			}) as unknown as Parameters<typeof canReceiveMove>[0];
+
+		const ubu1 = mkNode("n-ubu1", "ubu1", 16, 18n, 0.5, [
+			create(WorkspaceSchema, {
+				id: "ws-big",
+				state: WorkspaceState.IDLE,
+				runtime: "vm",
+				exclusiveBytes: 12n * GiB,
+			}),
+		]);
+		const ubu2 = mkNode("n-ubu2", "ubu2", 8, 8n, 0.02);
+
+		const mineUbu1 = new Map([["n-ubu1", { id: "ws-big", state: WorkspaceState.IDLE }]]);
+
+		// 1. A 5 GiB same-site workspace carries move-size cost so mild CPU load
+		//    on ubu1 (0.50 vs 0.02) does not trigger a multi-minute migration.
+		const medMove = [
+			{
+				wsId: "ws-big",
+				sourceNodeId: "n-ubu1",
+				sourceHost: "ubu1",
+				arch: "amd64",
+				os: "linux",
+				runtime: "vm" as const,
+				sourceSite: "home-lan",
+				exclusiveBytes: 5n * GiB,
+			},
+		];
+		const csMed = buildCandidates(
+			[ubu1, ubu2],
+			"falsim",
+			mineUbu1,
+			undefined,
+			0n,
+			undefined,
+			medMove,
+		);
+		const ubu2Med = csMed.find((c) => c.host === "ubu2")!;
+		expect(candidateParts(ubu2Med).some((pt) => pt.name === "move-size")).toBe(true);
+		expect(
+			chooseCandidate(csMed, undefined, [], true, { waitForCapacity: false }).chosen?.host,
+		).toBe("ubu1");
+
+		// 2. A 12 GiB workspace (even with explicit=true) carries large-move cost
+		//    and stays on moderately busy ubu1 instead of migrating to ubu2.
+		const bigMove = [{ ...medMove[0]!, exclusiveBytes: 12n * GiB, explicit: true }];
+		const csBig = buildCandidates(
+			[ubu1, ubu2],
+			"falsim",
+			mineUbu1,
+			undefined,
+			0n,
+			undefined,
+			bigMove,
+		);
+		const ubu2Big = csBig.find((c) => c.host === "ubu2")!;
+		expect(candidateParts(ubu2Big).some((pt) => pt.name === "large-move")).toBe(true);
+		expect(
+			chooseCandidate(csBig, undefined, [], true, { waitForCapacity: false }).chosen?.host,
+		).toBe("ubu1");
 	});
 });

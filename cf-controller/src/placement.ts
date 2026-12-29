@@ -39,7 +39,17 @@ export const AUTO_SAME_SITE_MOVE_MAX_BYTES = 8n * 1024n * 1024n * 1024n;
 // Anti-ping-pong hysteresis applied for MIGRATION_COOLDOWN_MS after a workspace
 // completes a migration so it does not bounce back and forth on every command.
 export const MIGRATION_COOLDOWN_MS = 5 * 60_000;
+// Cooldown after an automatic migration of a workspace to a specific target
+// fails (e.g. pre-copy timeout or disconnect) so consecutive `hotbed run`s stay
+// on the source node instead of repeatedly stalling on the same failing move (#20830).
+export const FAILED_MIGRATION_COOLDOWN_MS = 10 * 60_000;
 const RECENT_MIGRATION_COST = 0.45;
+// Extra transfer-time cost per GiB of exclusive workspace data when moving
+// automatically, so multi-GiB workspaces only move when the source is genuinely
+// overloaded rather than on minor CPU fluctuations (#20830).
+const MOVE_SIZE_SAME_SITE_COST_PER_GIB = 0.1;
+const MOVE_SIZE_CROSS_SITE_COST_PER_GIB = 0.2;
+const LARGE_MOVE_COST = 2;
 const COLD_COST = 0.5;
 const STALE_FRESHEN_COST = 2;
 const DUPLICATE_COLD_BUILD_COST = 2.5;
@@ -150,6 +160,8 @@ export interface MovableWorkspace {
 	explicit?: boolean;
 	/** True when this workspace completed a migration within MIGRATION_COOLDOWN_MS. */
 	recentlyMoved?: boolean;
+	/** Target node IDs whose automatic migration for this workspace recently failed. */
+	failedTargets?: ReadonlySet<string>;
 }
 
 /**
@@ -166,6 +178,9 @@ export function canReceiveMove(nv: ReadonlyNodeView, m: MovableWorkspace): boole
 		!res.runtimes.includes(m.runtime) ||
 		!res.capabilities.includes("move")
 	) {
+		return false;
+	}
+	if (!m.explicit && m.failedTargets?.has(nv.node.id)) {
 		return false;
 	}
 	if (!m.explicit && (m.exclusiveBytes ?? 0n) > 0n) {
@@ -488,12 +503,38 @@ export function candidateParts(
 			);
 			const sourceSite = c.moveFrom.sourceSite.trim();
 			const targetSite = c.view.hb?.cladefsPeerSite?.trim() ?? "";
-			if (sourceSite && targetSite && sourceSite !== targetSite) {
+			const crossSite = Boolean(sourceSite && targetSite && sourceSite !== targetSite);
+			if (crossSite) {
 				add(
 					"cross-site",
 					CROSS_SITE_MOVE_COST,
 					`moves across sites (${sourceSite} -> ${targetSite})`,
 				);
+			}
+			const exclBytes = c.moveFrom.exclusiveBytes ?? 0n;
+			if (exclBytes > 0n) {
+				const maxBytes = crossSite ? AUTO_CROSS_SITE_MOVE_MAX_BYTES : AUTO_SAME_SITE_MOVE_MAX_BYTES;
+				const gib = Number(exclBytes) / (1024 * 1024 * 1024);
+				if (exclBytes > maxBytes) {
+					add(
+						"large-move",
+						LARGE_MOVE_COST,
+						`workspace ${c.moveFrom.wsId} has ${gib.toFixed(1)} GiB of exclusive data to transfer`,
+					);
+				} else {
+					const sizeCost = Math.min(
+						LARGE_MOVE_COST,
+						gib *
+							(crossSite ? MOVE_SIZE_CROSS_SITE_COST_PER_GIB : MOVE_SIZE_SAME_SITE_COST_PER_GIB),
+					);
+					if (sizeCost >= 0.05) {
+						add(
+							"move-size",
+							sizeCost,
+							`workspace ${c.moveFrom.wsId} has ${gib.toFixed(1)} GiB of exclusive data to transfer`,
+						);
+					}
+				}
 			}
 			if (c.moveFrom.recentlyMoved) {
 				add(
