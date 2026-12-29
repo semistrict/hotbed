@@ -39,7 +39,7 @@ export function ReviewsPage() {
     <div className="space-y-6">
       <PageTitle
         title="Reviews"
-        sub={`Reviews of an exact version by reviewer agents, in ${project ?? "every project"}. The agent that asked decides each finding; respond to any of them, and it reads what you said.`}
+        sub={`Historical Hotbed reviews in ${project ?? "every project"}. Creating new Hotbed reviews is disabled — new code reviews use Dockyard 7 Cloud reviews (d7_review_*).`}
       />
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <StatTile label="Under way" value={underWay.length} tone="ember" foot={`${waitingForReviewer} waiting for a reviewer`} />
@@ -69,7 +69,7 @@ export function ReviewsPage() {
         {!list.data && list.isPending ? (
           <div className="py-12 text-center font-mono text-[12px] text-muted-foreground">loading reviews…</div>
         ) : reviews.length === 0 ? (
-          <Empty>{tab === "open" ? "No open reviews. An agent asks for one with hotbed review request." : "No reviews here yet."}</Empty>
+          <Empty>{tab === "open" ? "No open historical reviews. New code reviews use Dockyard 7 Cloud reviews (d7_review_*)." : "No historical reviews here."}</Empty>
         ) : filtered.length === 0 ? (
           <Empty>No reviews match these filters.</Empty>
         ) : (

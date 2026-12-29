@@ -74474,16 +74474,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fAckQuestions\x12\x1e.hotbed.v1.AckQuestionsRequest\x1a\x1f.hotbed.v1.AckQuestionsResponse\"}\x82\xb5\x18y\n" +
 	"\fquestion ack\x18\x01bg{{range .questions}}#{{.id}}  {{state .state}}  rev={{.revision}}\n" +
 	"{{end}}{{with .reminder}}{{.}}{{end}}\x1a\x8e\x01\x82\xb5\x18\x89\x01\n" +
-	"\bquestion\x12}View, answer, and acknowledge existing hotbed questions. Creating new hotbed questions is disabled; use D7 questions instead.2\x81'\n" +
-	"\rReviewService\x12\xf6\x03\n" +
-	"\rRequestReview\x12\x1f.hotbed.v1.RequestReviewRequest\x1a\x11.hotbed.v1.Review\"\xb0\x03\x82\xb5\x18\xab\x03\n" +
-	"\x0ereview request\x18\x01:\x12PinReviewedVersionb\xe7\x02#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\n" +
-	"version  {{.base}}..{{.head}}{{else if .head}}\n" +
-	"version  {{.head}} (whole){{end}}{{if .branch}}  branch={{.branch}}{{end}}{{if .snapshotOf}}  snapshot={{.snapshotOf}}{{end}}{{if .implementerModel}}\n" +
-	"impl     {{.implementerModel}}{{end}}{{with .cockpitUrl}}\n" +
-	"link     {{.}}{{end}}{{with .reminder}}\n" +
-	"\n" +
-	"{{.}}{{end}}j\x04repoj\x06branchj\vsnapshot_of\x12\x8d\x02\n" +
+	"\bquestion\x12}View, answer, and acknowledge existing hotbed questions. Creating new hotbed questions is disabled; use D7 questions instead.2\x8b%\n" +
+	"\rReviewService\x12^\n" +
+	"\rRequestReview\x12\x1f.hotbed.v1.RequestReviewRequest\x1a\x11.hotbed.v1.Review\"\x19\x82\xb5\x18\x15\n" +
+	"\x0ereview request\x18\x01\x80\x01\x01\x12\x8d\x02\n" +
 	"\vListReviews\x12\x1d.hotbed.v1.ListReviewsRequest\x1a\x1e.hotbed.v1.ListReviewsResponse\"\xbe\x01\x82\xb5\x18\xb6\x01\n" +
 	"\treview ls\x18\x01P\x01b\xa4\x01{{range .reviews}}#{{pad 4 .id}}  {{pad 12 (state .state)}}  impl={{pad 18 (or .implementerModel \"-\")}}  rev={{pad 24 (or .model \"-\")}}  {{short 60 .title}}\n" +
 	"{{end}}\x90\x02\x02\x12\xb1\x02\n" +
@@ -74548,7 +74542,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x14SubmitReviewComments\x12&.hotbed.v1.SubmitReviewCommentsRequest\x1a\x16.hotbed.v1.ReviewBatch\"\xe1\x01\x82\xb5\x18\xdc\x01\n" +
 	"\rreview submit\x18\x01:\x10BuildReviewBatchb\xac\x01submitted review #{{.reviewId}}  batch=#{{.id}}  verdict={{state .verdict}}  comments={{len .comments}}{{with .cockpitUrl}}\n" +
 	"link     {{.}}{{end}}{{with .body}}\n" +
-	"{{.}}{{end}}j\bcomments2\xff\v\n" +
+	"{{.}}{{end}}j\bcomments\x1a\xa0\x01\x82\xb5\x18\x9b\x01\n" +
+	"\x06review\x12\x90\x01Read, triage, and settle historical hotbed reviews. Creating new hotbed reviews is disabled; use Dockyard 7 Cloud reviews (d7_review_*) instead.2\xff\v\n" +
 	"\x0eGitAuthService\x12\xb1\x01\n" +
 	"\x10StartGitHubLogin\x12\".hotbed.v1.StartGitHubLoginRequest\x1a\x1f.hotbed.v1.GitHubLoginChallenge\"X\x82\xb5\x18T\n" +
 	"\x10auth login-startb@code={{.userCode}}  url={{.verificationUri}}  login={{.loginId}}\x12\xaa\x02\n" +

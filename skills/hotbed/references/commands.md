@@ -785,25 +785,7 @@ Acknowledge answers you have read and acted on: they leave the outbox, handled; 
 
 ## `review`
 
-Reviews of an exact version by reviewer agents.
-
-### `hotbed review request`
-
-Ask for a review of this checkout's exact version: from --base (default: where it left the remote's default branch) to --head (default: HEAD, or a snapshot of uncommitted changes), pinned under refs/hotbed/reviews so git keeps it. Names the implementer's exact model (--model, or inherited from the session). Prints the review and instructions to conduct it using T3 Code's orchestrator sub-agent facility (default reviewer configured in OrgControllerConfig / Settings, built-in default: Claude claude-opus-5-5).
-
-*MCP tool: `review_request` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `--title` |  | What it reviews, for people (default: the branch and commit). |
-| `--instructions` |  | What the reviewer should look at, or for. |
-| `--instructions-file` |  | Read `--instructions` from this file (`-` for stdin). |
-| `--base` |  | The commit the changes are from: on the command line, a ref (default: where HEAD left the remote's default branch), which the client resolves. |
-| `--head` |  | The commit to review: on the command line, a ref (default: HEAD, or, with uncommitted changes, a snapshot of them), which the client resolves and pins. |
-| `--model` | `HOTBED_MODEL` | Exact model ID of the implementer (e.g. gemini-4-neon, claude-opus-4-6). Falls back to the implementer session's model if set; required if neither is set. |
-| `--subagent` |  | Optional sub-agent label/role of the implementer when spawned inside a session. |
-| `--implementer-session` |  | Optional implementer session ID if a different session requested the review on the implementer's behalf (defaults to session_id). |
-| `--whole` |  | Review the whole tree at head, not its changes from a base. |
+Read, triage, and settle historical hotbed reviews. Creating new hotbed reviews is disabled; use Dockyard 7 Cloud reviews (d7_review_*) instead.
 
 ### `hotbed review ls`
 

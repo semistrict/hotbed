@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +26,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cfbundle"
@@ -575,18 +578,26 @@ func (dc *devCluster) seed(ctx context.Context, hc, workerHC *http.Client) error
 		return fmt.Errorf("seed question 2: %w", err)
 	}
 
-	// Seed one finished review with two reviewers and two findings.
-	rev, err := reviews.RequestReview(ctx, &pb.RequestReviewRequest{
-		SessionId:    "brave-otter",
-		Model:        "gemini-4-neon",
-		Repo:         originDir,
-		Title:        "Lock-free page cache eviction",
-		Branch:       "main",
-		Head:         headSHA,
-		Instructions: "Check concurrency around page pin release and LRU tail scans.",
-	})
-	if err != nil {
-		return fmt.Errorf("request review: %w", err)
+	// Seed one finished historical review with two reviewers and two findings.
+	var seededRev struct {
+		Review json.RawMessage `json:"review"`
+	}
+	if err := dc.harness.DoJSON(ctx, dc.doName, http.MethodPost, "/__test/seed", map[string]any{
+		"review": map[string]any{
+			"sessionId":    "brave-otter",
+			"model":        "gemini-4-neon",
+			"repo":         originDir,
+			"title":        "Lock-free page cache eviction",
+			"branch":       "main",
+			"head":         headSHA,
+			"instructions": "Check concurrency around page pin release and LRU tail scans.",
+		},
+	}, &seededRev); err != nil {
+		return fmt.Errorf("seed review: %w", err)
+	}
+	rev := &pb.Review{}
+	if err := protojson.Unmarshal(seededRev.Review, rev); err != nil {
+		return fmt.Errorf("decode seeded review: %w", err)
 	}
 	if _, err := reviews.StartReview(ctx, &pb.StartReviewRequest{
 		Id:        rev.Id,

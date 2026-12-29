@@ -541,10 +541,10 @@ func TestT3BridgeDoesNotReplayHistoricalAgentMessages(t *testing.T) {
 
 func TestT3BridgeReviewSubmitWakesThreadWithControllerDO(t *testing.T) {
 	t.Parallel()
-	c, _, _ := reviewCluster(t)
+	c, _, v := reviewCluster(t)
 	c.setenv("T3CODE_THREAD_ID", "thread-pr-owner")
 	c.ok(nil, "session", "start", "pr-author")
-	c.ok(nil, "review", "request", "-s", "pr-author", "--model", "gemini-4-neon", "--title", "Unified PR review wakeup")
+	c.seedReview("pr-author", v, "Unified PR review wakeup", "")
 	c.setenv("T3CODE_THREAD_ID", "")
 
 	t3 := newBridgeTestT3()

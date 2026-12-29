@@ -29,6 +29,8 @@ import {
 	PersistentAgentState,
 	PromptSchema,
 	QuestionSchema,
+	ReviewSchema,
+	ReviewState,
 	RunOutcome,
 	ScheduledRunSchema,
 	SessionEventSchema,
@@ -39,7 +41,9 @@ import {
 	type PersistentAgent,
 	type PersistentAgentMessage,
 	type Question,
+	type Review,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
+import { canonicalRemote } from "./gitops.ts";
 import { projectRepo } from "./services/project-items.ts";
 import type { QuestionBridgeHub } from "./question-bridge.ts";
 import type { BoardServiceBundle } from "./services/board.ts";
@@ -334,6 +338,22 @@ interface SeedBody {
 		t3codeThreadId?: string;
 		at?: number;
 	};
+	review?: {
+		sessionId: string;
+		project?: string;
+		model?: string;
+		subagent?: string;
+		t3codeThreadId?: string;
+		repo?: string;
+		title?: string;
+		instructions?: string;
+		base?: string;
+		head?: string;
+		branch?: string;
+		snapshotOf?: string;
+		host?: string;
+		at?: number;
+	};
 }
 
 function seed(
@@ -345,6 +365,7 @@ function seed(
 	agent?: JsonValue;
 	agentMessage?: JsonValue;
 	agentMemory?: JsonValue;
+	review?: JsonValue;
 } {
 	const { store } = host;
 	const now = host.runtime().ctrl.now();
@@ -499,6 +520,43 @@ function seed(
 			by,
 		});
 	}
+	let seededReview: Review | undefined;
+	if (b.review) {
+		const rev = b.review;
+		const sess = store.sessions.tryGet(rev.sessionId);
+		const projectName = rev.project || sess?.project || "";
+		const project = store.projects.get(projectName);
+		const model = (rev.model ?? "").trim() || sess?.model || "gemini-4-neon";
+		const effectiveT3 = (rev.t3codeThreadId ?? "").trim() || sess?.t3codeThreadId || "";
+		const by = create(StampSchema, {
+			at: BigInt(rev.at ?? now),
+			session: rev.sessionId,
+			host: rev.host ?? "laptop",
+			actorKind: ActorKind.AGENT,
+			model,
+			subagent: (rev.subagent ?? "").trim(),
+			t3codeThreadId: effectiveT3,
+		});
+		const head = rev.head ?? "";
+		const branch = rev.branch ?? "";
+		const title = (rev.title ?? "").trim() || `${branch || "detached"} at ${head.slice(0, 8)}`;
+		seededReview = store.reviews.add(
+			project.name,
+			create(ReviewSchema, {
+				repo: canonicalRemote(rev.repo ?? ""),
+				title,
+				instructions: rev.instructions ?? "",
+				base: rev.base ?? "",
+				head,
+				branch,
+				snapshotOf: rev.snapshotOf ?? "",
+				state: ReviewState.REQUESTED,
+				requested: by,
+				implementer: by,
+				implementerModel: model,
+			}),
+		);
+	}
 	return {
 		ok: true,
 		...(seededQuestions
@@ -509,6 +567,7 @@ function seed(
 			? { agentMessage: toJson(PersistentAgentMessageSchema, seededAgentMessage) }
 			: {}),
 		...(seededAgentMemory ? { agentMemory: toJson(MemorySchema, seededAgentMemory) } : {}),
+		...(seededReview ? { review: toJson(ReviewSchema, seededReview) } : {}),
 	};
 }
 

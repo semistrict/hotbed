@@ -41,7 +41,7 @@ import {
 	WorkspaceCaptureSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { str } from "../src/sql-values.ts";
-import { reviewRequestReminder, reviewStartReminder } from "../src/reminders.ts";
+import { reviewStartReminder } from "../src/reminders.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import { KEEP_RUNS } from "../src/store/schedules.ts";
 
@@ -3289,10 +3289,7 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 
 		// Review reminders explicitly name short_summary's 60-char cap and nested locations shape.
 		const sampleReview = create(ReviewSchema, { id: 42, base: "aaa", head: "bbb" });
-		const reqRem = reviewRequestReminder(sampleReview);
 		const startRem = reviewStartReminder(sampleReview);
-		expect(reqRem).toContain("short_summary` <= 60 chars");
-		expect(reqRem).toContain("locations: [{path, start_line, end_line, excerpt}]");
 		expect(startRem).toContain("short_summary` <= 60 chars");
 		expect(startRem).toContain("locations: [{path, start_line, end_line, excerpt}]");
 	});

@@ -6451,14 +6451,8 @@ var (
 
 // ReviewServiceClient is a client for the hotbed.v1.ReviewService service.
 type ReviewServiceClient interface {
-	// Ask for a review of this checkout's exact version: from --base
-	// (default: where it left the remote's default branch) to --head
-	// (default: HEAD, or a snapshot of uncommitted changes), pinned under
-	// refs/hotbed/reviews so git keeps it. Names the implementer's exact
-	// model (--model, or inherited from the session). Prints the review and
-	// instructions to conduct it using T3 Code's orchestrator sub-agent
-	// facility (default reviewer configured in OrgControllerConfig / Settings,
-	// built-in default: Claude claude-opus-5-5).
+	// Disabled: creating new hotbed reviews is disabled; use Dockyard 7 Cloud
+	// reviews (d7_review_*) instead.
 	RequestReview(context.Context, *v1.RequestReviewRequest) (*v1.Review, error)
 	// A project's reviews (default: this session's project, or the one
 	// holding this checkout's repo), or every project's, newest first, with
@@ -6530,14 +6524,8 @@ func NewReviewServiceClient(client *connect.Client) ReviewServiceClient {
 
 // ReviewServiceHandler is an implementation of the hotbed.v1.ReviewService service.
 type ReviewServiceHandler interface {
-	// Ask for a review of this checkout's exact version: from --base
-	// (default: where it left the remote's default branch) to --head
-	// (default: HEAD, or a snapshot of uncommitted changes), pinned under
-	// refs/hotbed/reviews so git keeps it. Names the implementer's exact
-	// model (--model, or inherited from the session). Prints the review and
-	// instructions to conduct it using T3 Code's orchestrator sub-agent
-	// facility (default reviewer configured in OrgControllerConfig / Settings,
-	// built-in default: Claude claude-opus-5-5).
+	// Disabled: creating new hotbed reviews is disabled; use Dockyard 7 Cloud
+	// reviews (d7_review_*) instead.
 	RequestReview(context.Context, *v1.RequestReviewRequest) (*v1.Review, error)
 	// A project's reviews (default: this session's project, or the one
 	// holding this checkout's repo), or every project's, newest first, with

@@ -125,7 +125,7 @@ func TestMCPServerIsASession(t *testing.T) {
 			rmTool = tool
 		}
 	}
-	for _, disabled := range []string{"question_add", "issue_report", "agent_set", "agent_takeover", "agent_edit", "agent_archive", "agent_restore", "agent_rm", "agent_move", "agent_send"} {
+	for _, disabled := range []string{"question_add", "issue_report", "review_request", "agent_set", "agent_takeover", "agent_edit", "agent_archive", "agent_restore", "agent_rm", "agent_move", "agent_send"} {
 		if slices.Contains(names, disabled) {
 			t.Errorf("tools %v must not advertise disabled %s", names, disabled)
 		}

@@ -18,7 +18,7 @@ the rest; a session start lists them, and `hotbed skills get NAME` reads one:
 |---|---|
 | `hotbed-setup-steps` | A workspace lacks a tool, dependency or pre-build; a base fails a step |
 | `hotbed-questions` | Reading or acknowledging existing hotbed questions (new questions use D7 questions) |
-| `hotbed-reviews` | A change needs review, or you were given a review number |
+| `hotbed-reviews` | Reading or settling existing/historical hotbed reviews (new reviews use Dockyard 7 Cloud reviews `d7_review_*`) |
 | `hotbed-memories` | A listed memory's summary applies, or a lesson has no better home |
 | `hotbed-agents` | Reading historical Hotbed persistent-agent records (new persistent agents use Dockyard 7 workstreams) |
 | `hotbed-skills` | Adding, installing or reading Agent Skills stored in hotbed |

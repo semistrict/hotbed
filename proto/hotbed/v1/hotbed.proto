@@ -6562,21 +6562,17 @@ message AckQuestionsResponse {
 // responses. Every change and response is kept, with when and which session
 // (or the user) made it.
 service ReviewService {
-  // Ask for a review of this checkout's exact version: from --base
-  // (default: where it left the remote's default branch) to --head
-  // (default: HEAD, or a snapshot of uncommitted changes), pinned under
-  // refs/hotbed/reviews so git keeps it. Names the implementer's exact
-  // model (--model, or inherited from the session). Prints the review and
-  // instructions to conduct it using T3 Code's orchestrator sub-agent
-  // facility (default reviewer configured in OrgControllerConfig / Settings,
-  // built-in default: Claude claude-opus-5-5).
+  option (group) = {
+    name: "review"
+    help: "Read, triage, and settle historical hotbed reviews. Creating new hotbed reviews is disabled; use Dockyard 7 Cloud reviews (d7_review_*) instead."
+  };
+  // Disabled: creating new hotbed reviews is disabled; use Dockyard 7 Cloud
+  // reviews (d7_review_*) instead.
   rpc RequestReview(RequestReviewRequest) returns (Review) {
     option (command) = {
       name: "review request"
       session: true
-      before: ["PinReviewedVersion"]
-      omit: ["repo", "branch", "snapshot_of"]
-      format: "#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\nversion  {{.base}}..{{.head}}{{else if .head}}\nversion  {{.head}} (whole){{end}}{{if .branch}}  branch={{.branch}}{{end}}{{if .snapshotOf}}  snapshot={{.snapshotOf}}{{end}}{{if .implementerModel}}\nimpl     {{.implementerModel}}{{end}}{{with .cockpitUrl}}\nlink     {{.}}{{end}}{{with .reminder}}\n\n{{.}}{{end}}"
+      disabled: true
     };
   }
   // A project's reviews (default: this session's project, or the one

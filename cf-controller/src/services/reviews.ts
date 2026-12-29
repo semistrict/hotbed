@@ -22,7 +22,6 @@ import {
 	ReviewerState,
 	ReviewerStateSchema,
 	ReviewEventSchema,
-	ReviewSchema,
 	ReviewService,
 	ReviewState,
 	ReviewStateSchema,
@@ -46,7 +45,6 @@ import {
 	MEMORY_FEEDBACK_REMINDER,
 	MEMORY_FIX_REMINDER,
 	REVIEW_PR_DESCRIPTION_REMINDER,
-	reviewRequestReminder,
 	reviewStartReminder,
 } from "../reminders.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
@@ -57,7 +55,6 @@ import { resolveBoardIdentity, type BoardServiceBundle } from "./board.ts";
 import { isUnresolved } from "../store/reviews.ts";
 
 const MAX_TITLE = 60;
-const COMMIT_RE = /^[0-9a-f]{7,64}$/;
 const FULL_COMMIT_RE = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 const FINDINGS_INFO = "json hotbed-findings";
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
@@ -547,83 +544,13 @@ export function createReviewService(
 	}
 
 	return {
-		requestReview(req, ctx) {
-			if (!COMMIT_RE.test(req.head)) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`head "${req.head}" is not a commit: a review is of an exact version`,
-				).withSuggestion(
-					"hotbed review request, in a checkout, names its HEAD (or a snapshot of its changes) itself",
-				);
-			}
-			for (const c of [req.base, req.snapshotOf]) {
-				if (c && !COMMIT_RE.test(c)) {
-					throw hotbedError(ErrorCode.InvalidArgs, `"${c}" is not a commit`);
-				}
-			}
-			const caller = getCaller(ctx.values);
-			const { by, project, session } = ctrl.agentStamp(caller, req.sessionId, "", {
-				model: req.model,
-				subagent: req.subagent,
-				t3codeThreadId: req.t3codeThreadId,
-			});
-
-			let implementer = clone(StampSchema, by);
-			const implSessionId = req.implementerSession.trim();
-			if (implSessionId && implSessionId !== req.sessionId) {
-				const implSess = ctrl.store.sessions.get(implSessionId);
-				if (implSess.project !== project.name) {
-					throw hotbedError(
-						ErrorCode.Conflict,
-						`implementer session ${implSess.id} works on project ${implSess.project}, not ${project.name}`,
-					);
-				}
-				implementer = create(StampSchema, {
-					at: by.at,
-					actorKind: ActorKind.AGENT,
-					session: implSess.id,
-					host: caller.hostname,
-					model: req.model.trim() || implSess.model,
-					subagent: req.subagent.trim(),
-					t3codeThreadId: implSess.t3codeThreadId || by.t3codeThreadId,
-				});
-			} else if (!implementer.model) {
-				implementer.model = session.model;
-			}
-
-			const implementerModel = implementer.model.trim();
-			if (!implementerModel) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					"requesting a review names no implementer model",
-				).withSuggestion(
-					"pass the implementer's exact model ID: hotbed review request --model MODEL (or start the session with --model MODEL)",
-				);
-			}
-			implementer.model = implementerModel;
-			if (!by.model) by.model = implementerModel;
-
-			const title = req.title.trim() || `${req.branch || "detached"} at ${req.head.slice(0, 8)}`;
-			const review = create(ReviewSchema, {
-				repo: canonicalRemote(req.repo),
-				title,
-				instructions: req.instructions,
-				base: req.base,
-				head: req.head,
-				branch: req.branch,
-				snapshotOf: req.snapshotOf,
-				state: ReviewState.REQUESTED,
-				requested: by,
-				implementer,
-				implementerModel,
-			});
-			const created = ctrl.store.reviews.add(project.name, review);
-			created.reminder = reviewRequestReminder(
-				created,
-				ctrl.store.reviews.roundNumber(created),
-				ctrl.reviewDefaults(),
+		requestReview() {
+			throw hotbedError(
+				ErrorCode.PlatformNotSupported,
+				"creating new hotbed reviews is disabled; use Dockyard 7 Cloud reviews (d7_review_*) instead",
+			).withSuggestion(
+				"use Dockyard 7 Cloud reviews (d7_review_request, d7_review_start, d7_review_findings, d7_review_finish, d7_review_triage); existing hotbed reviews can still be read, triaged, and settled with hotbed review ls / show",
 			);
-			return created;
 		},
 
 		listReviews(req) {

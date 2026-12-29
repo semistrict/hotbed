@@ -13,6 +13,7 @@ import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { sessionStartReminder } from "../src/reminders.ts";
+import { canonicalRemote } from "../src/gitops.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import {
 	ActorKind,
@@ -79,6 +80,7 @@ import {
 	ReleaseWorkspaceResponseSchema,
 	RepoSchema,
 	ResourcesSchema,
+	ReviewSchema,
 	ReviewService,
 	ReviewState,
 	ReviewUpdate_What,
@@ -191,6 +193,60 @@ async function seedQuestions(opts: {
 			opts.noAnswerWake ?? false,
 		);
 		return qs.map((q) => ({ id: q.id, project: q.project, t3codeThreadId: q.t3codeThreadId }));
+	});
+}
+
+async function seedReview(opts: {
+	sessionId: string;
+	model?: string;
+	title?: string;
+	instructions?: string;
+	repo?: string;
+	base?: string;
+	head?: string;
+	branch?: string;
+	t3codeThreadId?: string;
+}) {
+	return await runInDurableObject(env.CONTROLLER.getByName("default"), (instance) => {
+		const host = instance as unknown as {
+			store: ControllerStore;
+			ctrl: { now(): number };
+		};
+		const sess = host.store.sessions.get(opts.sessionId);
+		const model = (opts.model ?? "").trim() || sess.model || "gemini-4-neon";
+		const t3codeThreadId = (opts.t3codeThreadId ?? "").trim() || sess.t3codeThreadId;
+		const by = create(StampSchema, {
+			at: BigInt(host.ctrl.now()),
+			session: sess.id,
+			host: "macbook",
+			actorKind: ActorKind.AGENT,
+			model,
+			t3codeThreadId,
+		});
+		const head = opts.head ?? "";
+		const branch = opts.branch ?? "";
+		const title = (opts.title ?? "").trim() || `${branch || "detached"} at ${head.slice(0, 8)}`;
+		const created = host.store.reviews.add(
+			sess.project,
+			create(ReviewSchema, {
+				repo: canonicalRemote(opts.repo ?? ""),
+				title,
+				instructions: opts.instructions ?? "",
+				base: opts.base ?? "",
+				head,
+				branch,
+				state: ReviewState.REQUESTED,
+				requested: by,
+				implementer: by,
+				implementerModel: model,
+			}),
+		);
+		return {
+			id: created.id,
+			state: created.state,
+			implementerModel: created.implementerModel,
+			implementer: created.implementer ? { model: created.implementer.model } : undefined,
+		};
 	});
 }
 
@@ -878,8 +934,18 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 		});
 		expect(acked.questions[0].state).toBe(QuestionState.HANDLED);
 
-		// Reviews lifecycle (including markdown hotbed-findings block, implementer & multi-reviewer tracking)
-		const rev = await owner.reviews.requestReview({
+		// Creating new hotbed reviews is disabled; historical reviews remain fully manageable.
+		await expect(
+			owner.reviews.requestReview({
+				sessionId: sess.id,
+				model: "claude-opus-4-6",
+				title: "Check auth gate",
+				head: "b".repeat(40),
+			}),
+		).rejects.toThrow(/creating new hotbed reviews is disabled/);
+
+		// Historical review lifecycle (including markdown hotbed-findings block, implementer & multi-reviewer tracking)
+		const rev = await seedReview({
 			sessionId: sess.id,
 			model: "claude-opus-4-6",
 			title: "Check auth gate",
@@ -1068,7 +1134,7 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 			project: "proj-q",
 			t3codeThreadId: threadId,
 		});
-		const revThread = await owner.reviews.requestReview({
+		const revThread = await seedReview({
 			sessionId: sessOrig.id,
 			title: "Thread poll review",
 			head: "c".repeat(40),
@@ -5366,7 +5432,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			model: "claude-opus-5-5",
 		});
 
-		const rev = await owner.reviews.requestReview({
+		const rev = await seedReview({
 			sessionId: sess.id,
 			model: "claude-opus-5-5",
 			title: "Tighten lease renewal",
@@ -5566,7 +5632,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		).rejects.toThrow(new RegExp(`board issue #${closedPreReal.boardTaskId}`));
 
 		// A review that finishes with no findings closes by itself, without board tasks.
-		const cleanRev = await owner.reviews.requestReview({
+		const cleanRev = await seedReview({
 			sessionId: sess.id,
 			model: "claude-opus-5-5",
 			title: "Clean change",
@@ -5600,7 +5666,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			project: "proj-rev-remind",
 			t3codeThreadId: "t3-rev-remind",
 		});
-		const rev = await owner.reviews.requestReview({
+		const rev = await seedReview({
 			sessionId: first.id,
 			model: "claude-opus-5-5",
 			title: "Remind me",
@@ -5678,7 +5744,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			agent: "test",
 			project: "proj-rev-case",
 		});
-		const rev = await owner.reviews.requestReview({
+		const rev = await seedReview({
 			sessionId: sess.id,
 			model: "claude-opus-5-5",
 			title: "Case normalization",
@@ -5723,7 +5789,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		]);
 	});
 
-	it("returns T3 Code orchestrator instructions (default Claude claude-opus-5-5) and 4-round convergence guidance on requestReview and startReview without persisting reminder", async () => {
+	it("returns T3 Code orchestrator instructions (default Claude claude-opus-5-5) and 4-round convergence guidance on startReview without persisting reminder", async () => {
 		const owner = ownerClients();
 		await owner.cluster.putRepo({
 			repo: create(RepoSchema, {
@@ -5736,8 +5802,8 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			model: "gemini-4-neon",
 		});
 		const base = "1".repeat(40);
-		const reqForHead = (n: number) =>
-			owner.reviews.requestReview({
+		const seedForHead = (n: number) =>
+			seedReview({
 				sessionId: sess.id,
 				title: `Round ${n}`,
 				repo: "https://github.com/example/proj-rev-instr.git",
@@ -5745,17 +5811,8 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				head: String(n).repeat(40),
 			});
 
-		// Round 1: requestReview and startReview return T3 Code orchestrator instructions defaulting to Claude claude-opus-5-5.
-		const r1 = await reqForHead(1);
-		expect(r1.reminder).toContain("orchestrator_capabilities");
-		expect(r1.reminder).toContain("delegate_task");
-		expect(r1.reminder).toContain('"claudeAgent"');
-		expect(r1.reminder).toContain("claude-opus-5-5");
-		expect(r1.reminder).toContain(`git diff ${base} ${"1".repeat(40)}`);
-		expect(r1.reminder).toContain("Review round 1 of 4");
-		expect(r1.reminder).toContain("Every fix can introduce new bugs");
-		expect(r1.reminder).toContain("do not include Hotbed review links or review numbers");
-		expect(r1.reminder).toContain("describe the reviews in general terms instead");
+		// Round 1: startReview returns T3 Code orchestrator instructions defaulting to Claude claude-opus-5-5.
+		const r1 = await seedForHead(1);
 
 		const s1 = await owner.reviews.startReview({
 			id: r1.id,
@@ -5766,6 +5823,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		expect(s1.reminder).toContain("delegate_task");
 		expect(s1.reminder).toContain('"claudeAgent"');
 		expect(s1.reminder).toContain("claude-opus-5-5");
+		expect(s1.reminder).toContain(`git diff ${base} ${"1".repeat(40)}`);
 		expect(s1.reminder).toContain(`--reviewer 1`);
 		expect(s1.reminder).toContain("do not spawn nested sub-agents");
 		expect(s1.reminder).toContain("Review round 1 of 4");
@@ -5797,50 +5855,58 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		expect(listed.reviews[0].reminder).toBeUndefined();
 
 		// A cancelled review does not count toward the round number.
-		const cancelled = await reqForHead(2);
+		const cancelled = await seedForHead(2);
 		await owner.reviews.cancelReview({
 			id: cancelled.id,
 			sessionId: sess.id,
 			reason: "superseded",
 		});
 
-		const r2 = await reqForHead(3);
-		expect(r2.reminder).toContain("Review round 2 of 4");
+		const r2 = await seedForHead(3);
+		const s2 = await owner.reviews.startReview({
+			id: r2.id,
+			sessionId: sess.id,
+			model: "claude-opus-5-5",
+		});
+		expect(s2.reminder).toContain("Review round 2 of 4");
 
 		// Round 3 (late round): explicitly instructs sub-agent to focus only on extremely important, non-deferrable issues.
-		const r3 = await reqForHead(4);
-		expect(r3.reminder).toContain("Review round 3 of 4 (late round");
-		expect(r3.reminder).toContain("extremely important");
-		expect(r3.reminder).toContain("cannot be deferred");
-		expect(r3.reminder).toContain("every fix can introduce new bugs");
+		const r3 = await seedForHead(4);
 		const s3 = await owner.reviews.startReview({
 			id: r3.id,
 			sessionId: sess.id,
 			model: "claude-opus-5-5",
 		});
 		expect(s3.reminder).toContain("Review round 3 of 4 (late round");
+		expect(s3.reminder).toContain("extremely important");
+		expect(s3.reminder).toContain("cannot be deferred");
+		expect(s3.reminder).toContain("every fix can introduce new bugs");
 
 		// Round 4 (final round): explicitly instructs stopping after this round.
-		const r4 = await reqForHead(5);
-		expect(r4.reminder).toContain("Review round 4 of 4 (final round");
-		expect(r4.reminder).toContain("extremely important, non-deferrable");
-		expect(r4.reminder).toContain("do not start further review rounds");
+		const r4 = await seedForHead(5);
 		const s4 = await owner.reviews.startReview({
 			id: r4.id,
 			sessionId: sess.id,
 			model: "claude-opus-5-5",
 		});
 		expect(s4.reminder).toContain("Review round 4 of 4 (final round");
+		expect(s4.reminder).toContain("extremely important, non-deferrable");
+		expect(s4.reminder).toContain("do not start further review rounds");
 
 		// Whole-tree review (no base) still carries the standing 4-round policy and git show command.
-		const whole = await owner.reviews.requestReview({
+		const whole = await seedReview({
 			sessionId: sess.id,
 			title: "Whole tree",
 			repo: "https://github.com/example/proj-rev-instr.git",
 			head: "9".repeat(40),
 		});
-		expect(whole.reminder).toContain(`git show ${"9".repeat(40)}`);
-		expect(whole.reminder).toContain("at most 4 rounds");
+		const wholeStart = await owner.reviews.startReview({
+			id: whole.id,
+			sessionId: sess.id,
+			model: "claude-opus-5-5",
+		});
+		expect(wholeStart.reminder).toContain(`git show ${"9".repeat(40)}`);
+		expect(wholeStart.reminder).toContain("at most 4 rounds");
 
 		// OrgControllerConfig overrides the default reviewer provider/model immediately with no code change.
 		await owner.cluster.setWorkerConfig({
@@ -5851,24 +5917,20 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				},
 			},
 		});
-		const overridden = await owner.reviews.requestReview({
+		const overridden = await seedReview({
 			sessionId: sess.id,
 			title: "Overridden reviewer",
 			repo: "https://github.com/example/proj-rev-instr.git",
 			base,
 			head: "a".repeat(40),
 		});
-		expect(overridden.reminder).toContain("default reviewer: Codex `gpt-6.2-astra`");
-		expect(overridden.reminder).toContain('search: "codex"');
-		expect(overridden.reminder).toContain(
-			'target: { providerInstanceId: "codex", model: "gpt-6.2-astra" }',
-		);
 		const overriddenStart = await owner.reviews.startReview({
 			id: overridden.id,
 			sessionId: sess.id,
 			model: "gpt-6.2-astra",
 		});
 		expect(overriddenStart.reminder).toContain("default reviewer: Codex `gpt-6.2-astra`");
+		expect(overriddenStart.reminder).toContain('search: "codex"');
 		expect(overriddenStart.reminder).toContain('providerInstanceId: "codex"');
 
 		// Clearing the override resets back to the built-in default (Claude claude-opus-5-5).
@@ -5880,15 +5942,20 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				},
 			},
 		});
-		const resetRev = await owner.reviews.requestReview({
+		const resetRev = await seedReview({
 			sessionId: sess.id,
 			title: "Reset reviewer",
 			repo: "https://github.com/example/proj-rev-instr.git",
 			base,
 			head: "b".repeat(40),
 		});
-		expect(resetRev.reminder).toContain("default reviewer: Claude `claude-opus-5-5`");
-		expect(resetRev.reminder).toContain('providerInstanceId: "claudeAgent"');
+		const resetStart = await owner.reviews.startReview({
+			id: resetRev.id,
+			sessionId: sess.id,
+			model: "claude-opus-5-5",
+		});
+		expect(resetStart.reminder).toContain("default reviewer: Claude `claude-opus-5-5`");
+		expect(resetStart.reminder).toContain('providerInstanceId: "claudeAgent"');
 	});
 });
 
@@ -6281,7 +6348,7 @@ describe("workspace setup revisions", () => {
 			t3codeThreadId: threadId,
 		});
 
-		const rev = await owner.reviews.requestReview({
+		const rev = await seedReview({
 			sessionId: sessId,
 			title: "PR walkthrough batch review",
 			base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

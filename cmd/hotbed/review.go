@@ -21,17 +21,6 @@ import (
 // hotbed.proto's (ReviewService); these are the hooks they name, what they
 // need of this checkout and this machine.
 
-// PinReviewedVersion makes review request's base and head, refs as given,
-// the exact version to review in this checkout (versionToReview).
-func (h cliHooks) PinReviewedVersion(ctx context.Context, _ *apicmd.Call, req *pb.RequestReviewRequest) error {
-	v, err := h.versionToReview(ctx, req.Base, req.Head, req.Whole)
-	if err != nil {
-		return err
-	}
-	req.Repo, req.Base, req.Head, req.Branch, req.SnapshotOf = v.remote, v.base, v.head, v.branch, v.snapshotOf
-	return nil
-}
-
 // gitEmptyTreeSHA is git's well-known empty tree object hash, used to produce
 // a unified diff for --whole reviews where base is empty.
 const gitEmptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -199,88 +188,6 @@ func (h cliHooks) responsesCursor(review int32) cursorFile {
 		label:      "responses cursor",
 		suggestion: "delete the file to read every response again",
 	}
-}
-
-// reviewedVersion is what a review is of, in this checkout.
-type reviewedVersion struct {
-	remote, branch, base, head, snapshotOf string
-}
-
-// versionToReview finds the exact version to review in this checkout: head
-// (given, or HEAD, or a snapshot commit of uncommitted changes on HEAD),
-// pinned under refs/hotbed/reviews so git keeps it, and the base its
-// changes are from.
-func (h here) versionToReview(ctx context.Context, base, head string, whole bool) (reviewedVersion, error) {
-	var v reviewedVersion
-	root, err := h.checkoutRoot(ctx)
-	if err != nil {
-		return v, api.Errorf(api.CodeInvalidArgs, "a review is of a version in a git checkout; this is not in one").
-			WithSuggestion("run hotbed review request in the checkout to review")
-	}
-	g := gitops.Git{Dir: root}
-	commit := func(ref string) (string, error) {
-		c, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
-		if err != nil || c == "" {
-			return "", api.Errorf(api.CodeInvalidArgs, "%s is not a commit here", ref)
-		}
-		return c, nil
-	}
-	if remotes := gitRemoteURLs(ctx, root); len(remotes) > 0 {
-		v.remote = remotes[0]
-	}
-	v.branch, _ = g.Run(ctx, "branch", "--show-current") // empty when detached
-	var snap gitops.Snap
-	switch {
-	case head != "":
-		if v.head, err = commit(head); err != nil {
-			return v, err
-		}
-	default:
-		if v.head, err = commit("HEAD"); err != nil {
-			return v, err
-		}
-		if snap, err = gitops.Snapshot(ctx, root); err != nil {
-			return v, err
-		}
-		if tree, err := g.Run(ctx, "rev-parse", "HEAD^{tree}"); err != nil {
-			return v, err
-		} else if snap.Tree != tree {
-			v.snapshotOf, v.head = v.head, snap.Commit
-		}
-	}
-	switch {
-	case whole && base != "":
-		return v, api.Errorf(api.CodeInvalidArgs, "--whole reviews the tree, not changes from a base: give one or the other")
-	case whole:
-	case base != "":
-		if v.base, err = commit(base); err != nil {
-			return v, err
-		}
-	default:
-		upstream, err := commit("refs/remotes/origin/HEAD")
-		if err != nil {
-			return v, api.Errorf(api.CodeInvalidArgs, "no origin/HEAD to find where this work started").
-				WithSuggestion("pass --base REF, or --whole; git remote set-head origin --auto records origin/HEAD")
-		}
-		if v.base, err = g.Run(ctx, "merge-base", v.head, upstream); err != nil {
-			return v, err
-		}
-	}
-	if v.base == v.head {
-		return v, api.Errorf(api.CodeInvalidArgs, "head %s is base: there are no changes to review", v.head[:8]).
-			WithSuggestion("pass --base REF, or --whole for the tree as it is")
-	}
-	// A snapshot is a commit no branch holds: pin it so gc keeps it while
-	// a reviewer may look.
-	if _, err := g.Run(ctx, "update-ref", "refs/hotbed/reviews/"+v.head, v.head); err != nil {
-		return v, err
-	}
-	if v.snapshotOf != "" {
-		if err := snap.PinSubs(ctx, "refs/hotbed/reviews/"); err != nil {
-			return v, err
-		}
-	}
-	return v, nil
 }
 
 // fixingCommit is ref in full: resolved in this checkout, or, outside one,

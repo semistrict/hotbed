@@ -313,6 +313,20 @@ func (s *testStore) SeedQuestions(ctx context.Context, req *pb.AddQuestionsReque
 	return out, nil
 }
 
+func (s *testStore) SeedReview(ctx context.Context, review map[string]any) (*pb.Review, error) {
+	var res struct {
+		Review json.RawMessage `json:"review"`
+	}
+	if err := s.h.DoJSON(ctx, s.doName, http.MethodPost, "/__test/seed", map[string]any{"review": review}, &res); err != nil {
+		return nil, err
+	}
+	out := &pb.Review{}
+	if err := unmarshalRawProto(res.Review, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *testStore) SeedAgent(ctx context.Context, agent map[string]any) (*pb.PersistentAgent, error) {
 	var res struct {
 		Agent json.RawMessage `json:"agent"`

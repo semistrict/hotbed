@@ -69,6 +69,70 @@ func (c *cluster) review(id int32) *pb.Review {
 	return r
 }
 
+func (c *cluster) seedReview(session string, v reviewed, title, instructions string) *pb.Review {
+	c.t.Helper()
+	return c.seedReviewMap(map[string]any{
+		"sessionId":    session,
+		"model":        "gemini-4-neon",
+		"repo":         "git@example.invalid:o/app.git",
+		"base":         v.main,
+		"head":         v.head,
+		"branch":       "work",
+		"title":        title,
+		"instructions": instructions,
+	})
+}
+
+func (c *cluster) seedReviewMap(fields map[string]any) *pb.Review {
+	c.t.Helper()
+	r, err := c.store.SeedReview(c.t.Context(), fields)
+	if err != nil {
+		c.t.Fatalf("seed review: %v", err)
+	}
+	return r
+}
+
+// Creating new hotbed reviews is disabled across CLI and RPC: new code reviews
+// use Dockyard 7 Cloud reviews (d7_review_*), while historical hotbed reviews
+// remain readable and settlable.
+func TestReviewRequestIsDisabled(t *testing.T) {
+	t.Parallel()
+	c, user, v := reviewCluster(t)
+
+	// Bare CLI call (no session, even outside a checkout) hits the server's disabled error directly.
+	c.chdir(t.TempDir())
+	if code, e := c.fails("review", "request"); code != exitError || e.Code != api.CodePlatformNotSupported ||
+		!strings.Contains(e.Message, "creating new hotbed reviews is disabled") || !strings.Contains(e.Suggestion, "d7_review_request") {
+		t.Errorf("review request = (exit %d, %+v), want PLATFORM_NOT_SUPPORTED directing to D7 Cloud reviews", code, e)
+	}
+
+	// Legacy CLI invocation with flags inside a checkout returns the same disabled error.
+	c.chdir(v.dir)
+	if code, e := c.fails("review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Legacy review"); code != exitError ||
+		e.Code != api.CodePlatformNotSupported || !strings.Contains(e.Message, "Dockyard 7 Cloud reviews") {
+		t.Errorf("review request with flags = (exit %d, %+v), want PLATFORM_NOT_SUPPORTED", code, e)
+	}
+
+	// Direct ConnectRPC call is rejected with PLATFORM_NOT_SUPPORTED.
+	if _, err := user.RequestReview(t.Context(), &pb.RequestReviewRequest{
+		SessionId: "brave-otter",
+		Model:     "gemini-4-neon",
+		Head:      v.head,
+		Title:     "Direct RPC",
+	}); api.CodeOf(err) != api.CodePlatformNotSupported || !strings.Contains(err.Error(), "Dockyard 7 Cloud reviews") {
+		t.Errorf("RequestReview RPC = %v, want PLATFORM_NOT_SUPPORTED", err)
+	}
+
+	// `review --help` hides the disabled `request` subcommand.
+	code, help, stderr := c.hotbed("review", "--help")
+	if code != exitOK {
+		t.Fatalf("review --help exited %d: %s", code, stderr)
+	}
+	if strings.Contains(help, "\n  request") {
+		t.Errorf("review --help still lists disabled request subcommand:\n%s", help)
+	}
+}
+
 func reviewWhats(r *pb.Review) []string {
 	var out []string
 	for _, e := range r.Events {
@@ -103,28 +167,20 @@ func (c *cluster) hotbedAsync(m proto.Message, args ...string) <-chan error {
 	return done
 }
 
-// A review goes from request to findings to decisions and the user's
+// A historical review goes from findings to decisions and the user's
 // responses, each step kept with the session and exact model that took it.
 func TestReviewRoundTrip(t *testing.T) {
 	t.Parallel()
 	c, user, v := reviewCluster(t)
-	// Requesting a review without an implementer model (and on a session with none) is refused.
-	if _, e := c.fails("review", "request", "-s", "brave-otter", "--title", "No model"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "no implementer model") {
-		t.Errorf("request without model = %v, want INVALID_ARGS naming no implementer model", e)
-	}
-	r := &pb.Review{}
-	c.ok(r, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Add A", "--instructions", "look for dropped errors")
+	r := c.seedReview("brave-otter", v, "Add A", "look for dropped errors")
 	if r.Id != 1 || r.State != pb.ReviewState_REVIEW_STATE_REQUESTED || r.Project != "test" || r.Repo != "example.invalid/o/app" ||
 		r.Base != v.main || r.Head != v.head || r.Branch != "work" || r.SnapshotOf != "" ||
 		r.Requested.Session != "brave-otter" || r.ImplementerModel != "gemini-4-neon" || r.Implementer.GetModel() != "gemini-4-neon" ||
 		r.Implementer.GetActorKind() != pb.ActorKind_ACTOR_KIND_AGENT || r.Instructions != "look for dropped errors" {
-		t.Fatalf("requested review = %v", r)
-	}
-	if pinned := gitIn(t, v.dir, "rev-parse", "refs/hotbed/reviews/"+v.head); pinned != v.head {
-		t.Errorf("refs/hotbed/reviews/%s = %s", v.head, pinned)
+		t.Fatalf("seeded review = %v", r)
 	}
 	if evs := c.events("brave-otter"); len(evs) != 0 {
-		t.Fatalf("requesting a review emitted events to its requester: %v", evs)
+		t.Fatalf("seeding a review emitted events to its requester: %v", evs)
 	}
 
 	// Findings before a start are refused, with a start that works.
@@ -276,40 +332,12 @@ func TestReviewRoundTrip(t *testing.T) {
 	}
 }
 
-// Uncommitted work is reviewed as a snapshot commit on HEAD, which git
-// keeps.
-func TestReviewSnapshotsUncommittedWork(t *testing.T) {
-	t.Parallel()
-	c, _, v := reviewCluster(t)
-	write(t, filepath.Join(v.dir, "a.go"), "package a\n\nfunc A() { panic(1) }\n")
-	write(t, filepath.Join(v.dir, "new.go"), "package a\n")
-	r := &pb.Review{}
-	c.ok(r, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon")
-	if r.SnapshotOf != v.head || r.Head == v.head || r.Base != v.main || r.Title != "work at "+r.Head[:8] {
-		t.Fatalf("review of uncommitted work = %v", r)
-	}
-	if got := gitIn(t, v.dir, "show", r.Head+":a.go"); got != "package a\n\nfunc A() { panic(1) }" {
-		t.Errorf("the snapshot's a.go = %q", got)
-	}
-	if got := gitIn(t, v.dir, "rev-parse", "refs/hotbed/reviews/"+r.Head); got != r.Head {
-		t.Errorf("snapshot pinned at %q", got)
-	}
-	if status := gitIn(t, v.dir, "status", "--porcelain"); status != "M a.go\n?? new.go" && status != " M a.go\n?? new.go" {
-		t.Errorf("the request changed the checkout: %q", status)
-	}
-
-	c.ok(r, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--whole", "--head", "HEAD")
-	if r.Base != "" || r.Head != v.head || r.SnapshotOf != "" {
-		t.Errorf("--whole --head HEAD = %v", r)
-	}
-}
-
 // A review fails, or is cancelled, with why; its requester hears of a
 // failure; ends are final.
 func TestReviewEnds(t *testing.T) {
 	t.Parallel()
-	c, _, _ := reviewCluster(t)
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon")
+	c, _, v := reviewCluster(t)
+	c.seedReview("brave-otter", v, "", "")
 	c.ok(nil, "review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	if _, e := c.fails("review", "fail", "1", "-s", "calm-heron", "--reason", " "); e.Code != api.CodeInvalidArgs {
 		t.Errorf("fail without a reason = %v, want INVALID_ARGS", e)
@@ -330,7 +358,7 @@ func TestReviewEnds(t *testing.T) {
 		t.Errorf("finish a failed review = %v, want CONFLICT", e)
 	}
 
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon")
+	c.seedReview("brave-otter", v, "", "")
 	if _, e := c.failsIn(twoFindings, "review", "findings", "2", "-s", "calm-heron"); e.Code != api.CodeConflict || !strings.Contains(e.Message, "not started") {
 		t.Errorf("findings before start = %v, want CONFLICT", e)
 	}
@@ -351,16 +379,16 @@ func TestReviewEnds(t *testing.T) {
 	}
 }
 
-// Reviews stay in their project and require a real version to review.
+// Reviews stay in their project.
 func TestReviewRefusals(t *testing.T) {
 	t.Parallel()
 	c, _, v := reviewCluster(t)
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon")
+	c.seedReview("brave-otter", v, "", "")
 	c.ok(nil, "review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
 
 	c.ok(nil, "project", "add", "other")
 	c.ok(nil, "session", "start", "far-fox", "-p", "other")
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon")
+	c.seedReview("brave-otter", v, "", "")
 	if _, e := c.fails("review", "start", "2", "-s", "far-fox", "--model", "claude-opus-5-5"); e.Code != api.CodeConflict || !strings.Contains(e.Message, "is project test's") {
 		t.Errorf("start another project's review = %v, want CONFLICT", e)
 	}
@@ -376,29 +404,14 @@ func TestReviewRefusals(t *testing.T) {
 	if len(ls.Reviews) != 1 || ls.Reviews[0].Id != 2 {
 		t.Errorf("ls --all-projects --limit 1 = %v", ls.Reviews)
 	}
-
-	if _, e := c.fails("review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--whole", "--base", "HEAD"); e.Code != api.CodeInvalidArgs {
-		t.Errorf("--whole --base = %v, want INVALID_ARGS", e)
-	}
-	if _, e := c.fails("review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--base", v.head, "--head", v.head); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "no changes") {
-		t.Errorf("head at base = %v, want INVALID_ARGS", e)
-	}
-	gitIn(t, v.dir, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
-	if _, e := c.fails("review", "request", "-s", "brave-otter", "--model", "gemini-4-neon"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "no origin/HEAD") {
-		t.Errorf("no origin/HEAD = %v, want INVALID_ARGS", e)
-	}
-	c.chdir(t.TempDir())
-	if _, e := c.fails("review", "request", "-s", "brave-otter", "--model", "gemini-4-neon"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "not in one") {
-		t.Errorf("request outside a checkout = %v, want INVALID_ARGS", e)
-	}
 }
 
 // A reviewer that found nothing says so: no findings, and an event that
 // says it reported none.
 func TestReviewFindingsNoneFound(t *testing.T) {
 	t.Parallel()
-	c, _, _ := reviewCluster(t)
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon")
+	c, _, v := reviewCluster(t)
+	c.seedReview("brave-otter", v, "", "")
 	c.ok(nil, "review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	found := &pb.AddFindingsResponse{}
 	c.okIn(`{"findings": []}`, found, "review", "findings", "1", "-s", "calm-heron")
@@ -433,7 +446,7 @@ const reviewerReport = "# Review of work\n\nA drops an error; the package lacks 
 func TestReviewFindingsFromReport(t *testing.T) {
 	t.Parallel()
 	c, _, v := reviewCluster(t)
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon")
+	c.seedReview("brave-otter", v, "", "")
 	c.ok(nil, "review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	file := func(name, text string) string {
 		p := filepath.Join(t.TempDir(), name)
@@ -483,7 +496,7 @@ func TestReviewFindingsFromReport(t *testing.T) {
 	}
 
 	// A report of nothing found: kept, and none found.
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--base", v.main)
+	c.seedReview("brave-otter", v, "", "")
 	c.ok(nil, "review", "start", "2", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	none := "No findings survived.\n\n```json hotbed-findings\n{\"findings\": []}\n```\n"
 	c.ok(found, "review", "findings", "2", "-s", "calm-heron", "--from-report", file("none.md", none))
@@ -499,7 +512,7 @@ func TestReviewFindingsFromReport(t *testing.T) {
 func TestReviewFindingsFixedAndInvalid(t *testing.T) {
 	t.Parallel()
 	c, user, v := reviewCluster(t)
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon")
+	c.seedReview("brave-otter", v, "", "")
 	c.ok(nil, "review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	c.okIn(twoFindings, nil, "review", "findings", "1", "-s", "calm-heron")
 	c.ok(nil, "review", "accept", "1", "1", "-s", "brave-otter", "--reason", "fixing")
@@ -582,10 +595,10 @@ func TestReviewFindingsFixedAndInvalid(t *testing.T) {
 // quick responses are attributed unambiguously.
 func TestReviewMultiReviewerSubagentsAndAttribution(t *testing.T) {
 	t.Parallel()
-	c, user, _ := reviewCluster(t)
+	c, user, v := reviewCluster(t)
 	c.setenv("T3CODE_THREAD_ID", "thread-parent-123")
 
-	// Start a session with a model and T3 thread ID; review request inherits its model.
+	// Start a session with a model and T3 thread ID; seeded review inherits its model.
 	sess := &pb.Session{}
 	c.ok(sess, "session", "start", "impl-owl", "-p", "test", "--model", "gemini-4-neon")
 	if sess.Model != "gemini-4-neon" || sess.T3CodeThreadId != "thread-parent-123" {
@@ -597,12 +610,18 @@ func TestReviewMultiReviewerSubagentsAndAttribution(t *testing.T) {
 		t.Fatalf("session search = %v", search.Sessions)
 	}
 
-	// Request inherits implementer model from the bound session (impl-owl).
-	r := &pb.Review{}
-	c.ok(r, "review", "request", "--title", "Multi-reviewer test")
+	// Seed review inheriting implementer model and T3 thread from the bound session (impl-owl).
+	r := c.seedReviewMap(map[string]any{
+		"sessionId": "impl-owl",
+		"repo":      "git@example.invalid:o/app.git",
+		"base":      v.main,
+		"head":      v.head,
+		"branch":    "work",
+		"title":     "Multi-reviewer test",
+	})
 	if r.ImplementerModel != "gemini-4-neon" || r.Implementer.GetSession() != "impl-owl" ||
 		r.Implementer.GetT3CodeThreadId() != "thread-parent-123" {
-		t.Fatalf("requested review = %v", r)
+		t.Fatalf("seeded review = %v", r)
 	}
 
 	// Two sub-agents inside the SAME parent session (impl-owl) start reviewing with different models.
@@ -704,9 +723,9 @@ func TestReviewMultiReviewerSubagentsAndAttribution(t *testing.T) {
 // is that agent's, unless --as-user says it is the user's.
 func TestReviewRespondsAsTheUserWithoutASession(t *testing.T) {
 	t.Parallel()
-	c, _, _ := reviewCluster(t)
+	c, _, v := reviewCluster(t)
 	c.setenv("HOTBED_SESSION", "")
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon")
+	c.seedReview("brave-otter", v, "", "")
 	ev := &pb.ReviewEvent{}
 	c.ok(ev, "review", "respond", "1", "--comment", "from a shell")
 	if ev.By.GetActorKind() != pb.ActorKind_ACTOR_KIND_USER || ev.By.GetSession() != "" || ev.Text != "from a shell" {
@@ -731,7 +750,7 @@ func TestReviewPreExistingDeferredToBoardOnClose(t *testing.T) {
 	t.Parallel()
 	c, _, repo := reviewCluster(t)
 
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Tighten lease renewal")
+	c.seedReview("brave-otter", repo, "Tighten lease renewal", "")
 	c.ok(nil, "review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
 
 	findingsJSON := `{
@@ -835,32 +854,17 @@ func TestReviewPreExistingDeferredToBoardOnClose(t *testing.T) {
 	}
 }
 
-// Both `review request` and `review start` return plain-text and JSON
+// `review start` on an existing historical review returns plain-text and JSON
 // instructions to conduct the review via T3 Code's orchestrator sub-agent
 // facility (defaulting to Claude claude-opus-5-5, capped at 4 rounds with
 // late-round convergence guidance), while `review show` does not persist it.
-func TestReviewRequestAndStartReturnOrchestratorInstructions(t *testing.T) {
+func TestReviewStartReturnsOrchestratorInstructions(t *testing.T) {
 	t.Parallel()
 	c, _, v := reviewCluster(t)
 
-	code, stdout, stderr := c.hotbed("review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Add A")
-	if code != 0 {
-		t.Fatalf("review request plain: exit %d, stderr=%q", code, stderr)
-	}
-	for _, want := range []string{
-		"#1",
-		v.main + ".." + v.head,
-		"orchestrator_capabilities",
-		"delegate_task",
-		"claude-opus-5-5",
-		"Review round 1 of 4",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Errorf("review request plain output missing %q:\n%s", want, stdout)
-		}
-	}
+	c.seedReview("brave-otter", v, "Add A", "")
 
-	code, stdout, stderr = c.hotbed("review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
+	code, stdout, stderr := c.hotbed("review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	if code != 0 {
 		t.Fatalf("review start plain: exit %d, stderr=%q", code, stderr)
 	}
@@ -879,27 +883,24 @@ func TestReviewRequestAndStartReturnOrchestratorInstructions(t *testing.T) {
 		}
 	}
 
-	// JSON output carries reminder on request/start, while `review show` does not persist it.
+	// JSON output carries reminder on start, while `review show` does not persist it.
 	if shown := c.review(1); shown.GetReminder() != "" {
 		t.Errorf("review show persisted reminder = %q, want empty", shown.GetReminder())
 	}
 
 	// Rounds 2, 3 (late round), and 4 (final round) tighten the instructions.
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Round 2")
-	r3 := &pb.Review{}
-	c.ok(r3, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Round 3")
-	if !strings.Contains(r3.GetReminder(), "Review round 3 of 4 (late round") || !strings.Contains(r3.GetReminder(), "extremely important") {
-		t.Errorf("round 3 request reminder = %q, want late-round convergence guidance", r3.GetReminder())
-	}
+	c.seedReview("brave-otter", v, "Round 2", "")
+	c.seedReview("brave-otter", v, "Round 3", "")
 	s3 := &pb.Review{}
 	c.ok(s3, "review", "start", "3", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	if !strings.Contains(s3.GetReminder(), "Review round 3 of 4 (late round") || !strings.Contains(s3.GetReminder(), "cannot be deferred") {
 		t.Errorf("round 3 start reminder = %q, want late-round convergence guidance", s3.GetReminder())
 	}
-	r4 := &pb.Review{}
-	c.ok(r4, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Round 4")
-	if !strings.Contains(r4.GetReminder(), "Review round 4 of 4 (final round") || !strings.Contains(r4.GetReminder(), "do not start further review rounds") {
-		t.Errorf("round 4 request reminder = %q, want final-round guidance", r4.GetReminder())
+	c.seedReview("brave-otter", v, "Round 4", "")
+	s4 := &pb.Review{}
+	c.ok(s4, "review", "start", "4", "-s", "calm-heron", "--model", "claude-opus-5-5")
+	if !strings.Contains(s4.GetReminder(), "Review round 4 of 4 (final round") || !strings.Contains(s4.GetReminder(), "do not start further review rounds") {
+		t.Errorf("round 4 start reminder = %q, want final-round guidance", s4.GetReminder())
 	}
 }
 
@@ -918,9 +919,9 @@ func TestReviewWalkthroughRoundTrip(t *testing.T) {
 	write(t, filepath.Join(v.dir, "gen.pb.go"), "// Code generated by protoc-gen-go. DO NOT EDIT.\npackage a\n\nconst GenVersion = 1\n")
 	gitIn(t, v.dir, "add", ".")
 	gitIn(t, v.dir, "commit", "-qm", "Add B and generated protobuf")
+	v.head = gitIn(t, v.dir, "rev-parse", "HEAD")
 
-	r := &pb.Review{}
-	c.ok(r, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Walkthrough test")
+	c.seedReview("brave-otter", v, "Walkthrough test", "")
 
 	// 1. --from-diff extracts the immutable diff and separates generated files into Other changes.
 	wtDiff := &pb.ReviewWalkthrough{}
@@ -1057,10 +1058,10 @@ func TestReviewWalkthroughRoundTrip(t *testing.T) {
 //    or reopen findings.
 func TestReviewFinishRefusedAfterRejectedFindingsAndReopenClosedReview(t *testing.T) {
 	t.Parallel()
-	c, _, _ := reviewCluster(t)
+	c, _, v := reviewCluster(t)
 
 	// Review #1: rejected findings blocks finish until fixed findings are submitted.
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Guard finish after bad findings")
+	c.seedReview("brave-otter", v, "Guard finish after bad findings", "")
 	c.ok(nil, "review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
 
 	badReport := filepath.Join(t.TempDir(), "bad.md")
@@ -1098,7 +1099,7 @@ func TestReviewFinishRefusedAfterRejectedFindingsAndReopenClosedReview(t *testin
 	}
 
 	// Review #2: `review fail` is still allowed after a rejected findings call.
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Fail still works")
+	c.seedReview("brave-otter", v, "Fail still works", "")
 	c.ok(nil, "review", "start", "2", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	if _, e := c.fails("review", "findings", "2", "-s", "calm-heron", "--from-report", badReport); e.Code != api.CodeInvalidArgs {
 		t.Fatalf("review 2 bad findings = %+v, want INVALID_ARGS", e)
@@ -1111,7 +1112,7 @@ func TestReviewFinishRefusedAfterRejectedFindingsAndReopenClosedReview(t *testin
 
 	// Review #3: closed clean review can be reopened via `hotbed review reopen ID` (no finding IDs)
 	// and have a reviewer pass + report attached afterward.
-	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Reopen closed review")
+	c.seedReview("brave-otter", v, "Reopen closed review", "")
 	c.ok(nil, "review", "start", "3", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	c.okIn(`{"findings":[]}`, nil, "review", "findings", "3", "-s", "calm-heron")
 	closedClean := &pb.Review{}
@@ -1153,8 +1154,7 @@ func TestReviewListFiltersAndIncludeFindings(t *testing.T) {
 	c.chdir(v.dir)
 
 	// Review #1 on branch "work" requested by thread-a, reviewed by rev-sub.
-	r1 := &pb.Review{}
-	c.ok(r1, "review", "request", "-s", "thread-a", "--model", "gemini-4-neon", "--title", "Thread A review")
+	r1 := c.seedReview("thread-a", v, "Thread A review", "")
 	c.ok(nil, "review", "start", fmt.Sprint(r1.Id), "-s", "rev-sub", "--model", "claude-opus-5-5")
 	c.okIn(twoFindings, nil, "review", "findings", fmt.Sprint(r1.Id), "-s", "rev-sub")
 	c.ok(nil, "review", "finish", fmt.Sprint(r1.Id), "-s", "rev-sub", "--summary", "Found two things.")
@@ -1164,8 +1164,15 @@ func TestReviewListFiltersAndIncludeFindings(t *testing.T) {
 	write(t, filepath.Join(v.dir, "b.go"), "package a\n\nfunc B() {}\n")
 	gitIn(t, v.dir, "add", "b.go")
 	gitIn(t, v.dir, "commit", "-m", "add b")
-	r2 := &pb.Review{}
-	c.ok(r2, "review", "request", "-s", "thread-b", "--model", "gemini-4-neon", "--title", "Thread B review")
+	r2 := c.seedReviewMap(map[string]any{
+		"sessionId": "thread-b",
+		"model":     "gemini-4-neon",
+		"repo":      "git@example.invalid:o/app.git",
+		"base":      v.main,
+		"head":      gitIn(t, v.dir, "rev-parse", "HEAD"),
+		"branch":    "other-branch",
+		"title":     "Thread B review",
+	})
 
 	// Filter by requester thread ID with --include-findings.
 	ls := &pb.ListReviewsResponse{}

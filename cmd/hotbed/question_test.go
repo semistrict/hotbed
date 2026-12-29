@@ -864,7 +864,6 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		"call ls":         {"", nil, "say which project"},
 		"call stats":      {"", nil, "say which project"},
 		"review ls":       {"", nil, "say which project"},
-		"review request":  {"", []string{"--whole"}, unnamed},
 		"review start":    {"", []string{"1", "--model", "claude-opus-5-5"}, unnamed},
 		"review findings": {`{"findings": []}`, []string{"1"}, unnamed},
 		"review finish":   {"", []string{"1", "--summary", "done"}, unnamed},

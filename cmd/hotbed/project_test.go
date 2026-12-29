@@ -380,7 +380,16 @@ func TestListingsFallBackToTheCheckoutsProject(t *testing.T) {
 	write(t, filepath.Join(dir, "a.go"), "package a\n")
 	gitIn(t, dir, "add", ".")
 	gitIn(t, dir, "commit", "-qm", "a")
-	c.ok(nil, "review", "request", "-s", "app-one", "--model", "gemini-4-neon", "--whole")
+	head := gitIn(t, dir, "rev-parse", "HEAD")
+	if _, err := c.store.SeedReview(t.Context(), map[string]any{
+		"sessionId": "app-one",
+		"model":     "gemini-4-neon",
+		"repo":      "git@github.com:o/app.git",
+		"head":      head,
+		"branch":    "main",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	reviews := &pb.ListReviewsResponse{}
 	c.ok(reviews, "review", "ls")
