@@ -126,28 +126,38 @@ func applyRootfsDeltaToDir(rootDir string, deletePaths []string, tarReader io.Re
 		if rel == "" {
 			continue
 		}
-		mode := os.FileMode(hdr.Mode) & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+		mode := hdr.FileInfo().Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if mode == 0 {
-				mode = 0o755
+			if fi, lerr := rootOpen.Lstat(rel); lerr == nil && !fi.IsDir() {
+				if rerr := rootOpen.Remove(rel); rerr != nil {
+					return nil, fmt.Errorf("remove non-dir %s before mkdir: %w", rel, rerr)
+				}
 			}
-			if err := rootOpen.MkdirAll(rel, mode); err != nil {
+			// Create with 0755 first so child entries can be created, then apply exact mode.
+			if err := rootOpen.MkdirAll(rel, 0o755); err != nil {
 				return nil, fmt.Errorf("mkdir %s: %w", rel, err)
 			}
-			_ = rootOpen.Chmod(rel, mode)
+			if err := rootOpen.Chmod(rel, mode); err != nil {
+				return nil, fmt.Errorf("chmod dir %s: %w", rel, err)
+			}
 		case tar.TypeReg, tar.TypeRegA:
 			if parent := filepath.Dir(rel); parent != "." && parent != "" {
+				if fi, lerr := rootOpen.Lstat(parent); lerr == nil && !fi.IsDir() {
+					if rerr := rootOpen.Remove(parent); rerr != nil {
+						return nil, fmt.Errorf("remove non-dir parent %s: %w", parent, rerr)
+					}
+				}
 				if err := rootOpen.MkdirAll(parent, 0o755); err != nil {
 					return nil, fmt.Errorf("mkdir parent of %s: %w", rel, err)
 				}
 			}
-			// Remove existing file/symlink first so replacing a symlink never follows it.
-			_ = rootOpen.Remove(rel)
-			if mode == 0 {
-				mode = 0o644
+			// Remove any existing file, symlink, or directory before creating the regular file.
+			if err := rootOpen.RemoveAll(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("remove existing %s: %w", rel, err)
 			}
-			f, err := rootOpen.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			// Create writable during streaming, then apply exact mode (including 0000 / setuid / setgid / sticky).
+			f, err := rootOpen.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 			if err != nil {
 				return nil, fmt.Errorf("create %s: %w", rel, err)
 			}
@@ -159,7 +169,9 @@ func applyRootfsDeltaToDir(rootDir string, deletePaths []string, tarReader io.Re
 			if closeErr != nil {
 				return nil, fmt.Errorf("close %s: %w", rel, closeErr)
 			}
-			_ = rootOpen.Chmod(rel, mode)
+			if err := rootOpen.Chmod(rel, mode); err != nil {
+				return nil, fmt.Errorf("chmod %s: %w", rel, err)
+			}
 			resp.FilesWritten++
 			resp.BytesWritten += n
 		case tar.TypeSymlink:
@@ -168,7 +180,9 @@ func applyRootfsDeltaToDir(rootDir string, deletePaths []string, tarReader io.Re
 					return nil, fmt.Errorf("mkdir parent of symlink %s: %w", rel, err)
 				}
 			}
-			_ = rootOpen.RemoveAll(rel)
+			if err := rootOpen.RemoveAll(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("remove existing %s before symlink: %w", rel, err)
+			}
 			if err := rootOpen.Symlink(hdr.Linkname, rel); err != nil {
 				return nil, fmt.Errorf("symlink %s -> %s: %w", rel, hdr.Linkname, err)
 			}
@@ -183,7 +197,9 @@ func applyRootfsDeltaToDir(rootDir string, deletePaths []string, tarReader io.Re
 					return nil, fmt.Errorf("mkdir parent of link %s: %w", rel, err)
 				}
 			}
-			_ = rootOpen.RemoveAll(rel)
+			if err := rootOpen.RemoveAll(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("remove existing %s before hardlink: %w", rel, err)
+			}
 			if err := rootOpen.Link(targetRel, rel); err != nil {
 				return nil, fmt.Errorf("hardlink %s -> %s: %w", rel, targetRel, err)
 			}

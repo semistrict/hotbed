@@ -1,12 +1,13 @@
 package worker
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -17,7 +18,8 @@ import (
 // registerFalsimBridge mounts the per-command in-VM Falsim HTTP bridge at
 // <HOTBED_PROGRESS_URL>/falsim so workspace VM commands can publish incremental
 // CladeFS ext4 rootfs snapshots and dispatch L0 Falsim exploration/runs with
-// zero cluster credentials inside the VM.
+// zero cluster credentials inside the VM. Guarded by e.guardTransfer so worker
+// re-exec waits for in-flight bridge commits/streams to finish cleanly.
 // Call with e.mu held.
 func (e *Engine) registerFalsimBridge(c *command) {
 	if e.progress == nil || e.cfg.FalsimClient == nil || !api.Live(c.cmd().State) {
@@ -25,7 +27,7 @@ func (e *Engine) registerFalsimBridge(c *command) {
 	}
 	project := c.rec.Project
 	sessionID := c.cmd().GetSessionId()
-	e.progress.Mount(c.rec.ProgressToken, "falsim", e.falsimBridgeHandler(project, sessionID))
+	e.progress.Mount(c.rec.ProgressToken, "falsim", e.guardTransfer(e.falsimBridgeHandler(project, sessionID)))
 }
 
 func (e *Engine) falsimURL(c *command) string {
@@ -120,11 +122,11 @@ func (e *Engine) handleBridgeRootfsPlan(w http.ResponseWriter, r *http.Request, 
 
 // handleBridgeRootfsCommit accepts multipart/form-data with:
 //   - "meta": JSON {name, size_mib, base_snapshot_id, files, delete_paths, manifest_sha256, raw_image_format}
-//   - "tar":  binary tar stream (delta or full) or raw image bytes
+//   - "tar" or "image": binary tar stream (delta or full) or raw image bytes
 //
-// Builds the CladeFS ext4 cell locally on this worker (avoiding bouncing large
-// tar payloads through the Cloudflare Worker controller) and registers the
-// resulting immutable CladeFS cell with the controller.
+// Streams the payload directly to a bounded temp file on disk (never buffering
+// gigabytes in worker memory), rejects oversized (> 2 GiB), duplicate, or
+// missing payloads, builds the CladeFS ext4 cell locally, and registers it.
 func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request, project string) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Minute))
@@ -144,8 +146,20 @@ func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request
 		ManifestSHA256 string              `json:"manifest_sha256"`
 		RawImageFormat string              `json:"raw_image_format"`
 	}
-	var hasMeta bool
-	var tarBuf bytes.Buffer
+	var hasMeta, hasPayload bool
+	var stagedPath string
+	defer func() {
+		if stagedPath != "" {
+			_ = os.Remove(stagedPath)
+		}
+	}()
+
+	stageDir := cmp.Or(e.cfg.Dir, os.TempDir())
+	if b := e.cladefs(); b != nil && b.currentStore() != nil {
+		stageDir = b.currentStore().PickRoot()
+	}
+
+	const maxMetaBytes = 16 << 20
 	for {
 		part, perr := mr.NextPart()
 		if perr == io.EOF {
@@ -157,23 +171,66 @@ func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request
 		}
 		switch part.FormName() {
 		case "meta":
-			if err := json.NewDecoder(io.LimitReader(part, 16<<20)).Decode(&meta); err != nil {
+			if hasMeta {
 				_ = part.Close()
+				writeBridgeErr(w, http.StatusBadRequest, "duplicate 'meta' multipart field")
+				return
+			}
+			rawMeta, rerr := io.ReadAll(io.LimitReader(part, maxMetaBytes+1))
+			_ = part.Close()
+			if rerr != nil {
+				writeBridgeErr(w, http.StatusBadRequest, "read meta field: "+rerr.Error())
+				return
+			}
+			if len(rawMeta) > maxMetaBytes {
+				writeBridgeErr(w, http.StatusRequestEntityTooLarge, "meta JSON exceeds 16 MiB limit")
+				return
+			}
+			if err := json.Unmarshal(rawMeta, &meta); err != nil {
 				writeBridgeErr(w, http.StatusBadRequest, "invalid meta JSON: "+err.Error())
 				return
 			}
 			hasMeta = true
 		case "tar", "image":
-			if _, err := io.Copy(&tarBuf, io.LimitReader(part, 2<<30)); err != nil {
+			if hasPayload {
 				_ = part.Close()
-				writeBridgeErr(w, http.StatusBadRequest, "read tar payload: "+err.Error())
+				writeBridgeErr(w, http.StatusBadRequest, "duplicate 'tar'/'image' multipart field")
 				return
 			}
+			f, cerr := os.CreateTemp(stageDir, ".falsim-bridge-upload-*")
+			if cerr != nil {
+				_ = part.Close()
+				writeBridgeErr(w, http.StatusInternalServerError, "stage upload file: "+cerr.Error())
+				return
+			}
+			stagedPath = f.Name()
+			n, cerr := io.Copy(f, io.LimitReader(part, maxFalsimRootfsPayloadBytes+1))
+			closeErr := f.Close()
+			_ = part.Close()
+			if cerr != nil {
+				writeBridgeErr(w, http.StatusBadRequest, "read payload: "+cerr.Error())
+				return
+			}
+			if closeErr != nil {
+				writeBridgeErr(w, http.StatusInternalServerError, "close staged upload: "+closeErr.Error())
+				return
+			}
+			if n > maxFalsimRootfsPayloadBytes {
+				writeBridgeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("rootfs payload exceeds %d-byte limit", maxFalsimRootfsPayloadBytes))
+				return
+			}
+			hasPayload = true
+		default:
+			_ = part.Close()
 		}
-		_ = part.Close()
 	}
 	if !hasMeta {
 		writeBridgeErr(w, http.StatusBadRequest, "missing required 'meta' multipart field")
+		return
+	}
+	// Require a payload for raw images, cold builds, or deltas that have no deletes.
+	if !hasPayload && (meta.RawImageFormat != "" || meta.BaseSnapshotID == "" || len(meta.DeletePaths) == 0) {
+		writeBridgeErr(w, http.StatusBadRequest, "missing required 'tar' or 'image' multipart field")
 		return
 	}
 
@@ -181,23 +238,34 @@ func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request
 	if meta.BaseSnapshotID != "" {
 		baseSnap, err := e.cfg.FalsimClient.GetFalsimRootfs(r.Context(), &pb.GetFalsimRootfsRequest{Id: meta.BaseSnapshotID})
 		if err != nil {
-			writeBridgeErr(w, http.StatusBadGateway, "resolve base snapshot: "+err.Error())
+			writeBridgeErr(w, http.StatusConflict, "resolve base snapshot (re-run plan): "+err.Error())
+			return
+		}
+		if baseSnap.GetImageFormat() != "" && baseSnap.GetImageFormat() != "ext4" {
+			writeBridgeErr(w, http.StatusConflict, fmt.Sprintf("base snapshot %s format %q is not incremental ext4; re-run plan", meta.BaseSnapshotID, baseSnap.GetImageFormat()))
+			return
+		}
+		wantMiB := meta.SizeMiB
+		if wantMiB <= 0 {
+			wantMiB = defaultFalsimRootfsMiB
+		}
+		if baseSnap.GetSizeMib() > 0 && baseSnap.GetSizeMib() != wantMiB {
+			writeBridgeErr(w, http.StatusConflict, fmt.Sprintf("base snapshot %s size (%d MiB) differs from requested %d MiB; re-run plan", meta.BaseSnapshotID, baseSnap.GetSizeMib(), wantMiB))
 			return
 		}
 		baseCell = baseSnap.GetCell()
 	}
 
-	// Build/update the CladeFS ext4 cell locally on this worker.
-	built, err := e.CommitWorkerFalsimRootfs(r.Context(), &pb.WorkerCommitFalsimRootfsRequest{
+	// Build/update the CladeFS ext4 cell locally on this worker from stagedPath.
+	built, err := e.commitWorkerFalsimRootfsFile(r.Context(), &pb.WorkerCommitFalsimRootfsRequest{
 		Project:        project,
 		Name:           meta.Name,
 		SizeMib:        meta.SizeMiB,
 		BaseSnapshotId: meta.BaseSnapshotID,
 		BaseCell:       baseCell,
 		DeletePaths:    meta.DeletePaths,
-		TarData:        tarBuf.Bytes(),
 		RawImageFormat: meta.RawImageFormat,
-	})
+	}, stagedPath)
 	if err != nil {
 		writeBridgeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -214,6 +282,7 @@ func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request
 		ManifestSha256: meta.ManifestSHA256,
 		Cell:           built.GetCell(),
 		SizeBytes:      built.GetSizeBytes(),
+		RawImageFormat: meta.RawImageFormat,
 	})
 	if err != nil {
 		writeBridgeErr(w, http.StatusBadGateway, "register rootfs snapshot: "+err.Error())
@@ -297,7 +366,15 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 	w.WriteHeader(http.StatusOK)
 
 	emit := func(ev map[string]any) {
-		b, _ := json.Marshal(ev)
+		b, merr := json.Marshal(ev)
+		if merr != nil {
+			b, _ = json.Marshal(map[string]any{
+				"type":    "error",
+				"run_id":  run.GetId(),
+				"code":    "marshal_error",
+				"message": "failed to encode bridge event: " + merr.Error(),
+			})
+		}
 		_, _ = w.Write(append(b, '\n'))
 		_ = rc.Flush()
 	}
@@ -350,25 +427,75 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 			switch cur.GetState() {
 			case "completed":
 				artMap := make(map[string]string, len(cur.GetArtifacts()))
-				var reportRaw json.RawMessage
+				hasReportArtifact := false
 				for _, a := range cur.GetArtifacts() {
 					artMap[a.GetName()] = fmt.Sprintf("runs/%s/artifacts/%s", cur.GetId(), a.GetName())
-					if a.GetName() == "report.json" && e.cfg.ControllerURL != "" {
-						base := strings.TrimRight(e.cfg.ControllerURL, "/") + "/falsim-artifacts/" + cur.GetId()
-						if data, derr := e.downloadFalsimArtifact(r.Context(), base, cur.GetArtifactToken(), "report.json"); derr == nil {
-							reportRaw = json.RawMessage(data)
+					if a.GetName() == "report.json" {
+						hasReportArtifact = true
+					}
+				}
+				for _, s := range cur.GetShards() {
+					for _, a := range s.GetArtifacts() {
+						if _, exists := artMap[a.GetName()]; !exists {
+							artMap[a.GetName()] = fmt.Sprintf("runs/%s/artifacts/%s", cur.GetId(), a.GetName())
 						}
 					}
 				}
-				if len(reportRaw) == 0 && cur.GetSummaryJson() != "" {
-					reportRaw = json.RawMessage(cur.GetSummaryJson())
+				var reportRaw json.RawMessage
+				if hasReportArtifact {
+					if e.cfg.ControllerURL == "" {
+						emit(map[string]any{
+							"type":      "error",
+							"run_id":    cur.GetId(),
+							"code":      "report_unavailable",
+							"message":   "worker has no controller URL configured to download full report.json",
+							"artifacts": artMap,
+						})
+						return
+					}
+					base := strings.TrimRight(e.cfg.ControllerURL, "/") + "/falsim-artifacts/" + cur.GetId()
+					data, derr := e.downloadFalsimArtifact(r.Context(), base, cur.GetArtifactToken(), "report.json")
+					if derr != nil {
+						emit(map[string]any{
+							"type":      "error",
+							"run_id":    cur.GetId(),
+							"code":      "report_download_failed",
+							"message":   "download full report.json failed: " + derr.Error(),
+							"artifacts": artMap,
+						})
+						return
+					}
+					if !json.Valid(data) {
+						emit(map[string]any{
+							"type":      "error",
+							"run_id":    cur.GetId(),
+							"code":      "report_invalid_json",
+							"message":   "downloaded report.json is not valid JSON",
+							"artifacts": artMap,
+						})
+						return
+					}
+					reportRaw = json.RawMessage(data)
+				} else {
+					emit(map[string]any{
+						"type":      "error",
+						"run_id":    cur.GetId(),
+						"code":      "report_missing",
+						"message":   "completed falsim run produced no report.json artifact",
+						"artifacts": artMap,
+					})
+					return
 				}
-				emit(map[string]any{
+				ev := map[string]any{
 					"type":      "result",
 					"run_id":    cur.GetId(),
 					"report":    reportRaw,
 					"artifacts": artMap,
-				})
+				}
+				if s := cur.GetSummaryJson(); s != "" && json.Valid([]byte(s)) {
+					ev["summary"] = json.RawMessage(s)
+				}
+				emit(ev)
 				return
 			case "failed", "cancelled":
 				emit(map[string]any{

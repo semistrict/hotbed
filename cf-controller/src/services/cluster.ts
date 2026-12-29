@@ -644,6 +644,7 @@ export function createClusterService(
 				);
 				ctrl.store.snapshots.confirmRetired(req.retiredBases);
 				ctrl.store.captures.confirmRetired(req.retiredBases);
+				ctrl.store.falsim.confirmRetired(req.retiredBases);
 				ctrl.store.cladefs.confirmOrphanRetired(req.retiredBases);
 				for (const hb of canonHeld) {
 					if (hb.cell && hb.cell.cell > 0n) {
@@ -724,6 +725,7 @@ export function createClusterService(
 							),
 							...ctrl.store.snapshots.deletedCellsToRetire(ctrl.cladefsTenantId),
 							...ctrl.store.captures.deletedCellsToRetire(ctrl.cladefsTenantId),
+							...ctrl.store.falsim.deletedCellsToRetire(ctrl.cladefsTenantId),
 							...ctrl.store.cladefs.orphanRetiresToDrain(ctrl.cladefsTenantId, 50),
 						]
 					: [];

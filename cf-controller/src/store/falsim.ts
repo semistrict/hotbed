@@ -1,5 +1,5 @@
-import { and, desc, eq, isNull } from "drizzle-orm";
-import { create, fromJsonString, toJsonString } from "@bufbuild/protobuf";
+import { and, desc, eq, isNotNull, isNull } from "drizzle-orm";
+import { clone, create, fromJsonString, toJsonString } from "@bufbuild/protobuf";
 import {
 	CladefsCellSchema,
 	FalsimArtifactOverrideSchema,
@@ -8,6 +8,7 @@ import {
 	FalsimRootfsSnapshotSchema,
 	FalsimRunSchema,
 	FalsimShardSchema,
+	type CladefsCell,
 	type FalsimArtifact,
 	type FalsimArtifactOverride,
 	type FalsimProgress,
@@ -31,6 +32,8 @@ export interface StoredRootfsEntry {
 export interface StoredRootfsRecord {
 	snapshot: FalsimRootfsSnapshot;
 	manifestSha256: string;
+	imageFormat: string;
+	sizeMib: number;
 	files: StoredRootfsEntry[];
 }
 
@@ -43,6 +46,12 @@ export interface StoredFalsimRunMeta {
 	wantReportHtml: boolean;
 	wantRepro: boolean;
 	memBytes: number;
+}
+
+const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+
+export function isTerminalFalsimState(state: string): boolean {
+	return TERMINAL_STATES.has(state);
 }
 
 function rowToRootfsSnapshot(row: typeof falsimRootfsSnapshots.$inferSelect): FalsimRootfsSnapshot {
@@ -62,6 +71,8 @@ function rowToRootfsSnapshot(row: typeof falsimRootfsSnapshots.$inferSelect): Fa
 		fileCount: row.fileCount,
 		createdAt: BigInt(row.createdAt),
 		createdBy: row.createdBy,
+		imageFormat: row.imageFormat || "ext4",
+		sizeMib: row.sizeMib || 512,
 	});
 }
 
@@ -152,6 +163,8 @@ export class FalsimStore {
 		return {
 			snapshot: rowToRootfsSnapshot(row),
 			manifestSha256: row.manifestSha256,
+			imageFormat: row.imageFormat || "ext4",
+			sizeMib: row.sizeMib || 512,
 			files,
 		};
 	}
@@ -180,6 +193,8 @@ export class FalsimStore {
 		return {
 			snapshot: rowToRootfsSnapshot(row),
 			manifestSha256: row.manifestSha256,
+			imageFormat: row.imageFormat || "ext4",
+			sizeMib: row.sizeMib || 512,
 			files,
 		};
 	}
@@ -202,10 +217,12 @@ export class FalsimStore {
 		id: string;
 		project: string;
 		name: string;
-		tenant: number;
-		cell: number;
-		version: number;
+		tenant: bigint;
+		cell: bigint;
+		version: bigint;
 		sizeBytes: number;
+		sizeMib: number;
+		imageFormat: string;
 		rootHash: string;
 		manifestSha256: string;
 		files: StoredRootfsEntry[];
@@ -219,10 +236,12 @@ export class FalsimStore {
 				id: input.id,
 				project: input.project,
 				name: input.name,
-				tenant: input.tenant,
-				cell: input.cell,
-				version: input.version,
+				tenant: input.tenant.toString(),
+				cell: input.cell.toString(),
+				version: input.version.toString(),
 				sizeBytes: input.sizeBytes,
+				sizeMib: input.sizeMib,
+				imageFormat: input.imageFormat || "ext4",
 				rootHash: input.rootHash,
 				manifestSha256: input.manifestSha256,
 				manifestJson: JSON.stringify(input.files),
@@ -246,6 +265,115 @@ export class FalsimStore {
 			.where(eq(falsimRootfsSnapshots.id, cleanId))
 			.run();
 		return true;
+	}
+
+	/**
+	 * Resolves all snapshot IDs referenced by `specJson` (including deleted ones
+	 * still backing an active run) so GC and retirement keep their cells alive.
+	 */
+	referencedCellsForSpec(specJson: string): Array<{ tenant: string; cell: string }> {
+		const out: Array<{ tenant: string; cell: string }> = [];
+		let parsed: { nodes?: Array<{ root?: unknown }> };
+		try {
+			parsed = JSON.parse(specJson) as { nodes?: Array<{ root?: unknown }> };
+		} catch {
+			return out;
+		}
+		if (!Array.isArray(parsed.nodes)) return out;
+		const seen = new Set<string>();
+		for (const n of parsed.nodes) {
+			if (typeof n?.root !== "string" || !n.root.startsWith("cladefs-snap://")) continue;
+			const id = n.root.slice("cladefs-snap://".length).trim();
+			if (!id || seen.has(id)) continue;
+			seen.add(id);
+			const row = this.sql.db
+				.select({ tenant: falsimRootfsSnapshots.tenant, cell: falsimRootfsSnapshots.cell })
+				.from(falsimRootfsSnapshots)
+				.where(eq(falsimRootfsSnapshots.id, id))
+				.get();
+			if (row && row.cell !== "0") {
+				out.push({ tenant: row.tenant, cell: row.cell });
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Returns deleted Falsim rootfs CladeFS cells that are no longer referenced by
+	 * any live snapshot or active Falsim run, ready for heartbeat retirement.
+	 */
+	deletedCellsToRetire(allowedTenant: bigint | null | undefined): CladefsCell[] {
+		const deleted = this.sql.db
+			.select({
+				tenant: falsimRootfsSnapshots.tenant,
+				cell: falsimRootfsSnapshots.cell,
+				version: falsimRootfsSnapshots.version,
+			})
+			.from(falsimRootfsSnapshots)
+			.where(isNotNull(falsimRootfsSnapshots.deletedAt))
+			.all();
+		if (deleted.length === 0) return [];
+
+		const liveKeys = new Set<string>();
+		for (const r of this.sql.db
+			.select({ tenant: falsimRootfsSnapshots.tenant, cell: falsimRootfsSnapshots.cell })
+			.from(falsimRootfsSnapshots)
+			.where(isNull(falsimRootfsSnapshots.deletedAt))
+			.all()) {
+			liveKeys.add(`${r.tenant}/${r.cell}`);
+		}
+		for (const r of this.sql.db
+			.select({ specJson: falsimRuns.specJson, state: falsimRuns.state })
+			.from(falsimRuns)
+			.all()) {
+			if (isTerminalFalsimState(r.state)) continue;
+			for (const ref of this.referencedCellsForSpec(r.specJson)) {
+				liveKeys.add(`${ref.tenant}/${ref.cell}`);
+			}
+		}
+
+		const seen = new Set<string>();
+		const out: CladefsCell[] = [];
+		for (const r of deleted) {
+			const key = `${r.tenant}/${r.cell}`;
+			if (r.cell === "0" || liveKeys.has(key) || seen.has(key)) continue;
+			seen.add(key);
+			const tenant = BigInt(r.tenant);
+			const cell = BigInt(r.cell);
+			if (allowedTenant !== undefined && allowedTenant !== null && tenant !== allowedTenant) {
+				continue;
+			}
+			out.push(
+				clone(
+					CladefsCellSchema,
+					create(CladefsCellSchema, {
+						tenant,
+						cell,
+						version: BigInt(r.version),
+					}),
+				),
+			);
+		}
+		return out;
+	}
+
+	confirmRetired(retired: CladefsCell[]): void {
+		if (retired.length === 0) return;
+		this.sql.tx(() => {
+			for (const c of retired) {
+				if (c.cell === 0n) continue;
+				this.sql.db
+					.delete(falsimRootfsSnapshots)
+					.where(
+						and(
+							isNotNull(falsimRootfsSnapshots.deletedAt),
+							eq(falsimRootfsSnapshots.tenant, c.tenant.toString()),
+							eq(falsimRootfsSnapshots.cell, c.cell.toString()),
+						),
+					)
+					.run();
+			}
+		});
 	}
 
 	wipeAllRootfs(): void {
@@ -375,6 +503,12 @@ export class FalsimStore {
 		});
 	}
 
+	/**
+	 * Monotonically updates one shard. Once a shard reaches a terminal state
+	 * (completed, failed, cancelled), non-terminal updates or conflicting terminal
+	 * transitions are ignored so late progress or out-of-order RPC replies never
+	 * clobber finished results.
+	 */
 	updateShard(input: {
 		runId: string;
 		shardIndex: number;
@@ -386,10 +520,31 @@ export class FalsimStore {
 		startedAt?: number;
 		finishedAt?: number;
 	}): void {
-		const patch: Partial<typeof falsimRunShards.$inferInsert> = {
-			state: input.state,
-		};
-		if (input.progress) {
+		const existing = this.sql.db
+			.select()
+			.from(falsimRunShards)
+			.where(
+				and(
+					eq(falsimRunShards.runId, input.runId),
+					eq(falsimRunShards.shardIndex, input.shardIndex),
+				),
+			)
+			.get();
+		if (!existing) return;
+
+		const alreadyTerminal = isTerminalFalsimState(existing.state);
+		if (alreadyTerminal && input.state !== existing.state) {
+			return;
+		}
+		if (alreadyTerminal && !isTerminalFalsimState(input.state)) {
+			return;
+		}
+
+		const patch: Partial<typeof falsimRunShards.$inferInsert> = {};
+		if (!alreadyTerminal && input.state) {
+			patch.state = input.state;
+		}
+		if (input.progress && !alreadyTerminal) {
 			patch.progressJson = toJsonString(FalsimProgressSchema, input.progress);
 		}
 		if (input.artifacts && input.artifacts.length > 0) {
@@ -398,15 +553,17 @@ export class FalsimStore {
 		if (input.summaryJson) {
 			patch.summaryJson = input.summaryJson;
 		}
-		if (input.error !== undefined) {
+		if (input.error !== undefined && (input.error !== "" || !alreadyTerminal)) {
 			patch.error = input.error;
 		}
-		if (input.startedAt) {
+		if (input.startedAt && (!existing.startedAt || existing.startedAt === 0)) {
 			patch.startedAt = input.startedAt;
 		}
-		if (input.finishedAt) {
+		if (input.finishedAt && (!existing.finishedAt || existing.finishedAt === 0)) {
 			patch.finishedAt = input.finishedAt;
 		}
+		if (Object.keys(patch).length === 0) return;
+
 		this.sql.db
 			.update(falsimRunShards)
 			.set(patch)
@@ -419,40 +576,55 @@ export class FalsimStore {
 			.run();
 	}
 
+	/**
+	 * Monotonically updates a run. Terminal runs (completed, failed, cancelled)
+	 * are immutable and never overwritten by late callbacks or in-flight merges.
+	 */
 	updateRun(
 		id: string,
-		patch: {
+		input: {
 			state?: string;
 			progress?: FalsimProgress;
 			summaryJson?: string;
 			artifacts?: readonly FalsimArtifact[];
 			error?: string;
+			startedAt?: number;
 			finishedAt?: number;
 		},
-	): void {
-		const values: Partial<typeof falsimRuns.$inferInsert> = {};
-		if (patch.state !== undefined) values.state = patch.state;
-		if (patch.progress !== undefined) {
-			values.progressJson = toJsonString(FalsimProgressSchema, patch.progress);
+	): boolean {
+		const existing = this.sql.db
+			.select({ state: falsimRuns.state })
+			.from(falsimRuns)
+			.where(eq(falsimRuns.id, id))
+			.get();
+		if (!existing || isTerminalFalsimState(existing.state)) {
+			return false;
 		}
-		if (patch.summaryJson !== undefined) values.summaryJson = patch.summaryJson;
-		if (patch.artifacts !== undefined) values.artifactsJson = serializeArtifacts(patch.artifacts);
-		if (patch.error !== undefined) values.error = patch.error;
-		if (patch.finishedAt !== undefined) values.finishedAt = patch.finishedAt;
-		this.sql.db.update(falsimRuns).set(values).where(eq(falsimRuns.id, id)).run();
+		const patch: Partial<typeof falsimRuns.$inferInsert> = {};
+		if (input.state !== undefined) patch.state = input.state;
+		if (input.progress !== undefined) {
+			patch.progressJson = toJsonString(FalsimProgressSchema, input.progress);
+		}
+		if (input.summaryJson !== undefined) patch.summaryJson = input.summaryJson;
+		if (input.artifacts !== undefined) patch.artifactsJson = serializeArtifacts(input.artifacts);
+		if (input.error !== undefined) patch.error = input.error;
+		if (input.startedAt !== undefined) patch.startedAt = input.startedAt;
+		if (input.finishedAt !== undefined) patch.finishedAt = input.finishedAt;
+		if (Object.keys(patch).length === 0) return true;
+		this.sql.db.update(falsimRuns).set(patch).where(eq(falsimRuns.id, id)).run();
+		return true;
 	}
 }
 
 export function protoEntriesToStored(entries: readonly FalsimRootfsEntry[]): StoredRootfsEntry[] {
-	return entries
+	return [...entries]
 		.map((e) => ({
-			path: e.path.replace(/^\/+/, "").replace(/^\.\//, ""),
+			path: e.path.replace(/^\/+/, ""),
 			sha256: e.sha256.toLowerCase(),
 			mode: e.mode,
 			size: Number(e.size),
 			symlink: e.symlink,
 			isDir: e.isDir,
 		}))
-		.filter((e) => e.path !== "" && e.path !== ".")
 		.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }

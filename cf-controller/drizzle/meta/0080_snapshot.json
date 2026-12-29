@@ -1,7 +1,7 @@
 {
 	"version": "6",
 	"dialect": "sqlite",
-	"id": "cba9c08d-53c2-4372-9f43-a8320693b0ed",
+	"id": "77382323-61af-493c-b1f5-5066809bb18f",
 	"prevId": "0bc54ae6-d7ae-4af4-8691-397da2c1b1fe",
 	"tables": {
 		"agent_changes": {
@@ -3528,22 +3528,22 @@
 				},
 				"tenant": {
 					"name": "tenant",
-					"type": "integer",
+					"type": "text",
 					"primaryKey": false,
 					"notNull": true,
 					"autoincrement": false,
-					"default": 0
+					"default": "'0'"
 				},
 				"cell": {
 					"name": "cell",
-					"type": "integer",
+					"type": "text",
 					"primaryKey": false,
 					"notNull": true,
 					"autoincrement": false
 				},
 				"version": {
 					"name": "version",
-					"type": "integer",
+					"type": "text",
 					"primaryKey": false,
 					"notNull": true,
 					"autoincrement": false
@@ -3555,6 +3555,22 @@
 					"notNull": true,
 					"autoincrement": false,
 					"default": 0
+				},
+				"size_mib": {
+					"name": "size_mib",
+					"type": "integer",
+					"primaryKey": false,
+					"notNull": true,
+					"autoincrement": false,
+					"default": 512
+				},
+				"image_format": {
+					"name": "image_format",
+					"type": "text",
+					"primaryKey": false,
+					"notNull": true,
+					"autoincrement": false,
+					"default": "'ext4'"
 				},
 				"root_hash": {
 					"name": "root_hash",
@@ -3628,6 +3644,11 @@
 				"falsim_rootfs_created": {
 					"name": "falsim_rootfs_created",
 					"columns": ["created_at"],
+					"isUnique": false
+				},
+				"falsim_rootfs_deleted": {
+					"name": "falsim_rootfs_deleted",
+					"columns": ["deleted_at"],
 					"isUnique": false
 				}
 			},

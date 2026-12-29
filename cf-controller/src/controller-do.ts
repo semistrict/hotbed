@@ -1255,6 +1255,19 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			add(r.tenant, r.cell);
 		}
 		for (const r of sql.exec(
+			"SELECT tenant, cell FROM falsim_rootfs_snapshots WHERE deleted_at IS NULL AND cell != '0'",
+		)) {
+			add(r.tenant, r.cell);
+		}
+		for (const r of sql.exec(
+			"SELECT spec_json FROM falsim_runs WHERE state IN ('queued', 'running', 'merging')",
+		)) {
+			if (typeof r.spec_json !== "string") continue;
+			for (const ref of this.store.falsim.referencedCellsForSpec(r.spec_json)) {
+				add(ref.tenant, ref.cell);
+			}
+		}
+		for (const r of sql.exec(
 			`SELECT json_extract(doc, '$.cladefsCell.tenant') AS tenant,
 			        json_extract(doc, '$.cladefsCell.cell') AS cell
 			 FROM node_state

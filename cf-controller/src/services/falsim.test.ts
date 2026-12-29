@@ -28,6 +28,20 @@ describe("falsim controller helpers", () => {
 		const diff = diffManifests(prev, next);
 		expect(diff.uploadPaths).toEqual(["bin/b", "bin/c", "lib/link"]);
 		expect(diff.deletePaths).toEqual(["etc/old"]);
+
+		// Type changes (file -> dir, dir -> file, file -> symlink) emit both delete and upload.
+		const typeChange = diffManifests(
+			[
+				{ path: "a", sha256: "1", mode: 0o644, size: 1, symlink: "", isDir: false },
+				{ path: "b", sha256: "", mode: 0o755, size: 0, symlink: "", isDir: true },
+			],
+			[
+				{ path: "a", sha256: "", mode: 0o755, size: 0, symlink: "", isDir: true },
+				{ path: "b", sha256: "2", mode: 0o644, size: 2, symlink: "", isDir: false },
+			],
+		);
+		expect(typeChange.deletePaths).toEqual(["a", "b"]);
+		expect(typeChange.uploadPaths).toEqual(["a", "b"]);
 	});
 
 	it("extracts unique cladefs-snap:// refs from cluster spec JSON and rejects invalid JSON", () => {

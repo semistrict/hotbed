@@ -2,10 +2,12 @@ CREATE TABLE `falsim_rootfs_snapshots` (
 	`id` text PRIMARY KEY NOT NULL,
 	`project` text NOT NULL,
 	`name` text NOT NULL,
-	`tenant` integer DEFAULT 0 NOT NULL,
-	`cell` integer NOT NULL,
-	`version` integer NOT NULL,
+	`tenant` text DEFAULT '0' NOT NULL,
+	`cell` text NOT NULL,
+	`version` text NOT NULL,
 	`size_bytes` integer DEFAULT 0 NOT NULL,
+	`size_mib` integer DEFAULT 512 NOT NULL,
+	`image_format` text DEFAULT 'ext4' NOT NULL,
 	`root_hash` text DEFAULT '' NOT NULL,
 	`manifest_sha256` text DEFAULT '' NOT NULL,
 	`manifest_json` text DEFAULT '[]' NOT NULL,
@@ -18,6 +20,7 @@ CREATE TABLE `falsim_rootfs_snapshots` (
 --> statement-breakpoint
 CREATE INDEX `falsim_rootfs_proj_name` ON `falsim_rootfs_snapshots` (`project`,`name`,`created_at`);--> statement-breakpoint
 CREATE INDEX `falsim_rootfs_created` ON `falsim_rootfs_snapshots` (`created_at`);--> statement-breakpoint
+CREATE INDEX `falsim_rootfs_deleted` ON `falsim_rootfs_snapshots` (`deleted_at`);--> statement-breakpoint
 CREATE TABLE `falsim_run_shards` (
 	`run_id` text NOT NULL,
 	`shard_index` integer NOT NULL,

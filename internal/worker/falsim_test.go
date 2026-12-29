@@ -117,6 +117,10 @@ func (f *fakeFalsimControllerClient) StartFalsimRun(_ context.Context, req *pb.S
 		ShardsRequested: max(req.GetShards(), int32(1)),
 		Progress:        &pb.FalsimProgress{Branches: 10, Passed: 10, Features: 42, Status: "done"},
 		SummaryJson:     `{"total_branches":10,"passed":10,"failed":0}`,
+		ArtifactToken:   "tok-bridge",
+		Artifacts: []*pb.FalsimArtifact{
+			{Name: "report.json", ContentType: "application/json", Path: "/falsim-artifacts/fsim-test01/report.json"},
+		},
 		Shards: []*pb.FalsimShard{
 			{ShardIndex: 0, ShardCount: 1, Hostname: "worker-1", State: "completed"},
 		},
@@ -315,6 +319,19 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 			if _, err := os.Stat(runDir); !os.IsNotExist(err) {
 				t.Fatalf("expected runDir %s wiped after completion", runDir)
 			}
+			// Completed shards must be retired from the active map so restarts & auto-upgrades are never blocked (#8033/#8034).
+			eng.mu.Lock()
+			activeShards := len(eng.falsimShards)
+			hold := eng.restartHoldLocked()
+			eng.mu.Unlock()
+			if activeShards != 0 || !hold.none() {
+				t.Fatalf("expected completed shard retired from active map; active=%d hold=%+v", activeShards, hold)
+			}
+			// 64-bit seed preservation in extractFalsimReportSummary (#8050).
+			sum64 := extractFalsimReportSummary([]byte(`{"seed":9007199254740993,"total_branches":1}`))
+			if !strings.Contains(sum64, "9007199254740993") {
+				t.Fatalf("expected exact 64-bit seed in summary, got %q", sum64)
+			}
 			return
 		}
 		if cur.GetState() == "failed" {
@@ -328,11 +345,23 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 func TestFalsimBridgePlanCommitAndExplore(t *testing.T) {
 	t.Parallel()
 	ctrlClient := &fakeFalsimControllerClient{}
+	artSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/falsim-artifacts/fsim-test01/report.json" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"total_branches":10,"passed":10,"failed":0,"full":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(artSrv.Close)
+
 	eng := &Engine{
 		cfg: EngineConfig{
-			Dir:          t.TempDir(),
-			Host:         "baremetal-1",
-			FalsimClient: ctrlClient,
+			Dir:              t.TempDir(),
+			Host:             "baremetal-1",
+			ControllerURL:    artSrv.URL,
+			FalsimClient:     ctrlClient,
+			FalsimHTTPClient: artSrv.Client(),
 			FalsimRootfsBuilder: func(_ context.Context, req *pb.WorkerCommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
 				return &pb.FalsimRootfsSnapshot{
 					Project:   req.GetProject(),
@@ -404,7 +433,25 @@ func TestFalsimBridgePlanCommitAndExplore(t *testing.T) {
 	if len(lines) < 2 {
 		t.Fatalf("expected >= 2 NDJSON lines (started + result), got %q", rawNDJSON)
 	}
-	if !strings.Contains(lines[0], `"type":"started"`) || !strings.Contains(lines[len(lines)-1], `"type":"result"`) {
+	if !strings.Contains(lines[0], `"type":"started"`) || !strings.Contains(lines[len(lines)-1], `"type":"result"`) || !strings.Contains(lines[len(lines)-1], `"full":true`) {
 		t.Fatalf("unexpected NDJSON stream:\n%s", rawNDJSON)
+	}
+
+	// 4. Reject duplicate multipart payload parts (#8044).
+	var dupMP bytes.Buffer
+	dmw := multipart.NewWriter(&dupMP)
+	_ = dmw.WriteField("meta", `{"name":"x","size_mib":512}`)
+	fw1, _ := dmw.CreateFormFile("tar", "a.tar")
+	_, _ = fw1.Write([]byte("a"))
+	fw2, _ := dmw.CreateFormFile("tar", "b.tar")
+	_, _ = fw2.Write([]byte("b"))
+	_ = dmw.Close()
+	dupResp, err := srv.Client().Post(srv.URL+"/rootfs/commit", dmw.FormDataContentType(), &dupMP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on duplicate tar part, got %d", dupResp.StatusCode)
 	}
 }

@@ -374,9 +374,15 @@ type Engine struct {
 	baseBuilds map[string]*pb.BaseBuildRecord
 	// baseDemands counts preparing workspaces per full recipe, guarded by mu.
 	baseDemands map[baseDemandKey]*baseDemand
-	// Managed L0 falsim artifacts and active L0 shards, guarded by mu.
-	falsimArt    falsimArtifacts
-	falsimShards map[string]*falsimShardState
+	// Managed L0 falsim artifacts, active shards/merges/rootfs ops, and bounded
+	// terminal status cache, guarded by mu.
+	falsimArt         falsimArtifacts
+	falsimShards      map[string]*falsimShardState
+	falsimDone        map[string]*pb.WorkerFalsimShardStatus
+	falsimDoneOrder   []string
+	falsimMerges      int
+	falsimRootfsOps   int
+	falsimAuxMemBytes int64
 	// resumed is the base builds the last restart left running, which
 	// NewEngine carries on once the engine is up.
 	resumed []resumedBaseBuild

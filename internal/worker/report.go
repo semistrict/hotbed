@@ -54,6 +54,11 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 		}
 		h.Resources.FalsimVersion = e.falsimVersionLocked()
 	}
+	if h.Resources != nil && e.falsimRootfsReadyLocked() {
+		if !slices.Contains(h.Resources.Capabilities, CapFalsimRootfs) {
+			h.Resources.Capabilities = append(h.Resources.Capabilities, CapFalsimRootfs)
+		}
+	}
 	if e.objectStore != nil {
 		h.ObjectStore = clone(e.objectStore)
 	}

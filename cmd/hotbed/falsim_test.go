@@ -198,7 +198,8 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 
 	vr := newCLIFakeVersionReader()
 	var nextCell atomic.Uint64
-	nextCell.Store(100)
+	// Use a cell ID > 2^53 to verify full uint64 fidelity through SQLite & JS BigInt (#8031).
+	nextCell.Store(9007199254740993)
 	imageHeader := []byte("CLADEFS-IMMUTABLE-EXT4-ROOTFS-MAGIC\x00")
 	runner := &cliFakeFalsimRunner{expectedHead: imageHeader}
 
@@ -246,8 +247,8 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 
 	var snap1 pb.FalsimRootfsSnapshot
 	c.ok(&snap1, "falsim", "rootfs", "sync", "-p", "test", "--name", "cladefs-base", "--dir", stageDir, "--size-mib", "256")
-	if !strings.HasPrefix(snap1.GetRootRef(), "cladefs-snap://fsnap-") || snap1.GetCell().GetCell() == 0 {
-		t.Fatalf("unexpected snap1: %+v", &snap1)
+	if !strings.HasPrefix(snap1.GetRootRef(), "cladefs-snap://fsnap-") || snap1.GetCell().GetCell() != 9007199254740994 {
+		t.Fatalf("unexpected snap1 (want full uint64 cell 9007199254740994): %+v", &snap1)
 	}
 	if commitCalls.Load() != 1 {
 		t.Fatalf("expected 1 worker commit for cold sync, got %d", commitCalls.Load())
@@ -276,7 +277,14 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 		t.Fatalf("expected incremental snap2 with base %s, got %+v", snap1.GetId(), &snap2)
 	}
 
-	// Raw image publish (.erofs backwards compatibility).
+	// Changing --size-mib must force a cold build (empty base_snapshot_id) instead of forking incompatible capacity (#8040).
+	var snapResized pb.FalsimRootfsSnapshot
+	c.ok(&snapResized, "falsim", "rootfs", "sync", "-p", "test", "--name", "cladefs-base", "--dir", stageDir, "--size-mib", "512")
+	if snapResized.GetBaseSnapshotId() != "" {
+		t.Fatalf("expected cold build with empty base_snapshot_id on size change, got %q", snapResized.GetBaseSnapshotId())
+	}
+
+	// Raw image publish (.erofs backwards compatibility, streamed via R2 payload_url).
 	rawImgPath := filepath.Join(t.TempDir(), "legacy.erofs")
 	if err := os.WriteFile(rawImgPath, append(slices.Clone(imageHeader), []byte("erofs-data")...), 0o644); err != nil {
 		t.Fatal(err)
@@ -290,8 +298,8 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 	// Show, ls, rm.
 	var shown pb.FalsimRootfsSnapshot
 	c.ok(&shown, "falsim", "rootfs", "show", "-p", "test", "cladefs-base")
-	if shown.GetId() != snap2.GetId() {
-		t.Fatalf("rootfs show latest = %s, want %s", shown.GetId(), snap2.GetId())
+	if shown.GetId() != snapResized.GetId() {
+		t.Fatalf("rootfs show latest = %s, want %s", shown.GetId(), snapResized.GetId())
 	}
 	var lsRootfs pb.ListFalsimRootfsResponse
 	c.ok(&lsRootfs, "falsim", "rootfs", "ls", "-p", "test")
@@ -392,6 +400,14 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(shardedRun.GetSummaryJson(), `"total_branches":200`) {
 		t.Fatalf("expected merged summary JSON, got %q", shardedRun.GetSummaryJson())
+	}
+
+	// Individual shard artifacts (e.g. shard-0-report.json) must be downloadable too (#8053).
+	shardDLPath := filepath.Join(outDir, "shard0.json")
+	var shardDL falsimDownloadResult
+	c.ok(&shardDL, "falsim", "download", shardedRun.GetId(), "shard-0-report.json", "-o", shardDLPath)
+	if shardDL.SizeBytes == 0 {
+		t.Fatalf("expected non-zero shard-0-report.json download, got %+v", shardDL)
 	}
 
 	// 4. Single deterministic `hotbed falsim run`.

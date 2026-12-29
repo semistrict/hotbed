@@ -13424,6 +13424,10 @@ message FalsimRootfsSnapshot {
   int32 file_count = 9;
   int64 created_at = 10;
   string created_by = 11;
+  // "ext4" (managed incremental ext4 cell), "erofs", or "raw-ext4".
+  string image_format = 12;
+  // Nominal cell capacity in MiB.
+  int32 size_mib = 13;
 }
 
 message PlanFalsimRootfsRequest {
@@ -13431,6 +13435,9 @@ message PlanFalsimRootfsRequest {
   string name = 2;
   int32 size_mib = 3;
   repeated FalsimRootfsEntry files = 4;
+  // Optional raw image format ("erofs" or "ext4") when requesting an R2 staging
+  // upload URL for a raw image publish.
+  string raw_image_format = 5;
 }
 
 message PlanFalsimRootfsResponse {
@@ -13446,6 +13453,10 @@ message PlanFalsimRootfsResponse {
   repeated string delete_paths = 6;
   // Deterministic SHA-256 digest of the canonical manifest.
   string manifest_sha256 = 7;
+  // Pre-signed R2 staging upload URL & token so large delta tars or raw images
+  // stream directly to R2 instead of crossing the 16 MiB unary worker tunnel.
+  string upload_url = 8;
+  string upload_token = 9;
 }
 
 message CommitFalsimRootfsRequest {
@@ -13460,14 +13471,17 @@ message CommitFalsimRootfsRequest {
   // via the in-VM bridge), it passes the resulting immutable cell directly.
   CladefsCell cell = 8;
   int64 size_bytes = 9;
-  // Optional inline tar payload (for small CLI/API commits routed through the
-  // controller to a worker when no local bridge is used).
+  // Optional inline tar payload (bounded to <= 4 MiB; larger payloads must use
+  // payload_url / payload_token from PlanFalsimRootfs).
   bytes tar_data = 10;
   // Optional raw image format ("ext4" or "erofs") when importing a raw image.
   string raw_image_format = 11;
   // Optional node preference when the controller delegates building to a worker.
   string node = 12;
   string arch = 13;
+  // Staged R2 payload URL and HMAC token (from PlanFalsimRootfs).
+  string payload_url = 14;
+  string payload_token = 15;
 }
 
 message WorkerCommitFalsimRootfsRequest {
@@ -13480,6 +13494,8 @@ message WorkerCommitFalsimRootfsRequest {
   bytes tar_data = 7;
   string raw_image_format = 8;
   uint64 fencing_token = 9;
+  string payload_url = 10;
+  string payload_token = 11;
 }
 
 message GetFalsimRootfsRequest {

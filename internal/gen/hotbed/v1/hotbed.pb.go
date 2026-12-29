@@ -64659,8 +64659,12 @@ type FalsimRootfsSnapshot struct {
 	FileCount      int32        `protobuf:"varint,9,opt,name=file_count,json=fileCount,proto3" json:"file_count,omitempty"`
 	CreatedAt      int64        `protobuf:"varint,10,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	CreatedBy      string       `protobuf:"bytes,11,opt,name=created_by,json=createdBy,proto3" json:"created_by,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// "ext4" (managed incremental ext4 cell), "erofs", or "raw-ext4".
+	ImageFormat string `protobuf:"bytes,12,opt,name=image_format,json=imageFormat,proto3" json:"image_format,omitempty"`
+	// Nominal cell capacity in MiB.
+	SizeMib       int32 `protobuf:"varint,13,opt,name=size_mib,json=sizeMib,proto3" json:"size_mib,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FalsimRootfsSnapshot) Reset() {
@@ -64770,14 +64774,31 @@ func (x *FalsimRootfsSnapshot) GetCreatedBy() string {
 	return ""
 }
 
+func (x *FalsimRootfsSnapshot) GetImageFormat() string {
+	if x != nil {
+		return x.ImageFormat
+	}
+	return ""
+}
+
+func (x *FalsimRootfsSnapshot) GetSizeMib() int32 {
+	if x != nil {
+		return x.SizeMib
+	}
+	return 0
+}
+
 type PlanFalsimRootfsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Project       string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	SizeMib       int32                  `protobuf:"varint,3,opt,name=size_mib,json=sizeMib,proto3" json:"size_mib,omitempty"`
-	Files         []*FalsimRootfsEntry   `protobuf:"bytes,4,rep,name=files,proto3" json:"files,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Project string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
+	Name    string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	SizeMib int32                  `protobuf:"varint,3,opt,name=size_mib,json=sizeMib,proto3" json:"size_mib,omitempty"`
+	Files   []*FalsimRootfsEntry   `protobuf:"bytes,4,rep,name=files,proto3" json:"files,omitempty"`
+	// Optional raw image format ("erofs" or "ext4") when requesting an R2 staging
+	// upload URL for a raw image publish.
+	RawImageFormat string `protobuf:"bytes,5,opt,name=raw_image_format,json=rawImageFormat,proto3" json:"raw_image_format,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PlanFalsimRootfsRequest) Reset() {
@@ -64838,6 +64859,13 @@ func (x *PlanFalsimRootfsRequest) GetFiles() []*FalsimRootfsEntry {
 	return nil
 }
 
+func (x *PlanFalsimRootfsRequest) GetRawImageFormat() string {
+	if x != nil {
+		return x.RawImageFormat
+	}
+	return ""
+}
+
 type PlanFalsimRootfsResponse struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	UpToDate bool                   `protobuf:"varint,1,opt,name=up_to_date,json=upToDate,proto3" json:"up_to_date,omitempty"`
@@ -64852,8 +64880,12 @@ type PlanFalsimRootfsResponse struct {
 	DeletePaths []string `protobuf:"bytes,6,rep,name=delete_paths,json=deletePaths,proto3" json:"delete_paths,omitempty"`
 	// Deterministic SHA-256 digest of the canonical manifest.
 	ManifestSha256 string `protobuf:"bytes,7,opt,name=manifest_sha256,json=manifestSha256,proto3" json:"manifest_sha256,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Pre-signed R2 staging upload URL & token so large delta tars or raw images
+	// stream directly to R2 instead of crossing the 16 MiB unary worker tunnel.
+	UploadUrl     string `protobuf:"bytes,8,opt,name=upload_url,json=uploadUrl,proto3" json:"upload_url,omitempty"`
+	UploadToken   string `protobuf:"bytes,9,opt,name=upload_token,json=uploadToken,proto3" json:"upload_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PlanFalsimRootfsResponse) Reset() {
@@ -64935,6 +64967,20 @@ func (x *PlanFalsimRootfsResponse) GetManifestSha256() string {
 	return ""
 }
 
+func (x *PlanFalsimRootfsResponse) GetUploadUrl() string {
+	if x != nil {
+		return x.UploadUrl
+	}
+	return ""
+}
+
+func (x *PlanFalsimRootfsResponse) GetUploadToken() string {
+	if x != nil {
+		return x.UploadToken
+	}
+	return ""
+}
+
 type CommitFalsimRootfsRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Project        string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
@@ -64948,14 +64994,17 @@ type CommitFalsimRootfsRequest struct {
 	// via the in-VM bridge), it passes the resulting immutable cell directly.
 	Cell      *CladefsCell `protobuf:"bytes,8,opt,name=cell,proto3" json:"cell,omitempty"`
 	SizeBytes int64        `protobuf:"varint,9,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
-	// Optional inline tar payload (for small CLI/API commits routed through the
-	// controller to a worker when no local bridge is used).
+	// Optional inline tar payload (bounded to <= 4 MiB; larger payloads must use
+	// payload_url / payload_token from PlanFalsimRootfs).
 	TarData []byte `protobuf:"bytes,10,opt,name=tar_data,json=tarData,proto3" json:"tar_data,omitempty"`
 	// Optional raw image format ("ext4" or "erofs") when importing a raw image.
 	RawImageFormat string `protobuf:"bytes,11,opt,name=raw_image_format,json=rawImageFormat,proto3" json:"raw_image_format,omitempty"`
 	// Optional node preference when the controller delegates building to a worker.
-	Node          string `protobuf:"bytes,12,opt,name=node,proto3" json:"node,omitempty"`
-	Arch          string `protobuf:"bytes,13,opt,name=arch,proto3" json:"arch,omitempty"`
+	Node string `protobuf:"bytes,12,opt,name=node,proto3" json:"node,omitempty"`
+	Arch string `protobuf:"bytes,13,opt,name=arch,proto3" json:"arch,omitempty"`
+	// Staged R2 payload URL and HMAC token (from PlanFalsimRootfs).
+	PayloadUrl    string `protobuf:"bytes,14,opt,name=payload_url,json=payloadUrl,proto3" json:"payload_url,omitempty"`
+	PayloadToken  string `protobuf:"bytes,15,opt,name=payload_token,json=payloadToken,proto3" json:"payload_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -65081,6 +65130,20 @@ func (x *CommitFalsimRootfsRequest) GetArch() string {
 	return ""
 }
 
+func (x *CommitFalsimRootfsRequest) GetPayloadUrl() string {
+	if x != nil {
+		return x.PayloadUrl
+	}
+	return ""
+}
+
+func (x *CommitFalsimRootfsRequest) GetPayloadToken() string {
+	if x != nil {
+		return x.PayloadToken
+	}
+	return ""
+}
+
 type WorkerCommitFalsimRootfsRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Project        string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
@@ -65092,6 +65155,8 @@ type WorkerCommitFalsimRootfsRequest struct {
 	TarData        []byte                 `protobuf:"bytes,7,opt,name=tar_data,json=tarData,proto3" json:"tar_data,omitempty"`
 	RawImageFormat string                 `protobuf:"bytes,8,opt,name=raw_image_format,json=rawImageFormat,proto3" json:"raw_image_format,omitempty"`
 	FencingToken   uint64                 `protobuf:"varint,9,opt,name=fencing_token,json=fencingToken,proto3" json:"fencing_token,omitempty"`
+	PayloadUrl     string                 `protobuf:"bytes,10,opt,name=payload_url,json=payloadUrl,proto3" json:"payload_url,omitempty"`
+	PayloadToken   string                 `protobuf:"bytes,11,opt,name=payload_token,json=payloadToken,proto3" json:"payload_token,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -65187,6 +65252,20 @@ func (x *WorkerCommitFalsimRootfsRequest) GetFencingToken() uint64 {
 		return x.FencingToken
 	}
 	return 0
+}
+
+func (x *WorkerCommitFalsimRootfsRequest) GetPayloadUrl() string {
+	if x != nil {
+		return x.PayloadUrl
+	}
+	return ""
+}
+
+func (x *WorkerCommitFalsimRootfsRequest) GetPayloadToken() string {
+	if x != nil {
+		return x.PayloadToken
+	}
+	return ""
 }
 
 type GetFalsimRootfsRequest struct {
@@ -73334,7 +73413,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04mode\x18\x03 \x01(\rR\x04mode\x12\x12\n" +
 	"\x04size\x18\x04 \x01(\x03R\x04size\x12\x18\n" +
 	"\asymlink\x18\x05 \x01(\tR\asymlink\x12\x15\n" +
-	"\x06is_dir\x18\x06 \x01(\bR\x05isDir\"\xde\x02\n" +
+	"\x06is_dir\x18\x06 \x01(\bR\x05isDir\"\x9c\x03\n" +
 	"\x14FalsimRootfsSnapshot\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\aproject\x18\x02 \x01(\tR\aproject\x12\x12\n" +
@@ -73351,12 +73430,15 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"created_at\x18\n" +
 	" \x01(\x03R\tcreatedAt\x12\x1d\n" +
 	"\n" +
-	"created_by\x18\v \x01(\tR\tcreatedBy\"\x96\x01\n" +
+	"created_by\x18\v \x01(\tR\tcreatedBy\x12!\n" +
+	"\fimage_format\x18\f \x01(\tR\vimageFormat\x12\x19\n" +
+	"\bsize_mib\x18\r \x01(\x05R\asizeMib\"\xc0\x01\n" +
 	"\x17PlanFalsimRootfsRequest\x12\x18\n" +
 	"\aproject\x18\x01 \x01(\tR\aproject\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n" +
 	"\bsize_mib\x18\x03 \x01(\x05R\asizeMib\x122\n" +
-	"\x05files\x18\x04 \x03(\v2\x1c.hotbed.v1.FalsimRootfsEntryR\x05files\"\xc3\x02\n" +
+	"\x05files\x18\x04 \x03(\v2\x1c.hotbed.v1.FalsimRootfsEntryR\x05files\x12(\n" +
+	"\x10raw_image_format\x18\x05 \x01(\tR\x0erawImageFormat\"\x85\x03\n" +
 	"\x18PlanFalsimRootfsResponse\x12\x1c\n" +
 	"\n" +
 	"up_to_date\x18\x01 \x01(\bR\bupToDate\x12;\n" +
@@ -73365,7 +73447,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tbase_cell\x18\x04 \x01(\v2\x16.hotbed.v1.CladefsCellR\bbaseCell\x12!\n" +
 	"\fupload_paths\x18\x05 \x03(\tR\vuploadPaths\x12!\n" +
 	"\fdelete_paths\x18\x06 \x03(\tR\vdeletePaths\x12'\n" +
-	"\x0fmanifest_sha256\x18\a \x01(\tR\x0emanifestSha256\"\xc6\x03\n" +
+	"\x0fmanifest_sha256\x18\a \x01(\tR\x0emanifestSha256\x12\x1d\n" +
+	"\n" +
+	"upload_url\x18\b \x01(\tR\tuploadUrl\x12!\n" +
+	"\fupload_token\x18\t \x01(\tR\vuploadToken\"\x8c\x04\n" +
 	"\x19CommitFalsimRootfsRequest\x12\x18\n" +
 	"\aproject\x18\x01 \x01(\tR\aproject\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n" +
@@ -73381,7 +73466,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	" \x01(\fR\atarData\x12(\n" +
 	"\x10raw_image_format\x18\v \x01(\tR\x0erawImageFormat\x12\x12\n" +
 	"\x04node\x18\f \x01(\tR\x04node\x12\x12\n" +
-	"\x04arch\x18\r \x01(\tR\x04arch\"\xd6\x02\n" +
+	"\x04arch\x18\r \x01(\tR\x04arch\x12\x1f\n" +
+	"\vpayload_url\x18\x0e \x01(\tR\n" +
+	"payloadUrl\x12#\n" +
+	"\rpayload_token\x18\x0f \x01(\tR\fpayloadToken\"\x9c\x03\n" +
 	"\x1fWorkerCommitFalsimRootfsRequest\x12\x18\n" +
 	"\aproject\x18\x01 \x01(\tR\aproject\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n" +
@@ -73391,7 +73479,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fdelete_paths\x18\x06 \x03(\tR\vdeletePaths\x12\x19\n" +
 	"\btar_data\x18\a \x01(\fR\atarData\x12(\n" +
 	"\x10raw_image_format\x18\b \x01(\tR\x0erawImageFormat\x12#\n" +
-	"\rfencing_token\x18\t \x01(\x04R\ffencingToken\"V\n" +
+	"\rfencing_token\x18\t \x01(\x04R\ffencingToken\x12\x1f\n" +
+	"\vpayload_url\x18\n" +
+	" \x01(\tR\n" +
+	"payloadUrl\x12#\n" +
+	"\rpayload_token\x18\v \x01(\tR\fpayloadToken\"V\n" +
 	"\x16GetFalsimRootfsRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\aproject\x18\x02 \x01(\tR\aproject\x12\x12\n" +

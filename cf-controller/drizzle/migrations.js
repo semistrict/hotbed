@@ -79,7 +79,7 @@ import m0076 from "./0076_flimsy_bromley.sql";
 import m0077 from "./0077_pale_wild_child.sql";
 import m0078 from "./0078_classy_skullbuster.sql";
 import m0079 from "./0079_true_raza.sql";
-import m0080 from "./0080_majestic_cannonball.sql";
+import m0080 from "./0080_natural_night_nurse.sql";
 
 export default {
 	journal,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -255,6 +256,38 @@ func (s *ArtifactStore) ActivePath(kind artifactKind, arch string) string {
 		return ""
 	}
 	return p
+}
+
+var (
+	artifactFalsimOverride       = artifactKind{dir: "falsim-overrides", filename: "falsim", mode: 0o755}
+	artifactFalsimKernelOverride = artifactKind{dir: "falsim-kernel-overrides", filename: "vmlinux", mode: 0o644}
+	artifactFalsimInitrdOverride = artifactKind{dir: "falsim-initrd-overrides", filename: "initrd", mode: 0o644}
+)
+
+// EnsureFalsimOverride stages a per-run falsim binary override in an isolated
+// directory so overrides never prune or evict the active managed binary.
+func (s *ArtifactStore) EnsureFalsimOverride(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactFalsimOverride, arch, art)
+}
+
+func (s *ArtifactStore) EnsureFalsimKernelOverride(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactFalsimKernelOverride, arch, art)
+}
+
+func (s *ArtifactStore) EnsureFalsimInitrdOverride(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactFalsimInitrdOverride, arch, art)
+}
+
+// ClearActivePath removes the persisted active-path marker for kind/arch.
+func (s *ArtifactStore) ClearActivePath(kind artifactKind, arch string) error {
+	if s == nil || s.WorkerDir == "" || arch == "" {
+		return nil
+	}
+	err := os.Remove(s.activeKindMarker(kind, arch))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // SaveActivePath persists path as the currently active managed artifact for kind/arch.

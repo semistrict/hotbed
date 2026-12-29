@@ -154,9 +154,12 @@ func (c *falsimRunCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return nil, err
 	}
 	if c.ReportOut != "" {
-		if err := c.downloadRunArtifactIfPresent(ctx, d, run, "report.json", c.ReportOut); err != nil {
+		if err := c.downloadRunArtifact(ctx, d, run, "report.json", c.ReportOut, run.GetState() == "completed"); err != nil {
 			return nil, err
 		}
+	}
+	if err := falsimTerminalError(run); err != nil {
+		return nil, err
 	}
 	return run, nil
 }
@@ -259,20 +262,25 @@ func (c *falsimExploreCmd) executeFalsimRun(ctx context.Context, d deps, kind st
 	if err != nil {
 		return nil, err
 	}
+	completed := run.GetState() == "completed"
 	if c.ReportOut != "" {
-		if err := c.downloadRunArtifactIfPresent(ctx, d, run, "report.json", c.ReportOut); err != nil {
+		if err := c.downloadRunArtifact(ctx, d, run, "report.json", c.ReportOut, completed); err != nil {
 			return nil, err
 		}
 	}
 	if c.ReportHTML != "" {
-		if err := c.downloadRunArtifactIfPresent(ctx, d, run, "report.html", c.ReportHTML); err != nil {
+		if err := c.downloadRunArtifact(ctx, d, run, "report.html", c.ReportHTML, completed); err != nil {
 			return nil, err
 		}
 	}
 	if c.ReproOut != "" {
-		if err := c.downloadRunArtifactIfPresent(ctx, d, run, "repro.json", c.ReproOut); err != nil {
+		// repro.json is only produced when a failure was discovered, so optional on pass.
+		if err := c.downloadRunArtifact(ctx, d, run, "repro.json", c.ReproOut, false); err != nil {
 			return nil, err
 		}
+	}
+	if err := falsimTerminalError(run); err != nil {
+		return nil, err
 	}
 	return run, nil
 }
@@ -365,15 +373,47 @@ func (c *falsimCommonFlags) waitFalsimRun(ctx context.Context, cl clients, d dep
 	}
 }
 
-func (c *falsimCommonFlags) downloadRunArtifactIfPresent(ctx context.Context, d deps, run *pb.FalsimRun, name, dst string) error {
-	var found *pb.FalsimArtifact
+func falsimTerminalError(run *pb.FalsimRun) error {
+	switch run.GetState() {
+	case "failed":
+		msg := run.GetError()
+		if msg == "" {
+			msg = "falsim run failed"
+		}
+		return api.Errorf(api.CodeInternal, "falsim run %s failed: %s", run.GetId(), msg)
+	case "cancelled":
+		msg := run.GetError()
+		if msg == "" {
+			msg = "cancelled"
+		}
+		return api.Errorf(api.CodeCommandStopped, "falsim run %s cancelled: %s", run.GetId(), msg)
+	default:
+		return nil
+	}
+}
+
+func findRunArtifact(run *pb.FalsimRun, name string) *pb.FalsimArtifact {
 	for _, a := range run.GetArtifacts() {
 		if a.GetName() == name {
-			found = a
-			break
+			return a
 		}
 	}
+	for _, s := range run.GetShards() {
+		for _, a := range s.GetArtifacts() {
+			if a.GetName() == name {
+				return a
+			}
+		}
+	}
+	return nil
+}
+
+func (c *falsimCommonFlags) downloadRunArtifact(ctx context.Context, d deps, run *pb.FalsimRun, name, dst string, required bool) error {
+	found := findRunArtifact(run, name)
 	if found == nil {
+		if required {
+			return api.Errorf(api.CodeNotFound, "completed falsim run %s did not produce requested artifact %q", run.GetId(), name)
+		}
 		return nil
 	}
 	_, err := c.downloadFalsimArtifact(ctx, d, run, found, dst)
@@ -501,13 +541,7 @@ func (c *falsimDownloadCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var art *pb.FalsimArtifact
-	for _, a := range run.GetArtifacts() {
-		if a.GetName() == c.Name {
-			art = a
-			break
-		}
-	}
+	art := findRunArtifact(run, c.Name)
 	if art == nil {
 		return nil, api.Errorf(api.CodeNotFound, "run %s has no artifact %q", c.ID, c.Name)
 	}
@@ -562,7 +596,7 @@ func (c *falsimRootfsSyncCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return cl.falsim.CommitFalsimRootfs(ctx, &pb.CommitFalsimRootfsRequest{
+	commitReq := &pb.CommitFalsimRootfsRequest{
 		Project:        c.Project,
 		Name:           c.Name,
 		SizeMib:        c.SizeMiB,
@@ -570,10 +604,20 @@ func (c *falsimRootfsSyncCmd) Exec(ctx context.Context, d deps) (any, error) {
 		Files:          entries,
 		DeletePaths:    plan.GetDeletePaths(),
 		ManifestSha256: plan.GetManifestSha256(),
-		TarData:        tarBytes,
 		Arch:           c.Arch,
 		Node:           c.Node,
-	})
+	}
+	const maxInlineTar = 4 << 20
+	if len(tarBytes) > 0 && (len(tarBytes) > maxInlineTar || plan.GetUploadUrl() != "") && plan.GetUploadUrl() != "" {
+		if err := c.uploadStagedRootfsPayload(ctx, d, plan.GetUploadUrl(), plan.GetUploadToken(), bytes.NewReader(tarBytes), int64(len(tarBytes))); err != nil {
+			return nil, err
+		}
+		commitReq.PayloadUrl = plan.GetUploadUrl()
+		commitReq.PayloadToken = plan.GetUploadToken()
+	} else {
+		commitReq.TarData = tarBytes
+	}
+	return cl.falsim.CommitFalsimRootfs(ctx, commitReq)
 }
 
 type falsimRootfsPublishCmd struct {
@@ -591,10 +635,21 @@ func (c *falsimRootfsPublishCmd) Exec(ctx context.Context, d deps) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(c.Image)
+	f, err := os.Open(c.Image)
 	if err != nil {
-		return nil, api.Errorf(api.CodeInvalidArgs, "read --image %q: %v", c.Image, err)
+		return nil, api.Errorf(api.CodeInvalidArgs, "open --image %q: %v", c.Image, err)
 	}
+	defer f.Close()
+	h := sha256.New()
+	sizeBytes, err := io.Copy(h, f)
+	if err != nil {
+		return nil, api.Errorf(api.CodeInvalidArgs, "hash --image %q: %v", c.Image, err)
+	}
+	digest := hex.EncodeToString(h.Sum(nil))
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+
 	format := strings.ToLower(strings.TrimSpace(c.Format))
 	if format == "" {
 		switch strings.ToLower(filepath.Ext(c.Image)) {
@@ -606,17 +661,66 @@ func (c *falsimRootfsPublishCmd) Exec(ctx context.Context, d deps) (any, error) 
 			format = "erofs"
 		}
 	}
-	sum := sha256.Sum256(raw)
-	return cl.falsim.CommitFalsimRootfs(ctx, &pb.CommitFalsimRootfsRequest{
+
+	// Request a staged R2 upload URL so large raw images stream straight to R2
+	// instead of crossing the 16 MiB worker WebSocket tunnel.
+	plan, err := cl.falsim.PlanFalsimRootfs(ctx, &pb.PlanFalsimRootfsRequest{
 		Project:        c.Project,
 		Name:           c.Name,
-		ManifestSha256: hex.EncodeToString(sum[:]),
-		TarData:        raw,
 		RawImageFormat: format,
-		SizeBytes:      int64(len(raw)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	commitReq := &pb.CommitFalsimRootfsRequest{
+		Project:        c.Project,
+		Name:           c.Name,
+		ManifestSha256: digest,
+		RawImageFormat: format,
+		SizeBytes:      sizeBytes,
 		Arch:           c.Arch,
 		Node:           c.Node,
-	})
+	}
+	if plan.GetUploadUrl() != "" {
+		if err := c.uploadStagedRootfsPayload(ctx, d, plan.GetUploadUrl(), plan.GetUploadToken(), f, sizeBytes); err != nil {
+			return nil, err
+		}
+		commitReq.PayloadUrl = plan.GetUploadUrl()
+		commitReq.PayloadToken = plan.GetUploadToken()
+	} else {
+		raw, rerr := io.ReadAll(f)
+		if rerr != nil {
+			return nil, rerr
+		}
+		commitReq.TarData = raw
+	}
+	return cl.falsim.CommitFalsimRootfs(ctx, commitReq)
+}
+
+func (f controllerClient) uploadStagedRootfsPayload(ctx context.Context, d deps, uploadURL, token string, body io.Reader, contentLength int64) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, body)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = contentLength
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	hc := d.stream
+	if hc == nil {
+		hc = d.http
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return api.Errorf(api.CodeInternal, "PUT %s: %s (%s)", uploadURL, resp.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
 }
 
 type falsimRootfsShowCmd struct {
@@ -683,8 +787,10 @@ func loadSpecJSON(ctx context.Context, cl clients, d deps, specPath, project, ro
 	if err != nil {
 		return "", api.Errorf(api.CodeInvalidArgs, "read --spec %q: %v", specPath, err)
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var spec map[string]any
-	if err := json.Unmarshal(raw, &spec); err != nil {
+	if err := dec.Decode(&spec); err != nil {
 		return "", api.Errorf(api.CodeInvalidArgs, "parse --spec JSON: %v", err)
 	}
 	if rootSnapshot != "" {
@@ -728,12 +834,16 @@ func loadBaseOptions(d deps, file, inline string) (map[string]any, error) {
 		if err != nil {
 			return nil, api.Errorf(api.CodeInvalidArgs, "read --options-file: %v", err)
 		}
-		if err := json.Unmarshal(raw, &opts); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&opts); err != nil {
 			return nil, api.Errorf(api.CodeInvalidArgs, "parse --options-file JSON: %v", err)
 		}
 	}
 	if inline != "" {
-		if err := json.Unmarshal([]byte(inline), &opts); err != nil {
+		dec := json.NewDecoder(strings.NewReader(inline))
+		dec.UseNumber()
+		if err := dec.Decode(&opts); err != nil {
 			return nil, api.Errorf(api.CodeInvalidArgs, "parse --options-json: %v", err)
 		}
 	}
@@ -777,6 +887,20 @@ func parseFalsimOverrides(binSpec, kernelSpec, initrdSpec string) (*pb.FalsimArt
 	}, nil
 }
 
+func posixModeBits(m os.FileMode) uint32 {
+	out := uint32(m.Perm())
+	if m&os.ModeSetuid != 0 {
+		out |= 0o4000
+	}
+	if m&os.ModeSetgid != 0 {
+		out |= 0o2000
+	}
+	if m&os.ModeSticky != 0 {
+		out |= 0o1000
+	}
+	return out
+}
+
 func scanRootfsDir(dir string) ([]*pb.FalsimRootfsEntry, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -799,7 +923,7 @@ func scanRootfsDir(dir string) ([]*pb.FalsimRootfsEntry, error) {
 		if err != nil {
 			return err
 		}
-		mode := uint32(fi.Mode().Perm())
+		mode := posixModeBits(fi.Mode())
 		switch {
 		case fi.Mode()&os.ModeSymlink != 0:
 			target, err := os.Readlink(p)

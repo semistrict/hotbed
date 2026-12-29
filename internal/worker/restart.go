@@ -47,6 +47,7 @@ type restartHold struct {
 	releases   int // workspaces currently tearing down in ReleaseWorkspace
 	syncs      int // workspaces checking out a sync, which a restart leaves unknown
 	system     int // system upgrades or cladefsd secret syncs under way
+	falsim     int // active L0 falsim shards, merges, or rootfs cell builds
 }
 
 func (h restartHold) none() bool {
@@ -59,7 +60,7 @@ func (h restartHold) onlyTransfers() bool {
 
 func (h restartHold) attrs() []any {
 	return []any{"transfers", h.transfers, "bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
-		"captures", h.captures, "snapshots", h.snapshots, "retiring", h.retiring, "migrations", h.migrations, "releases", h.releases, "syncs", h.syncs, "system", h.system}
+		"captures", h.captures, "snapshots", h.snapshots, "retiring", h.retiring, "migrations", h.migrations, "releases", h.releases, "syncs", h.syncs, "system", h.system, "falsim", h.falsim}
 }
 
 // restartHold is the work a restart would cut short now.
@@ -85,6 +86,7 @@ func (e *Engine) restartHoldLocked() restartHold {
 		}
 	}
 	h.system = e.systemUpgradeRuns
+	h.falsim = len(e.falsimShards) + e.falsimMerges + e.falsimRootfsOps
 	if (e.systemUpgrading || e.systemSyncing || e.cladefsSyncing) && h.system == 0 {
 		// Hold worker restarts across multi-phase system upgrades (e.g.
 		// --wipe-data between Phase 1 stopOnly and Phase 3 restart), background
@@ -259,6 +261,7 @@ func (e *Engine) activityLocked() activity {
 			a.captures++
 		}
 	}
+	a.commands += len(e.falsimShards) + e.falsimMerges + e.falsimRootfsOps
 	return a
 }
 

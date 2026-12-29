@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cladefs"
@@ -20,10 +22,13 @@ import (
 )
 
 const (
-	defaultFalsimRootfsMiB = 512
-	minFalsimRootfsMiB     = 64
-	maxFalsimRootfsMiB     = 8192
-	rootfsHelperDiskTag    = "rootfs"
+	defaultFalsimRootfsMiB        = 512
+	minFalsimRootfsMiB            = 64
+	maxFalsimRootfsMiB            = 8192
+	maxFalsimRootfsPayloadBytes   = 2 << 30
+	rootfsHelperDiskTag           = "rootfs"
+	rootfsHelperMemReserveBytes   = 1 << 30
+	rootfsCleanupTimeout          = 30 * time.Second
 )
 
 // CommitWorkerFalsimRootfs builds or incrementally updates a dedicated CladeFS
@@ -41,12 +46,49 @@ const (
 //     syncs only the dirty extents to R2 via MakeVersionAndSync, and drops the
 //     local copy.
 func (e *Engine) CommitWorkerFalsimRootfs(ctx context.Context, req *pb.WorkerCommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
+	return e.commitWorkerFalsimRootfsFile(ctx, req, "")
+}
+
+// commitWorkerFalsimRootfsFile runs CommitWorkerFalsimRootfs using an already-staged
+// payload file on disk (when non-empty, e.g. streamed from the in-VM bridge) to avoid
+// buffering gigabyte images in worker memory.
+func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.WorkerCommitFalsimRootfsRequest, stagedFile string) (*pb.FalsimRootfsSnapshot, error) {
 	if req == nil {
 		return nil, api.Errorf(api.CodeInvalidArgs, "request is required")
 	}
+
+	e.mu.Lock()
+	e.falsimRootfsOps++
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		e.falsimRootfsOps--
+		e.mu.Unlock()
+	}()
+
 	if e.cfg.FalsimRootfsBuilder != nil {
+		// In tests/hooks with payload_url, materialize payload if tar_data is empty.
+		if len(req.GetTarData()) == 0 && strings.TrimSpace(req.GetPayloadUrl()) != "" {
+			data, err := e.downloadFalsimPayloadBytes(ctx, req.GetPayloadUrl(), req.GetPayloadToken())
+			if err != nil {
+				return nil, fmt.Errorf("download staged rootfs payload: %w", err)
+			}
+			cp := clone(req)
+			cp.TarData = data
+			return e.cfg.FalsimRootfsBuilder(ctx, cp)
+		}
+		if len(req.GetTarData()) == 0 && stagedFile != "" {
+			data, err := os.ReadFile(stagedFile)
+			if err != nil {
+				return nil, fmt.Errorf("read staged rootfs file: %w", err)
+			}
+			cp := clone(req)
+			cp.TarData = data
+			return e.cfg.FalsimRootfsBuilder(ctx, cp)
+		}
 		return e.cfg.FalsimRootfsBuilder(ctx, req)
 	}
+
 	b := e.cladefs()
 	if b == nil || b.currentStore() == nil {
 		return nil, api.Errorf(api.CodePlatformNotSupported, "cladefs backend is required to build CladeFS rootfs snapshots")
@@ -62,57 +104,82 @@ func (e *Engine) CommitWorkerFalsimRootfs(ctx context.Context, req *pb.WorkerCom
 	}
 	capBytes := uint64(sizeMiB) << 20
 
+	// Stage payload onto disk (either from stagedFile, streaming HTTP GET of
+	// payload_url, or inline tar_data) so cladefsd/helper VM read from disk
+	// without holding large images in RAM.
+	payloadPath := stagedFile
+	var payloadSize int64
+	if payloadPath != "" {
+		fi, serr := os.Stat(payloadPath)
+		if serr != nil {
+			return nil, fmt.Errorf("stat staged rootfs payload: %w", serr)
+		}
+		payloadSize = fi.Size()
+	} else if strings.TrimSpace(req.GetPayloadUrl()) != "" {
+		tmpPath, n, derr := e.downloadFalsimPayloadToFile(ctx, st.PickRoot(), req.GetPayloadUrl(), req.GetPayloadToken())
+		if derr != nil {
+			return nil, fmt.Errorf("download staged rootfs payload: %w", derr)
+		}
+		payloadPath = tmpPath
+		payloadSize = n
+		defer func() { _ = os.Remove(tmpPath) }()
+	} else if len(req.GetTarData()) > 0 {
+		f, cerr := os.CreateTemp(st.PickRoot(), ".falsim-rootfs-in-*")
+		if cerr != nil {
+			return nil, fmt.Errorf("create rootfs staging file: %w", cerr)
+		}
+		tmpPath := f.Name()
+		defer func() { _ = os.Remove(tmpPath) }()
+		if _, werr := f.Write(req.GetTarData()); werr != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("stage rootfs payload: %w", werr)
+		}
+		if cerr := f.Close(); cerr != nil {
+			return nil, cerr
+		}
+		payloadPath = tmpPath
+		payloadSize = int64(len(req.GetTarData()))
+	}
+
+	cleanupCell := func(op string, fn func(context.Context) error) {
+		cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), rootfsCleanupTimeout)
+		defer ccancel()
+		if cerr := fn(cctx); cerr != nil {
+			slog.Warn("falsim rootfs cell cleanup failed", "op", op, "err", cerr)
+		}
+	}
+
 	var cellRef cladefs.CellRef
 	var err error
 
 	switch {
 	case strings.TrimSpace(req.GetRawImageFormat()) != "":
-		// Plain .erofs or raw .ext4 image import.
-		stagingDir := st.PickRoot()
-		f, cerr := os.CreateTemp(stagingDir, ".falsim-rootfs-raw-*")
-		if cerr != nil {
-			return nil, fmt.Errorf("create raw rootfs staging file: %w", cerr)
+		if payloadPath == "" {
+			return nil, api.Errorf(api.CodeInvalidArgs, "raw image publish requires payload_url or tar_data")
 		}
-		stagingPath := f.Name()
-		defer func() { _ = os.Remove(stagingPath) }()
-		if _, werr := f.Write(req.GetTarData()); werr != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("stage raw rootfs image: %w", werr)
-		}
-		if cerr := f.Close(); cerr != nil {
-			return nil, cerr
-		}
-		imgSize := uint64(len(req.GetTarData()))
+		imgSize := uint64(payloadSize)
 		if imgSize > capBytes {
 			capBytes = (imgSize + (1<<20) - 1) &^ ((1 << 20) - 1)
 		}
-		cellRef, err = st.ImportRawImage(ctx, stagingPath, capBytes)
+		cellRef, err = st.ImportRawImage(ctx, payloadPath, capBytes)
 		if err != nil {
 			return nil, fmt.Errorf("import raw rootfs image into cladefs: %w", err)
 		}
-		_ = st.DropCell(ctx, cellRef.Tenant, cellRef.Cell)
+		cleanupCell("drop-raw-cell", func(cctx context.Context) error {
+			return st.DropCell(cctx, cellRef.Tenant, cellRef.Cell)
+		})
 
 	case req.GetBaseCell() == nil || req.GetBaseCell().GetCell() == 0 || req.GetBaseCell().GetVersion() == 0:
-		// Cold ext4 cell build from full tar archive.
-		stagingDir := st.PickRoot()
-		f, cerr := os.CreateTemp(stagingDir, ".falsim-rootfs-tar-*")
-		if cerr != nil {
-			return nil, fmt.Errorf("create tar rootfs staging file: %w", cerr)
+		if payloadPath == "" {
+			return nil, api.Errorf(api.CodeInvalidArgs, "cold rootfs build requires tar payload")
 		}
-		stagingPath := f.Name()
-		defer func() { _ = os.Remove(stagingPath) }()
-		if _, werr := f.Write(req.GetTarData()); werr != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("stage tar rootfs: %w", werr)
-		}
-		if cerr := f.Close(); cerr != nil {
-			return nil, cerr
-		}
-		cellRef, err = st.ImportImage(ctx, stagingPath, capBytes)
+		cellRef, err = st.ImportImage(ctx, payloadPath, capBytes)
 		if err != nil {
 			return nil, fmt.Errorf("import ext4 rootfs tar into cladefs: %w", err)
 		}
-		_ = st.DropCell(ctx, cellRef.Tenant, cellRef.Cell)
+		cleanupCell("drop-cold-cell", func(cctx context.Context) error {
+			return st.DropCell(cctx, cellRef.Tenant, cellRef.Cell)
+		})
 
 	default:
 		// Incremental ext4 update: fork previous immutable version, apply delta
@@ -120,6 +187,11 @@ func (e *Engine) CommitWorkerFalsimRootfs(ctx context.Context, req *pb.WorkerCom
 		if e.cfg.VM == nil {
 			return nil, api.Errorf(api.CodePlatformNotSupported, "VM backend is required for incremental CladeFS ext4 rootfs updates")
 		}
+		if err := e.reserveFalsimAuxMem(rootfsHelperMemReserveBytes); err != nil {
+			return nil, err
+		}
+		defer e.releaseFalsimAuxMem(rootfsHelperMemReserveBytes)
+
 		base := req.GetBaseCell()
 		baseRef := cladefs.CellRef{
 			Tenant:  base.GetTenant(),
@@ -132,7 +204,9 @@ func (e *Engine) CommitWorkerFalsimRootfs(ctx context.Context, req *pb.WorkerCom
 		}
 		if tok := req.GetFencingToken(); tok > 0 {
 			if perr := st.PlaceCell(ctx, target.Tenant, target.Cell, tok); perr != nil {
-				_ = st.DeleteCell(ctx, target.Tenant, target.Cell)
+				cleanupCell("delete-target-after-place-err", func(cctx context.Context) error {
+					return st.DeleteCell(cctx, target.Tenant, target.Cell)
+				})
 				return nil, fmt.Errorf("place forked rootfs cell: %w", perr)
 			}
 		}
@@ -140,47 +214,137 @@ func (e *Engine) CommitWorkerFalsimRootfs(ctx context.Context, req *pb.WorkerCom
 		// Pick an already-cached OS base image cell as the helper VM's read-only boot root.
 		helperRoot, rerr := e.cfg.VM.anyCachedBaseImageRef()
 		if rerr != nil {
-			_ = st.DeleteCell(ctx, target.Tenant, target.Cell)
+			cleanupCell("delete-target-no-helper-base", func(cctx context.Context) error {
+				return st.DeleteCell(cctx, target.Tenant, target.Cell)
+			})
 			return nil, fmt.Errorf("helper VM base image unavailable: %w", rerr)
 		}
 		ephemeralRoot, ferr := st.ForkVersion(ctx, helperRoot, true)
 		if ferr != nil {
-			_ = st.DeleteCell(ctx, target.Tenant, target.Cell)
+			cleanupCell("delete-target-helper-fork-err", func(cctx context.Context) error {
+				return st.DeleteCell(cctx, target.Tenant, target.Cell)
+			})
 			return nil, fmt.Errorf("fork helper VM root: %w", ferr)
+		}
+
+		var deltaReader io.Reader
+		var deltaFile *os.File
+		if payloadPath != "" {
+			deltaFile, err = os.Open(payloadPath)
+			if err != nil {
+				cleanupCell("delete-ephemeral-open-err", func(cctx context.Context) error {
+					return st.DeleteCell(cctx, ephemeralRoot.Tenant, ephemeralRoot.Cell)
+				})
+				cleanupCell("delete-target-open-err", func(cctx context.Context) error {
+					return st.DeleteCell(cctx, target.Tenant, target.Cell)
+				})
+				return nil, fmt.Errorf("open delta tar: %w", err)
+			}
+			deltaReader = deltaFile
+		} else {
+			deltaReader = bytes.NewReader(nil)
 		}
 
 		var rnd [6]byte
 		_, _ = rand.Read(rnd[:])
 		vmID := "rootfs-" + hex.EncodeToString(rnd[:])
-		_, applyErr := e.cfg.VM.applyRootfsDeltaInVM(ctx, vmID, ephemeralRoot, target, false, req.GetDeletePaths(), bytes.NewReader(req.GetTarData()))
-		_ = st.DeleteCell(ctx, ephemeralRoot.Tenant, ephemeralRoot.Cell)
+		_, applyErr := e.cfg.VM.applyRootfsDeltaInVM(ctx, vmID, ephemeralRoot, target, false, req.GetDeletePaths(), deltaReader)
+		if deltaFile != nil {
+			_ = deltaFile.Close()
+		}
+		cleanupCell("delete-ephemeral-root", func(cctx context.Context) error {
+			return st.DeleteCell(cctx, ephemeralRoot.Tenant, ephemeralRoot.Cell)
+		})
 		if applyErr != nil {
-			_ = st.DeleteCell(ctx, target.Tenant, target.Cell)
+			cleanupCell("delete-target-after-apply-err", func(cctx context.Context) error {
+				return st.DeleteCell(cctx, target.Tenant, target.Cell)
+			})
 			return nil, fmt.Errorf("apply rootfs delta in helper VM: %w", applyErr)
 		}
+
 		ver, verr := st.MakeVersionAndSync(ctx, target.Tenant, target.Cell, 0)
 		if verr != nil {
-			_ = st.DeleteCell(ctx, target.Tenant, target.Cell)
-			return nil, fmt.Errorf("version and sync updated rootfs cell: %w", verr)
+			cleanupCell("delete-target-after-sync-err", func(cctx context.Context) error {
+				return st.DeleteCell(cctx, target.Tenant, target.Cell)
+			})
+			return nil, fmt.Errorf("version & sync rootfs cell %d/%d: %w", target.Tenant, target.Cell, verr)
 		}
-		target.Version = ver
-		if derr := st.DropCell(ctx, target.Tenant, target.Cell); derr != nil {
-			slog.Warn("drop local copy of synced falsim rootfs cell", "cell", target.CellID(), "err", derr)
-		}
-		cellRef = target
+		cellRef = cladefs.CellRef{Tenant: target.Tenant, Cell: target.Cell, Version: ver}
+		cleanupCell("drop-target-after-sync", func(cctx context.Context) error {
+			return st.DropCell(cctx, target.Tenant, target.Cell)
+		})
 	}
 
 	return &pb.FalsimRootfsSnapshot{
-		Project:        req.GetProject(),
-		Name:           req.GetName(),
-		BaseSnapshotId: req.GetBaseSnapshotId(),
-		SizeBytes:      int64(capBytes),
 		Cell: &pb.CladefsCell{
 			Tenant:  cellRef.Tenant,
 			Cell:    cellRef.Cell,
 			Version: cellRef.Version,
 		},
+		SizeBytes: int64(capBytes),
+		SizeMib:   int32(sizeMiB),
 	}, nil
+}
+
+func (e *Engine) downloadFalsimPayloadBytes(ctx context.Context, rawURL, token string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := e.falsimHTTPClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: %s", rawURL, resp.Status)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxFalsimRootfsPayloadBytes))
+}
+
+func (e *Engine) downloadFalsimPayloadToFile(ctx context.Context, dir, rawURL, token string) (string, int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := e.falsimHTTPClient().Do(req)
+	if err != nil {
+		return "", 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, fmt.Errorf("GET %s: %s", rawURL, resp.Status)
+	}
+	f, err := os.CreateTemp(dir, ".falsim-rootfs-dl-*")
+	if err != nil {
+		return "", 0, err
+	}
+	tmpPath := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxFalsimRootfsPayloadBytes+1))
+	closeErr := f.Close()
+	if err != nil {
+		return "", 0, err
+	}
+	if closeErr != nil {
+		return "", 0, closeErr
+	}
+	if n > maxFalsimRootfsPayloadBytes {
+		return "", 0, api.Errorf(api.CodeInvalidArgs, "staged rootfs payload exceeds %d-byte limit", maxFalsimRootfsPayloadBytes)
+	}
+	ok = true
+	return tmpPath, n, nil
 }
 
 // anyCachedBaseImageRef returns any already-provisioned OS base image version

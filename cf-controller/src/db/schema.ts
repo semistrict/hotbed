@@ -1597,10 +1597,12 @@ export const falsimRootfsSnapshots = sqliteTable(
 		id: text("id").primaryKey(),
 		project: text("project").notNull(),
 		name: text("name").notNull(),
-		tenant: integer("tenant").notNull().default(0),
-		cell: integer("cell").notNull(),
-		version: integer("version").notNull(),
+		tenant: text("tenant").notNull().default("0"),
+		cell: text("cell").notNull(),
+		version: text("version").notNull(),
 		sizeBytes: integer("size_bytes").notNull().default(0),
+		sizeMib: integer("size_mib").notNull().default(512),
+		imageFormat: text("image_format").notNull().default("ext4"),
 		rootHash: text("root_hash").notNull().default(""),
 		manifestSha256: text("manifest_sha256").notNull().default(""),
 		manifestJson: text("manifest_json").notNull().default("[]"),
@@ -1613,6 +1615,7 @@ export const falsimRootfsSnapshots = sqliteTable(
 	(t) => [
 		index("falsim_rootfs_proj_name").on(t.project, t.name, t.createdAt),
 		index("falsim_rootfs_created").on(t.createdAt),
+		index("falsim_rootfs_deleted").on(t.deletedAt),
 	],
 );
 

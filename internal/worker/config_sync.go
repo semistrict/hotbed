@@ -421,39 +421,60 @@ func (c *ConfigSyncer) Reconcile(ctx context.Context, eng *Engine, reply *pb.Hea
 		}
 	}
 
-	// Sync managed L0 falsim artifacts (non-disruptive: staged & activated live
-	// without restarting cladefsd or draining running VMs).
-	if sys := remote.GetSystem(); sys != nil && c.Artifacts != nil {
-		var fBin, fKernel, fInitrd, fVer string
-		if art := sys.GetFalsim()[arch]; art != nil && len(strings.TrimSpace(art.GetSha256())) == 64 {
-			if p, err := c.Artifacts.EnsureFalsim(ctx, arch, art); err != nil {
-				slog.Warn("sync managed falsim binary failed", "arch", arch, "version", art.GetVersion(), "err", err)
+	// Sync managed L0 falsim artifacts atomically as one consistent set
+	// (non-disruptive: staged & activated together without restarting cladefsd or
+	// draining running VMs). If any required pin is removed, withdraw readiness.
+	if c.Artifacts != nil {
+		sys := remote.GetSystem()
+		binArt := sys.GetFalsim()[arch]
+		kernArt := sys.GetFalsimKernel()[arch]
+		initrdArt := sys.GetFalsimInitrd()[arch]
+		hasAllPins := binArt != nil && len(strings.TrimSpace(binArt.GetSha256())) == 64 &&
+			kernArt != nil && len(strings.TrimSpace(kernArt.GetSha256())) == 64 &&
+			initrdArt != nil && len(strings.TrimSpace(initrdArt.GetSha256())) == 64
+		if hasAllPins {
+			var fBin, fKernel, fInitrd string
+			var stageErr error
+			if p, err := c.Artifacts.EnsureFalsim(ctx, arch, binArt); err != nil {
+				slog.Warn("sync managed falsim binary failed", "arch", arch, "version", binArt.GetVersion(), "err", err)
+				stageErr = err
 			} else {
 				fBin = p
-				fVer = art.GetVersion()
-				_ = c.Artifacts.SaveActivePath(artifactFalsim, arch, p)
+			}
+			if stageErr == nil {
+				if p, err := c.Artifacts.EnsureFalsimKernel(ctx, arch, kernArt); err != nil {
+					slog.Warn("sync managed falsim kernel failed", "arch", arch, "version", kernArt.GetVersion(), "err", err)
+					stageErr = err
+				} else {
+					fKernel = p
+				}
+			}
+			if stageErr == nil {
+				if p, err := c.Artifacts.EnsureFalsimInitrd(ctx, arch, initrdArt); err != nil {
+					slog.Warn("sync managed falsim initrd failed", "arch", arch, "version", initrdArt.GetVersion(), "err", err)
+					stageErr = err
+				} else {
+					fInitrd = p
+				}
+			}
+			// Activate all three together only when the complete set staged cleanly.
+			if stageErr == nil {
+				_ = c.Artifacts.SaveActivePath(artifactFalsim, arch, fBin)
+				_ = c.Artifacts.SaveActivePath(artifactFalsimKernel, arch, fKernel)
+				_ = c.Artifacts.SaveActivePath(artifactFalsimInitrd, arch, fInitrd)
 				dstBin := cmp.Or(strings.TrimSpace(sys.GetFalsimBin()), defaultFalsimBin)
-				_ = syncFileAtomically(p, dstBin, art.GetSha256(), 0o755)
+				_ = syncFileAtomically(fBin, dstBin, binArt.GetSha256(), 0o755)
+				if eng != nil {
+					eng.setManagedFalsimArtifacts(fBin, fKernel, fInitrd, binArt.GetVersion())
+				}
 			}
-		}
-		if art := sys.GetFalsimKernel()[arch]; art != nil && len(strings.TrimSpace(art.GetSha256())) == 64 {
-			if p, err := c.Artifacts.EnsureFalsimKernel(ctx, arch, art); err != nil {
-				slog.Warn("sync managed falsim kernel failed", "arch", arch, "version", art.GetVersion(), "err", err)
-			} else {
-				fKernel = p
-				_ = c.Artifacts.SaveActivePath(artifactFalsimKernel, arch, p)
+		} else {
+			_ = c.Artifacts.ClearActivePath(artifactFalsim, arch)
+			_ = c.Artifacts.ClearActivePath(artifactFalsimKernel, arch)
+			_ = c.Artifacts.ClearActivePath(artifactFalsimInitrd, arch)
+			if eng != nil {
+				eng.clearManagedFalsimArtifacts()
 			}
-		}
-		if art := sys.GetFalsimInitrd()[arch]; art != nil && len(strings.TrimSpace(art.GetSha256())) == 64 {
-			if p, err := c.Artifacts.EnsureFalsimInitrd(ctx, arch, art); err != nil {
-				slog.Warn("sync managed falsim initrd failed", "arch", arch, "version", art.GetVersion(), "err", err)
-			} else {
-				fInitrd = p
-				_ = c.Artifacts.SaveActivePath(artifactFalsimInitrd, arch, p)
-			}
-		}
-		if eng != nil && (fBin != "" || fKernel != "" || fInitrd != "") {
-			eng.setManagedFalsimArtifacts(fBin, fKernel, fInitrd, fVer)
 		}
 	}
 
