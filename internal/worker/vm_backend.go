@@ -1556,6 +1556,10 @@ func (b *VMBackend) ReconcileOrphans(ctx context.Context, liveWorkspaces map[str
 			b.dropCopy(ctx, r)
 			continue
 		}
+		if vm.IsRootfsHelperID(r.ID) {
+			b.dropRootfsHelper(ctx, r)
+			continue
+		}
 		if !vm.IsEphemeralBuildID(r.ID) {
 			if d, ok := b.takeDisk(r.ID); ok {
 				if err := b.discardDisk(ctx, r.ID, d); err != nil {

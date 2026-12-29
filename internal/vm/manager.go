@@ -25,10 +25,10 @@ import (
 var ErrVMRunning = errors.New("vm is still running")
 
 // IsEphemeralBuildID reports whether id belongs to a base image provisioning,
-// project base build or disk copy VM, which runs on a cell of its own rather
-// than a workspace's.
+// project base build, disk copy, or Falsim rootfs helper VM, which runs on a
+// cell of its own rather than a workspace's.
 func IsEphemeralBuildID(id string) bool {
-	return strings.HasPrefix(id, "base-") || IsProvisioningID(id) || IsCopyID(id)
+	return strings.HasPrefix(id, "base-") || IsProvisioningID(id) || IsCopyID(id) || IsRootfsHelperID(id)
 }
 
 // CopyID is the ID of the VM that copies workspace wsID's disk.
@@ -38,6 +38,12 @@ func CopyID(wsID string) string { return "copy-" + wsID }
 // One is of no use to a worker but the one that started it: Reconnect leaves
 // it to ReconcileOrphans, which says what cells it had.
 func IsCopyID(id string) bool { return strings.HasPrefix(id, "copy-") }
+
+// IsRootfsHelperID reports whether id belongs to a short-lived Falsim rootfs
+// builder helper VM ("rootfs-*"). Like copy VMs, Reconnect leaves an
+// interrupted one to ReconcileOrphans so both its ephemeral root and its
+// unregistered target ext4 cell are cleaned up.
+func IsRootfsHelperID(id string) bool { return strings.HasPrefix(id, "rootfs-") }
 
 // IsProvisioningID reports whether id belongs to a base image provisioning
 // VM: the worker runs its provisioning itself, so one never outlives the
@@ -763,7 +769,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			}
 			continue
 		}
-		if IsCopyID(meta.ID) {
+		if IsCopyID(meta.ID) || IsRootfsHelperID(meta.ID) {
 			continue
 		}
 		mach, booted := meta.machine(vmDir), meta.booted()
