@@ -475,3 +475,72 @@ func TestFalsimCancelAndFailHard(t *testing.T) {
 	}
 	_ = time.Second
 }
+
+func TestFalsimTerminalError(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		run     *pb.FalsimRun
+		wantErr string
+	}{
+		{
+			name: "pass",
+			run: &pb.FalsimRun{
+				Id:          "fsim-1",
+				State:       "completed",
+				SummaryJson: `{"verdict":"pass","branches":10,"passed":10,"failed":0}`,
+			},
+		},
+		{
+			name: "discovered_failure",
+			run: &pb.FalsimRun{
+				Id:          "fsim-2",
+				State:       "completed",
+				SummaryJson: `{"verdict":"fail","branches":10,"passed":9,"failed":1}`,
+			},
+			wantErr: "verdict=fail",
+		},
+		{
+			name: "unmet_properties",
+			run: &pb.FalsimRun{
+				Id:          "fsim-3",
+				State:       "completed",
+				SummaryJson: `{"verdict":"pass","unmet_properties":["linearizable"]}`,
+			},
+			wantErr: "unmet property check",
+		},
+		{
+			name: "aborted",
+			run: &pb.FalsimRun{
+				Id:          "fsim-4",
+				State:       "completed",
+				SummaryJson: `{"verdict":"pass","aborted_reason":"oom"}`,
+			},
+			wantErr: "aborted: oom",
+		},
+		{
+			name: "failed_state",
+			run: &pb.FalsimRun{
+				Id:    "fsim-5",
+				State: "failed",
+				Error: "worker crashed",
+			},
+			wantErr: "worker crashed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := falsimTerminalError(tc.run)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}

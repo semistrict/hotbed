@@ -87,7 +87,7 @@ import {
 	type GitHubWebhookDeliveryResult,
 } from "./services/ci.ts";
 import { createFailureWatchService } from "./services/failure-watches.ts";
-import { createFalsimService } from "./services/falsim.ts";
+import { createFalsimService, type FalsimServiceWithMaintenance } from "./services/falsim.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
 import { createMemoryService } from "./services/memories.ts";
@@ -303,6 +303,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private boardSvc!: BoardServiceBundle;
 	private cloudSvc!: CloudServiceBundle;
 	private cfAuthSvc!: CloudflareAuthServiceBundle;
+	private falsimSvc!: FalsimServiceWithMaintenance;
 	private dispatcher!: ConnectFetchDispatcher;
 	private cachedPublicOrigin: string | null = null;
 	private scheduledAlarmAt: number | null = null;
@@ -519,6 +520,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			},
 		});
 		this.cfAuthSvc = createCloudflareAuthService(this.ctrl);
+		this.falsimSvc = createFalsimService(
+			this.ctrl,
+			ciArtifactSigningSecret(this.env),
+			this.env.GC_BUCKET,
+		);
 		const services = {
 			cluster: createClusterService(
 				this.ctrl,
@@ -537,7 +543,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			review: createReviewService(this.ctrl, this.boardSvc),
 			issue: createIssueService(this.ctrl, this.boardSvc),
 			gitAuth: createGitAuthService(this.ctrl),
-			falsim: createFalsimService(this.ctrl, ciArtifactSigningSecret(this.env), this.env.GC_BUCKET),
+			falsim: this.falsimSvc,
 		};
 		this.dispatcher = createConnectFetchDispatcher((router) => {
 			router.service(ClusterService, services.cluster);
@@ -573,6 +579,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.boardSvc.store.hasPendingWork(this.ctrl.now()) ||
 			this.store.cloud.hasLive() ||
 			this.ciRunner.hasActiveWork() ||
+			this.store.falsim.hasActiveRuns() ||
 			hasReachablePendingMigrations(this.ctrl);
 		if (hasActiveWork) return ACTIVE_ALARM_MS;
 		const hasIdleWork =
@@ -652,6 +659,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				name: "reconcile cloud nodes",
 				level: DaemonLogLevel.ERROR,
 				fn: () => this.cloudSvc.reconcile(),
+			},
+			{
+				name: "reconcile falsim runs",
+				level: DaemonLogLevel.WARN,
+				fn: () => this.falsimSvc.reconcileActiveRuns(),
 			},
 			{
 				name: "refresh GitHub builds",

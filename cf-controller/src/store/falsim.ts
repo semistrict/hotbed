@@ -1,4 +1,4 @@
-import { and, desc, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, notInArray } from "drizzle-orm";
 import { clone, create, fromJsonString, toJsonString } from "@bufbuild/protobuf";
 import {
 	CladefsCellSchema,
@@ -141,9 +141,14 @@ function rowToRun(row: typeof falsimRuns.$inferSelect, shards: FalsimShard[]): F
 
 export class FalsimStore {
 	private readonly sql: SqlKernel;
+	/** Cached non-terminal falsim run IDs for zero-read steady-state maintenance passes. */
+	private activeRunIdsCache: string[] | null = null;
 
 	constructor(sql: SqlKernel) {
 		this.sql = sql;
+		this.sql.onRollback(() => {
+			this.activeRunIdsCache = null;
+		});
 	}
 
 	getRootfs(id: string): StoredRootfsRecord | null {
@@ -457,6 +462,7 @@ export class FalsimStore {
 					.run();
 			}
 		});
+		this.activeRunIdsCache = null;
 		return this.getRun(input.id)!.run;
 	}
 
@@ -495,6 +501,28 @@ export class FalsimStore {
 			wantRepro: row.wantRepro !== 0,
 			memBytes: row.memBytes,
 		};
+	}
+
+	private ensureActiveRunIds(): string[] {
+		if (this.activeRunIdsCache === null) {
+			const rows = this.sql.db
+				.select({ id: falsimRuns.id })
+				.from(falsimRuns)
+				.where(notInArray(falsimRuns.state, ["completed", "failed", "cancelled"]))
+				.orderBy(desc(falsimRuns.createdAt))
+				.limit(200)
+				.all();
+			this.activeRunIdsCache = rows.map((r) => r.id);
+		}
+		return this.activeRunIdsCache;
+	}
+
+	hasActiveRuns(): boolean {
+		return this.ensureActiveRunIds().length > 0;
+	}
+
+	listActiveRunIds(limit = 50): string[] {
+		return this.ensureActiveRunIds().slice(0, limit);
 	}
 
 	listRuns(project: string, sessionId: string, state: string, limit = 50): FalsimRun[] {
@@ -571,7 +599,8 @@ export class FalsimStore {
 			patch.summaryJson = input.summaryJson;
 		}
 		if (input.error !== undefined && (input.error !== "" || !alreadyTerminal)) {
-			patch.error = input.error;
+			patch.error =
+				input.error.length > 16_384 ? `${input.error.slice(0, 16_384)}...[truncated]` : input.error;
 		}
 		if (input.startedAt && (!existing.startedAt || existing.startedAt === 0)) {
 			patch.startedAt = input.startedAt;
@@ -624,11 +653,17 @@ export class FalsimStore {
 		}
 		if (input.summaryJson !== undefined) patch.summaryJson = input.summaryJson;
 		if (input.artifacts !== undefined) patch.artifactsJson = serializeArtifacts(input.artifacts);
-		if (input.error !== undefined) patch.error = input.error;
+		if (input.error !== undefined) {
+			patch.error =
+				input.error.length > 16_384 ? `${input.error.slice(0, 16_384)}...[truncated]` : input.error;
+		}
 		if (input.startedAt !== undefined) patch.startedAt = input.startedAt;
 		if (input.finishedAt !== undefined) patch.finishedAt = input.finishedAt;
 		if (Object.keys(patch).length === 0) return true;
 		this.sql.db.update(falsimRuns).set(patch).where(eq(falsimRuns.id, id)).run();
+		if (input.state !== undefined) {
+			this.activeRunIdsCache = null;
+		}
 		return true;
 	}
 }

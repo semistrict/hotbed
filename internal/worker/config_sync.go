@@ -421,10 +421,10 @@ func (c *ConfigSyncer) Reconcile(ctx context.Context, eng *Engine, reply *pb.Hea
 		}
 	}
 
-	// Sync managed L0 falsim artifacts atomically as one consistent set
-	// (non-disruptive: staged & activated together without restarting cladefsd or
-	// draining running VMs). If any required pin is removed, withdraw readiness.
-	if c.Artifacts != nil {
+	// Sync managed L0 falsim artifacts atomically as one consistent set on Linux
+	// only (non-disruptive: staged & activated together without restarting cladefsd
+	// or draining running VMs). Never install Linux binaries on macOS workers (#8094).
+	if goruntime.GOOS == "linux" && c.Artifacts != nil {
 		sys := remote.GetSystem()
 		binArt := sys.GetFalsim()[arch]
 		kernArt := sys.GetFalsimKernel()[arch]

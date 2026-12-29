@@ -850,7 +850,9 @@ func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, s
 
 	// Drain active L0 Falsim shards (NBD ReadVersion users), merges, and rootfs
 	// helper VMs before tearing down cladefsd so snapshot I/O is never severed mid-flight.
-	e.drainFalsimWork(ctx)
+	if err := e.drainFalsimWork(ctx); err != nil {
+		return err
+	}
 
 	// Stop any remaining VMs (e.g., base provisioning VMs) and detach remaining
 	// FUSE mounts + close cladefsd gRPC clients before stopping/restarting cladefsd.

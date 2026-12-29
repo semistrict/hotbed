@@ -2,7 +2,7 @@ import { create } from "@bufbuild/protobuf";
 import type { HandlerContext, ServiceImpl } from "@connectrpc/connect";
 import { getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
-import { ErrorCode, hotbedError } from "../errors.ts";
+import { ErrorCode, HotbedError, hotbedError } from "../errors.ts";
 import { falsimArtifactR2Key, signFalsimArtifactToken } from "../falsim-artifacts-route.ts";
 import {
 	DeleteFalsimRootfsResponseSchema,
@@ -180,11 +180,15 @@ function parseStagingKeyFromUrl(payloadUrl: string): string | null {
 	}
 }
 
+export type FalsimServiceWithMaintenance = ServiceImpl<typeof FalsimService> & {
+	reconcileActiveRuns(): Promise<void>;
+};
+
 export function createFalsimService(
 	ctrl: ControllerContext,
 	artifactSecret = "",
 	bucket?: R2Bucket,
-): ServiceImpl<typeof FalsimService> {
+): FalsimServiceWithMaintenance {
 	// Per-DO runtime liveness tracking (separate from progress timestamps so
 	// quiet deterministic runs are never misclassified as disconnected).
 	const shardLastContact = new Map<string, number>();
@@ -345,9 +349,7 @@ export function createFalsimService(
 
 	const applyShardStatus = (st: WorkerFalsimShardStatus, fallbackStartedAt?: number) => {
 		const k = sKey(st.runId, st.shardIndex);
-		shardLastContact.set(k, ctrl.now());
-		shardDisconnectedSince.delete(k);
-		shardRpcFailures.delete(k);
+		// Persist first so a DB error never resets retry/contact tracking (#8093).
 		ctrl.store.falsim.updateShard({
 			runId: st.runId,
 			shardIndex: st.shardIndex,
@@ -359,12 +361,16 @@ export function createFalsimService(
 			startedAt: Number(st.startedAt) || fallbackStartedAt || undefined,
 			finishedAt: Number(st.finishedAt) || undefined,
 		});
-		if (isTerminalFalsimState(st.state)) {
-			clearShardTracking(st.runId, st.shardIndex);
-		}
 		const meta = ctrl.store.falsim.getRun(st.runId);
 		if (meta && meta.run.shards.length <= 1 && st.summaryJson) {
 			ctrl.store.falsim.updateRun(st.runId, { summaryJson: st.summaryJson });
+		}
+		if (isTerminalFalsimState(st.state)) {
+			clearShardTracking(st.runId, st.shardIndex);
+		} else {
+			shardLastContact.set(k, ctrl.now());
+			shardDisconnectedSince.delete(k);
+			shardRpcFailures.delete(k);
 		}
 	};
 
@@ -599,9 +605,25 @@ export function createFalsimService(
 				}
 			}
 		}
-		if (changed) {
+		const refreshed = ctrl.store.falsim.getRun(runId);
+		const allTerminal =
+			refreshed !== null && refreshed.run.shards.every((s) => isTerminalFalsimState(s.state));
+		if (changed || allTerminal) {
 			await maybeFinalizeOrMerge(runId);
 		}
+	};
+
+	const isDefinitiveStartRejection = (err: unknown): boolean => {
+		if (err instanceof HotbedError) {
+			return (
+				err.code === ErrorCode.InvalidArgs ||
+				err.code === ErrorCode.NotFound ||
+				err.code === ErrorCode.Conflict ||
+				err.code === ErrorCode.PlatformNotSupported ||
+				err.code === ErrorCode.NotAuthorized
+			);
+		}
+		return false;
 	};
 
 	return {
@@ -972,14 +994,19 @@ export function createFalsimService(
 						}
 						applyShardStatus(st, now);
 					} catch (err) {
-						ctrl.store.falsim.updateShard({
-							runId,
-							shardIndex: idx,
-							state: "failed",
-							error: err instanceof Error ? err.message : String(err),
-							finishedAt: ctrl.now(),
-						});
-						clearShardTracking(runId, idx);
+						// Only mark terminal failed on definitive worker rejections; uncertain
+						// transport/timeout/abort errors stay in "dispatching" so reconciliation
+						// and CancelFalsimRun can resolve or cancel a shard that started (#8091).
+						if (isDefinitiveStartRejection(err)) {
+							ctrl.store.falsim.updateShard({
+								runId,
+								shardIndex: idx,
+								state: "failed",
+								error: err instanceof Error ? err.message : String(err),
+								finishedAt: ctrl.now(),
+							});
+							clearShardTracking(runId, idx);
+						}
 					}
 				}),
 			);
@@ -1084,6 +1111,13 @@ export function createFalsimService(
 				ctrl.waitUntil(maybeFinalizeOrMerge(st.runId));
 			}
 			return create(ReportFalsimShardStatusResponseSchema);
+		},
+
+		async reconcileActiveRuns() {
+			const ids = ctrl.store.falsim.listActiveRunIds(50);
+			for (const id of ids) {
+				await reconcileActiveShards(id);
+			}
 		},
 	};
 }

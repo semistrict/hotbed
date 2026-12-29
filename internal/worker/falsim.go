@@ -275,7 +275,9 @@ func (e *Engine) falsimSnapReadReadyLocked() bool {
 
 // drainFalsimWork cancels all active L0 Falsim shards and waits for shards,
 // merges, and rootfs helper operations to exit before tearing down cladefsd.
-func (e *Engine) drainFalsimWork(ctx context.Context) {
+// Returns a non-nil error if active operations do not drain before ctx/timeout
+// so callers abort teardown instead of interrupting live snapshot/rootfs I/O (#8090).
+func (e *Engine) drainFalsimWork(ctx context.Context) error {
 	e.mu.Lock()
 	var dones []chan struct{}
 	for _, st := range e.falsimShards {
@@ -297,9 +299,9 @@ func (e *Engine) drainFalsimWork(ctx context.Context) {
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return
+			return fmt.Errorf("drain active falsim shards cancelled: %w", ctx.Err())
 		case <-deadline.C:
-			return
+			return api.Errorf(api.CodeConflict, "timed out waiting for active falsim shards to stop before cladefs upgrade")
 		}
 	}
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -309,14 +311,13 @@ func (e *Engine) drainFalsimWork(ctx context.Context) {
 		busy := len(e.falsimShards) + e.falsimMerges + e.falsimRootfsOps
 		e.mu.Unlock()
 		if busy == 0 {
-			return
+			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return fmt.Errorf("drain active falsim operations cancelled (%d remaining): %w", busy, ctx.Err())
 		case <-deadline.C:
-			slog.Warn("timed out draining falsim operations before cladefs upgrade", "remaining", busy)
-			return
+			return api.Errorf(api.CodeConflict, "timed out waiting for %d active falsim operation(s) to finish before cladefs upgrade", busy)
 		case <-tick.C:
 		}
 	}
@@ -692,7 +693,7 @@ func (e *Engine) runFalsimShard(
 
 	// Resolve cladefs-snap:// rootfs references in spec_json into per-run
 	// read-only NBD Unix sockets backed by host cladefsd.ReadVersion.
-	rewrittenSpec, nbdServers, err := e.prepareFalsimSpecAndNBD(ctx, req.GetSpecJson(), req.GetResolvedRootfs(), nbdDir)
+	rewrittenSpec, nbdServers, nbdToSnap, err := e.prepareFalsimSpecAndNBD(ctx, req.GetSpecJson(), req.GetResolvedRootfs(), nbdDir)
 	defer func() {
 		for _, srv := range nbdServers {
 			_ = srv.Close()
@@ -823,7 +824,9 @@ func (e *Engine) runFalsimShard(
 		}
 	}
 	var hasHTML, hasCov bool
-	if rawReport, rerr := os.ReadFile(reportPath); rerr == nil && len(rawReport) > 0 {
+	var rawReport []byte
+	if b, rerr := os.ReadFile(reportPath); rerr == nil && len(b) > 0 {
+		rawReport = b
 		summaryJSON = extractFalsimReportSummary(rawReport)
 		uploadOne("report.json", "application/json", rawReport)
 	}
@@ -832,6 +835,9 @@ func (e *Engine) runFalsimShard(
 		uploadOne("report.html", "text/html; charset=utf-8", rawHTML)
 	}
 	if rawRepro, rerr := os.ReadFile(reproPath); rerr == nil && len(rawRepro) > 0 {
+		// Restore immutable cladefs-snap://<id> references in repro.json so the
+		// archived reproducer remains portable after ephemeral NBD sockets close (#8089).
+		rawRepro = rewriteReproSnapshotRefs(rawRepro, nbdToSnap)
 		uploadOne("repro.json", "application/json", rawRepro)
 	}
 	if rawCov, rerr := os.ReadFile(covPath); rerr == nil && len(rawCov) > 0 {
@@ -862,11 +868,13 @@ func (e *Engine) runFalsimShard(
 		e.finishFalsimShard(st, "failed", artifacts, summaryJSON, fmt.Errorf("artifact upload failed: %w", uploadErr))
 		return
 	}
-	isBugFoundExit := false
 	if runErr != nil {
 		var ee *exec.ExitError
 		if summaryJSON != "" && errors.As(runErr, &ee) && ee.ExitCode() == 1 {
-			isBugFoundExit = true
+			if errMsg := reportExecutionError(rawReport); errMsg != "" {
+				e.finishFalsimShard(st, "failed", artifacts, summaryJSON, errors.New(errMsg))
+				return
+			}
 		} else {
 			e.finishFalsimShard(st, "failed", artifacts, summaryJSON, runErr)
 			return
@@ -884,7 +892,6 @@ func (e *Engine) runFalsimShard(
 		e.finishFalsimShard(st, "failed", artifacts, summaryJSON, errors.New("multi-shard falsim run did not produce required coverage.json"))
 		return
 	}
-	_ = isBugFoundExit
 	e.finishFalsimShard(st, "completed", artifacts, summaryJSON, nil)
 }
 
@@ -1063,6 +1070,10 @@ func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMer
 	if summary == "" {
 		return nil, errors.New("merge-reports produced invalid report.json")
 	}
+	mergeExecErr := ""
+	if mergeErr != nil {
+		mergeExecErr = reportExecutionError(rawReport)
+	}
 	a, err := e.uploadFalsimArtifact(req.GetArtifactBaseUrl(), req.GetArtifactToken(), "report.json", "application/json", rawReport)
 	if err != nil {
 		return nil, fmt.Errorf("upload merged report.json: %w", err)
@@ -1095,6 +1106,7 @@ func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMer
 	return &pb.WorkerMergeFalsimReportsResponse{
 		Artifacts:   artifacts,
 		SummaryJson: summary,
+		Error:       mergeExecErr,
 	}, nil
 }
 
@@ -1107,12 +1119,12 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 	specJSON string,
 	resolved []*pb.ResolvedFalsimRootfs,
 	nbdDir string,
-) ([]byte, []*nbd.Server, error) {
+) ([]byte, []*nbd.Server, map[string]string, error) {
 	dec := json.NewDecoder(strings.NewReader(specJSON))
 	dec.UseNumber()
 	var spec map[string]any
 	if err := dec.Decode(&spec); err != nil {
-		return nil, nil, api.Errorf(api.CodeInvalidArgs, "invalid spec_json: %v", err)
+		return nil, nil, nil, api.Errorf(api.CodeInvalidArgs, "invalid spec_json: %v", err)
 	}
 	byRef := make(map[string]*pb.ResolvedFalsimRootfs, len(resolved))
 	for _, r := range resolved {
@@ -1121,6 +1133,7 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 
 	nodesAny, _ := spec["nodes"].([]any)
 	serversByRef := make(map[string]string)
+	nbdToSnap := make(map[string]string)
 	var servers []*nbd.Server
 	cleanup := func() {
 		for _, s := range servers {
@@ -1145,7 +1158,7 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 		res, ok := byRef[rootVal]
 		if !ok || res.GetCell() == nil {
 			cleanup()
-			return nil, nil, api.Errorf(api.CodeInvalidArgs, "unresolved rootfs snapshot reference %q", rootVal)
+			return nil, nil, nil, api.Errorf(api.CodeInvalidArgs, "unresolved rootfs snapshot reference %q", rootVal)
 		}
 		sockURI, already := serversByRef[rootVal]
 		if !already {
@@ -1157,28 +1170,29 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 			}
 			if vr == nil {
 				cleanup()
-				return nil, nil, api.Errorf(api.CodeWorkerUnreachable, "host cladefsd is unavailable to serve rootfs snapshot %s", rootVal)
+				return nil, nil, nil, api.Errorf(api.CodeWorkerUnreachable, "host cladefsd is unavailable to serve rootfs snapshot %s", rootVal)
 			}
 			c := res.GetCell()
 			rawReader, err := nbd.OpenCladefsReader(ctx, vr, c.GetTenant(), c.GetCell(), c.GetVersion())
 			if err != nil {
 				cleanup()
-				return nil, nil, fmt.Errorf("open cladefs snapshot %s: %w", rootVal, err)
+				return nil, nil, nil, fmt.Errorf("open cladefs snapshot %s: %w", rootVal, err)
 			}
 			cached := nbd.NewCachedReader(rawReader, nbd.DefaultChunkSize, nbd.DefaultMaxCacheBytes)
 			srv, err := nbd.NewServer(nbd.Export{Name: "", Reader: cached})
 			if err != nil {
 				cleanup()
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			sockPath := filepath.Join(nbdDir, fmt.Sprintf("r%d.nbd", len(servers)))
 			if err := srv.ListenUnix(sockPath, uid, gid, 0o600); err != nil {
 				cleanup()
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			servers = append(servers, srv)
 			sockURI = "nbd+unix://" + sockPath
 			serversByRef[rootVal] = sockURI
+			nbdToSnap[sockURI] = rootVal
 		}
 		node["root"] = sockURI
 		if res.GetRootHash() != "" {
@@ -1191,9 +1205,85 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 	out, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
 		cleanup()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return out, servers, nil
+	return out, servers, nbdToSnap, nil
+}
+
+// rewriteReproSnapshotRefs replaces ephemeral per-run nbd+unix:// socket URIs
+// inside repro.json with their original immutable cladefs-snap://<id> references
+// so archived reproducers stay replayable after the run directory is wiped (#8089).
+func rewriteReproSnapshotRefs(raw []byte, nbdToSnap map[string]string) []byte {
+	if len(raw) == 0 || len(nbdToSnap) == 0 {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc any
+	if err := dec.Decode(&doc); err != nil {
+		return raw
+	}
+	changed := false
+	var rewrite func(v any) any
+	rewrite = func(v any) any {
+		switch x := v.(type) {
+		case string:
+			if snap, ok := nbdToSnap[x]; ok {
+				changed = true
+				return snap
+			}
+			return x
+		case []any:
+			for i, item := range x {
+				x[i] = rewrite(item)
+			}
+			return x
+		case map[string]any:
+			for k, val := range x {
+				x[k] = rewrite(val)
+			}
+			return x
+		default:
+			return v
+		}
+	}
+	doc = rewrite(doc)
+	if !changed {
+		return raw
+	}
+	rewritten, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return raw
+	}
+	return rewritten
+}
+
+// reportExecutionError returns a non-empty diagnostic message when a Falsim
+// report represents an execution/infrastructure error (e.g. verdict=="error"
+// or aborted_reason with zero failed branches) rather than a discovered bug (#8088).
+func reportExecutionError(raw []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var full map[string]any
+	if err := dec.Decode(&full); err != nil {
+		return ""
+	}
+	if v, _ := full["verdict"].(string); strings.EqualFold(v, "error") {
+		if msg, _ := full["error"].(string); msg != "" {
+			return "falsim execution error: " + msg
+		}
+		return "falsim execution error (verdict=error)"
+	}
+	if ar, _ := full["aborted_reason"].(string); ar != "" {
+		failedCount := int64(0)
+		if n, ok := full["failed"].(json.Number); ok {
+			failedCount, _ = n.Int64()
+		}
+		if failedCount == 0 {
+			return "falsim aborted: " + ar
+		}
+	}
+	return ""
 }
 
 type falsimArgPaths struct {
@@ -1596,6 +1686,10 @@ func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
 			if truncated {
 				line += " ...[truncated]"
 			}
+			const maxDiagLine = 4 << 10
+			if len(line) > maxDiagLine {
+				line = line[:maxDiagLine] + " ...[truncated]"
+			}
 			tailLines = append(tailLines, line)
 			if len(tailLines) > 40 {
 				tailLines = tailLines[1:]
@@ -1617,7 +1711,12 @@ func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
 	}
 	if waitErr != nil {
 		if len(tailLines) > 0 {
-			return fmt.Errorf("%w: %s", waitErr, strings.Join(tailLines, "\n"))
+			const maxErrBytes = 8 << 10
+			joined := strings.Join(tailLines, "\n")
+			if len(joined) > maxErrBytes {
+				joined = "...[truncated]\n" + joined[len(joined)-maxErrBytes:]
+			}
+			return fmt.Errorf("%w: %s", waitErr, joined)
 		}
 		return waitErr
 	}

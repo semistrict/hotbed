@@ -297,6 +297,47 @@ func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// bridgeOverrideArtifact accepts either a ManagedArtifact JSON object OR the
+// Rust SDK's string shorthand ("url,sha256" or "version,url,sha256") (#8095).
+type bridgeOverrideArtifact struct {
+	art *pb.ManagedArtifact
+}
+
+func (b *bridgeOverrideArtifact) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		b.art = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var raw string
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return err
+		}
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			b.art = nil
+			return nil
+		}
+		parts := strings.Split(raw, ",")
+		switch len(parts) {
+		case 2:
+			b.art = &pb.ManagedArtifact{Url: strings.TrimSpace(parts[0]), Sha256: strings.TrimSpace(parts[1])}
+		case 3:
+			b.art = &pb.ManagedArtifact{Version: strings.TrimSpace(parts[0]), Url: strings.TrimSpace(parts[1]), Sha256: strings.TrimSpace(parts[2])}
+		default:
+			return fmt.Errorf("string override %q must be URL,SHA256 or VERSION,URL,SHA256", raw)
+		}
+		return nil
+	}
+	var obj pb.ManagedArtifact
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	b.art = &obj
+	return nil
+}
+
 func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project, sessionID, kind string) {
 	// Streaming NDJSON response can last for the full exploration budget (hours).
 	rc := http.NewResponseController(w)
@@ -316,9 +357,9 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 		WantReportHTML bool            `json:"want_report_html"`
 		WantRepro      bool            `json:"want_repro"`
 		Override       *struct {
-			Falsim *pb.ManagedArtifact `json:"falsim"`
-			Kernel *pb.ManagedArtifact `json:"kernel"`
-			Initrd *pb.ManagedArtifact `json:"initrd"`
+			Falsim bridgeOverrideArtifact `json:"falsim"`
+			Kernel bridgeOverrideArtifact `json:"kernel"`
+			Initrd bridgeOverrideArtifact `json:"initrd"`
 		} `json:"override"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&body); err != nil {
@@ -331,11 +372,11 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 	}
 
 	var override *pb.FalsimArtifactOverride
-	if body.Override != nil {
+	if body.Override != nil && (body.Override.Falsim.art != nil || body.Override.Kernel.art != nil || body.Override.Initrd.art != nil) {
 		override = &pb.FalsimArtifactOverride{
-			Falsim: body.Override.Falsim,
-			Kernel: body.Override.Kernel,
-			Initrd: body.Override.Initrd,
+			Falsim: body.Override.Falsim.art,
+			Kernel: body.Override.Kernel.art,
+			Initrd: body.Override.Initrd.art,
 		}
 	}
 

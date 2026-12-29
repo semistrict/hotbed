@@ -352,6 +352,17 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 			if bad := extractFalsimReportSummary([]byte(`{"total_branches":1} trailing`)); bad != "" {
 				t.Fatalf("expected empty summary for trailing garbage, got %q", bad)
 			}
+			// Repro snapshot ref rewriting (#8089) & execution error verdict check (#8088).
+			rewritten := rewriteReproSnapshotRefs(
+				[]byte(`{"spec":{"nodes":[{"name":"n1","root":"nbd+unix:///run/hbf/r0.nbd","root_hash":"abc"}]}}`),
+				map[string]string{"nbd+unix:///run/hbf/r0.nbd": "cladefs-snap://fsnap-1"},
+			)
+			if !strings.Contains(string(rewritten), "cladefs-snap://fsnap-1") || strings.Contains(string(rewritten), "nbd+unix://") {
+				t.Fatalf("expected repro rewritten to cladefs-snap://, got %s", rewritten)
+			}
+			if msg := reportExecutionError([]byte(`{"verdict":"error","error":"kvm open failed"}`)); msg == "" {
+				t.Fatalf("expected reportExecutionError to detect verdict=error")
+			}
 			return
 		}
 		if cur.GetState() == "failed" {
@@ -438,8 +449,8 @@ func TestFalsimBridgePlanCommitAndExplore(t *testing.T) {
 		t.Fatalf("commit root_ref = %v", commitBody)
 	}
 
-	// 3. POST /explore with SDK-shaped nested options.want_report_html / want_repro (#8073)
-	expResp, err := srv.Client().Post(srv.URL+"/explore", "application/json", strings.NewReader(`{"spec":{"name":"s","nodes":[{"name":"n1","root":"cladefs-snap://fsnap-test01"}]},"options":{"mode":"guided","branches":10,"want_report_html":true,"want_repro":true}}`))
+	// 3. POST /explore with SDK-shaped nested options + Rust SDK string override (#8073, #8095)
+	expResp, err := srv.Client().Post(srv.URL+"/explore", "application/json", strings.NewReader(`{"spec":{"name":"s","nodes":[{"name":"n1","root":"cladefs-snap://fsnap-test01"}]},"options":{"mode":"guided","branches":10,"want_report_html":true,"want_repro":true},"override":{"falsim":"v1,https://example.com/falsim,aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,5 +484,35 @@ func TestFalsimBridgePlanCommitAndExplore(t *testing.T) {
 	_ = dupResp.Body.Close()
 	if dupResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on duplicate tar part, got %d", dupResp.StatusCode)
+	}
+}
+
+func TestFalsimReportExecutionErrorAndReproRewrite(t *testing.T) {
+	t.Parallel()
+
+	// #8088: verdict="error" and aborted_reason are execution errors; verdict="fail" is a discovered simulation failure.
+	if got := reportExecutionError([]byte(`{"verdict":"pass","branches":10,"passed":10,"failed":0}`)); got != "" {
+		t.Fatalf("unexpected error for pass verdict: %q", got)
+	}
+	if got := reportExecutionError([]byte(`{"verdict":"fail","branches":10,"passed":9,"failed":1}`)); got != "" {
+		t.Fatalf("verdict=fail should not be treated as execution error: %q", got)
+	}
+	if got := reportExecutionError([]byte(`{"verdict":"error","error":"kvm open failed"}`)); !strings.Contains(got, "kvm open failed") {
+		t.Fatalf("expected verdict=error message, got %q", got)
+	}
+	if got := reportExecutionError([]byte(`{"verdict":"fail","aborted_reason":"time limit"}`)); !strings.Contains(got, "aborted: time limit") {
+		t.Fatalf("expected aborted_reason error, got %q", got)
+	}
+
+	// #8089: rewrite ephemeral nbd+unix:// URIs in repro.json back to cladefs-snap://<id>.
+	raw := []byte(`{"spec":{"nodes":[{"name":"n1","root":"nbd+unix:///run/hotbed/fsim.sock?export=snap-1"},{"name":"n2","root":"/local.erofs"}]},"root":"nbd+unix:///run/hotbed/fsim.sock?export=snap-1"}`)
+	rewritten := rewriteReproSnapshotRefs(raw, map[string]string{
+		"nbd+unix:///run/hotbed/fsim.sock?export=snap-1": "cladefs-snap://fsnap-abc123",
+	})
+	if strings.Contains(string(rewritten), "nbd+unix://") {
+		t.Fatalf("ephemeral nbd+unix URI survived rewrite: %s", rewritten)
+	}
+	if strings.Count(string(rewritten), "cladefs-snap://fsnap-abc123") != 2 {
+		t.Fatalf("expected both node and top-level refs rewritten, got %s", rewritten)
 	}
 }

@@ -388,9 +388,50 @@ func falsimTerminalError(run *pb.FalsimRun) error {
 			msg = "cancelled"
 		}
 		return api.Errorf(api.CodeCommandStopped, "falsim run %s cancelled: %s", run.GetId(), msg)
+	case "completed":
+		// Even when orchestration completed and artifacts were downloaded, return
+		// non-zero if the simulation report itself recorded failed branches, unmet
+		// strict properties, or a negative verdict (#8088).
+		if reason := falsimSummaryFailureReason(run.GetSummaryJson()); reason != "" {
+			return api.Errorf(api.CodeInternal, "falsim run %s reported failure: %s", run.GetId(), reason)
+		}
+		return nil
 	default:
 		return nil
 	}
+}
+
+func falsimSummaryFailureReason(summaryJSON string) string {
+	if strings.TrimSpace(summaryJSON) == "" {
+		return ""
+	}
+	dec := json.NewDecoder(strings.NewReader(summaryJSON))
+	dec.UseNumber()
+	var s map[string]any
+	if err := dec.Decode(&s); err != nil {
+		return ""
+	}
+	if v, _ := s["verdict"].(string); v != "" {
+		lv := strings.ToLower(v)
+		if lv == "fail" || lv == "failed" || lv == "error" {
+			if msg, _ := s["error"].(string); msg != "" {
+				return fmt.Sprintf("verdict=%s (%s)", v, msg)
+			}
+			return fmt.Sprintf("verdict=%s", v)
+		}
+	}
+	if n, ok := s["failed"].(json.Number); ok {
+		if v, err := n.Int64(); err == nil && v > 0 {
+			return fmt.Sprintf("%d failed branch(es)", v)
+		}
+	}
+	if unmet, ok := s["unmet_properties"].([]any); ok && len(unmet) > 0 {
+		return fmt.Sprintf("%d unmet property check(s)", len(unmet))
+	}
+	if ar, _ := s["aborted_reason"].(string); ar != "" {
+		return "aborted: " + ar
+	}
+	return ""
 }
 
 func findRunArtifact(run *pb.FalsimRun, name string) *pb.FalsimArtifact {
