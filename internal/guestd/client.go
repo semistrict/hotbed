@@ -616,6 +616,33 @@ func (c *Client) DownloadFiles(ctx context.Context, paths []string, send func(*p
 	}
 }
 
+// PullRepoChanges diffs /work/<repo> inside the guest and streams repo-relative
+// tar archive chunks of changed/added files alongside deleted paths.
+func (c *Client) PullRepoChanges(ctx context.Context, repo string, paths []string, send func(*pb.PullRepoChangesChunk) error) error {
+	stream, err := retryUnary(ctx, func(ctx context.Context) (guestdv1connect.GuestServicePullRepoChangesClientStream, error) {
+		return c.rpc.PullRepoChanges(ctx, &guestdv1.PullRepoChangesRequest{Repo: repo, Paths: paths})
+	})
+	if err != nil {
+		return decodeGuestError(err, "pulling repo changes")
+	}
+	defer stream.Close()
+	for {
+		ch, err := stream.Receive()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return decodeGuestError(err, "pulling repo changes")
+		}
+		if err := send(ch); err != nil {
+			return err
+		}
+	}
+}
+
 // PutFile writes or appends bytes to a file inside the guest.
 func (c *Client) PutFile(ctx context.Context, req *guestdv1.PutFileRequest) (*guestdv1.PutFileResponse, error) {
 	ctx, cancel := c.withUnaryTimeout(ctx, 0)

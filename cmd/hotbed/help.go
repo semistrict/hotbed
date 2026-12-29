@@ -18,7 +18,7 @@ type commandSection struct {
 var topLevelSections = []commandSection{
 	{
 		title:    "Core workflow",
-		commands: []string{"session", "run", "shell", "sync", "ps", "output", "logs", "poll", "workspace"},
+		commands: []string{"session", "run", "shell", "sync", "pull", "ps", "output", "logs", "poll", "workspace"},
 	},
 	{
 		title:    "Command control",

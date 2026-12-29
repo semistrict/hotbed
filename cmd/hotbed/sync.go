@@ -169,31 +169,37 @@ func syncSaying(ctx context.Context, w workerClients, ws *pb.Workspace, repo, di
 }
 
 func syncSayingPrepared(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, setup *pb.Placement, wait bool, stderr io.Writer, prepared *preparedSync) (*pb.Workspace, error) {
+	outWS, _, err := syncSayingPreparedWithHead(ctx, w, ws, repo, dir, setup, wait, stderr, prepared)
+	return outWS, err
+}
+
+func syncSayingPreparedWithHead(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, setup *pb.Placement, wait bool, stderr io.Writer, prepared *preparedSync) (*pb.Workspace, string, error) {
 	res, err := syncToPrepared(ctx, w, ws, repo, dir, setup, prepared)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	syncedHead := res.GetHead()
 	if !res.Skipped {
 		fmt.Fprintf(stderr, "hotbed: synced %d changed files (%s) from %s\n", res.FilesChanged, formatBytes(res.BundleBytes), dir)
 	}
 	saySetup(res, ws, stderr)
 	if !wait || res.SetupCommand == "" {
-		return ws, nil
+		return ws, syncedHead, nil
 	}
 	startupPhase(stderr, "waiting for setup %s in workspace %s", res.SetupCommand, ws.Id)
 	now, err := w.calls.GetWorkspace(ctx, &pb.GetWorkspaceRequest{Id: ws.Id})
 	if err != nil {
-		return nil, err
+		return nil, syncedHead, err
 	}
 	now.Node = cmp.Or(now.Node, ws.Node)
 	readyWS, err := waitReady(ctx, w, now, stderr)
 	if err != nil {
-		return readyWS, err
+		return readyWS, syncedHead, err
 	}
 	if err := checkSetupCompleted(ctx, w, readyWS, res.SetupCommand); err != nil {
-		return readyWS, err
+		return readyWS, syncedHead, err
 	}
-	return readyWS, nil
+	return readyWS, syncedHead, nil
 }
 
 // checkSetupCompleted verifies that setupCmd did not end cancelled (e.g.

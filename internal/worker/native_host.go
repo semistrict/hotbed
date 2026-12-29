@@ -21,6 +21,7 @@ import (
 	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/unit"
+	"github.com/semistrict/hotbed/internal/workenv"
 )
 
 // nativeHostSpec describes a command executed directly on the worker host
@@ -525,10 +526,23 @@ func (e *Engine) nativeSpec(c *command) (nativeHostSpec, error) {
 	envMap["TMPDIR"] = tmpDir
 	envMap["HOTBED_WORKSPACE"] = cmd.WorkspaceId
 	envMap["HOTBED_COMMAND"] = cmd.Id
+	envMap["HOTBED_ENV_DIR"] = filepath.Join(wsDir, workenv.EnvDirRel)
 	if u := e.progressURL(c); u != "" {
 		envMap[cmdprogress.EnvVar] = u
 	}
 	delete(envMap, "HOTBED_BENCH")
+	// Load workspace-wide env files before explicit caller --env overrides.
+	if entries := workenv.Load(wsDir); len(entries) > 0 {
+		for _, ent := range entries {
+			val := ent.Value
+			if ent.Key == "PATH" {
+				cur := envMap["PATH"]
+				val = strings.ReplaceAll(val, "${PATH}", cur)
+				val = strings.ReplaceAll(val, "$PATH", cur)
+			}
+			envMap[ent.Key] = val
+		}
+	}
 	for _, kv := range c.launchEnv() {
 		if eq := strings.IndexByte(kv, '='); eq > 0 {
 			envMap[kv[:eq]] = kv[eq+1:]

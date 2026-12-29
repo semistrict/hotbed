@@ -67,6 +67,14 @@ func TestShellCommandEndToEnd(t *testing.T) {
 		t.Errorf("stdout = %q, want ahoy", out)
 	}
 
+	// 2b. -w targets a specific workspace by ID.
+	var ws pb.Workspace
+	c.ok(&ws, "workspace", "show", "-s", sess.Id)
+	code, out, stderr = c.hotbed("shell", "-s", sess.Id, "-w", ws.Id, "--", "echo", "by-id")
+	if code != 0 || strings.TrimSpace(out) != "by-id" {
+		t.Fatalf("hotbed shell -w %s: code=%d out=%q stderr=%q", ws.Id, code, out, stderr)
+	}
+
 	// 3. Default does NOT overwrite remote workspace from local checkout; --sync does.
 	work := filepath.Join(t.TempDir(), "agent")
 	gitIn(t, filepath.Dir(work), "clone", "--quiet", origin, work)
@@ -103,11 +111,12 @@ func TestShellCommandEndToEnd(t *testing.T) {
 			}
 			got = append(got, ran{cmd.Argv, cmd.Input, cmd.State, cmd.GetExitCode()})
 		}
-		return len(got) == 4
+		return len(got) == 5
 	})
 	for _, want := range []ran{
 		{"/bin/bash", "echo hi-from-shell\npwd\nexit 0\n", pb.CommandState_COMMAND_STATE_SUCCEEDED, 0},
 		{"sh -c 'echo $GREETING; exit 7'", "", pb.CommandState_COMMAND_STATE_FAILED, 7},
+		{"echo by-id", "", pb.CommandState_COMMAND_STATE_SUCCEEDED, 0},
 		{"sh -c 'test ! -e local-edit.txt && echo untouched'", "", pb.CommandState_COMMAND_STATE_SUCCEEDED, 0},
 		{"cat local-edit.txt", "", pb.CommandState_COMMAND_STATE_SUCCEEDED, 0},
 	} {

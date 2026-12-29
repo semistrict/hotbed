@@ -36,13 +36,15 @@ Review submissions and standalone user comments can wake the linked owner's agen
 ## The loop
 
 ```sh
-hotbed session start                             # lists skills and memories (one line each) & binds to T3CODE_THREAD_ID / worktree
+hotbed session start                             # lists skills and memories (one line each) & binds to T3CODE_THREAD_ID / worktree (skip if a hook already bound this thread)
 hotbed run -- go vet ./...                       # quick work: placed on a node, syncs your edits there, runs, prints output, exits with its status
-                                                 # (125 if still running after 2 min: left running, detached; see run)
+                                                 # (125 if still running after 5 min: left running, detached; see run)
+hotbed run --sync-back -- vp fmt --write         # mutating commands (formatters, codegen): run on Hotbed's warm deps and pull edited repo files back safely
+hotbed pull [PATHS...]                           # pull modified, added, and deleted repo files from the workspace back into your local checkout
 hotbed run --detach -d "cargo nextest suite" --mem 8G -- cargo nextest run  # long work: describe it, say what it needs, and report live progress via $HOTBED_PROGRESS_URL
 hotbed poll                                      # what happened since the last poll: commands ended, answers, reviews (up to 2 min)
 hotbed run --grep 'FAIL|panicked|test result' --tail 40 -- cargo test   # want a summary back? give hotbed the filter
-hotbed run -d "build and bench" -- bash -c 'hotbed-keep make 2>&1 | tail -3; hotbed-keep ./bench.sh 2>&1 | grep round'   # several commands, a filter each? hotbed-keep before each keeps all it wrote
+hotbed run -d "build and bench" -c 'hotbed-keep make 2>&1 | tail -3; hotbed-keep ./bench.sh 2>&1 | grep round'   # several commands, a filter each? hotbed-keep before each keeps all it wrote
 hotbed output CMD --grep 'FAIL|panicked' -C 3    # read its output, kept whole: --unfiltered for all of a filtered run's, --kept 2 for all its second hotbed-keep kept
 hotbed session priority high --approved 'yes, bump it'   # nodes full and this can't wait? ask the user first: ahead of every other session's work
 hotbed session end                               # ends session and reminds you to save any lessons learned
@@ -50,8 +52,16 @@ hotbed session end                               # ends session and reminds you 
 
 Do not pipe `hotbed session start` into `jq` or swallow its stdout: it lists every skill (hotbed's
 built-in ones first, then the project's and global ones) and every memory, each as one line saying
-when it applies, and auto-binds the session so `-s` is not needed. Read a skill with
-`hotbed skills get NAME` and a memory with `hotbed memory get SLUG` once its line applies.
+when it applies, and auto-binds the session so `-s` is not needed. If a session-start hook already
+bound this thread and printed the session name, you do not need to run `hotbed session start` again.
+Read a skill with `hotbed skills get NAME` and a memory with `hotbed memory get SLUG` once its line
+applies.
+
+**Never install repo dependencies locally (`pnpm install`, `vp i`, `npm install`) in a fresh worktree**
+just to run formatters, codegen, typechecks, or tests: Hotbed's warm base already has them installed
+via `.hotbed/steps`. Run mutating tools directly on Hotbed with `hotbed run --sync-back` (or pull
+changes afterward with `hotbed pull`) so edited/generated repo files land cleanly in your local
+checkout without touching local `node_modules/` or `target/`.
 
 - **A session works on a project.** A project is one or more repos, named by their canonical git
   remotes (`github.com/semistrict/hotbed`). `session start` picks the one project that holds this
@@ -123,9 +133,17 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   project does not hold is refused: add its remote with `hotbed project add PROJECT --repo REMOTE`.
   In the workspace your checkout's state is a `hotbed sync` commit at `HEAD`, over the base's
   commit: to compare with the base, use `git show HEAD~1:PATH` or a SHA, never `HEAD:PATH`.
-  Until board `#12637` is resolved, guard important test runs by starting with a quick `grep` for a
-  string your uncommitted edit adds (exiting non-zero if absent) so a failed sync can never silently
-  test the stale base.
+  Before launching any synced command, the worker/guest verifies `/work/REPO`'s on-disk `HEAD`
+  matches the synced commit (`#12637`), automatically re-syncing on drift and refusing to execute
+  if the checkout does not match — no manual `grep` guard is needed.
+- **Syncing changes back (`--sync-back` and `hotbed pull`).** Use `hotbed run --sync-back -- CMD`
+  (or `hotbed pull [PATHS...]`) when a remote command formats, generates, or updates repo files
+  (`vp fmt --write`, `i18n:generate`, `make proto`, `go tool buf generate`). It diffs `/work/REPO`
+  against the synced `HEAD`, streams modified/added files (preserving modes and symlinks) and
+  deletions back into your local checkout, excludes gitignored build directories (`node_modules/`,
+  `target/`), and refuses to overwrite conflicting local edits made since sync (pass `--force` on
+  `hotbed pull` to override, or `--dry-run` to preview). Explicit `PATHS...` on `hotbed pull` can
+  also pull explicitly named gitignored files.
 - **Without a checkout** (`-r REPO` elsewhere, or `--no-sync`) a run changes only what its
   workspace holds, so it stays in the session's workspace, as over ssh: `hotbed run -r ratel --
   git checkout -b fix`, `hotbed run -r ratel -- sed -i ...`, `git commit`, `git push`. If that
@@ -227,17 +245,20 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
 
 - Attached (the default) is for **quick** work: it prints the command's output as it runs and exits
   with its status. Interactive Ctrl-C at a terminal stops the command; `SIGTERM`, `SIGHUP`, a tool timeout, or losing the local client leaves it running on the node (re-attach with `hotbed logs -f CMD` or stop with `hotbed stop CMD`). It waits at most `--wait`
-  (default **2m**; `0` for until it ends; with `--soft-limit` alone, until that pauses it, exiting 124): a command
+  (default **5m**; `0` for until it ends; with `--soft-limit` alone, until that pauses it, exiting 124): a command
   still running then is **left running, detached**, and `run` exits **125**, saying how to read
   it. Past `--max-output` (default **32K** to a terminal; all of it when stdout is a pipe or file;
   `0` for all) its output stops printing as it runs;
   its last lines print as it ends. Either way **all of it is kept**: read it with `hotbed output`.
   **Write test results to stdout, not `/tmp` files**: once an attached run detaches
-  after 2 min (exit 125), a follow-up `hotbed run` may land in another VM or workspace whose `/tmp`
+  after 5 min (exit 125), a follow-up `hotbed run` may land in another VM or workspace whose `/tmp`
   is gone — read the detached run with `hotbed output CMD --wait` instead (for long suites, start
   with `--detach -d '...' --mem 8G` and wait with `hotbed output CMD --wait 30m`). An
   attached run is admitted ahead of detached work and charged little memory (512 MiB, or what it
   holds): the fast lane.
+- **Direct execution vs shell scripts (`-c` / `--sh`).** `hotbed run -- CMD ARGS...` executes
+  `argv[0]` directly without a shell; never wrap a command in a single quoted string (`hotbed run -- "cargo test"`).
+  For shell pipelines, redirects, or multi-step scripts, pass `-c 'SCRIPT'` (shorthand for `-- bash -c 'SCRIPT'`).
 - **Filters: give hotbed the filter, never put it in the command.** `hotbed run --grep 'FAIL|panicked'
   --tail 40 -- bazel test //...` runs the command as written, keeps **all** of its output, and shows
   it filtered: an attached run prints what the filter shows as it ends, pauses or detaches (nothing
@@ -277,8 +298,9 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
 - `--detach` is for **long** work and dev servers: it prints the command (with its ID) as an
   envelope and returns at once. It requires `--description` (`-d`, a short single-line description
   of what it does, displayed in `ps`, `poll`, and the cockpit and used to generate the command's
-  slug ID such as `cargo-nextest-k4m9`; also required on attached runs when the command is longer
-  than 20 characters, and optional on shorter attached runs). Say what it needs: `--mem 8G` (the memory it holds at its peak,
+  slug ID such as `cargo-nextest-k4m9`; also required on attached shell scripts (`-c` / `sh -c` /
+  `bash -c`) over 20 characters and direct single commands over 60 characters, and optional on
+  shorter attached runs). Say what it needs: `--mem 8G` (the memory it holds at its peak,
   reserved for it) and `--expect 20m` (how long it should take); its end sets both beside what it
   took. Without `--mem`, the newest earlier run of the same command line in the project gives it;
   with neither, the run is refused. In a VM its output goes **to a terminal**: tools draw progress
@@ -403,7 +425,11 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   interpretation with `hotbed bench record --command-id CMD` (or `--file run.json`; see
   `hotbed skills get hotbed-benchmarks`), and compare before/after runs with `hotbed bench compare`.
 - Toolchains and caches (`RUSTUP_HOME`, `CARGO_HOME`, `GOMODCACHE`, `GOCACHE`, `XDG_*`) live
-  inside the workspace, so the base's downloads and builds are already there.
+  inside the workspace, so the base's downloads and builds are already there. Setup steps can also
+  export workspace-wide environment variables by writing `KEY=VALUE` files into `$HOTBED_ENV_DIR`
+  (`/work/.hotbed/env.d/*.env`) or `/work/.hotbed/env`, which every `hotbed run` and `hotbed shell`
+  loads automatically (explicit `--env` flags override them). `hotbed shell -w ID` targets a specific
+  workspace by ID.
 
 ## Reading output: output
 
@@ -436,17 +462,22 @@ says what it left out and how to get it; it ends with the command's state and th
 terminal, the terminal itself; for a run given a filter it opens on **Filtered** (what the filter
 shows, the filter named), beside **All lines**.
 
-## Getting files out: workspace download
+## Getting files out: pull & workspace download
 
-`hotbed workspace download PATH... [-o DIR]` copies files and directories out of the session's
-workspace (`-w ID` for another, `--node` when it has several) into `DIR` (default `.`, made if
-missing): a path below `/work` starts with its repo (`app/target/release/app`), or give it
-absolute (`/var/log/app.log`). Each lands under its last element, a directory with all it holds,
-replacing what is there by that name. It streams, so any size works (gigabytes), byte for byte,
-with permission bits, modification times and symlinks (copied as links, never followed); special
-files (sockets, devices, FIFOs) are left out and named. It prints what it wrote (`--json`: files,
-dirs, symlinks, bytes). A command's `/tmp` is its own and gone once it ends: write what you want
-to keep below `/work`.
+For repo edits and generated files, prefer `hotbed run --sync-back -- CMD` or `hotbed pull [PATHS...]`
+(which diff against the synced `HEAD`, preserve relative paths, apply deletions, skip gitignored
+artifacts, and protect local edits).
+
+`hotbed workspace download PATH... [-o DIR|FILE]` copies arbitrary files and directories out of the
+session's workspace (`-w ID` for another, `--node` when it has several; defaults to the most recently
+active workspace when a session has more than one) into `DIR` (default `.`, made if missing) — or
+directly to `-o FILE` when downloading a single file. Inside a checkout, repo-relative paths
+(`src/foo.ts`) resolve automatically under `/work/<repo>/`, or pass `<repo>/...` or an absolute path
+(`/var/log/app.log`). It streams with zstd compression and verified resume, so any size works
+(gigabytes), byte for byte, with permission bits, modification times and symlinks (copied as links,
+never followed); special files (sockets, devices, FIFOs) are left out and named. It prints what it
+wrote (`--json`: files, dirs, symlinks, bytes). A command's `/tmp` is its own and gone once it ends:
+write what you want to keep below `/work`.
 
 **Never** fetch files by printing them from a run (`hotbed run -- bash -c 'tar c DIR | base64' |
 base64 -d | tar x`): a run's output is for reading, and is cut at `--max-output`.
@@ -500,7 +531,7 @@ A command that hangs (a deadlocked test) must not hold you, or the node, for hou
   diagnostics CMD`); its reason says so. Steady single-threaded work (a link, a serial test) is
   never idle. Dev servers (`--port`), interactive (`--tty`) commands, measurements and base builds
   are exempt; `--keep-idle` keeps one that rightly holds much memory while idle.
-- An attached run waits only `--wait` (2m) before leaving its command running, detached, which
+- An attached run waits only `--wait` (5m) before leaving its command running, detached, which
   drops its soft limit: a soft limit pauses a command only while you wait on it. A long build or
   test suite you expect to take 25 minutes: `--detach -d "full test suite" --mem 8G --expect 25m`, then
   `hotbed output CMD --wait 30m` or `hotbed poll`; or wait on it attached with

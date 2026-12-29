@@ -27,6 +27,8 @@ import {
 	GetFileRequestSchema,
 	DownloadFilesRequestSchema,
 	FileArchiveChunkSchema,
+	PullRepoChangesChunkSchema,
+	PullRepoChangesRequestSchema,
 	GetLogLinesRequestSchema,
 	GetProfileRequestSchema,
 	GetWorkspaceRequestSchema,
@@ -3196,6 +3198,24 @@ export function createWorkspaceService(
 					DownloadFilesRequestSchema,
 					req,
 					FileArchiveChunkSchema,
+					ctx.signal,
+				);
+			} catch (err) {
+				throw fromWorkerError(host, err);
+			}
+		},
+
+		async *pullRepoChanges(req, ctx) {
+			await ctrl.awaitMigrationCutover(req.workspaceId);
+			const { host, row } = workspaceOf(req.workspaceId);
+			try {
+				yield* ctrl.tunnel.callServerStream(
+					row.node,
+					host,
+					"/hotbed.v1.WorkspaceService/PullRepoChanges",
+					PullRepoChangesRequestSchema,
+					req,
+					PullRepoChangesChunkSchema,
 					ctx.signal,
 				);
 			} catch (err) {

@@ -158,6 +158,14 @@ func (s *Service) DownloadFiles(ctx context.Context, req *pb.DownloadFilesReques
 	}, stream.Send)
 }
 
+func (s *Service) PullRepoChanges(ctx context.Context, req *pb.PullRepoChangesRequest, stream hotbedv1connect.WorkspaceServicePullRepoChangesServerStream) error {
+	if err := validateID(req.WorkspaceId); err != nil {
+		return err
+	}
+	s.E.usedWorkspace(req.WorkspaceId)
+	return s.E.PullRepoChanges(ctx, req.WorkspaceId, req.GetRepo(), req.GetPaths(), req.GetEncoding(), stream.Send)
+}
+
 func (s *Service) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
 	if err := validateID(req.WorkspaceId); err != nil {
 		return nil, err

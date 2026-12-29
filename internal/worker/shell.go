@@ -29,6 +29,7 @@ import (
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/shell"
 	"github.com/semistrict/hotbed/internal/unit"
+	"github.com/semistrict/hotbed/internal/workenv"
 )
 
 const (
@@ -417,6 +418,9 @@ func (e *Engine) shellSpec(shellID string, w *workspace, repo string, args, extr
 		PathPrefix: cachePath,
 	}
 	e.inRootfs(&spec, e.volPath(w.rec.Volume))
+	if entries := workenv.Load(e.workRoot(w.rec.Volume)); len(entries) > 0 {
+		spec.Env = workenv.MergeDefaults(spec.Env, entries)
+	}
 	return spec, tmpDir
 }
 

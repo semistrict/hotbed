@@ -223,6 +223,7 @@ const SLOW_RPC_EXEMPT_PATHS = new Set<string>([
 	"/hotbed.v1.WorkspaceService/WatchWorkspace",
 	"/hotbed.v1.WorkspaceService/Sync",
 	"/hotbed.v1.WorkspaceService/DownloadFiles",
+	"/hotbed.v1.WorkspaceService/PullRepoChanges",
 	"/hotbed.v1.WorkspaceService/ListFiles",
 	"/hotbed.v1.WorkspaceService/PutFile",
 	"/hotbed.v1.WorkspaceService/DeleteFile",

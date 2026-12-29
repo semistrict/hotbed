@@ -669,6 +669,9 @@ type cpuSample struct {
 type command struct {
 	setupKey *setupKey // transient, only for repeatable VM setup
 	rec      *pb.CommandRecord
+	// expectedHead is the synced git commit SHA verified against /work/<repo>'s
+	// on-disk HEAD before spawning the command (#12637).
+	expectedHead string
 
 	cpuSamples []cpuSample
 	// idle is what is seen of it while it holds much of the node's memory,

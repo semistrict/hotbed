@@ -127,8 +127,10 @@ func (g *GuestRuntime) StartCommand(ctx context.Context, wsID string, spec Comma
 		CpuWeight:  int32(spec.CPUWeight),
 		MemoryLow:  spec.MemoryLow,
 		MemoryHigh: spec.MemoryHigh,
-		Tty:        spec.TTY,
-		TtyInput:   spec.TTYInput,
+		Tty:          spec.TTY,
+		TtyInput:     spec.TTYInput,
+		ExpectedHead: spec.ExpectedHead,
+		Repo:         spec.Repo,
 	})
 	return err
 }
@@ -390,6 +392,14 @@ func (g *GuestRuntime) DownloadFiles(ctx context.Context, wsID string, paths []s
 		return err
 	}
 	return mapGuestError(ctx, wsID, "downloading files", c.DownloadFiles(ctx, paths, send))
+}
+
+func (g *GuestRuntime) PullRepoChanges(ctx context.Context, wsID, repo string, paths []string, send func(*pb.PullRepoChangesChunk) error) error {
+	c, err := g.fileClient(ctx, wsID)
+	if err != nil {
+		return err
+	}
+	return mapGuestError(ctx, wsID, "pulling repo changes", c.PullRepoChanges(ctx, repo, paths, send))
 }
 
 func (g *GuestRuntime) PutFile(ctx context.Context, wsID string, spec PutFileSpec) (*pb.PutFileResponse, error) {

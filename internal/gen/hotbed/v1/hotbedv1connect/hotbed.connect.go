@@ -228,6 +228,9 @@ const (
 	// WorkspaceServiceDownloadFilesProcedure is the procedure name of the WorkspaceService's
 	// DownloadFiles RPC.
 	WorkspaceServiceDownloadFilesProcedure = "/hotbed.v1.WorkspaceService/DownloadFiles"
+	// WorkspaceServicePullRepoChangesProcedure is the procedure name of the WorkspaceService's
+	// PullRepoChanges RPC.
+	WorkspaceServicePullRepoChangesProcedure = "/hotbed.v1.WorkspaceService/PullRepoChanges"
 	// WorkspaceServicePutFileProcedure is the procedure name of the WorkspaceService's PutFile RPC.
 	WorkspaceServicePutFileProcedure = "/hotbed.v1.WorkspaceService/PutFile"
 	// WorkspaceServiceDeleteFileProcedure is the procedure name of the WorkspaceService's DeleteFile
@@ -3213,6 +3216,14 @@ var (
 			IdempotencyLevel: connect.IdempotencyNoSideEffects,
 		}
 	})
+	workspaceServicePullRepoChangesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeServer,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("PullRepoChanges"),
+			Procedure:        WorkspaceServicePullRepoChangesProcedure,
+			IdempotencyLevel: connect.IdempotencyNoSideEffects,
+		}
+	})
 	workspaceServicePutFileSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -3562,6 +3573,12 @@ type WorkspaceServiceClient interface {
 	// controller relays it from the workspace's worker, at the pace its caller
 	// reads it.
 	DownloadFiles(context.Context, *v1.DownloadFilesRequest) (WorkspaceServiceDownloadFilesClientStream, error)
+	// PullRepoChanges diffs a workspace repo checkout against its HEAD (the last
+	// synced commit) and streams a tar archive of added/modified files (with
+	// repo-relative paths) alongside deleted paths so callers (`hotbed pull`,
+	// `hotbed run --sync-back`) can apply remote edits back to a local checkout
+	// without pulling gitignored build artifacts.
+	PullRepoChanges(context.Context, *v1.PullRepoChangesRequest) (WorkspaceServicePullRepoChangesClientStream, error)
 	// PutFile writes or appends bytes to a file in a workspace (relative to
 	// /work, or absolute inside the workspace rootfs).
 	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
@@ -3808,6 +3825,27 @@ func (s WorkspaceServiceDownloadFilesClientStream) Close() error {
 	return s.stream.Close()
 }
 
+// WorkspaceServicePullRepoChangesClientStream is the client stream for the WorkspaceService's
+// PullRepoChanges RPC.
+type WorkspaceServicePullRepoChangesClientStream struct {
+	stream connect.ClientStream
+}
+
+// Receive returns the next response message from the server.
+func (s WorkspaceServicePullRepoChangesClientStream) Receive() (*v1.PullRepoChangesChunk, error) {
+	var res v1.PullRepoChangesChunk
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s WorkspaceServicePullRepoChangesClientStream) Close() error {
+	return s.stream.Close()
+}
+
 // WorkspaceServiceFollowLogClientStream is the client stream for the WorkspaceService's FollowLog
 // RPC.
 type WorkspaceServiceFollowLogClientStream struct {
@@ -3892,6 +3930,12 @@ type WorkspaceServiceHandler interface {
 	// controller relays it from the workspace's worker, at the pace its caller
 	// reads it.
 	DownloadFiles(context.Context, *v1.DownloadFilesRequest, WorkspaceServiceDownloadFilesServerStream) error
+	// PullRepoChanges diffs a workspace repo checkout against its HEAD (the last
+	// synced commit) and streams a tar archive of added/modified files (with
+	// repo-relative paths) alongside deleted paths so callers (`hotbed pull`,
+	// `hotbed run --sync-back`) can apply remote edits back to a local checkout
+	// without pulling gitignored build artifacts.
+	PullRepoChanges(context.Context, *v1.PullRepoChangesRequest, WorkspaceServicePullRepoChangesServerStream) error
 	// PutFile writes or appends bytes to a file in a workspace (relative to
 	// /work, or absolute inside the workspace rootfs).
 	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
@@ -4075,6 +4119,7 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceListFilesSpec(), Handler: adapter.listFiles},
 		connect.Method{Spec: workspaceServiceGetFileSpec(), Handler: adapter.getFile},
 		connect.Method{Spec: workspaceServiceDownloadFilesSpec(), Handler: adapter.downloadFiles},
+		connect.Method{Spec: workspaceServicePullRepoChangesSpec(), Handler: adapter.pullRepoChanges},
 		connect.Method{Spec: workspaceServicePutFileSpec(), Handler: adapter.putFile},
 		connect.Method{Spec: workspaceServiceDeleteFileSpec(), Handler: adapter.deleteFile},
 		connect.Method{Spec: workspaceServiceSnapshotWorkspaceSpec(), Handler: adapter.snapshotWorkspace},
@@ -4169,6 +4214,22 @@ func (s WorkspaceServiceDownloadFilesServerStream) Send(res *v1.FileArchiveChunk
 	return s.stream.Send(res)
 }
 
+// WorkspaceServicePullRepoChangesServerStream is the server stream for the WorkspaceService's
+// PullRepoChanges RPC.
+type WorkspaceServicePullRepoChangesServerStream struct {
+	stream connect.ServerStream
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s WorkspaceServicePullRepoChangesServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s WorkspaceServicePullRepoChangesServerStream) Send(res *v1.PullRepoChangesChunk) error {
+	return s.stream.Send(res)
+}
+
 // WorkspaceServiceFollowLogServerStream is the server stream for the WorkspaceService's FollowLog
 // RPC.
 type WorkspaceServiceFollowLogServerStream struct {
@@ -4254,6 +4315,10 @@ func (UnimplementedWorkspaceServiceHandler) GetFile(context.Context, *v1.GetFile
 
 func (UnimplementedWorkspaceServiceHandler) DownloadFiles(context.Context, *v1.DownloadFilesRequest, WorkspaceServiceDownloadFilesServerStream) error {
 	return connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.DownloadFiles is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) PullRepoChanges(context.Context, *v1.PullRepoChangesRequest, WorkspaceServicePullRepoChangesServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.PullRepoChanges is not implemented")
 }
 
 func (UnimplementedWorkspaceServiceHandler) PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error) {
@@ -4510,6 +4575,14 @@ func (c *workspaceServiceClient) DownloadFiles(ctx context.Context, req *v1.Down
 		return WorkspaceServiceDownloadFilesClientStream{}, err
 	}
 	return WorkspaceServiceDownloadFilesClientStream{stream: stream}, nil
+}
+
+func (c *workspaceServiceClient) PullRepoChanges(ctx context.Context, req *v1.PullRepoChangesRequest) (WorkspaceServicePullRepoChangesClientStream, error) {
+	stream, err := c.client.CallServerStream(ctx, workspaceServicePullRepoChangesSpec(), req)
+	if err != nil {
+		return WorkspaceServicePullRepoChangesClientStream{}, err
+	}
+	return WorkspaceServicePullRepoChangesClientStream{stream: stream}, nil
 }
 
 func (c *workspaceServiceClient) PutFile(ctx context.Context, req *v1.PutFileRequest) (*v1.PutFileResponse, error) {
@@ -4968,6 +5041,14 @@ func (h workspaceServiceHandler) downloadFiles(ctx context.Context, _ connect.Sp
 		return err
 	}
 	return h.svc.DownloadFiles(ctx, &req, WorkspaceServiceDownloadFilesServerStream{stream: stream})
+}
+
+func (h workspaceServiceHandler) pullRepoChanges(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PullRepoChangesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	return h.svc.PullRepoChanges(ctx, &req, WorkspaceServicePullRepoChangesServerStream{stream: stream})
 }
 
 func (h workspaceServiceHandler) putFile(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {

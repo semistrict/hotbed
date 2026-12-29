@@ -37,7 +37,7 @@ type sessionStartCmd struct {
 }
 
 func (c *sessionStartCmd) Exec(ctx context.Context, d deps) (any, error) {
-	sess, err := c.start(ctx, d)
+	sess, alreadyBound, err := c.start(ctx, d)
 	if err != nil {
 		return nil, err
 	}
@@ -46,14 +46,15 @@ func (c *sessionStartCmd) Exec(ctx context.Context, d deps) (any, error) {
 			return nil, err
 		}
 	}
-	return sessionStarted{sess}, nil
+	return sessionStarted{Session: sess, alreadyBound: alreadyBound}, nil
 }
 
 // start starts the session, or takes up the one a concurrent start bound
-// here first, and binds it.
-func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error) {
+// here first, and binds it. alreadyBound reports whether it idempotently
+// resumed a live session already bound to this thread or git worktree.
+func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, bool, error) {
 	if c.Resume && c.Name == "" {
-		return nil, api.Errorf(api.CodeInvalidArgs, "say which session to resume").WithSuggestion("hotbed session start NAME --resume")
+		return nil, false, api.Errorf(api.CodeInvalidArgs, "say which session to resume").WithSuggestion("hotbed session start NAME --resume")
 	}
 	tid := strings.TrimSpace(c.T3CodeThreadID)
 	t3Bin := d.env("T3CODE_CLI_PATH")
@@ -78,29 +79,30 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 	}
 	cl, err := c.clients(d.http)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	remote, root, err := d.checkoutRemoteAndRoot(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	repoFiles := cachedRepoFingerprint(ctx, d.cache, root, "")
 	path := sessionsFilePath(d)
 	m, err := loadSessionMap(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	place, binds := d.startPlace(ctx)
 	// prevBound is whatever was bound here before StartSession; replaced is the
 	// live session bound here that the new one replaces.
 	var prevBound, replaced string
+	var alreadyBound bool
 	reqID, reqResume := c.Name, c.Resume
 	if binds {
 		prevBound = m.bound(place)
 		if prevBound != "" && !(c.Resume && prevBound == c.Name) {
 			live, err := sessionLive(ctx, cl, prevBound)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if live && !c.Replace {
 				if c.Name == "" || c.Name == prevBound {
@@ -109,8 +111,9 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 					// persistent agents, reminders) instead of failing (board #16844).
 					reqID = prevBound
 					reqResume = true
+					alreadyBound = true
 				} else {
-					return nil, api.Errorf(api.CodeConflict, "%s is bound to session %s, which is live", place, prevBound).
+					return nil, false, api.Errorf(api.CodeConflict, "%s is bound to session %s, which is live", place, prevBound).
 						WithSuggestion(fmt.Sprintf("run `hotbed session start` to resume %s with its briefing (or `hotbed memory ls`), end it first (`hotbed session end`), or pass --replace to end it and start a new one", prevBound))
 				}
 			}
@@ -139,7 +142,7 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 		OmitSkills:      c.OmitSkills,
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	d.call.inSession(sess.Id)
 	if binds {
@@ -156,7 +159,7 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 				m.bind(place, sess.Id)
 				return true
 			}); err != nil {
-				return nil, api.Errorf(api.CodeInternal, "started session %s, but could not bind it to %s: %v", sess.Id, place, err).
+				return nil, false, api.Errorf(api.CodeInternal, "started session %s, but could not bind it to %s: %v", sess.Id, place, err).
 					WithSuggestion(fmt.Sprintf("pass -s %s to every command, or set HOTBED_SESSION=%s", sess.Id, sess.Id))
 			}
 			if winner == "" {
@@ -170,7 +173,7 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 					continue
 				}
 				_, _ = cl.sessions.EndSession(ctx, &pb.EndSessionRequest{Id: sess.Id})
-				return nil, err
+				return nil, false, err
 			}
 			if res.Session.EndedAt != nil {
 				// The winning session already ended; re-claim cleanly.
@@ -187,16 +190,16 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 			if res.Session.Skills == nil && res.Session.Project == sess.Project {
 				res.Session.Skills = sess.Skills
 			}
-			return res.Session, nil
+			return res.Session, true, nil
 		}
 	}
 	if replaced != "" {
 		if _, err := cl.sessions.EndSession(ctx, &pb.EndSessionRequest{Id: replaced}); err != nil && api.CodeOf(err) != api.CodeNotFound {
-			return nil, api.Errorf(api.CodeInternal, "started session %s in place of %s, but could not end %s: %v", sess.Id, replaced, replaced, toAPIError(err)).
+			return nil, false, api.Errorf(api.CodeInternal, "started session %s in place of %s, but could not end %s: %v", sess.Id, replaced, replaced, toAPIError(err)).
 				WithSuggestion(fmt.Sprintf("hotbed session end -s %s", replaced))
 		}
 	}
-	return sess, nil
+	return sess, alreadyBound, nil
 }
 
 // sessionLive says whether the controller has session id and it has not

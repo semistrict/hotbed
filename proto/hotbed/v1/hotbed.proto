@@ -540,6 +540,14 @@ service WorkspaceService {
   rpc DownloadFiles(DownloadFilesRequest) returns (stream FileArchiveChunk) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // PullRepoChanges diffs a workspace repo checkout against its HEAD (the last
+  // synced commit) and streams a tar archive of added/modified files (with
+  // repo-relative paths) alongside deleted paths so callers (`hotbed pull`,
+  // `hotbed run --sync-back`) can apply remote edits back to a local checkout
+  // without pulling gitignored build artifacts.
+  rpc PullRepoChanges(PullRepoChangesRequest) returns (stream PullRepoChangesChunk) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
   // PutFile writes or appends bytes to a file in a workspace (relative to
   // /work, or absolute inside the workspace rootfs).
   rpc PutFile(PutFileRequest) returns (PutFileResponse);
@@ -2237,6 +2245,37 @@ message FileArchiveChunk {
   uint64 resumed_offset = 4;
 }
 
+message PullRepoChangesRequest {
+  string workspace_id = 1;
+  // Repo name under /work (e.g. "hotbed").
+  string repo = 2;
+  // Optional repo-relative file or directory paths to restrict the pull to.
+  // Empty pulls all tracked modifications, tracked deletions, and untracked
+  // non-ignored files relative to HEAD. Non-empty filters to matching changes
+  // (plus any explicitly named existing files/dirs even if gitignored).
+  repeated string paths = 3;
+  // Optional stream encoding requested by the caller: "" (raw tar) or "zstd".
+  string encoding = 4;
+}
+
+message PullRepoChangesChunk {
+  // Populated on the first chunk: workspace repo HEAD commit SHA the changes
+  // were diffed against (empty if unborn).
+  string head = 1;
+  // Populated on the first chunk: sorted repo-relative paths of added/modified
+  // files included in the tar stream.
+  repeated string changed_paths = 2;
+  // Populated on the first chunk: sorted repo-relative paths of tracked files
+  // deleted in the workspace relative to HEAD.
+  repeated string deleted_paths = 3;
+  // Next bytes of a tar archive whose entries use repo-relative paths.
+  bytes data = 4;
+  // Stream encoding of data bytes ("", raw tar; "zstd", zstd-compressed tar).
+  string encoding = 5;
+  // Paths of special files (sockets, devices, FIFOs) skipped from the archive.
+  repeated string skipped = 6;
+}
+
 message PutFileRequest {
   string workspace_id = 1;
   // File path in the workspace: below /work (hotbed/foo.txt) or absolute (/var/lib/...).
@@ -2746,8 +2785,8 @@ message Command {
   // every candidate node weighed.
   PlacementDecision placement = 37;
   // Short text description of what this command does (required for detached /
-  // long-running commands and commands longer than 20 characters; also used to
-  // generate a readable command ID slug).
+  // long-running commands, shell scripts over 20 chars, and single commands
+  // over 60 chars; also used to generate a readable command ID slug).
   string description = 38;
   // Latest live status text and completion percentage reported by the command
   // via HOTBED_PROGRESS_URL.
@@ -2873,14 +2912,19 @@ message RunCommandRequest {
   // project's shared base.
   bool no_capture = 16 [(param) = {name: "no-capture"}];
   // Short text description of what this command does (required for detached /
-  // long-running commands and commands longer than 20 characters; also used to
-  // generate a readable command ID slug).
+  // long-running commands, shell scripts over 20 chars, and single commands
+  // over 60 chars; also used to generate a readable command ID slug).
   string description = 17 [(param) = {
     name: "description"
     short: "d"
   }];
   // What of its output is shown: its whole output is kept all the same.
   OutputFilter filter = 18 [(param) = {flatten: true}];
+  // Optional expected git HEAD commit SHA of repo after sync (#12637): when
+  // set alongside repo, the worker/guest verifies /work/<repo>'s on-disk HEAD
+  // matches before launching the command, refusing to execute on stale base
+  // files if a sync failed to land or the checkout drifted.
+  string expected_head = 19;
 }
 
 // A filter of a command's output, given beside the command rather than

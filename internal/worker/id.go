@@ -15,9 +15,12 @@ const (
 	// MaxCommandDescriptionLen is the maximum rune length of a command's short
 	// text description.
 	MaxCommandDescriptionLen = 120
-	// MaxUndescribedCommandLen is the maximum rune length of a command line
-	// (shell.Join(args)) that may run without --description (-d).
-	MaxUndescribedCommandLen = 20
+	// MaxUndescribedCommandLen is the maximum rune length of a simple single
+	// command line (shell.Join(args)) that may run without --description (-d).
+	MaxUndescribedCommandLen = 60
+	// MaxUndescribedShellCommandLen is the stricter maximum rune length for
+	// shell-wrapper commands (sh -c / bash -c / zsh -c) without --description.
+	MaxUndescribedShellCommandLen = 20
 	// MaxCommandSlugLen is the maximum length of the slug prefix derived from a
 	// command's description before the random suffix.
 	MaxCommandSlugLen = 16
@@ -46,6 +49,55 @@ func validateID(id string) error {
 // stored in Command.Argv (shell.Join).
 func CommandLineLen(args []string) int {
 	return utf8.RuneCountInString(shell.Join(args))
+}
+
+// IsShellWrapperCommand reports whether args invokes a shell with `-c` (e.g.
+// `sh -c '...'`, `bash -c '...'`, `/bin/bash -eo pipefail -c '...'`).
+func IsShellWrapperCommand(args []string) bool {
+	if len(args) < 3 {
+		return false
+	}
+	exe := args[0]
+	if idx := strings.LastIndexByte(exe, '/'); idx >= 0 {
+		exe = exe[idx+1:]
+	}
+	switch exe {
+	case "sh", "bash", "zsh", "dash", "ksh", "ash":
+	default:
+		return false
+	}
+	for i := 1; i < len(args)-1; i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
+			return true
+		}
+		if strings.HasPrefix(a, "-") || strings.HasPrefix(a, "+") {
+			// `-o pipefail` / `-euo pipefail` takes the next token as its option value.
+			if !strings.HasPrefix(a, "--") && strings.HasSuffix(a, "o") {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	return false
+}
+
+// NeedsCommandDescription reports whether an attached command with no -d
+// requires --description, along with the applicable character limit and actual
+// command line rune length. Shell wrapper scripts (`sh -c` / `bash -c`) use
+// MaxUndescribedShellCommandLen (20); direct single commands use
+// MaxUndescribedCommandLen (60).
+func NeedsCommandDescription(args []string) (needed bool, limit, length int) {
+	length = CommandLineLen(args)
+	limit = MaxUndescribedCommandLen
+	if IsShellWrapperCommand(args) {
+		limit = MaxUndescribedShellCommandLen
+	}
+	return length > limit, limit, length
 }
 
 // ValidateDescription trims and validates a command's optional short text

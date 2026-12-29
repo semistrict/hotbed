@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/filearchive"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gitops"
 )
 
 // DownloadEncodingZstd selects streaming zstd compression for DownloadFiles.
@@ -233,3 +237,214 @@ func (w *downloadChunkWriter) emitLocked(data []byte) error {
 	}
 	return w.send(chunk)
 }
+
+// PullRepoChanges diffs a workspace's repo checkout against HEAD and streams
+// changed/added files (with repo-relative tar paths) alongside deleted paths,
+// optionally zstd-compressing the tar stream.
+func (e *Engine) PullRepoChanges(ctx context.Context, id, repo string, paths []string, encoding string, send func(*pb.PullRepoChangesChunk) error) error {
+	enc := strings.ToLower(strings.TrimSpace(encoding))
+	if enc != "" && enc != DownloadEncodingZstd {
+		return api.Errorf(api.CodeInvalidArgs, "unsupported pull encoding %q (supported: %q)", encoding, DownloadEncodingZstd)
+	}
+	if repo == "" || strings.ContainsAny(repo, "/\\") || repo == "." || repo == ".." {
+		return api.Errorf(api.CodeInvalidArgs, "invalid repo %q", repo)
+	}
+	volPath, repos, err := e.checkouts(id)
+	if err != nil {
+		return err
+	}
+	foundRepo := false
+	for _, r := range repos {
+		if r.Repo == repo {
+			foundRepo = true
+			break
+		}
+	}
+	if !foundRepo {
+		return api.Errorf(api.CodeInvalidArgs, "workspace %s has no checkout of repo %q", id, repo)
+	}
+
+	rawStream := func(rawSend func(*pb.PullRepoChangesChunk) error) error {
+		if e.usesRuntime(id) {
+			releaseVM, err := e.useVM(id)
+			if err != nil {
+				return err
+			}
+			defer releaseVM()
+			e.touchWorkspaceActive(id)
+			return e.cfg.Runtime.PullRepoChanges(ctx, id, repo, paths, rawSend)
+		}
+		isHost := e.isNativeHostWorkspace(id)
+		var repoRoot *os.Root
+		var dir string
+		if isHost {
+			wsDir := e.nativeHostWorkspaceDir(id)
+			workRoot, werr := os.OpenRoot(wsDir)
+			if werr != nil {
+				return fmt.Errorf("open workspace root: %w", werr)
+			}
+			repoRoot, dir, err = openRepoFromWorkRoot(workRoot, wsDir, repo)
+			workRoot.Close()
+		} else {
+			repoRoot, dir, err = openRepoRoot(volPath, repo)
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return api.Errorf(api.CodeNotFound, "repo %s: %v", repo, err)
+			}
+			return api.Errorf(api.CodeInvalidArgs, "open repo %s: %v", repo, err)
+		}
+		defer repoRoot.Close()
+
+		var g gitops.Git
+		if isHost {
+			g = e.nativeHostGit(dir)
+		} else {
+			if err := verifyCheckoutPath(volPath, repoRoot, dir); err != nil {
+				return api.Errorf(api.CodeInvalidArgs, "repo %s: %v", repo, err)
+			}
+			g, err = e.gitIn(volPath, dir)
+			if err != nil {
+				return err
+			}
+		}
+		changes, err := gitops.CollectRepoChanges(ctx, g, repoRoot, paths)
+		if err != nil {
+			return err
+		}
+		if len(changes.ChangedPaths) == 0 {
+			return rawSend(&pb.PullRepoChangesChunk{
+				Head:         changes.Head,
+				DeletedPaths: changes.DeletedPaths,
+			})
+		}
+		srcs := make([]filearchive.Source, len(changes.ChangedPaths))
+		for i, p := range changes.ChangedPaths {
+			srcs[i] = filearchive.Source{Name: p, Path: filepath.FromSlash(p)}
+		}
+		first := true
+		return filearchive.Stream(ctx, repoRoot, srcs, func(ch *pb.FileArchiveChunk) error {
+			out := &pb.PullRepoChangesChunk{
+				Data:    ch.Data,
+				Skipped: ch.Skipped,
+			}
+			if first {
+				out.Head = changes.Head
+				out.ChangedPaths = changes.ChangedPaths
+				out.DeletedPaths = changes.DeletedPaths
+				first = false
+			}
+			return rawSend(out)
+		})
+	}
+
+	if enc == "" {
+		return rawStream(send)
+	}
+	return streamCompressedPull(rawStream, enc, send)
+}
+
+func streamCompressedPull(
+	rawStream func(func(*pb.PullRepoChangesChunk) error) error,
+	encoding string,
+	send func(*pb.PullRepoChangesChunk) error,
+) error {
+	var (
+		head         string
+		changedPaths []string
+		deletedPaths []string
+		firstSent    bool
+		pendingSkip  []string
+		buf          = make([]byte, 0, filearchive.ChunkSize)
+	)
+	emit := func(data []byte) error {
+		ch := &pb.PullRepoChangesChunk{
+			Data:    data,
+			Skipped: pendingSkip,
+		}
+		pendingSkip = nil
+		if !firstSent {
+			ch.Head = head
+			ch.ChangedPaths = changedPaths
+			ch.DeletedPaths = deletedPaths
+			ch.Encoding = encoding
+			firstSent = true
+		}
+		return send(ch)
+	}
+	flush := func() error {
+		if len(buf) == 0 && len(pendingSkip) == 0 {
+			return nil
+		}
+		data := make([]byte, len(buf))
+		copy(data, buf)
+		buf = buf[:0]
+		return emit(data)
+	}
+	zw, err := zstd.NewWriter(writerFunc(func(p []byte) (int, error) {
+		n := len(p)
+		for len(p) > 0 {
+			k := min(len(p), filearchive.ChunkSize-len(buf))
+			buf = append(buf, p[:k]...)
+			p = p[k:]
+			if len(buf) == filearchive.ChunkSize {
+				if err := flush(); err != nil {
+					return 0, err
+				}
+			}
+		}
+		return n, nil
+	}), zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(2), zstd.WithLowerEncoderMem(true))
+	if err != nil {
+		return fmt.Errorf("create zstd encoder: %w", err)
+	}
+	defer func() {
+		if zw != nil {
+			zw.Reset(io.Discard)
+			_ = zw.Close()
+		}
+	}()
+
+	gotMeta := false
+	err = rawStream(func(ch *pb.PullRepoChangesChunk) error {
+		if !gotMeta {
+			head = ch.GetHead()
+			changedPaths = ch.GetChangedPaths()
+			deletedPaths = ch.GetDeletedPaths()
+			gotMeta = true
+		}
+		if len(ch.GetSkipped()) > 0 {
+			pendingSkip = append(pendingSkip, ch.GetSkipped()...)
+		}
+		if len(ch.GetData()) > 0 {
+			_, werr := zw.Write(ch.GetData())
+			return werr
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(changedPaths) > 0 {
+		err = zw.Close()
+		zw = nil
+		if err != nil {
+			return err
+		}
+	} else {
+		zw.Reset(io.Discard)
+		_ = zw.Close()
+		zw = nil
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	if !firstSent {
+		return emit(nil)
+	}
+	return nil
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

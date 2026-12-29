@@ -111,6 +111,11 @@ func (a authRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	return a.base.RoundTrip(clone)
 }
 
+// maxRPCReadBytes raises ConnectRPC's default 4 MiB message read ceiling so
+// large responses (such as `memory show` with deep edit histories, `workspace
+// files`, or large board threads) do not fail with resource_exhausted.
+const maxRPCReadBytes = 64 << 20
+
 // Dial returns a Connect client for the server at addr: a host name or
 // address, with or without a port (defaultPort when it has none), or an
 // explicit http(s):// base URL.
@@ -119,7 +124,10 @@ func Dial(addr string, defaultPort int, hc *http.Client, interceptors ...connect
 	if err != nil {
 		return nil, err
 	}
-	return connect.NewClient(connecthttp.NewTransport(hc, base), interceptors...), nil
+	return connect.NewClient(
+		connecthttp.NewTransport(hc, base, connecthttp.WithReadMaxBytes(maxRPCReadBytes)),
+		interceptors...,
+	), nil
 }
 
 // Controller returns clients for the controller at addr.

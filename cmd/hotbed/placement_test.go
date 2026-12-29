@@ -151,6 +151,19 @@ func TestRunsArePlacedByLoad(t *testing.T) {
 	if _, e := c.fails("workspace", "show", "-s", S); e.Code != api.CodeConflict || e.Message != "session keen-gnu has workspaces on mini, asahimbp" {
 		t.Errorf("workspace show with two: %+v", e)
 	}
+	// File/download commands default to the most recently active workspace
+	// instead of failing with CONFLICT when a session has workspaces on several nodes.
+	dlDest := filepath.Join(t.TempDir(), "lib.txt")
+	code, _, dlErr := c.hotbed("workspace", "download", "-s", S, "src/lib.txt", "-o", dlDest)
+	if code != 0 {
+		t.Fatalf("workspace download with two workspaces: exit %d stderr=%q", code, dlErr)
+	}
+	if !strings.Contains(dlErr, "using most recently active") {
+		t.Errorf("expected most-recently-active notice on stderr, got %q", dlErr)
+	}
+	if b, err := os.ReadFile(dlDest); err != nil || string(b) != "moved\n" {
+		t.Errorf("downloaded file from most recent workspace = %q (%v), want moved\\n", b, err)
+	}
 	shown := &pb.Workspace{}
 	c.ok(shown, "workspace", "show", "-s", S, "--node", "mini")
 	if shown.Node != "mini" {

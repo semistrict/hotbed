@@ -17,6 +17,7 @@ import (
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/pty"
 	"github.com/semistrict/hotbed/internal/unit"
+	"github.com/semistrict/hotbed/internal/workenv"
 )
 
 // Interactive vsock shell, TCP port proxy and git-auth bridge served by
@@ -72,6 +73,7 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 		env = append(env, "TERM="+req.Term)
 	}
 	env = s.withResolvedRuntimeEnv(env, req.UID, uid, runtimeDir)
+	env = workenv.MergeDefaults(env, workenv.Load(s.workDir))
 	cmd, err := commandWithEnv(argv, env)
 	if err != nil {
 		_ = send(frameError, []byte("start shell: "+err.Error()))

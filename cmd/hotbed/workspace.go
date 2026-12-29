@@ -58,13 +58,14 @@ type workspaceCmd struct {
 type workspaceLsCmd struct {
 	controllerClient
 	sessionFlag
-	Project string `short:"p" help:"Every live workspace in this project."`
-	All     bool   `short:"a" help:"Every session's workspaces."`
+	Project     string `short:"p" help:"Every live workspace in this project."`
+	All         bool   `short:"a" help:"Every session's workspaces."`
+	AllProjects bool   `name:"all-projects" hidden:"" help:"Alias for --all."`
 }
 
 func (c *workspaceLsCmd) Exec(ctx context.Context, d deps) (any, error) {
 	var session string
-	if !c.All && c.Project == "" {
+	if !c.All && !c.AllProjects && c.Project == "" {
 		var err error
 		if session, err = c.sessionFlag.resolve(ctx, d); err != nil {
 			return nil, err
@@ -105,6 +106,56 @@ func (f workspaceOfSession) locate(ctx context.Context, d deps) (*pb.Workspace, 
 	return f.controllerClient.locate(ctx, d, session, f.Node)
 }
 
+// locateRecent resolves -w when set, otherwise picks the session's most
+// recently active ready workspace when multiple workspaces exist.
+func (f workspaceOfSession) locateRecent(ctx context.Context, d deps) (*pb.Workspace, workerClients, error) {
+	if f.Workspace != "" {
+		return f.locate(ctx, d)
+	}
+	session, err := f.sessionFlag.resolve(ctx, d)
+	if err != nil {
+		return nil, workerClients{}, err
+	}
+	return f.controllerClient.locateRecent(ctx, d, session, f.Node)
+}
+
+// resolveWorkspaceRelPath qualifies a repo-relative path (such as
+// "apps/web/src/foo.ts") with "<repo>/" when it does not already begin with a
+// repo name in ws.Repos and either the caller is inside a checkout of one of
+// ws.Repos or ws holds a single repo. Absolute paths and already-qualified
+// "<repo>/..." paths are returned unchanged.
+func (f workspaceOfSession) resolveWorkspaceRelPath(ctx context.Context, d deps, ws *pb.Workspace, raw string) string {
+	if raw == "" || path.IsAbs(raw) || len(ws.GetRepos()) == 0 {
+		return raw
+	}
+	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(raw), "./"))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return raw
+	}
+	firstSeg, _, _ := strings.Cut(clean, "/")
+	for _, r := range ws.Repos {
+		if r.Repo == firstSeg {
+			return raw
+		}
+	}
+	// Try matching the current checkout's repo name against ws.Repos.
+	if session, err := f.sessionFlag.resolve(ctx, d); err == nil {
+		if in, err := d.inCheckout(ctx); err == nil && in {
+			if repo, err := f.resolveRepo(ctx, d, session, "", ""); err == nil && repo != "" {
+				for _, r := range ws.Repos {
+					if r.Repo == repo {
+						return repo + "/" + clean
+					}
+				}
+			}
+		}
+	}
+	if len(ws.Repos) == 1 {
+		return ws.Repos[0].Repo + "/" + clean
+	}
+	return raw
+}
+
 type workspaceShowCmd struct{ workspaceOfSession }
 
 func (c *workspaceShowCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -115,7 +166,7 @@ func (c *workspaceShowCmd) Exec(ctx context.Context, d deps) (any, error) {
 type workspaceFilesCmd struct{ workspaceOfSession }
 
 func (c *workspaceFilesCmd) Exec(ctx context.Context, d deps) (any, error) {
-	ws, w, err := c.locate(ctx, d)
+	ws, w, err := c.locateRecent(ctx, d)
 	if err != nil {
 		return nil, err
 	}
@@ -126,23 +177,33 @@ func (c *workspaceFilesCmd) Exec(ctx context.Context, d deps) (any, error) {
 
 type workspaceFileCmd struct {
 	workspaceOfSession
-	Path string `arg:"" help:"The file's path below /work, starting with its repo, such as ratel/src/main.rs."`
+	Path  string   `arg:"" help:"The file's path below /work (starting with its repo, such as ratel/src/main.rs, or repo-relative when inside a checkout)."`
+	Extra []string `arg:"" optional:"" hidden:""`
 }
 
 func (c *workspaceFileCmd) Exec(ctx context.Context, d deps) (any, error) {
-	ws, w, err := c.locate(ctx, d)
+	if len(c.Extra) > 0 {
+		if c.Workspace == "" && !strings.Contains(c.Path, "/") && len(c.Extra) == 1 {
+			return nil, api.Errorf(api.CodeInvalidArgs, "unexpected argument %s", c.Extra[0]).
+				WithSuggestion(fmt.Sprintf("if %q is a workspace ID, pass it with -w: hotbed workspace file -w %s %s", c.Path, c.Path, c.Extra[0]))
+		}
+		return nil, api.Errorf(api.CodeInvalidArgs, "workspace file prints one file at a time (got %d paths)", 1+len(c.Extra)).
+			WithSuggestion("pass a single path, or use `hotbed workspace download` / `hotbed pull` for multiple files")
+	}
+	ws, w, err := c.locateRecent(ctx, d)
 	if err != nil {
 		return nil, err
 	}
+	reqPath := c.resolveWorkspaceRelPath(ctx, d, ws, c.Path)
 	fctx, cancel, client := w.fileClient(ctx)
 	defer cancel()
-	return client.GetFile(fctx, &pb.GetFileRequest{WorkspaceId: ws.Id, Path: c.Path})
+	return client.GetFile(fctx, &pb.GetFileRequest{WorkspaceId: ws.Id, Path: reqPath})
 }
 
 type workspaceDownloadCmd struct {
 	workspaceOfSession
-	Paths  []string `arg:"" name:"path" help:"Files or directories: below /work, starting with the repo (hotbed/bin), or absolute (/var/log/app.log). Each lands in the output directory under its last element, a directory with all it holds."`
-	Output string   `short:"o" default:"." help:"The local directory to put them in, made if missing; what is there by the same names is replaced."`
+	Paths  []string `arg:"" name:"path" help:"Files or directories: repo-relative when inside a checkout, below /work starting with the repo (hotbed/bin), or absolute (/var/log/app.log). Each lands in the output directory under its last element (or directly at -o FILE when downloading a single file)."`
+	Output string   `short:"o" default:"." help:"The local directory (or destination file path for a single file) to write to; missing parent directories are created and existing files of the same name are replaced."`
 }
 
 type downloadResult struct {
@@ -159,24 +220,69 @@ type downloadResult struct {
 // Exec unpacks the workspace's archive of the paths (DownloadFiles) as it
 // streams in, never holding it whole.
 func (c *workspaceDownloadCmd) Exec(ctx context.Context, d deps) (any, error) {
-	dir := c.Output
-	if !filepath.IsAbs(dir) {
+	outPath := c.Output
+	if !filepath.IsAbs(outPath) {
 		wd, err := d.getwd()
 		if err != nil {
 			return nil, err
 		}
-		dir = filepath.Join(wd, dir)
+		outPath = filepath.Join(wd, outPath)
 	}
-	ws, w, err := c.locate(ctx, d)
+	ws, w, err := c.locateRecent(ctx, d)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+	reqPaths := make([]string, len(c.Paths))
+	for i, p := range c.Paths {
+		reqPaths[i] = c.resolveWorkspaceRelPath(ctx, d, ws, p)
 	}
+
+	// Support `-o <file>` when downloading a single path:
+	//  - if outPath already exists as a non-directory, replace that file;
+	//  - if outPath does not exist, has no trailing slash, and looks like a
+	//    file path (same basename as remote path or has a file extension),
+	//    unpack into a staging dir and move the file into outPath if the
+	//    remote path is a single regular file/symlink (otherwise create outPath
+	//    as a directory as before).
+	singleFileDest := false
+	maybeSingleFileDest := false
+	trailingSlash := strings.HasSuffix(c.Output, "/") || strings.HasSuffix(c.Output, string(filepath.Separator))
+	if len(reqPaths) == 1 && !trailingSlash && c.Output != "." {
+		if st, statErr := os.Lstat(outPath); statErr == nil {
+			if !st.IsDir() {
+				singleFileDest = true
+			}
+		} else if os.IsNotExist(statErr) {
+			remoteBase := path.Base(path.Clean(filepath.ToSlash(reqPaths[0])))
+			localBase := filepath.Base(outPath)
+			if localBase == remoteBase || filepath.Ext(localBase) != "" {
+				maybeSingleFileDest = true
+			}
+		}
+	}
+
+	unpackDir := outPath
+	var stageDir string
+	if singleFileDest || maybeSingleFileDest {
+		parent := filepath.Dir(outPath)
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return nil, err
+		}
+		stageDir, err = os.MkdirTemp(parent, ".hotbed-dl-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(stageDir)
+		unpackDir = stageDir
+	} else {
+		if err := os.MkdirAll(unpackDir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	res := downloadResult{Workspace: ws.Id, Dir: dir}
+	res := downloadResult{Workspace: ws.Id, Dir: outPath}
 	pr, pw := io.Pipe()
 	// The stream's own failure, which says more than the archive cut short
 	// that Unpack sees of it.
@@ -185,9 +291,9 @@ func (c *workspaceDownloadCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return w.stream.DownloadFiles(octx, req)
 	}
 	go func() {
-		recvErr <- streamDownloadFiles(ctx, d, open, ws.Id, ws.Node, c.Paths, pw, &res.Skipped)
+		recvErr <- streamDownloadFiles(ctx, d, open, ws.Id, ws.Node, reqPaths, pw, &res.Skipped)
 	}()
-	got, unpackErr := filearchive.Unpack(pr, dir)
+	got, unpackErr := filearchive.Unpack(pr, unpackDir)
 	if unpackErr != nil {
 		pr.CloseWithError(unpackErr)
 		cancel()
@@ -196,7 +302,34 @@ func (c *workspaceDownloadCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return nil, downloadErrorHint(err, c.Paths, c.Output, c.Workspace)
 	}
 	if unpackErr != nil {
-		return nil, api.Errorf(api.CodeInternal, "unpack into %s: %v", dir, unpackErr)
+		return nil, api.Errorf(api.CodeInternal, "unpack into %s: %v", unpackDir, unpackErr)
+	}
+	if stageDir != "" {
+		entries, err := os.ReadDir(stageDir)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) == 1 && !entries[0].IsDir() {
+			src := filepath.Join(stageDir, entries[0].Name())
+			if err := os.Rename(src, outPath); err != nil {
+				return nil, api.Errorf(api.CodeInternal, "move downloaded file to %s: %v", outPath, err)
+			}
+			res.Dir = filepath.Dir(outPath)
+		} else if singleFileDest {
+			return nil, api.Errorf(api.CodeInvalidArgs, "cannot unpack remote directory %s into existing file %s", c.Paths[0], c.Output).
+				WithSuggestion("pass a directory path with -o DIR")
+		} else {
+			// Remote path turned out to be a directory while outPath didn't exist yet:
+			// keep directory semantics (outPath/<remoteBase>).
+			if err := os.MkdirAll(outPath, 0o755); err != nil {
+				return nil, err
+			}
+			for _, ent := range entries {
+				if err := os.Rename(filepath.Join(stageDir, ent.Name()), filepath.Join(outPath, ent.Name())); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	res.Files, res.Dirs, res.Symlinks, res.Bytes = got.Files, got.Dirs, got.Symlinks, got.Bytes
 	return res, nil
@@ -231,7 +364,8 @@ func downloadErrorHint(err error, paths []string, output, wsFlag string) error {
 			}
 		}
 	}
-	if wsFlag == "" && ae.Code == api.CodeNotFound && ae.Suggestion == "" && !strings.Contains(paths[0], "/") && strings.HasPrefix(ae.Message, "/work/"+paths[0]+": ") {
+	if wsFlag == "" && ae.Code == api.CodeNotFound && ae.Suggestion == "" && !strings.Contains(paths[0], "/") &&
+		strings.HasPrefix(ae.Message, "/work/") && strings.Contains(ae.Message, "/"+paths[0]+": ") {
 		cp := *ae
 		cp.Suggestion = fmt.Sprintf("if %q is a workspace ID, pass it with -w %s", paths[0], paths[0])
 		return &cp
@@ -331,7 +465,7 @@ func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
 		input = f
 	}
 
-	ws, w, err := c.locate(ctx, d)
+	ws, w, err := c.locateRecent(ctx, d)
 	if err != nil {
 		return nil, err
 	}
@@ -480,7 +614,7 @@ type workspaceRmCmd struct {
 }
 
 func (c *workspaceRmCmd) Exec(ctx context.Context, d deps) (any, error) {
-	ws, w, err := c.locate(ctx, d)
+	ws, w, err := c.locateRecent(ctx, d)
 	if err != nil {
 		return nil, err
 	}

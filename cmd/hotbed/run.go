@@ -35,7 +35,7 @@ type commandFlags struct {
 	KeepIdle    bool     `help:"Keep the command running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after 5 minutes: for one that rightly holds much memory while idle."`
 	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: all usable host CPUs, up to 64 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
 	VMMem       string   `name:"vm-mem" default:"0" help:"Memory its VM's guest sees, such as 16G (default: up to 32G of usable host RAM, scaled up automatically when --mem or estimated memory exceeds it). It sizes the VM only, as --vm-cpus does. vm runtime only."`
-	Description string   `name:"description" short:"d" help:"Short text description of what this command does (required for --detach / long-running commands and for commands longer than 20 characters; displayed in ps/poll/cockpit and used to generate the command's ID slug)."`
+	Description string   `name:"description" short:"d" help:"Short text description of what this command does (required for --detach / long-running commands, shell scripts over 20 chars, and single commands over 60 chars; displayed in ps/poll/cockpit and used to generate the command's ID slug)."`
 }
 
 // filterFlags are a run's output filter (pb.OutputFilter), given beside
@@ -181,6 +181,10 @@ func (f commandFlags) request(args []string, example string, attached bool) (*pb
 	if len(args) == 0 {
 		return nil, api.Errorf(api.CodeInvalidArgs, "no command to run").WithSuggestion(example)
 	}
+	if looksLikeUnsplitShellArg0(args[0]) {
+		return nil, api.Errorf(api.CodeInvalidArgs, "argv[0] %q looks like a shell command string, not an executable name; hotbed run executes argv[0] directly without a shell", truncateArg0(args[0])).
+			WithSuggestion(`pass separate arguments after -- (e.g. hotbed run -- cargo test), or run through bash with -c '...' (or -- bash -c '...')`)
+	}
 	if err := worker.ValidateEnv(f.Env); err != nil {
 		return nil, err
 	}
@@ -193,8 +197,8 @@ func (f commandFlags) request(args []string, example string, attached bool) (*pb
 			return nil, api.Errorf(api.CodeInvalidArgs, "a detached (long-running) command needs --description (-d): a short text description of what it does").
 				WithSuggestion(`pass -d "short description" (e.g. -d "run integration tests" or -d "vite dev server")`)
 		}
-		if n := worker.CommandLineLen(args); n > worker.MaxUndescribedCommandLen {
-			return nil, api.Errorf(api.CodeInvalidArgs, "command is %d characters (over %d) and needs --description (-d): a short text description of what it does", n, worker.MaxUndescribedCommandLen).
+		if needed, limit, n := worker.NeedsCommandDescription(args); needed {
+			return nil, api.Errorf(api.CodeInvalidArgs, "command is %d characters (over %d) and needs --description (-d): a short text description of what it does", n, limit).
 				WithSuggestion(`pass -d "short description" (e.g. -d "run integration tests" or -d "build release binary")`)
 		}
 	}
@@ -297,7 +301,10 @@ type runCmd struct {
 	sessionFlag
 	repoFlag
 	Args          []string `arg:"" optional:"" passthrough:"" help:"The command, after --."`
+	Sh            string   `name:"sh" short:"c" help:"Run a bash script string (shorthand for -- bash -c SCRIPT)."`
 	NoSync        bool     `help:"Do not sync the checkout this is run in: the run then stays in the workspace the session has, whose state lives on its node alone."`
+	SyncBack      bool     `name:"sync-back" help:"Pull modified, added, and deleted repo files from the workspace back into the local checkout after the command succeeds (excludes gitignored files and refuses to overwrite conflicting local edits)."`
+	SyncBackPath  []string `name:"sync-back-path" help:"Limit --sync-back to specific repo-relative file or directory paths (repeatable; implies --sync-back)."`
 	NoCapture     bool     `name:"no-capture" xor:"capture" help:"Do not auto-capture this run's disk state as the project's shared warm base."`
 	CaptureBase   bool     `name:"capture-base" xor:"capture" help:"Start a persistent bucket-backed capture workspace that uploads incrementally to R2 and publishes its disk as the project's shared warm base once this run succeeds. If it fails or crashes partway through, prints a --resume-capture command to pick up where it left off."`
 	ResumeCapture string   `name:"resume-capture" help:"Resume an interrupted persistent capture workspace (by its capture ID, as printed on failure or listed by hotbed workspace captures) on any compatible node and capture it as the project's shared warm base once this run succeeds."`
@@ -307,7 +314,7 @@ type runCmd struct {
 	Fork          bool     `xor:"where" help:"Run in a throwaway workspace of its own: a new one, forked from the project's base with this checkout synced in, and deleted, with whatever the command left in it, once the command ends. It neither waits for the session's workspace nor changes it."`
 	Detach        bool     `help:"Return once the command is queued; it runs until it ends, hotbed stop, or a time limit given. For dev servers and long jobs: it needs --mem (unless an earlier run of the same command says), and runs in a terminal in a VM; read it with hotbed output."`
 	Port          int      `help:"Port a dev server listens on, for its URL."`
-	Wait          string   `help:"How long to wait on the command before leaving it running, detached (exit 125): it runs on, its output kept whole for hotbed output to read. Such as 10m; 0 to wait until it ends (default: 2m; with --soft-limit, until that pauses it)."`
+	Wait          string   `help:"How long to wait on the command before leaving it running, detached (exit 125): it runs on, its output kept whole for hotbed output to read. Such as 10m; 0 to wait until it ends (default: 5m; with --soft-limit, until that pauses it)."`
 	// MaxOutput bounds what prints as the command runs.
 	MaxOutput string `name:"max-output" help:"Print at most this much of its output as it runs, such as 64K; past it, the rest is kept whole, its last lines print as it ends, and hotbed output reads all of it. 0 to print it all (default: 32K to a terminal; all of it when stdout is a pipe or file, which reads it as data)."`
 	TTY       bool   `name:"tty" xor:"tty" help:"Run it in a terminal for its input too: it reads what hotbed send types, and a prompt waits for an answer. vm runtime only. (By default a detached run in a VM gets a terminal for its output only: tools draw progress and color, hotbed output settles what they redraw, and a prompt fails at once.)"`
@@ -376,7 +383,34 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		defer progress.stop() // Also stop on errors, before the CLI follows a new build.
 	}
 	warnRedirectedStdin(d.stdin, d.stderr)
-	req, err := c.request(c.Args, "hotbed run -- cargo test", !c.Detach)
+	runArgs := c.Args
+	if c.Sh != "" {
+		trimmed := runArgs
+		if len(trimmed) > 0 && trimmed[0] == "--" {
+			trimmed = trimmed[1:]
+		}
+		if len(trimmed) > 0 {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "cannot combine -c/--sh with positional command arguments").
+				WithSuggestion("pass either -c 'SCRIPT' or -- CMD...")
+		}
+		runArgs = []string{"bash", "-c", c.Sh}
+	}
+	wantsSyncBack := c.SyncBack || len(c.SyncBackPath) > 0
+	if wantsSyncBack {
+		if c.Detach {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--sync-back applies files after an attached command finishes and cannot be combined with --detach").
+				WithSuggestion("drop --detach, or run `hotbed pull` once the detached command finishes")
+		}
+		if c.Fork {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--sync-back needs the workspace alive after the command ends and cannot be combined with --fork").
+				WithSuggestion("drop --fork so the session's workspace stays alive to pull changes back")
+		}
+		if c.NoSync {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--sync-back requires a synced local checkout and cannot be combined with --no-sync").
+				WithSuggestion("drop --no-sync so hotbed syncs and pulls changes against your local checkout")
+		}
+	}
+	req, err := c.request(runArgs, "hotbed run -- cargo test", !c.Detach)
 	if err != nil {
 		return 0, false, err
 	}
@@ -457,6 +491,10 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		if dir, err = c.checkoutOf(ctx, d, session, c.Repo, repo); err != nil {
 			return 0, false, err
 		}
+	}
+	if wantsSyncBack && dir == "" {
+		return 0, false, api.Errorf(api.CodeInvalidArgs, "--sync-back requires running inside a local git checkout of the repo").
+			WithSuggestion("run from your local git checkout, or use `hotbed pull --dir CHECKOUT`")
 	}
 	req.Estimate, err = c.givenEstimate()
 	if err != nil {
@@ -558,9 +596,10 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		}
 	}
 	var (
-		ws  *pb.Workspace
-		w   workerClients
-		cmd *pb.Command
+		ws         *pb.Workspace
+		w          workerClients
+		cmd        *pb.Command
+		syncedHead string
 	)
 	for attempt := 0; ; attempt++ {
 		startupPhase(d.stderr, "waiting for workspace placement for session %s", session)
@@ -632,7 +671,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 				return 0, false, err
 			}
 		}
-		cmd, ws, err = c.start(ctx, d, w, ws, req, repo, dir, waitPrepared)
+		cmd, ws, syncedHead, err = c.start(ctx, d, w, ws, req, repo, dir, waitPrepared)
 		if err == nil {
 			break
 		}
@@ -726,6 +765,35 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}
 	if err != nil || (code != exitOK && code != exitPaused) {
 		c.maybePrintCaptureResume(d.stderr, ws, req.Args)
+		if wantsSyncBack && err == nil && code != exitPaused {
+			fmt.Fprintf(d.stderr, "hotbed: command exited %d; skipping --sync-back (run `hotbed pull` to pull changes anyway)\n", code)
+		}
+	}
+	if err == nil && code == exitOK {
+		if wantsSyncBack {
+			pullRes, perr := pullRepoChangesToCheckout(ctx, d, w, ws, repo, dir, c.SyncBackPath, syncedHead, false, false)
+			if perr != nil {
+				return exitError, true, perr
+			}
+			if pullRes.Files > 0 || pullRes.Symlinks > 0 || pullRes.Deleted > 0 {
+				var parts []string
+				if pullRes.Files > 0 {
+					parts = append(parts, fmt.Sprintf("%d files (%s)", pullRes.Files, formatBytes(pullRes.Bytes)))
+				}
+				if pullRes.Symlinks > 0 {
+					parts = append(parts, fmt.Sprintf("%d symlinks", pullRes.Symlinks))
+				}
+				if pullRes.Deleted > 0 {
+					parts = append(parts, fmt.Sprintf("%d deleted", pullRes.Deleted))
+				}
+				fmt.Fprintf(d.stderr, "hotbed: synced back %s from %s into %s\n", strings.Join(parts, ", "), ws.Id, dir)
+			} else {
+				fmt.Fprintf(d.stderr, "hotbed: --sync-back: no repo files changed in %s\n", ws.Id)
+			}
+		}
+		if looksLikeAdHocInstall(req.Args) {
+			fmt.Fprintln(d.stderr, "hotbed: tip: if future workspaces need this tool or dependency, add it to .hotbed/steps with `hotbed step add NAME -- ...` (workspace-wide env vars go in $HOTBED_ENV_DIR/NAME.env)")
+		}
 	}
 	if c.Bench && err == nil && code == exitOK {
 		fmt.Fprintf(d.stderr, "hotbed: measurement %s finished; record it with `hotbed bench record --command-id %s --description \"...\" --expectations \"...\" --interpretation \"...\"` (or `--file run.json`; see `hotbed skills get hotbed-benchmarks`)\n", cmd.Id, cmd.Id)
@@ -859,9 +927,10 @@ func shellQuoteArg(s string) string {
 }
 
 // start runs req in ws, once it is ready and dir, a checkout of repo, is
-// synced to it. It returns the updated workspace alongside the command so
-// callers see the ready workspace's cell and capture_id even on error.
-func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Workspace, req *pb.RunCommandRequest, repo, dir string, waitPrepared func() *preparedSync) (*pb.Command, *pb.Workspace, error) {
+// synced to it. It returns the updated workspace and synced HEAD alongside the
+// command so callers see the ready workspace's cell, capture_id, and sync base
+// even on error.
+func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Workspace, req *pb.RunCommandRequest, repo, dir string, waitPrepared func() *preparedSync) (*pb.Command, *pb.Workspace, string, error) {
 	// A run waits for its workspace to be ready (its base pulled and
 	// freshened), saying so; a detached one that syncs nothing is queued
 	// in it at once instead.
@@ -872,44 +941,124 @@ func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Work
 			if readyWS != nil {
 				ws = readyWS
 			}
-			return nil, ws, werr
+			return nil, ws, "", werr
 		}
 		ws = readyWS
 	}
+	var setup *pb.Placement
+	if req.VmCpus != 0 || req.VmMemoryBytes != 0 {
+		setup = &pb.Placement{VmCpus: req.VmCpus, VmMemoryBytes: req.VmMemoryBytes}
+	}
+	var prepared *preparedSync
+	var syncedHead string
 	if dir != "" {
 		// An attached run waits for the steps its sync brought, saying so;
 		// a detached one is queued behind them.
-		var setup *pb.Placement
-		if req.VmCpus != 0 || req.VmMemoryBytes != 0 {
-			setup = &pb.Placement{VmCpus: req.VmCpus, VmMemoryBytes: req.VmMemoryBytes}
-		}
-		var prepared *preparedSync
 		if waitPrepared != nil {
 			startupPhase(d.stderr, "snapshotting the local Git checkout for %s", repo)
 			prepared = waitPrepared()
 		}
-		syncedWS, serr := syncSayingPrepared(ctx, w, ws, repo, dir, setup, !c.Detach, d.stderr, prepared)
+		syncedWS, head, serr := syncSayingPreparedWithHead(ctx, w, ws, repo, dir, setup, !c.Detach, d.stderr, prepared)
 		if serr != nil {
 			if syncedWS != nil {
 				ws = syncedWS
 			}
-			return nil, ws, serr
+			return nil, ws, head, serr
 		}
 		ws = syncedWS
+		syncedHead = head
 	}
-	req.WorkspaceId, req.Attached, req.Port, req.Repo = ws.Id, !c.Detach, int32(c.Port), repo
+	req.WorkspaceId, req.Attached, req.Port, req.Repo, req.ExpectedHead = ws.Id, !c.Detach, int32(c.Port), repo, syncedHead
 	if req.Filter != nil && w.direct {
 		startupPhase(d.stderr, "checking output filters on %s", ws.Node)
 		if err := c.requireOutputFilters(ctx, d, ws); err != nil {
-			return nil, ws, err
+			return nil, ws, syncedHead, err
 		}
 	}
 	startupPhase(d.stderr, "submitting the command to workspace %s on %s", ws.Id, ws.Node)
 	cmd, err := runCommandWithRetry(ctx, d, w, req)
+	if err != nil && dir != "" && api.CodeOf(err) == api.CodeSyncRefused {
+		// On-disk HEAD in the workspace drifted from the cached synced commit
+		// (e.g. an earlier command mutated git HEAD and sync had been skipped).
+		// Clear the client-side cached tree and re-sync once before failing hard (#12637).
+		for _, r := range ws.Repos {
+			if r.Repo == repo {
+				r.Tree = ""
+				r.Head = ""
+			}
+		}
+		fmt.Fprintf(d.stderr, "hotbed: workspace %s checkout drifted from synced commit; re-syncing %s...\n", ws.Id, repo)
+		syncedWS, head, serr := syncSayingPreparedWithHead(ctx, w, ws, repo, dir, setup, !c.Detach, d.stderr, prepared)
+		if serr != nil {
+			if syncedWS != nil {
+				ws = syncedWS
+			}
+			return nil, ws, head, serr
+		}
+		ws = syncedWS
+		syncedHead = head
+		req.Id = ""
+		req.ExpectedHead = syncedHead
+		cmd, err = runCommandWithRetry(ctx, d, w, req)
+	}
 	if err == nil {
 		err = keptFilter(ctx, w, req, cmd, ws.Node, d.stderr)
 	}
-	return cmd, ws, err
+	return cmd, ws, syncedHead, err
+}
+
+// looksLikeUnsplitShellArg0 catches the common mistake of passing an entire
+// quoted command line as a single argument (e.g. `hotbed run -- "cargo clippy"`
+// or `hotbed run -- "cmd1 && cmd2"`), failing fast client-side before placement
+// and VM boot.
+func looksLikeUnsplitShellArg0(arg0 string) bool {
+	if arg0 == "" {
+		return false
+	}
+	if strings.ContainsAny(arg0, "\n;|") || strings.Contains(arg0, "&&") {
+		return true
+	}
+	if strings.ContainsAny(arg0, " \t") && !strings.HasPrefix(arg0, "/") && !strings.HasPrefix(arg0, "./") {
+		return true
+	}
+	return false
+}
+
+func truncateArg0(s string) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) > 60 {
+		return s[:57] + "..."
+	}
+	return s
+}
+
+// looksLikeAdHocInstall reports whether args appears to invoke an ad-hoc
+// package or toolchain install directly inside `hotbed run` so we can surface
+// a one-line non-blocking tip pointing to `.hotbed/steps` and `$HOTBED_ENV_DIR`.
+func looksLikeAdHocInstall(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	joined := strings.ToLower(strings.Join(args, " "))
+	for _, pat := range []string{
+		"apt-get install",
+		"apt install",
+		"pip install",
+		"pip3 install",
+		"uv pip install",
+		"pnpm install",
+		"pnpm i ",
+		"npm install",
+		"npm ci",
+		"vp i ",
+		"vp install",
+		"cargo install",
+	} {
+		if strings.Contains(joined, pat) {
+			return true
+		}
+	}
+	return joined == "pnpm i" || joined == "vp i"
 }
 
 // requireOutputFilters refuses a filtered run on this machine's own worker,

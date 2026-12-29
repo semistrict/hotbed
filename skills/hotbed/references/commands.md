@@ -568,13 +568,14 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `--vm-mem` |  | Memory its VM's guest sees, such as 16G; 0 for all usable host RAM. It sizes the VM only, as vm_cpus does. vm runtime only. |
 | `--mem` |  | Memory it holds at its peak, such as 10G: reserved for it as it is admitted. |
 | `--no-capture` |  | Opt this command out of triggering an auto-capture of its workspace as the project's shared base. |
-| `-d`, `--description` |  | Short text description of what this command does (required for detached / long-running commands and commands longer than 20 characters; also used to generate a readable command ID slug). |
+| `-d`, `--description` |  | Short text description of what this command does (required for detached / long-running commands, shell scripts over 20 chars, and single commands over 60 chars; also used to generate a readable command ID slug). |
 | `--grep` |  | Only lines matching one of these RE2 regular expressions, with --context lines around each. Repeatable. |
 | `--exclude` |  | Not lines matching one of these RE2 regular expressions, as grep -v: never shown, as matches or as context. Repeatable. |
 | `--ignore-case` |  | Match grep and exclude ignoring case. |
 | `--context` |  | Lines of context around each grep match. |
 | `--head` |  | Only the first N lines (or, with grep, matches). |
 | `--tail` |  | Only the last N lines (or, with grep, matches). |
+| `--expected-head` |  | Optional expected git HEAD commit SHA of repo after sync (#12637): when set alongside repo, the worker/guest verifies /work/<repo>'s on-disk HEAD matches before launching the command, refusing to execute on stale base files if a sync failed to land or the checkout drifted. |
 | `--paused` |  | Add it paused. |
 | `-p`, `--project` | `HOTBED_PROJECT` | The project its runs' sessions work on: the one named when it was added (default: HOTBED_PROJECT), or else the one that holds its repo. |
 | `--allow-lossy-pipe` |  | Schedule it even though its script pipes a command's output, errors too, through a filter (2>&1 \| grep, rg, head, tail) that drops the rest for good, which is otherwise refused (PIPE_DROPS_OUTPUT). To keep all of it, put hotbed-keep before the command instead. |

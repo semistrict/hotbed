@@ -89,3 +89,25 @@ func TestCommandLineLen(t *testing.T) {
 		}
 	}
 }
+
+func TestNeedsCommandDescription(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		args      []string
+		wantNeed  bool
+		wantLimit int
+	}{
+		{[]string{"vp", "fmt", "--check", "AGENTS.md"}, false, MaxUndescribedCommandLen},
+		{[]string{"echo", strings.Repeat("a", 55)}, false, MaxUndescribedCommandLen}, // 60 chars
+		{[]string{"echo", strings.Repeat("a", 56)}, true, MaxUndescribedCommandLen},  // 61 chars
+		{[]string{"sh", "-c", "echo ok"}, false, MaxUndescribedShellCommandLen},      // 15 chars
+		{[]string{"sh", "-c", "echo hello world"}, true, MaxUndescribedShellCommandLen},
+		{[]string{"/bin/bash", "-euo", "pipefail", "-c", "echo hi"}, true, MaxUndescribedShellCommandLen},
+	}
+	for _, tc := range cases {
+		gotNeed, gotLimit, _ := NeedsCommandDescription(tc.args)
+		if gotNeed != tc.wantNeed || gotLimit != tc.wantLimit {
+			t.Errorf("NeedsCommandDescription(%q) = (%v, %d), want (%v, %d)", tc.args, gotNeed, gotLimit, tc.wantNeed, tc.wantLimit)
+		}
+	}
+}

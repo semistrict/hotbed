@@ -3215,4 +3215,73 @@ describe("CI per-node CPU capacity accounting (#20846)", () => {
 		});
 		expect(soloPR.chosen?.host).toBe("vultr-ord-b92f");
 	});
+
+	it("penalizes forking a second workspace when an idle same-arch workspace cannot auto-move", () => {
+		const vultr = vmNode({
+			host: "vultr-ord-b92f",
+			mine: "ws-large",
+			mineState: WorkspaceState.IDLE,
+			cpus: 48,
+			cpuBusy: 0.65,
+			warm: true,
+			view: {
+				online: true,
+				node: { id: "n-vultr", hostname: "vultr-ord-b92f" },
+				hb: {
+					resources: create(ResourcesSchema, {
+						arch: "amd64",
+						cpus: 48,
+						memoryBytes: 167n << 30n,
+						runtimes: ["vm"],
+					}),
+				},
+			} as unknown as NodeView,
+		});
+		const ubu1 = vmNode({
+			host: "ubu1",
+			mine: "",
+			moveFrom: undefined, // e.g. >4 GiB cross-site cap blocked auto-move
+			cpus: 16,
+			cpuBusy: 0.0,
+			warm: true,
+			view: {
+				online: true,
+				node: { id: "n-ubu1", hostname: "ubu1" },
+				hb: {
+					resources: create(ResourcesSchema, {
+						arch: "amd64",
+						cpus: 16,
+						memoryBytes: 32n << 30n,
+						runtimes: ["vm"],
+					}),
+				},
+			} as unknown as NodeView,
+		});
+
+		// Without workspace-fragment cost, ubu1 would cost 0.30 + 0.23 = 0.53 and
+		// abandon vultr (0.65) to fork a 2nd workspace. With fragmentation cost,
+		// vultr stays chosen on moderate load.
+		const stay = chooseCandidate([vultr, ubu1], undefined, [], true, { waitForCapacity: true });
+		expect(stay.chosen?.host).toBe("vultr-ord-b92f");
+		const dec = buildPlacementDecision(
+			[vultr, ubu1],
+			undefined,
+			[],
+			stay.chosen,
+			stay.why,
+			undefined,
+		);
+		expect(
+			dec.candidates
+				.find((c) => c.hostname === "ubu1")
+				?.parts.some((pt) => pt.name === "workspace-fragment"),
+		).toBe(true);
+
+		// When vultr's workspace is actively busy, ubu1 still takes the concurrent run.
+		const busyVultr = { ...vultr, mineBusy: true };
+		const spill = chooseCandidate([busyVultr, ubu1], undefined, [], true, {
+			waitForCapacity: true,
+		});
+		expect(spill.chosen?.host).toBe("ubu1");
+	});
 });

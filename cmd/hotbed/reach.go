@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -435,17 +436,69 @@ func (f controllerClient) locate(ctx context.Context, d deps, session, node stri
 	case 1:
 	default:
 		var nodes []string
+		var details []string
 		for _, w := range found {
 			nodes = append(nodes, w.Node)
+			details = append(details, fmt.Sprintf("%s on %s", w.Id, w.Node))
 		}
 		return nil, workerClients{}, api.Errorf(api.CodeConflict, "session %s has workspaces on %s", session, strings.Join(nodes, ", ")).
-			WithSuggestion("pass --node HOST to say which")
+			WithSuggestion(fmt.Sprintf("pass -w %s or --node %s (workspaces: %s)", found[0].Id, found[0].Node, strings.Join(details, ", ")))
 	}
 	ws, w, err := f.onWorker(ctx, d, found[0])
 	if err != nil {
 		return nil, workerClients{}, err
 	}
 	return ws, w, nil
+}
+
+// locateRecent finds the session's workspace (on node, when named) and its
+// worker; when the session holds workspaces on multiple nodes and node is
+// empty, it picks the most recently active ready workspace and prints a
+// one-line note on stderr instead of failing with CONFLICT.
+func (f controllerClient) locateRecent(ctx context.Context, d deps, session, node string) (*pb.Workspace, workerClients, error) {
+	cl, err := f.clients(d.http)
+	if err != nil {
+		return nil, workerClients{}, err
+	}
+	list, err := cl.workspaces.ListWorkspaces(ctx, &pb.ListWorkspacesRequest{SessionId: session})
+	if err != nil {
+		return nil, workerClients{}, err
+	}
+	var found []*pb.Workspace
+	for _, w := range ownWorkspaces(list.Workspaces) {
+		if w.State == pb.WorkspaceState_WORKSPACE_STATE_RELEASED || w.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED {
+			continue
+		}
+		if node == "" || w.Node == node {
+			found = append(found, w)
+		}
+	}
+	if len(found) == 0 {
+		where := ""
+		if node != "" {
+			where = " on " + node
+		}
+		return nil, workerClients{}, api.Errorf(api.CodeNotFound, "session %s has no workspace%s", session, where).
+			WithSuggestion(fmt.Sprintf("hotbed run -s %s -- CMD gives it one (hotbed workspace ls lists those it has)", session))
+	}
+	chosen := found[0]
+	if len(found) > 1 {
+		slices.SortFunc(found, func(a, b *pb.Workspace) int {
+			if p := cmp.Compare(shellWorkspaceRank(a.State), shellWorkspaceRank(b.State)); p != 0 {
+				return p
+			}
+			if p := cmp.Compare(b.LastActiveAt, a.LastActiveAt); p != 0 {
+				return p
+			}
+			return cmp.Compare(b.CreatedAt, a.CreatedAt)
+		})
+		chosen = found[0]
+		if d.stderr != nil {
+			fmt.Fprintf(d.stderr, "hotbed: session %s has %d workspaces; using most recently active %s on %s (pass -w ID to target another)\n",
+				session, len(found), chosen.Id, chosen.Node)
+		}
+	}
+	return f.onWorker(ctx, d, chosen)
 }
 
 // checkoutOf is the root of the checkout this is run in when it is one of

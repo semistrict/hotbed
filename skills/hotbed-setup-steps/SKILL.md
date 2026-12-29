@@ -65,7 +65,12 @@ lists them first; `hotbed step set -p PROJECT` / `step rm` edit them): bases run
 `/work`.
 
 - Install into the workspace, never into `$HOME` or the system, or forks won't have it. Programs go
-  in `$HOTBED_BIN` (on PATH). Caches and data go in `$XDG_CACHE_HOME` and `$XDG_DATA_HOME`.
+  in `$HOTBED_BIN` (on PATH). Workspace-wide environment variables (e.g. `FALSIM_KERNEL=/work/kernel`,
+  `PATH=/nix/var/nix/profiles/default/bin:$PATH`) go in `$HOTBED_ENV_DIR/NAME.env`
+  (`/work/.hotbed/env.d/*.env`, loaded in lexical order, or `/work/.hotbed/env`): write simple
+  `KEY=VALUE` lines there (`mkdir -p "$HOTBED_ENV_DIR"`) and every `hotbed run` and `hotbed shell`
+  inherits them automatically without repeating `export ...` on every command (caller `--env` flags
+  override them). Caches and data go in `$XDG_CACHE_HOME` and `$XDG_DATA_HOME`.
   `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH` and npm's cache already point into the workspace.
   `$HOTBED_MEMORY_BYTES` carries the command's effective memory ceiling in bytes (the VM's RAM or the
   host work slice's limit), so memory-heavy build steps (e.g. `CARGO_BUILD_JOBS`) can scale parallelism

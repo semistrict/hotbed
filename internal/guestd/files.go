@@ -15,6 +15,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/filearchive"
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	"github.com/semistrict/hotbed/internal/gen/guestd/v1/guestdv1connect"
@@ -346,6 +347,58 @@ func (s *Server) DownloadFiles(ctx context.Context, req *guestdv1.DownloadFilesR
 	}
 	defer root.Close()
 	return filearchive.Stream(ctx, root, srcs, stream.Send)
+}
+
+// PullRepoChanges diffs /work/<repo> against HEAD and streams repo-relative
+// tar archive bytes of added/modified files alongside deleted paths.
+func (s *Server) PullRepoChanges(ctx context.Context, req *guestdv1.PullRepoChangesRequest, stream guestdv1connect.GuestServicePullRepoChangesServerStream) error {
+	repo := req.GetRepo()
+	if repo == "" || strings.ContainsAny(repo, "/\\") || repo == "." || repo == ".." {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("invalid repo %q", repo))
+	}
+	workRoot, err := os.OpenRoot(s.workDir)
+	if err != nil {
+		return connect.NewError(connect.CodeInternal, "open workDir: "+err.Error())
+	}
+	defer workRoot.Close()
+	repoRoot, err := workRoot.OpenRoot(repo)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return connect.NewError(connect.CodeNotFound, fmt.Sprintf("repo %s: %v", repo, err))
+		}
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("open repo %s: %v", repo, err))
+	}
+	defer repoRoot.Close()
+
+	dir := filepath.Join(s.workDir, repo)
+	changes, err := gitops.CollectRepoChanges(ctx, repoGit(dir), repoRoot, req.GetPaths())
+	if err != nil {
+		return api.ToConnect(err)
+	}
+	if len(changes.ChangedPaths) == 0 {
+		return stream.Send(&pb.PullRepoChangesChunk{
+			Head:         changes.Head,
+			DeletedPaths: changes.DeletedPaths,
+		})
+	}
+	srcs := make([]filearchive.Source, len(changes.ChangedPaths))
+	for i, p := range changes.ChangedPaths {
+		srcs[i] = filearchive.Source{Name: p, Path: filepath.FromSlash(p)}
+	}
+	first := true
+	return filearchive.Stream(ctx, repoRoot, srcs, func(ch *pb.FileArchiveChunk) error {
+		out := &pb.PullRepoChangesChunk{
+			Data:    ch.Data,
+			Skipped: ch.Skipped,
+		}
+		if first {
+			out.Head = changes.Head
+			out.ChangedPaths = changes.ChangedPaths
+			out.DeletedPaths = changes.DeletedPaths
+			first = false
+		}
+		return stream.Send(out)
+	})
 }
 
 const maxPutFileBytes = maxControlMsgBytes - (1 << 20)

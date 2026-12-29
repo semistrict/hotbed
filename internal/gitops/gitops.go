@@ -2073,6 +2073,12 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 		timings.Checkout = time.Since(checkoutStart)
 		return failAfterMutation(err)
 	}
+	// Verify on-disk HEAD actually advanced to the synced commit (#12637) so
+	// Apply can never report success while leaving the base commit checked out.
+	if actualHead := readHEADFromGitDir(gitDir); actualHead != "" && !strings.EqualFold(actualHead, commit) {
+		timings.Checkout = time.Since(checkoutStart)
+		return failAfterMutation(fmt.Errorf("sync checkout left HEAD at %s, want %s", actualHead, commit))
+	}
 	timings.Checkout = time.Since(checkoutStart)
 
 	subStart := time.Now()

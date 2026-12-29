@@ -138,6 +138,7 @@ type cli struct {
 	Run       runCmd       `cmd:"" help:"Run a command on a cluster node (--arch, --runtime narrow placement), syncing local checkout edits first."`
 	Shell     shellCmd     `cmd:"" help:"Open an interactive shell over SSH in the session's workspace."`
 	Sync      syncCmd      `cmd:"" help:"Sync local checkout edits to the session's workspaces."`
+	Pull      pullCmd      `cmd:"" help:"Pull modified, added, and deleted repo files from the session's workspace back into the local checkout."`
 	Logs      logsCmd      `cmd:"" help:"Print or follow a command's raw output (-f re-attaches until it ends and exits with its status)."`
 	Stop      stopCmd      `cmd:"" help:"Stop a running or queued command."`
 	Pause     pauseCmd     `cmd:"" help:"Pause a running command until resumed."`

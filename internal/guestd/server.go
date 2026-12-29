@@ -28,10 +28,12 @@ import (
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	"github.com/semistrict/hotbed/internal/gen/guestd/v1/guestdv1connect"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/inspect"
 	"github.com/semistrict/hotbed/internal/profiler"
 	"github.com/semistrict/hotbed/internal/pty"
 	"github.com/semistrict/hotbed/internal/unit"
+	"github.com/semistrict/hotbed/internal/workenv"
 )
 
 const (
@@ -432,9 +434,22 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 		s.mu.Unlock()
 		return nil, connect.NewError(connect.CodeFailedPrecondition, "start command: "+err.Error())
 	}
+	if exp := strings.TrimSpace(req.GetExpectedHead()); exp != "" && req.GetRepo() != "" {
+		repoDir := filepath.Join(s.workDir, req.GetRepo())
+		if actual, ok := gitops.VerifyHead(repoDir, exp); !ok {
+			_ = logFile.Close()
+			s.mu.Unlock()
+			if actual == "" {
+				actual = "missing"
+			}
+			return nil, connect.NewError(connect.CodeFailedPrecondition,
+				fmt.Sprintf("sync mismatch: /work/%s HEAD is %s, want %s (refusing to run on stale files)", req.GetRepo(), actual, exp))
+		}
+	}
 	uid, gid := s.resolveIdentity(req.GetUser(), int(req.Uid), int(req.Gid))
 	runtimeDir := s.ensureRuntimeDir(uid, gid)
 	env := s.withResolvedRuntimeEnv(req.Env, int(req.Uid), uid, runtimeDir)
+	env = workenv.MergeDefaults(env, workenv.Load(s.workDir))
 	if u := req.GetUser(); u != "" {
 		env = withEnvDefault(env, "USER", u)
 		env = withEnvDefault(env, "LOGNAME", u)

@@ -24,6 +24,14 @@ import type { RoomKeptFor } from "./capacity-waiters.ts";
 import { ErrorCode, HotbedError, hotbedError } from "./errors.ts";
 
 const MOVE_COST = 0.3;
+// Extra cost for creating a brand-new second workspace on another node when
+// the session already holds an idle workspace elsewhere that cannot be
+// auto-migrated here (e.g. >4 GiB cross-site cap or failed-move cooldown).
+// Prevents abandoning an existing warm workspace on moderate CPU load (where
+// dropping moveFrom previously dropped cost from ~1.35 down to 0.30) while
+// still allowing spillover when the workspace's host is saturated, holding,
+// full, or busy.
+const FRAGMENT_WORKSPACE_COST = 0.65;
 // Extra soft cost for moving an existing workspace between nodes far from each
 // other (cladefs_peer_site, e.g. home-lan <-> vultr-ord), whose cells are copied
 // over the WAN, so minor CPU noise does not bounce workspaces across it while
@@ -200,6 +208,12 @@ export interface Candidate {
 	mineState?: WorkspaceState;
 	/** True when this session's workspace on this node already has a live command. */
 	mineBusy?: boolean;
+	/**
+	 * True when choosing this node (with !mine and !moveFrom) would fork a
+	 * brand-new second workspace while the session already holds an idle
+	 * workspace elsewhere, discarding incremental caches and untracked outputs.
+	 */
+	fragmentsSession?: boolean;
 	/**
 	 * Set when choosing this node will cold-migrate an existing idle CladeFS
 	 * workspace of the session from another same-arch node instead of creating a
@@ -551,6 +565,13 @@ export function candidateParts(
 			}
 		} else {
 			add("move", MOVE_COST, "the session has no workspace here");
+			if (c.fragmentsSession) {
+				add(
+					"workspace-fragment",
+					FRAGMENT_WORKSPACE_COST,
+					"session already has an idle workspace on another node; forking a second workspace drops its caches",
+				);
+			}
 			if (!c.warm) {
 				add("cold", COLD_COST, "no warm base of the project here");
 			}
@@ -1188,12 +1209,37 @@ export function buildCandidates(
 	return out;
 }
 
+function markSessionFragmentation(fit: Candidate[]): void {
+	let anyIdleMine = false;
+	const idleMineArches = new Set<string>();
+	for (const c of fit) {
+		if (!c.mine || c.mineBusy || c.mineState === WorkspaceState.PREPARING || !c.tunnelConnected) {
+			continue;
+		}
+		anyIdleMine = true;
+		const arch = c.view.hb?.resources?.arch ?? "";
+		if (arch) idleMineArches.add(arch);
+	}
+	for (const c of fit) {
+		if (!anyIdleMine || c.mine || c.moveFrom) {
+			c.fragmentsSession = false;
+			continue;
+		}
+		const arch = c.view.hb?.resources?.arch ?? "";
+		// Penalize creating a second fresh workspace whenever another node holds
+		// an idle same-arch workspace, or whenever this node is warm (cold cross-arch
+		// nodes already incur COLD_COST).
+		c.fragmentsSession = (arch !== "" && idleMineArches.has(arch)) || c.warm;
+	}
+}
+
 export function rankCandidates(
 	cs: Candidate[],
 	p?: Placement,
 	archPref?: ArchPreference,
 	maxCpus = 0,
 ): Candidate[] {
+	markSessionFragmentation(cs);
 	return [...cs].sort((a, b) => {
 		const ca = candidateCost(a, p, archPref, maxCpus);
 		const cb = candidateCost(b, p, archPref, maxCpus);
@@ -1774,6 +1820,7 @@ export function buildPlacementDecision(
 	const fitForDecision = cs.filter(
 		(c) => (!p?.node || c.host === p.node) && candidateUnfit(c, p, hosts, reqCap) === "",
 	);
+	markSessionFragmentation(fitForDecision);
 	const archPref = preferredArchFor(fitForDecision, p);
 	const maxCpus = maxFitCpus(fitForDecision);
 	const d = create(PlacementDecisionSchema, {

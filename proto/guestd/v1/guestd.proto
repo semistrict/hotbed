@@ -92,6 +92,12 @@ service GuestService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
+  // PullRepoChanges diffs /work/<repo> against HEAD and streams repo-relative
+  // tar bytes of changed/added files alongside deleted paths.
+  rpc PullRepoChanges(PullRepoChangesRequest) returns (stream hotbed.v1.PullRepoChangesChunk) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
   // PutFile writes or appends bytes to a file inside the guest.
   rpc PutFile(PutFileRequest) returns (PutFileResponse);
 
@@ -164,6 +170,12 @@ message StartCommandRequest {
   // reads SendInput). Without, stdin is /dev/null and it has no controlling
   // terminal, so a prompt fails at once.
   bool tty_input = 15;
+  // Optional expected git HEAD commit SHA of repo under /work (#12637): when
+  // set alongside repo, guestd verifies /work/<repo>'s on-disk HEAD matches
+  // before spawning the command.
+  string expected_head = 16;
+  // Repo name under /work corresponding to expected_head.
+  string repo = 17;
 }
 
 message SendInputRequest {
@@ -319,6 +331,11 @@ message GetFileRequest {
 message DownloadFilesRequest {
   // Absolute paths in the guest, each archived under its last element.
   repeated string paths = 1;
+}
+
+message PullRepoChangesRequest {
+  string repo = 1;
+  repeated string paths = 2;
 }
 
 message PutFileRequest {

@@ -30,7 +30,7 @@ export function setupStepsReminder(p?: Project | null): string {
 	// A repo's steps live in its .hotbed/steps, which the controller never
 	// reads, so the reminder is the same whatever the project has.
 	const whose = p?.name ? `project ${p.name}'s repos have` : "each repo has";
-	return `Reminder: make sure ${whose} setup steps in .hotbed/steps (\`hotbed step ls\`; \`hotbed step add NAME -- ...\` tries one in your workspace and writes it there, to commit; a \`# hotbed: every-pull\` line for dependency installs and builds) for common things like toolchain installs, dependencies, and pre-builds. By default, after all setup steps have run, common dev commands (build, test, check, lint, etc.) should run without downloading or compiling anything.`;
+	return `Reminder: make sure ${whose} setup steps in .hotbed/steps (\`hotbed step ls\`; \`hotbed step add NAME -- ...\` tries one in your workspace and writes it there, to commit; a \`# hotbed: every-pull\` line for dependency installs and builds; workspace-wide env vars go in \`$HOTBED_ENV_DIR/NAME.env\`) for common things like toolchain installs, dependencies, and pre-builds. By default, after all setup steps have run, common dev commands (build, test, check, lint, etc.) should run without downloading or compiling anything. Do not install repo dependencies locally (e.g. \`pnpm install\` / \`vp i\`) just to run formatters or codegen — run them on Hotbed with \`hotbed run --sync-back\` (or pull changes back with \`hotbed pull\`).`;
 }
 
 // Where a lesson goes. Every memory's summary costs every session's context,

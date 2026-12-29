@@ -27,9 +27,10 @@ type shellCmd struct {
 	controllerClient
 	sessionFlag
 	repoFlag
-	Args []string `arg:"" optional:"" passthrough:"" help:"Command to run in the shell, after -- (omit for an interactive shell; when stdin is piped to a bare shell, the first 16 KiB is recorded in command history, so do not pipe secrets)."`
-	Sync bool     `help:"Sync the checkout this is run in to the workspace before opening the shell (default: open the workspace as it is)."`
-	Env  []string `help:"KEY=VALUE for the shell. Repeatable."`
+	Workspace string   `name:"workspace" short:"w" help:"Open the shell in this workspace of the session's (by its ID)."`
+	Args      []string `arg:"" optional:"" passthrough:"" help:"Command to run in the shell, after -- (omit for an interactive shell; when stdin is piped to a bare shell, the first 16 KiB is recorded in command history, so do not pipe secrets)."`
+	Sync      bool     `help:"Sync the checkout this is run in to the workspace before opening the shell (default: open the workspace as it is)."`
+	Env       []string `help:"KEY=VALUE for the shell. Repeatable."`
 	placementFlags
 }
 
@@ -213,6 +214,17 @@ func (c *shellCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 // moves you to a different idle node just because the session's node is busy.
 // It falls back to workspaceFor only when no matching existing workspace exists.
 func (c *shellCmd) workspaceForShell(ctx context.Context, d deps, session, repo, dir string) (*pb.Workspace, workerClients, error) {
+	if c.Workspace != "" {
+		cl, err := c.clients(d.http)
+		if err != nil {
+			return nil, workerClients{}, err
+		}
+		ws, err := cl.workspaces.GetWorkspace(ctx, &pb.GetWorkspaceRequest{Id: c.Workspace})
+		if err != nil {
+			return nil, workerClients{}, err
+		}
+		return c.onWorker(ctx, d, ws)
+	}
 	if c.Arch == "" && c.Runtime == "" {
 		if ws, w, ok, err := c.existingWorkspace(ctx, d, session, c.Node); err != nil {
 			return nil, workerClients{}, err

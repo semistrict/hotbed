@@ -65,6 +65,9 @@ const (
 	GuestServiceGetFileProcedure = "/guestd.v1.GuestService/GetFile"
 	// GuestServiceDownloadFilesProcedure is the procedure name of the GuestService's DownloadFiles RPC.
 	GuestServiceDownloadFilesProcedure = "/guestd.v1.GuestService/DownloadFiles"
+	// GuestServicePullRepoChangesProcedure is the procedure name of the GuestService's PullRepoChanges
+	// RPC.
+	GuestServicePullRepoChangesProcedure = "/guestd.v1.GuestService/PullRepoChanges"
 	// GuestServicePutFileProcedure is the procedure name of the GuestService's PutFile RPC.
 	GuestServicePutFileProcedure = "/guestd.v1.GuestService/PutFile"
 	// GuestServiceDeleteFileProcedure is the procedure name of the GuestService's DeleteFile RPC.
@@ -221,6 +224,14 @@ var (
 			IdempotencyLevel: connect.IdempotencyNoSideEffects,
 		}
 	})
+	guestServicePullRepoChangesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeServer,
+			Schema:           v1.File_guestd_v1_guestd_proto.Services().ByName("GuestService").Methods().ByName("PullRepoChanges"),
+			Procedure:        GuestServicePullRepoChangesProcedure,
+			IdempotencyLevel: connect.IdempotencyNoSideEffects,
+		}
+	})
 	guestServicePutFileSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -308,6 +319,9 @@ type GuestServiceClient interface {
 	// DownloadFiles streams a tar archive of files and directories of the
 	// guest (hotbed.v1.WorkspaceService.DownloadFiles).
 	DownloadFiles(context.Context, *v1.DownloadFilesRequest) (GuestServiceDownloadFilesClientStream, error)
+	// PullRepoChanges diffs /work/<repo> against HEAD and streams repo-relative
+	// tar bytes of changed/added files alongside deleted paths.
+	PullRepoChanges(context.Context, *v1.PullRepoChangesRequest) (GuestServicePullRepoChangesClientStream, error)
 	// PutFile writes or appends bytes to a file inside the guest.
 	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
 	// DeleteFile removes a file or directory inside the guest.
@@ -447,6 +461,27 @@ func (s GuestServiceDownloadFilesClientStream) Close() error {
 	return s.stream.Close()
 }
 
+// GuestServicePullRepoChangesClientStream is the client stream for the GuestService's
+// PullRepoChanges RPC.
+type GuestServicePullRepoChangesClientStream struct {
+	stream connect.ClientStream
+}
+
+// Receive returns the next response message from the server.
+func (s GuestServicePullRepoChangesClientStream) Receive() (*v11.PullRepoChangesChunk, error) {
+	var res v11.PullRepoChangesChunk
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s GuestServicePullRepoChangesClientStream) Close() error {
+	return s.stream.Close()
+}
+
 // GuestServiceApplyRootfsDeltaClientStream is the client stream for the GuestService's
 // ApplyRootfsDelta RPC.
 type GuestServiceApplyRootfsDeltaClientStream struct {
@@ -518,6 +553,9 @@ type GuestServiceHandler interface {
 	// DownloadFiles streams a tar archive of files and directories of the
 	// guest (hotbed.v1.WorkspaceService.DownloadFiles).
 	DownloadFiles(context.Context, *v1.DownloadFilesRequest, GuestServiceDownloadFilesServerStream) error
+	// PullRepoChanges diffs /work/<repo> against HEAD and streams repo-relative
+	// tar bytes of changed/added files alongside deleted paths.
+	PullRepoChanges(context.Context, *v1.PullRepoChangesRequest, GuestServicePullRepoChangesServerStream) error
 	// PutFile writes or appends bytes to a file inside the guest.
 	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
 	// DeleteFile removes a file or directory inside the guest.
@@ -561,6 +599,7 @@ func RegisterGuestServiceHandler(server *connect.Server, svc GuestServiceHandler
 		connect.Method{Spec: guestServiceListFilesSpec(), Handler: adapter.listFiles},
 		connect.Method{Spec: guestServiceGetFileSpec(), Handler: adapter.getFile},
 		connect.Method{Spec: guestServiceDownloadFilesSpec(), Handler: adapter.downloadFiles},
+		connect.Method{Spec: guestServicePullRepoChangesSpec(), Handler: adapter.pullRepoChanges},
 		connect.Method{Spec: guestServicePutFileSpec(), Handler: adapter.putFile},
 		connect.Method{Spec: guestServiceDeleteFileSpec(), Handler: adapter.deleteFile},
 		connect.Method{Spec: guestServiceReconfigureNetworkSpec(), Handler: adapter.reconfigureNetwork},
@@ -644,6 +683,22 @@ func (s GuestServiceDownloadFilesServerStream) SendHeaders() error {
 
 // Send sends a response message to the client.
 func (s GuestServiceDownloadFilesServerStream) Send(res *v11.FileArchiveChunk) error {
+	return s.stream.Send(res)
+}
+
+// GuestServicePullRepoChangesServerStream is the server stream for the GuestService's
+// PullRepoChanges RPC.
+type GuestServicePullRepoChangesServerStream struct {
+	stream connect.ServerStream
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s GuestServicePullRepoChangesServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s GuestServicePullRepoChangesServerStream) Send(res *v11.PullRepoChangesChunk) error {
 	return s.stream.Send(res)
 }
 
@@ -735,6 +790,10 @@ func (UnimplementedGuestServiceHandler) GetFile(context.Context, *v1.GetFileRequ
 
 func (UnimplementedGuestServiceHandler) DownloadFiles(context.Context, *v1.DownloadFilesRequest, GuestServiceDownloadFilesServerStream) error {
 	return connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.DownloadFiles is not implemented")
+}
+
+func (UnimplementedGuestServiceHandler) PullRepoChanges(context.Context, *v1.PullRepoChangesRequest, GuestServicePullRepoChangesServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.PullRepoChanges is not implemented")
 }
 
 func (UnimplementedGuestServiceHandler) PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error) {
@@ -907,6 +966,14 @@ func (c *guestServiceClient) DownloadFiles(ctx context.Context, req *v1.Download
 		return GuestServiceDownloadFilesClientStream{}, err
 	}
 	return GuestServiceDownloadFilesClientStream{stream: stream}, nil
+}
+
+func (c *guestServiceClient) PullRepoChanges(ctx context.Context, req *v1.PullRepoChangesRequest) (GuestServicePullRepoChangesClientStream, error) {
+	stream, err := c.client.CallServerStream(ctx, guestServicePullRepoChangesSpec(), req)
+	if err != nil {
+		return GuestServicePullRepoChangesClientStream{}, err
+	}
+	return GuestServicePullRepoChangesClientStream{stream: stream}, nil
 }
 
 func (c *guestServiceClient) PutFile(ctx context.Context, req *v1.PutFileRequest) (*v1.PutFileResponse, error) {
@@ -1153,6 +1220,14 @@ func (h guestServiceHandler) downloadFiles(ctx context.Context, _ connect.Spec, 
 		return err
 	}
 	return h.svc.DownloadFiles(ctx, &req, GuestServiceDownloadFilesServerStream{stream: stream})
+}
+
+func (h guestServiceHandler) pullRepoChanges(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PullRepoChangesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	return h.svc.PullRepoChanges(ctx, &req, GuestServicePullRepoChangesServerStream{stream: stream})
 }
 
 func (h guestServiceHandler) putFile(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {

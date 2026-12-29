@@ -18,7 +18,10 @@ import (
 // sessionStarted is what `hotbed session start` returns: the session, which
 // it embeds so --json writes it as the message it is, and whose plain text
 // is the briefing (formatSessionStarted).
-type sessionStarted struct{ *pb.Session }
+type sessionStarted struct {
+	*pb.Session
+	alreadyBound bool
+}
 
 // withBuiltinSkills puts the skills compiled into this CLI, which say how to
 // use hotbed itself, ahead of the stored skills the controller briefed.
@@ -79,9 +82,12 @@ var (
 	}
 )
 
-func formatSessionStarted(sess *pb.Session) string {
+func formatSessionStarted(sess *pb.Session, alreadyBound bool) string {
 	var sb strings.Builder
 	sb.WriteString(sess.Id)
+	if alreadyBound {
+		sb.WriteString("  (already bound)")
+	}
 	for _, kv := range [][2]string{{"project", sess.Project}, {"model", sess.Model}, {"t3", sess.T3CodeThreadId}} {
 		if kv[1] != "" {
 			fmt.Fprintf(&sb, "  %s=%s", kv[0], kv[1])

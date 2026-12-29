@@ -29,7 +29,7 @@ import (
 // output; past defaultMaxOutput (to a terminal), its output stops printing
 // as it runs (all of it is kept), and its last lines print as it ends.
 const (
-	defaultRunWait   = 2 * time.Minute
+	defaultRunWait   = 5 * time.Minute
 	defaultMaxOutput = "32K"
 	// endTailLines is how many of its last lines a run prints as it ends or
 	// is detached, when its output did not all print as it ran.

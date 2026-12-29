@@ -28,6 +28,7 @@ import (
 	"github.com/semistrict/hotbed/internal/cmdprogress"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitauth"
+	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/kept"
 	"github.com/semistrict/hotbed/internal/profiler"
 	"github.com/semistrict/hotbed/internal/runtime"
@@ -36,6 +37,7 @@ import (
 	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
 	"github.com/semistrict/hotbed/internal/vm"
+	"github.com/semistrict/hotbed/internal/workenv"
 )
 
 const (
@@ -75,6 +77,8 @@ func cacheEnv() []string {
 		"CARGO_TERM_COLOR=never",
 		// Where steps put the programs they install, so forks have them.
 		"HOTBED_BIN=" + h + "/bin",
+		// Where steps write *.env files (KEY=VALUE) loaded into every run & shell.
+		"HOTBED_ENV_DIR=" + h + "/env.d",
 	}
 }
 
@@ -116,12 +120,46 @@ func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Comma
 			WithSuggestion("hotbed run --fork gets each command a throwaway workspace of its own")
 	}
 	dir := WorkPath
+	var expectedHead string
 	if req.Repo != "" {
-		if repoOf(w.ws(), req.Repo) == nil {
+		r := repoOf(w.ws(), req.Repo)
+		if r == nil {
 			return nil, api.Errorf(api.CodeInvalidArgs, "workspace %s of project %s has no repo %s", req.WorkspaceId, w.ws().Project, req.Repo).
 				WithSuggestion("hotbed project ls shows each project's repos; hotbed repo add puts a repo in one")
 		}
 		dir += "/" + req.Repo
+		if exp := strings.TrimSpace(req.GetExpectedHead()); exp != "" {
+			if err := gitops.ValidateSHA(exp); err != nil {
+				return nil, api.Errorf(api.CodeInvalidArgs, "invalid expected_head %q: %v", exp, err)
+			}
+			// Verify the workspace's recorded HEAD matches what the caller just synced (#12637).
+			if r.Head != "" && !strings.EqualFold(r.Head, exp) {
+				r.Tree = ""
+				e.saveWorkspace(w, change{what: "sync-mismatch", detail: fmt.Sprintf("%s head %s != %s", req.Repo, short(r.Head), short(exp))})
+				return nil, api.Errorf(api.CodeSyncRefused, "workspace %s repo %s is at %s, not synced commit %s; refusing to run on stale files", req.WorkspaceId, req.Repo, short(r.Head), short(exp)).
+					WithSuggestion("rerun the command so hotbed re-syncs your checkout")
+			}
+			// For host/chroot workspaces whose disk is directly readable, also
+			// verify on-disk .git/HEAD synchronously before queueing.
+			if !e.usesRuntime(req.WorkspaceId) {
+				var checkDir string
+				if e.isNativeHostWorkspace(req.WorkspaceId) {
+					checkDir = filepath.Join(e.nativeHostWorkspaceDir(req.WorkspaceId), req.Repo)
+				} else if w.rec.Volume != "" {
+					checkDir = filepath.Join(e.workRoot(w.rec.Volume), req.Repo)
+				}
+				if checkDir != "" {
+					if actual, ok := gitops.VerifyHead(checkDir, exp); !ok {
+						r.Tree = ""
+						r.Head = ""
+						e.saveWorkspace(w, change{what: "sync-mismatch", detail: fmt.Sprintf("%s on-disk head %s != %s", req.Repo, short(actual), short(exp))})
+						return nil, api.Errorf(api.CodeSyncRefused, "sync mismatch: workspace %s checkout %s HEAD is %s, want %s (refusing to run on stale files)", req.WorkspaceId, req.Repo, cmp.Or(short(actual), "missing"), short(exp)).
+							WithSuggestion("rerun the command so hotbed re-syncs your checkout")
+					}
+				}
+			}
+			expectedHead = exp
+		}
 	}
 	desc, err := ValidateDescription(req.Description)
 	if err != nil {
@@ -194,6 +232,7 @@ func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Comma
 		RepoId: req.Repo, Project: w.ws().Project, Agent: w.ws().Agent, Volume: w.rec.Volume,
 		Dir: dir, Env: req.Env, NoCapture: req.NoCapture, ProgressToken: cmdprogress.NewToken(),
 	})
+	c.expectedHead = expectedHead
 	if req.Port > 0 {
 		c.cmd().Url = fmt.Sprintf("http://%s:%d", e.cfg.Host, req.Port)
 	}
@@ -1750,6 +1789,14 @@ func (e *Engine) admit(ctx context.Context) {
 						e.mu.Unlock()
 						continue
 					}
+					if strings.Contains(err.Error(), "sync mismatch:") {
+						// Clear cached tree/head so the next run forces a full resync (#12637).
+						if cur := repoOf(w.ws(), c.rec.RepoId); cur != nil {
+							cur.Tree = ""
+							cur.Head = ""
+							e.saveWorkspace(w, change{what: "sync-mismatch", detail: err.Error()})
+						}
+					}
 					if errors.Is(err, vm.ErrGuestdBootTimeout) {
 						w.bootTimeouts++
 						if w.bootTimeouts >= workspaceBootTimeoutRetireThreshold {
@@ -2266,18 +2313,20 @@ func (e *Engine) guestSpec(c *command) (runtime.CommandSpec, error) {
 		memLow = cmd.Limits.GetMemoryLowBytes()
 	}
 	return runtime.CommandSpec{
-		ID:         cmd.Id,
-		Argv:       cmd.Args,
-		Dir:        c.rec.Dir,
-		Env:        append(env, guestPath(pathPrefix)),
-		User:       user,
-		CPUWeight:  cpuWeight,
-		MemoryLow:  memLow,
-		MemoryHigh: memHigh,
-		LogPath:    logPath,
-		VM:         e.vmBoot(c),
-		TTY:        cmd.Tty,
-		TTYInput:   cmd.TtyInput,
+		ID:           cmd.Id,
+		Argv:         cmd.Args,
+		Dir:          c.rec.Dir,
+		Env:          append(env, guestPath(pathPrefix)),
+		User:         user,
+		CPUWeight:    cpuWeight,
+		MemoryLow:    memLow,
+		MemoryHigh:   memHigh,
+		LogPath:      logPath,
+		VM:           e.vmBoot(c),
+		TTY:          cmd.Tty,
+		TTYInput:     cmd.TtyInput,
+		Repo:         cmd.Repo,
+		ExpectedHead: c.expectedHead,
 	}, nil
 }
 
@@ -2341,6 +2390,9 @@ func (e *Engine) unitSpec(c *command) (unit.Spec, error) {
 		Binds:        []unit.Bind{{Source: runDir, Target: e.runtimeChrootDir()}},
 	}
 	e.inRootfs(&spec, e.commandVolPath(c))
+	if entries := workenv.Load(e.workRoot(c.rec.Volume)); len(entries) > 0 {
+		spec.Env = workenv.MergeDefaults(spec.Env, entries)
+	}
 	return spec, nil
 }
 

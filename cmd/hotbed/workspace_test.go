@@ -51,6 +51,11 @@ func TestWorkspaceCommands(t *testing.T) {
 	if got := workspaceIDs(all); !slices.Equal(got, []string{ws.Id, other.Id}) {
 		t.Errorf("workspace ls --all = %q, want [%s %s]", got, ws.Id, other.Id)
 	}
+	allProj := &pb.ListWorkspacesResponse{}
+	c.ok(allProj, "workspace", "ls", "--all-projects")
+	if got := workspaceIDs(allProj); !slices.Equal(got, []string{ws.Id, other.Id}) {
+		t.Errorf("workspace ls --all-projects = %q, want [%s %s]", got, ws.Id, other.Id)
+	}
 
 	shown := &pb.Workspace{}
 	c.ok(shown, "workspace", "show", "-s", S)
@@ -83,11 +88,21 @@ func TestWorkspaceCommands(t *testing.T) {
 	if file.Path != "app/src/lib.txt" || file.Text != "edited\n" || !slices.Equal(file.ChangedLines, []int32{1}) {
 		t.Errorf("workspace file = %v", file)
 	}
+	// Repo-relative paths also work inside a checkout / single-repo workspace.
+	relFile := &pb.FileContent{}
+	c.ok(relFile, "workspace", "file", "-s", S, "src/lib.txt")
+	if relFile.Text != "edited\n" {
+		t.Errorf("workspace file (repo-relative) = %v", relFile)
+	}
+	// Passing workspace ID positionally before path produces an actionable -w hint.
+	if _, e := c.fails("workspace", "file", "-s", S, ws.Id, "src/lib.txt"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Suggestion, "-w "+ws.Id) {
+		t.Errorf("workspace file with positional ws id: %+v", e)
+	}
 	if _, e := c.fails("workspace", "file", "-s", S, "app/src/missing.txt"); e.Code != api.CodeNotFound {
 		t.Errorf("workspace file of a missing file: %+v", e)
 	}
-	if _, e := c.fails("workspace", "file", "-s", S, "src/lib.txt"); e.Code != api.CodeInvalidArgs {
-		t.Errorf("workspace file of a path in no repo: %+v", e)
+	if _, e := c.fails("workspace", "file", "-s", S, "../escape.txt"); e.Code != api.CodeInvalidArgs {
+		t.Errorf("workspace file of an escaping path: %+v", e)
 	}
 
 	// logs --tail prints a command's last lines.
@@ -301,6 +316,21 @@ func TestWorkspaceDownload(t *testing.T) {
 	c.ok(nil, "workspace", "download", "-w", ws.Id, "-o", "fetched", "/work/app/out/sub")
 	if b, err := os.ReadFile(filepath.Join(agent, "fetched/sub/notes.txt")); err != nil || string(b) != "notes\n" {
 		t.Errorf("download -w into fetched: %q, %v", b, err)
+	}
+
+	// Single-file download into an existing file path (`-o <file>`) overwrites it
+	// in place instead of failing with mkdir file-exists, and repo-relative paths
+	// (omitting `<repo>/`) resolve automatically inside a checkout.
+	existingDest := filepath.Join(t.TempDir(), "notes.txt")
+	write(t, existingDest, "stale\n")
+	c.ok(nil, "workspace", "download", "-s", S, "out/sub/notes.txt", "-o", existingDest)
+	if b, err := os.ReadFile(existingDest); err != nil || string(b) != "notes\n" {
+		t.Errorf("download -o existing file: %q, %v", b, err)
+	}
+	newFileDest := filepath.Join(t.TempDir(), "renamed.txt")
+	c.ok(nil, "workspace", "download", "-s", S, "out/sub/notes.txt", "-o", newFileDest)
+	if b, err := os.ReadFile(newFileDest); err != nil || string(b) != "notes\n" {
+		t.Errorf("download -o new file: %q, %v", b, err)
 	}
 
 	if _, e := c.fails("workspace", "download", "-s", S, "-o", dst, "app/missing"); e.Code != api.CodeNotFound || e.Message != "/work/app/missing: no such file or directory in the workspace" {

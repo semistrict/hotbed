@@ -288,30 +288,43 @@ func TestDetachedRunsRequireDescriptionAndUseSlugID(t *testing.T) {
 	}
 }
 
-// Attached commands longer than 20 characters (shell-joined argv) also require
-// -d / --description, while commands of 20 characters or fewer do not.
+// Attached single commands longer than 60 characters and shell-wrapper scripts
+// (`sh -c`, `bash -c`, `-c`) longer than 20 characters require -d / --description,
+// while shorter self-describing commands do not. Unsplit shell strings in argv[0]
+// are rejected client-side before placement.
 func TestLongCommandsRequireDescription(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t)
 	c.addRepo(upstream(t))
 	c.ok(nil, "session", "start", "long-elk")
 
-	// 21-character command without -d is refused before creating a workspace.
-	code, e := c.fails("run", "-s", "long-elk", "-r", "app", "--", "echo", "1234567890123456")
-	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
-		t.Fatalf("21-char command without description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
+	// Unsplit shell command string in argv[0] is rejected fast client-side.
+	code, e := c.fails("run", "-s", "long-elk", "-r", "app", "--", "cargo clippy --all-targets")
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "without a shell") {
+		t.Fatalf("unsplit argv[0]: exit %d, %+v; want INVALID_ARGS explaining no shell", code, e)
 	}
 
-	// Whitespace-only -d is also refused for >20-char commands.
-	code, e = c.fails("run", "-s", "long-elk", "-r", "app", "-d", "   ", "--", "echo", "1234567890123456")
+	// 61-character single command without -d is refused before creating a workspace.
+	over60 := strings.Repeat("a", 56) // "echo " (5) + 56 = 61 chars
+	code, e = c.fails("run", "-s", "long-elk", "-r", "app", "--", "echo", over60)
 	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
-		t.Fatalf("21-char command with blank description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
+		t.Fatalf("61-char command without description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
 	}
 
-	// Multi-arg shell command crossing 20 chars is refused without -d.
+	// Whitespace-only -d is also refused for >60-char commands.
+	code, e = c.fails("run", "-s", "long-elk", "-r", "app", "-d", "   ", "--", "echo", over60)
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
+		t.Fatalf("61-char command with blank description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
+	}
+
+	// Shell-wrapper command crossing 20 chars is refused without -d (via -- sh -c or -c).
 	code, e = c.fails("run", "-s", "long-elk", "-r", "app", "--", "sh", "-c", "echo hello world")
 	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
 		t.Fatalf("long shell command without description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
+	}
+	code, e = c.fails("run", "-s", "long-elk", "-r", "app", "-c", "echo hello world")
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
+		t.Fatalf("long -c script without description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
 	}
 
 	// None of the refused runs should have created a workspace.
@@ -323,26 +336,16 @@ func TestLongCommandsRequireDescription(t *testing.T) {
 		}
 	}
 
-	// Exactly 20 characters succeeds without -d ("echo 123456789012345" = 20 chars).
-	if code, out, stderr := c.hotbed("run", "-s", "long-elk", "-r", "app", "--", "echo", "123456789012345"); code != exitOK || out != "123456789012345\n" {
-		t.Fatalf("20-char command without description: exit %d out=%q stderr=%q", code, out, stderr)
+	// Self-describing single command up to 60 characters succeeds without -d.
+	exact60 := strings.Repeat("a", 55) // "echo " (5) + 55 = 60 chars
+	if code, out, stderr := c.hotbed("run", "-s", "long-elk", "-r", "app", "--", "echo", exact60); code != exitOK || out != exact60+"\n" {
+		t.Fatalf("60-char command without description: exit %d out=%q stderr=%q", code, out, stderr)
 	}
 
-	// Multi-byte UTF-8: 20 runes ("echo 'ééééééééééééé'" = 20 runes) succeeds without -d;
-	// 21 runes ("echo 'éééééééééééééé'" = 21 runes) requires -d.
-	thirteenE := strings.Repeat("é", 13)
-	if code, out, stderr := c.hotbed("run", "-s", "long-elk", "-r", "app", "--", "echo", thirteenE); code != exitOK || out != thirteenE+"\n" {
-		t.Fatalf("20-rune command without description: exit %d out=%q stderr=%q", code, out, stderr)
-	}
-	code, e = c.fails("run", "-s", "long-elk", "-r", "app", "--", "echo", strings.Repeat("é", 14))
-	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
-		t.Fatalf("21-rune command without description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
-	}
-
-	// Passing -d allows the >20-char command and uses a slug ID.
-	code, out, stderr := c.hotbed("run", "-s", "long-elk", "-r", "app", "-d", "Echo Long Greeting", "--", "sh", "-c", "echo hello world")
+	// Passing -d with -c runs through bash -c and uses a slug ID.
+	code, out, stderr := c.hotbed("run", "-s", "long-elk", "-r", "app", "-d", "Echo Long Greeting", "-c", "echo hello world")
 	if code != exitOK || out != "hello world\n" {
-		t.Fatalf("long command with -d: exit %d out=%q stderr=%q", code, out, stderr)
+		t.Fatalf("long command with -d -c: exit %d out=%q stderr=%q", code, out, stderr)
 	}
 	slugRe := regexp.MustCompile(`hotbed: (echo-long-[a-z2-7]{4}) \(Echo Long Greeting\) running in `)
 	if !slugRe.MatchString(stderr) {

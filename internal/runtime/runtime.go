@@ -41,6 +41,10 @@ type CommandSpec struct {
 	// TTY runs it with a terminal for its output, what it writes going to
 	// LogPath; TTYInput for its input too, its controlling terminal.
 	TTY, TTYInput bool
+	// Repo and ExpectedHead verify /work/<repo>'s on-disk git HEAD matches the
+	// last synced commit before spawning the command (#12637).
+	Repo         string
+	ExpectedHead string
 }
 
 // CommandStatus is the runtime's observed state of a single command.
@@ -165,6 +169,9 @@ type WorkspaceRuntime interface {
 	// DownloadFiles streams a tar archive of the workspace's absolute paths
 	// (filearchive.Stream's) to send.
 	DownloadFiles(ctx context.Context, wsID string, paths []string, send func(*pb.FileArchiveChunk) error) error
+	// PullRepoChanges diffs /work/<repo> against HEAD and streams repo-relative
+	// tar chunks of changed/added files alongside deleted paths.
+	PullRepoChanges(ctx context.Context, wsID, repo string, paths []string, send func(*pb.PullRepoChangesChunk) error) error
 	// PutFile writes or appends bytes to an absolute path inside the workspace.
 	PutFile(ctx context.Context, wsID string, spec PutFileSpec) (*pb.PutFileResponse, error)
 	// DeleteFile removes a file or directory at an absolute path inside the workspace.

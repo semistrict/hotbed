@@ -70,6 +70,7 @@ var defaultFormatSpecs = map[string]formatSpec{
 	"workspace ls":            {&pb.ListWorkspacesResponse{}, "{{range .workspaces}}{{pad 14 .id}}  {{pad 16 .project}}  {{pad 14 .node}}  {{pad 10 (state .state)}}{{if .sessionId}}  session={{.sessionId}}{{end}}\n{{else}}(no workspaces)\n{{end}}"},
 	"workspace release":       {releaseResult{}, `{{.id}}  released ({{.project}} on {{.node}})`},
 	"workspace download":      {downloadResult{}, "{{.files}} files ({{bytes .bytes}}), {{.dirs}} directories, {{.symlinks}} symlinks into {{.dir}}{{range .skipped}}\nskipped special file {{.}}{{end}}"},
+	"pull":                    {pullResult{}, "{{if .dryRun}}would pull{{else}}pulled{{end}} {{.files}} files ({{bytes .bytes}}){{if .symlinks}}, {{.symlinks}} symlinks{{end}}{{if .deleted}}, {{.deleted}} deleted{{end}} from {{.workspace}} into {{.dir}}{{range .changed}}\n  M {{.}}{{end}}{{range .removed}}\n  D {{.}}{{end}}{{range .skipped}}\nskipped special file {{.}}{{end}}"},
 	"workspace put":           {&pb.PutFileResponse{}, `{{.path}}  ({{bytes .sizeBytes}})`},
 	"workspace rm":            {&pb.DeleteFileResponse{}, `{{.path}}  {{if .deleted}}deleted{{else}}not found{{end}}`},
 	"workspace snapshot":      {&pb.WorkspaceSnapshot{}, `{{.id}}{{if .name}}  ({{.name}}){{end}}  {{.project}}  {{.arch}}/{{.runtime}}{{with .cell}}  cell {{.tenant}}/{{.cell}} v{{.version}}{{end}}`},
@@ -220,7 +221,7 @@ func report(data any, timestamps bool) (text string, ok bool, err error) {
 		return formatBoardImportSummary(res), true, nil
 	}
 	if res, ok := data.(sessionStarted); ok {
-		return formatSessionStarted(res.Session), true, nil
+		return formatSessionStarted(res.Session, res.alreadyBound), true, nil
 	}
 	if text, ok := formatSkillReport(data); ok {
 		return text, true, nil
