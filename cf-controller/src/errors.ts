@@ -102,9 +102,13 @@ export function connectCodeFor(code: HotbedErrorCode): Code {
 
 export function isRetryableDurableObjectError(err: unknown): boolean {
 	if (!err || typeof err !== "object") return false;
-	if ((err as { retryable?: unknown }).retryable === true) return true;
+	const rec = err as { retryable?: unknown; overloaded?: unknown };
+	if (rec.retryable === true || rec.overloaded === true) return true;
 	const msg = err instanceof Error ? err.message : "";
-	return /durable object.*(reset|code (?:was|has been) updated|overloaded|restarted)/i.test(msg);
+	return (
+		/durable object.*(reset|code (?:was|has been) updated|overloaded|restarted)/i.test(msg) ||
+		/network connection lost/i.test(msg)
+	);
 }
 
 export function fromUnknownError(err: unknown): HotbedError {

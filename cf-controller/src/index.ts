@@ -512,6 +512,7 @@ export default {
 			} catch (err) {
 				if (url.pathname.startsWith("/hotbed.v1.") && isRetryableDurableObjectError(err)) {
 					const msg = err instanceof Error ? err.message : String(err);
+					console.warn("ControllerDO transient RPC error:", url.pathname, msg);
 					return withSetCookie(
 						connectErrorResponse(
 							hotbedError(ErrorCode.ControllerUnreachable, `controller restarted: ${msg}`, {
@@ -521,6 +522,7 @@ export default {
 						routing.setCookie,
 					);
 				}
+				console.error("ControllerDO unexpected RPC error:", url.pathname, err);
 				throw err;
 			}
 			if (canonicalOrigin && res.status !== 101 && !res.headers.has("Hotbed-Origin")) {

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -708,5 +709,58 @@ func TestQueuedForkAcrossControllerDeploy(t *testing.T) {
 				t.Fatalf("want original failure after two calls, got %v after %d", err, client.calls)
 			}
 		})
+	}
+}
+
+func TestCreateQueuedDetachRidesOutController503AndStillFailsFastOnBusy(t *testing.T) {
+	prevRetry, prevMax := createRetryDelay, maxCreateRetryDelay
+	createRetryDelay, maxCreateRetryDelay = 5*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { createRetryDelay, maxCreateRetryDelay = prevRetry, prevMax })
+
+	// 1. --detach (queueWait < 0) rides out transient HTTP 503 Service Unavailable
+	//    when d.rideOut > 0, instead of failing immediately.
+	var stderr bytes.Buffer
+	client := &scriptedWorkspaceClient{
+		errs: []error{
+			connect.NewError(connect.CodeUnavailable, "503 Service Unavailable"),
+		},
+	}
+	ws, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr, rideOut: 500 * time.Millisecond}, client, &pb.CreateWorkspaceRequest{
+		SessionId: "happy-sparrow",
+		Id:        "uhgsnfpp",
+	}, -1)
+	if err != nil {
+		t.Fatalf("detach CreateWorkspace failed on transient 503: %v", err)
+	}
+	if ws.GetId() != "ws-recovered" || client.calls != 2 {
+		t.Fatalf("detach CreateWorkspace = (ws=%v, calls=%d), want ws-recovered after 2 calls", ws, client.calls)
+	}
+
+	// 2. --detach still fails fast on NODES_BUSY without queueing for capacity.
+	busyClient := &scriptedWorkspaceClient{
+		errs: []error{
+			api.ToConnect(&api.Error{Code: api.CodeNodesBusy, Message: "all eligible nodes are currently full", Retryable: true}),
+		},
+	}
+	if _, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr, rideOut: 500 * time.Millisecond}, busyClient, &pb.CreateWorkspaceRequest{
+		SessionId: "happy-sparrow",
+	}, -1); api.CodeOf(err) != api.CodeNodesBusy || busyClient.calls != 1 {
+		t.Fatalf("detach on NODES_BUSY = (%v, calls=%d), want NODES_BUSY after 1 call", err, busyClient.calls)
+	}
+
+	// 3. --detach stops retrying once d.rideOut is exhausted (never loops forever).
+	downClient := &scriptedWorkspaceClient{
+		errs: []error{
+			connect.NewError(connect.CodeUnavailable, "503 Service Unavailable"),
+			connect.NewError(connect.CodeUnavailable, "503 Service Unavailable"),
+			connect.NewError(connect.CodeUnavailable, "503 Service Unavailable"),
+			connect.NewError(connect.CodeUnavailable, "503 Service Unavailable"),
+			connect.NewError(connect.CodeUnavailable, "503 Service Unavailable"),
+		},
+	}
+	if _, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr, rideOut: 15 * time.Millisecond}, downClient, &pb.CreateWorkspaceRequest{
+		SessionId: "happy-sparrow",
+	}, -1); api.CodeOf(err) != api.CodeControllerUnreachable || downClient.calls < 2 {
+		t.Fatalf("detach past rideOut = (%v, calls=%d), want CONTROLLER_UNREACHABLE after >= 2 calls", err, downClient.calls)
 	}
 }
