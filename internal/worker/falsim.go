@@ -1970,7 +1970,7 @@ func (e *Engine) uploadFalsimArtifact(baseURL, token, name, contentType string, 
 	}
 	u := strings.TrimRight(baseURL, "/") + "/" + name
 	if len(data) > falsimMultipartThreshold {
-		if err := e.uploadFalsimMultipart(u, token, contentType, bytes.NewReader(data), int64(len(data))); err != nil {
+		if err := e.uploadFalsimMultipart(context.Background(), u, token, contentType, bytes.NewReader(data), int64(len(data))); err != nil {
 			return nil, err
 		}
 	} else {
@@ -2002,8 +2002,48 @@ func (e *Engine) uploadFalsimArtifact(baseURL, token, name, contentType string, 
 	return art, nil
 }
 
-func (e *Engine) uploadFalsimMultipart(baseURL, token, contentType string, r io.Reader, totalSize int64) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+// uploadFalsimFileToURL streams a staged file on disk to a signed R2 staging
+// URL (using multipart upload above falsimMultipartThreshold) without buffering
+// the file in worker memory (#20845).
+func (e *Engine) uploadFalsimFileToURL(ctx context.Context, uploadURL, token, contentType, filePath string) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := fi.Size()
+	if size > falsimMultipartThreshold {
+		return e.uploadFalsimMultipart(ctx, uploadURL, token, contentType, f, size)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, uploadURL, f)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
+	req.Header.Set("Content-Type", contentType)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := e.falsimHTTPClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("PUT %s: %s (%s)", uploadURL, resp.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func (e *Engine) uploadFalsimMultipart(parentCtx context.Context, baseURL, token, contentType string, r io.Reader, totalSize int64) error {
+	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Minute)
 	defer cancel()
 	hc := e.falsimHTTPClient()
 	createReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"?action=create", nil)

@@ -22,6 +22,7 @@ import {
 	WorkerMergeFalsimReportsResponseSchema,
 	WorkerStartFalsimShardRequestSchema,
 	type FalsimProgress,
+	type FalsimRootfsSnapshot,
 	type FalsimRun,
 	type ResolvedFalsimRootfs,
 	type WorkerFalsimShardStatus,
@@ -295,7 +296,7 @@ export function createFalsimService(
 		return picked;
 	};
 
-	const selectCladefsWorker = (arch: string, requestedNode: string, needsHelperVM: boolean) => {
+	const selectCladefsWorkers = (arch: string, requestedNode: string, needsHelperVM: boolean) => {
 		const targetArch = arch.trim() || "amd64";
 		const requiredCap = needsHelperVM ? FALSIM_ROOTFS_INCR_CAPABILITY : FALSIM_ROOTFS_CAPABILITY;
 		const all = ctrl.store.fleet
@@ -334,12 +335,29 @@ export function createFalsimService(
 				`all eligible Linux ${targetArch} ${requiredCap} workers are holding new work (${reasons})`,
 			);
 		}
+		const minHelperMemBytes = needsHelperVM ? 1536n << 20n : 512n << 20n;
+		const availMem = (n: (typeof eligible)[number]): bigint => {
+			const total = n.hb?.resources?.memoryBytes ?? 0n;
+			if (total <= 0n) return 0n;
+			const byReserved = total - (n.hb?.reservedMemoryBytes ?? 0n);
+			const used = n.hb?.usage?.memoryUsedBytes ?? 0n;
+			const byUsed = used > 0n ? total - used : byReserved;
+			const avail = byReserved < byUsed ? byReserved : byUsed;
+			return avail > 0n ? avail : 0n;
+		};
+		const isL0 = (n: (typeof eligible)[number]): boolean =>
+			(n.hb?.resources?.capabilities ?? []).includes(FALSIM_L0_CAPABILITY);
 		eligible.sort((a, b) => {
-			const aAvail = (a.hb?.resources?.memoryBytes ?? 0n) - (a.hb?.reservedMemoryBytes ?? 0n);
-			const bAvail = (b.hb?.resources?.memoryBytes ?? 0n) - (b.hb?.reservedMemoryBytes ?? 0n);
+			const aAvail = availMem(a);
+			const bAvail = availMem(b);
+			// Prefer falsim-l0 workers with sufficient memory headroom over
+			// non-L0 workspace hosts (e.g. 8 GiB ubu2) (#20845).
+			const aPref = isL0(a) && aAvail >= minHelperMemBytes ? 1 : 0;
+			const bPref = isL0(b) && bAvail >= minHelperMemBytes ? 1 : 0;
+			if (aPref !== bPref) return bPref - aPref;
 			return aAvail > bAvail ? -1 : aAvail < bAvail ? 1 : 0;
 		});
-		return eligible[0];
+		return eligible;
 	};
 
 	const withArtifactToken = async (run: FalsimRun): Promise<FalsimRun> => {
@@ -762,30 +780,48 @@ export function createFalsimService(
 					// Both cold and incremental ext4 tar builds run inside the helper VM
 					// (requiring falsim-rootfs-incr); only raw image publishes use cladefsd directly.
 					const needsHelperVM = !rawFmt;
-					const worker = selectCladefsWorker(req.arch, req.node.trim(), needsHelperVM);
-					const fencingToken = ctrl.store.cladefs.nextFencingToken();
-					const built = await ctrl.tunnel.callUnary(
-						worker.node.id,
-						worker.node.hostname,
-						"/hotbed.v1.WorkspaceService/CommitWorkerFalsimRootfs",
-						WorkerCommitFalsimRootfsRequestSchema,
-						create(WorkerCommitFalsimRootfsRequestSchema, {
-							project,
-							name,
-							sizeMib,
-							baseSnapshotId,
-							baseCell,
-							deletePaths: [...req.deletePaths],
-							tarData: req.tarData,
-							rawImageFormat: rawFmt,
-							fencingToken,
-							payloadUrl: req.payloadUrl,
-							payloadToken: req.payloadToken,
-						}),
-						FalsimRootfsSnapshotSchema,
-						10 * 60_000,
-						ctx.signal,
-					);
+					const workers = selectCladefsWorkers(req.arch, req.node.trim(), needsHelperVM);
+					let built: FalsimRootfsSnapshot | undefined;
+					let lastErr: unknown;
+					for (const worker of workers) {
+						const fencingToken = ctrl.store.cladefs.nextFencingToken();
+						try {
+							built = await ctrl.tunnel.callUnary(
+								worker.node.id,
+								worker.node.hostname,
+								"/hotbed.v1.WorkspaceService/CommitWorkerFalsimRootfs",
+								WorkerCommitFalsimRootfsRequestSchema,
+								create(WorkerCommitFalsimRootfsRequestSchema, {
+									project,
+									name,
+									sizeMib,
+									baseSnapshotId,
+									baseCell,
+									deletePaths: [...req.deletePaths],
+									tarData: req.tarData,
+									rawImageFormat: rawFmt,
+									fencingToken,
+									payloadUrl: req.payloadUrl,
+									payloadToken: req.payloadToken,
+								}),
+								FalsimRootfsSnapshotSchema,
+								10 * 60_000,
+								ctx.signal,
+							);
+							break;
+						} catch (err) {
+							lastErr = err;
+							const retryNext =
+								err instanceof HotbedError &&
+								(err.code === ErrorCode.Conflict || err.code === ErrorCode.WorkerUnreachable);
+							if (!retryNext) {
+								throw err;
+							}
+						}
+					}
+					if (!built) {
+						throw lastErr;
+					}
 					cell = built.cell;
 					sizeBytes = Number(built.sizeBytes);
 				}

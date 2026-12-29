@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
@@ -65,10 +66,14 @@ func (f *fakeFalsimVersionReader) ReadVersion(_ context.Context, _, _, _, offset
 
 type fakeFalsimControllerClient struct {
 	hotbedv1connect.UnimplementedFalsimServiceHandler
-	mu       sync.Mutex
-	reported []*pb.WorkerFalsimShardStatus
-	runs     map[string]*pb.FalsimRun
-	snaps    map[string]*pb.FalsimRootfsSnapshot
+	mu            sync.Mutex
+	reported      []*pb.WorkerFalsimShardStatus
+	runs          map[string]*pb.FalsimRun
+	snaps         map[string]*pb.FalsimRootfsSnapshot
+	planFunc      func(context.Context, *pb.PlanFalsimRootfsRequest) (*pb.PlanFalsimRootfsResponse, error)
+	commitFunc    func(context.Context, *pb.CommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error)
+	lastPlanReq   *pb.PlanFalsimRootfsRequest
+	lastCommitReq *pb.CommitFalsimRootfsRequest
 }
 
 func (f *fakeFalsimControllerClient) ReportFalsimShardStatus(_ context.Context, req *pb.ReportFalsimShardStatusRequest) (*pb.ReportFalsimShardStatusResponse, error) {
@@ -78,7 +83,14 @@ func (f *fakeFalsimControllerClient) ReportFalsimShardStatus(_ context.Context, 
 	return &pb.ReportFalsimShardStatusResponse{}, nil
 }
 
-func (f *fakeFalsimControllerClient) PlanFalsimRootfs(_ context.Context, req *pb.PlanFalsimRootfsRequest) (*pb.PlanFalsimRootfsResponse, error) {
+func (f *fakeFalsimControllerClient) PlanFalsimRootfs(ctx context.Context, req *pb.PlanFalsimRootfsRequest) (*pb.PlanFalsimRootfsResponse, error) {
+	f.mu.Lock()
+	f.lastPlanReq = clone(req)
+	fn := f.planFunc
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
 	paths := make([]string, 0, len(req.GetFiles()))
 	for _, ent := range req.GetFiles() {
 		paths = append(paths, ent.GetPath())
@@ -90,7 +102,14 @@ func (f *fakeFalsimControllerClient) PlanFalsimRootfs(_ context.Context, req *pb
 	}, nil
 }
 
-func (f *fakeFalsimControllerClient) CommitFalsimRootfs(_ context.Context, req *pb.CommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
+func (f *fakeFalsimControllerClient) CommitFalsimRootfs(ctx context.Context, req *pb.CommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
+	f.mu.Lock()
+	f.lastCommitReq = clone(req)
+	fn := f.commitFunc
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
 	snap := &pb.FalsimRootfsSnapshot{
 		Id:        "fsnap-test01",
 		Project:   req.GetProject(),
@@ -958,5 +977,171 @@ func TestFalsimBridgePR39To43OptionsSpecAndSummary(t *testing.T) {
 	}
 	if mps, _ := sum["max_probes_sum"].(map[string]any); mps["commit_idx"] != float64(4500) {
 		t.Fatalf("max_probes_sum = %v, want {commit_idx:4500}", sum["max_probes_sum"])
+	}
+}
+
+func TestFalsimBridgeCommitDelegatesOffNonL0AndTightMemoryHosts(t *testing.T) {
+	t.Parallel()
+
+	postCommit := func(t *testing.T, srv *httptest.Server, metaJSON string, tarBytes []byte) *http.Response {
+		t.Helper()
+		var mp bytes.Buffer
+		mw := multipart.NewWriter(&mp)
+		if err := mw.WriteField("meta", metaJSON); err != nil {
+			t.Fatal(err)
+		}
+		fw, err := mw.CreateFormFile("tar", "delta.tar")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(tarBytes); err != nil {
+			t.Fatal(err)
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := srv.Client().Post(srv.URL+"/rootfs/commit", mw.FormDataContentType(), &mp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Non-falsim-l0 workspace host (like ubu2) delegates small tar inline to controller
+	//    instead of attempting a local helper VM build (#20845).
+	ctrlClient := &fakeFalsimControllerClient{
+		commitFunc: func(_ context.Context, req *pb.CommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
+			return &pb.FalsimRootfsSnapshot{
+				Id:        "fsnap-remote01",
+				Project:   req.GetProject(),
+				Name:      req.GetName(),
+				RootRef:   "cladefs-snap://fsnap-remote01",
+				RootHash:  "sha256:remote",
+				SizeBytes: 512 << 20,
+				Cell:      &pb.CladefsCell{Tenant: 0, Cell: 901, Version: 1},
+			}, nil
+		},
+	}
+	nonL0Eng := &Engine{
+		cfg: EngineConfig{
+			Dir:          t.TempDir(),
+			Host:         "ubu2",
+			FalsimClient: ctrlClient,
+			FalsimRunner: &fakeFalsimRunner{},
+			FalsimL0CPUCheck: func() error {
+				return errors.New("CPU lacks x86-64-v3")
+			},
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 8 << 30},
+		usage:     &pb.NodeUsage{MemoryUsedBytes: 7 << 30},
+	}
+	srv := httptest.NewServer(nonL0Eng.falsimBridgeHandler("cladefs", "sess-ubu2"))
+	t.Cleanup(srv.Close)
+
+	smallTar := []byte("small-sancov-rootfs-tar")
+	resp := postCommit(t, srv, `{"name":"sancov-x86_64","size_mib":512,"node":"vultr-ord-b92f","arch":"amd64","manifest_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}`, smallTar)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("small delegated commit status = %d: %s", resp.StatusCode, b)
+	}
+	ctrlClient.mu.Lock()
+	gotSmall := ctrlClient.lastCommitReq
+	ctrlClient.mu.Unlock()
+	if gotSmall == nil {
+		t.Fatal("expected CommitFalsimRootfs to be called")
+	}
+	if gotSmall.GetCell() != nil {
+		t.Fatalf("expected delegated commit to leave Cell nil, got %+v", gotSmall.GetCell())
+	}
+	if !bytes.Equal(gotSmall.GetTarData(), smallTar) {
+		t.Fatalf("delegated TarData = %q, want %q", gotSmall.GetTarData(), smallTar)
+	}
+	if gotSmall.GetPayloadUrl() != "" {
+		t.Fatalf("expected empty PayloadUrl for small inline tar, got %q", gotSmall.GetPayloadUrl())
+	}
+	if gotSmall.GetNode() != "vultr-ord-b92f" || gotSmall.GetArch() != "amd64" {
+		t.Fatalf("expected node/arch forwarded, got node=%q arch=%q", gotSmall.GetNode(), gotSmall.GetArch())
+	}
+
+	// 2. Large tar (> 4 MiB) mints an R2 staging URL via PlanFalsimRootfs(raw_image_format="stage"),
+	//    streams PUT with Bearer auth, and passes payload_url/payload_token to CommitFalsimRootfs.
+	var (
+		stageMu    sync.Mutex
+		stageAuth  string
+		stageBytes []byte
+	)
+	stageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/falsim-artifacts/rootfs-stage1/payload.bin" {
+			http.NotFound(w, r)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		stageMu.Lock()
+		stageAuth = r.Header.Get("Authorization")
+		stageBytes = b
+		stageMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(stageSrv.Close)
+
+	nonL0Eng.cfg.FalsimHTTPClient = stageSrv.Client()
+	ctrlClient.mu.Lock()
+	ctrlClient.planFunc = func(_ context.Context, req *pb.PlanFalsimRootfsRequest) (*pb.PlanFalsimRootfsResponse, error) {
+		if req.GetRawImageFormat() != "stage" {
+			return nil, fmt.Errorf("unexpected raw_image_format %q", req.GetRawImageFormat())
+		}
+		return &pb.PlanFalsimRootfsResponse{
+			UpToDate:    false,
+			UploadUrl:   stageSrv.URL + "/falsim-artifacts/rootfs-stage1/payload.bin",
+			UploadToken: "stage-tok-xyz",
+		}, nil
+	}
+	ctrlClient.mu.Unlock()
+
+	largeTar := bytes.Repeat([]byte("A"), maxBridgeInlineRootfsTarBytes+256)
+	respLarge := postCommit(t, srv, `{"name":"sancov-x86_64","size_mib":512,"manifest_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}`, largeTar)
+	defer respLarge.Body.Close()
+	if respLarge.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(respLarge.Body)
+		t.Fatalf("large staged commit status = %d: %s", respLarge.StatusCode, b)
+	}
+	stageMu.Lock()
+	gotAuth := stageAuth
+	gotStaged := stageBytes
+	stageMu.Unlock()
+	if gotAuth != "Bearer stage-tok-xyz" {
+		t.Fatalf("staging PUT Authorization = %q, want Bearer stage-tok-xyz", gotAuth)
+	}
+	if !bytes.Equal(gotStaged, largeTar) {
+		t.Fatalf("staged payload length = %d, want %d", len(gotStaged), len(largeTar))
+	}
+	ctrlClient.mu.Lock()
+	gotLarge := ctrlClient.lastCommitReq
+	ctrlClient.mu.Unlock()
+	if len(gotLarge.GetTarData()) != 0 {
+		t.Fatalf("expected empty inline TarData for >4 MiB payload, got %d bytes", len(gotLarge.GetTarData()))
+	}
+	if gotLarge.GetPayloadUrl() != stageSrv.URL+"/falsim-artifacts/rootfs-stage1/payload.bin" || gotLarge.GetPayloadToken() != "stage-tok-xyz" {
+		t.Fatalf("unexpected staged payload ref: url=%q token=%q", gotLarge.GetPayloadUrl(), gotLarge.GetPayloadToken())
+	}
+	if gotLarge.GetCell() != nil {
+		t.Fatalf("expected Cell nil on delegated large commit, got %+v", gotLarge.GetCell())
+	}
+
+	// 3. Tight-memory falsim-l0 host skips local build and delegates cleanly too.
+	tightL0Eng := &Engine{
+		cfg: EngineConfig{
+			Dir:              t.TempDir(),
+			Host:             "ubu1",
+			FalsimClient:     ctrlClient,
+			FalsimRunner:     &fakeFalsimRunner{},
+			FalsimL0CPUCheck: func() error { return nil },
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 8 << 30},
+		usage:     &pb.NodeUsage{MemoryUsedBytes: (7 << 30) + (512 << 20)},
+	}
+	if tightL0Eng.shouldBuildBridgeRootfsLocally("", "", "") {
+		t.Fatal("expected shouldBuildBridgeRootfsLocally=false when host lacks helper VM memory headroom")
 	}
 }

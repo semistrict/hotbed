@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -148,6 +149,8 @@ func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request
 		DeletePaths    []string            `json:"delete_paths"`
 		ManifestSHA256 string              `json:"manifest_sha256"`
 		RawImageFormat string              `json:"raw_image_format"`
+		Node           string              `json:"node"`
+		Arch           string              `json:"arch"`
 	}
 	var hasMeta, hasPayload bool
 	var stagedPath string
@@ -237,45 +240,52 @@ func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	var baseCell *pb.CladefsCell
-	if meta.BaseSnapshotID != "" {
-		baseSnap, err := e.cfg.FalsimClient.GetFalsimRootfs(r.Context(), &pb.GetFalsimRootfsRequest{Id: meta.BaseSnapshotID})
+	tryLocal := e.shouldBuildBridgeRootfsLocally(meta.Node, meta.Arch, meta.RawImageFormat)
+	var built *pb.FalsimRootfsSnapshot
+	if tryLocal {
+		var baseCell *pb.CladefsCell
+		if meta.BaseSnapshotID != "" {
+			baseSnap, err := e.cfg.FalsimClient.GetFalsimRootfs(r.Context(), &pb.GetFalsimRootfsRequest{Id: meta.BaseSnapshotID})
+			if err != nil {
+				writeBridgeErr(w, http.StatusConflict, "resolve base snapshot (re-run plan): "+err.Error())
+				return
+			}
+			if baseSnap.GetImageFormat() != "" && baseSnap.GetImageFormat() != "ext4" {
+				writeBridgeErr(w, http.StatusConflict, fmt.Sprintf("base snapshot %s format %q is not incremental ext4; re-run plan", meta.BaseSnapshotID, baseSnap.GetImageFormat()))
+				return
+			}
+			wantMiB := meta.SizeMiB
+			if wantMiB <= 0 {
+				wantMiB = defaultFalsimRootfsMiB
+			}
+			if baseSnap.GetSizeMib() > 0 && baseSnap.GetSizeMib() != wantMiB {
+				writeBridgeErr(w, http.StatusConflict, fmt.Sprintf("base snapshot %s size (%d MiB) differs from requested %d MiB; re-run plan", meta.BaseSnapshotID, baseSnap.GetSizeMib(), wantMiB))
+				return
+			}
+			baseCell = baseSnap.GetCell()
+		}
+
+		var err error
+		built, err = e.commitWorkerFalsimRootfsFile(r.Context(), &pb.WorkerCommitFalsimRootfsRequest{
+			Project:        project,
+			Name:           meta.Name,
+			SizeMib:        meta.SizeMiB,
+			BaseSnapshotId: meta.BaseSnapshotID,
+			BaseCell:       baseCell,
+			DeletePaths:    meta.DeletePaths,
+			RawImageFormat: meta.RawImageFormat,
+		}, stagedPath)
 		if err != nil {
-			writeBridgeErr(w, http.StatusConflict, "resolve base snapshot (re-run plan): "+err.Error())
-			return
+			if e.cfg.FalsimRootfsBuilder == nil && isBridgeRootfsDelegatableErr(err) {
+				built = nil
+			} else {
+				writeBridgeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 		}
-		if baseSnap.GetImageFormat() != "" && baseSnap.GetImageFormat() != "ext4" {
-			writeBridgeErr(w, http.StatusConflict, fmt.Sprintf("base snapshot %s format %q is not incremental ext4; re-run plan", meta.BaseSnapshotID, baseSnap.GetImageFormat()))
-			return
-		}
-		wantMiB := meta.SizeMiB
-		if wantMiB <= 0 {
-			wantMiB = defaultFalsimRootfsMiB
-		}
-		if baseSnap.GetSizeMib() > 0 && baseSnap.GetSizeMib() != wantMiB {
-			writeBridgeErr(w, http.StatusConflict, fmt.Sprintf("base snapshot %s size (%d MiB) differs from requested %d MiB; re-run plan", meta.BaseSnapshotID, baseSnap.GetSizeMib(), wantMiB))
-			return
-		}
-		baseCell = baseSnap.GetCell()
 	}
 
-	// Build/update the CladeFS ext4 cell locally on this worker from stagedPath.
-	built, err := e.commitWorkerFalsimRootfsFile(r.Context(), &pb.WorkerCommitFalsimRootfsRequest{
-		Project:        project,
-		Name:           meta.Name,
-		SizeMib:        meta.SizeMiB,
-		BaseSnapshotId: meta.BaseSnapshotID,
-		BaseCell:       baseCell,
-		DeletePaths:    meta.DeletePaths,
-		RawImageFormat: meta.RawImageFormat,
-	}, stagedPath)
-	if err != nil {
-		writeBridgeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	// Register the immutable CladeFS snapshot in the controller.
-	registered, err := e.cfg.FalsimClient.CommitFalsimRootfs(r.Context(), &pb.CommitFalsimRootfsRequest{
+	commitReq := &pb.CommitFalsimRootfsRequest{
 		Project:        project,
 		Name:           meta.Name,
 		SizeMib:        meta.SizeMiB,
@@ -283,10 +293,28 @@ func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request
 		Files:          toProtoRootfsEntries(meta.Files),
 		DeletePaths:    meta.DeletePaths,
 		ManifestSha256: meta.ManifestSHA256,
-		Cell:           built.GetCell(),
-		SizeBytes:      built.GetSizeBytes(),
 		RawImageFormat: meta.RawImageFormat,
-	})
+		Arch:           meta.Arch,
+		Node:           meta.Node,
+	}
+	if built != nil {
+		commitReq.Cell = built.GetCell()
+		commitReq.SizeBytes = built.GetSizeBytes()
+	} else {
+		// Delegate rootfs build to a falsim-l0 worker with memory headroom via
+		// the controller instead of failing on a tight/non-L0 workspace host (#20845).
+		tarData, payloadURL, payloadToken, serr := e.stageBridgeRootfsPayloadForController(r.Context(), project, meta.Name, stagedPath)
+		if serr != nil {
+			writeBridgeErr(w, http.StatusBadGateway, "stage rootfs payload for remote build: "+serr.Error())
+			return
+		}
+		commitReq.TarData = tarData
+		commitReq.PayloadUrl = payloadURL
+		commitReq.PayloadToken = payloadToken
+	}
+
+	// Register (or remotely build + register) the immutable CladeFS snapshot in the controller.
+	registered, err := e.cfg.FalsimClient.CommitFalsimRootfs(r.Context(), commitReq)
 	if err != nil {
 		writeBridgeErr(w, http.StatusBadGateway, "register rootfs snapshot: "+err.Error())
 		return
@@ -298,6 +326,83 @@ func (e *Engine) handleBridgeRootfsCommit(w http.ResponseWriter, r *http.Request
 		"size_bytes":  registered.GetSizeBytes(),
 		"cell":        registered.GetCell(),
 	})
+}
+
+const maxBridgeInlineRootfsTarBytes = 4 << 20
+
+// shouldBuildBridgeRootfsLocally reports whether this worker should build the
+// CladeFS rootfs cell locally rather than delegating through the controller to
+// a falsim-l0 worker with available memory (#20845).
+func (e *Engine) shouldBuildBridgeRootfsLocally(reqNode, reqArch, rawImageFormat string) bool {
+	if e.cfg.FalsimRootfsBuilder != nil {
+		return true
+	}
+	if n := strings.TrimSpace(reqNode); n != "" && n != e.cfg.Host && n != e.cfg.NodeID {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if a := strings.TrimSpace(reqArch); a != "" && e.resources.GetArch() != "" && a != e.resources.GetArch() {
+		return false
+	}
+	if !e.falsimL0ReadyLocked() {
+		return false
+	}
+	if strings.TrimSpace(rawImageFormat) == "" {
+		if !e.falsimRootfsIncrReadyLocked() {
+			return false
+		}
+	} else if !e.falsimRootfsReadyLocked() {
+		return false
+	}
+	needMem := int64(rootfsStagingMemReserveBytes)
+	if strings.TrimSpace(rawImageFormat) == "" {
+		needMem += rootfsHelperMemReserveBytes
+	}
+	return e.checkFalsimAdmissionLocked(needMem) == nil
+}
+
+func isBridgeRootfsDelegatableErr(err error) bool {
+	var apiErr *api.Error
+	if errors.As(err, &apiErr) {
+		switch apiErr.Code {
+		case api.CodeConflict, api.CodeWorkerUnreachable, api.CodePlatformNotSupported:
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) stageBridgeRootfsPayloadForController(ctx context.Context, project, name, stagedPath string) (tarData []byte, payloadURL, payloadToken string, err error) {
+	if stagedPath == "" {
+		return nil, "", "", nil
+	}
+	fi, err := os.Stat(stagedPath)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if fi.Size() <= maxBridgeInlineRootfsTarBytes {
+		raw, rerr := os.ReadFile(stagedPath)
+		if rerr != nil {
+			return nil, "", "", rerr
+		}
+		return raw, "", "", nil
+	}
+	plan, err := e.cfg.FalsimClient.PlanFalsimRootfs(ctx, &pb.PlanFalsimRootfsRequest{
+		Project:        project,
+		Name:           name,
+		RawImageFormat: "stage",
+	})
+	if err != nil {
+		return nil, "", "", fmt.Errorf("mint staging upload URL: %w", err)
+	}
+	if strings.TrimSpace(plan.GetUploadUrl()) == "" {
+		return nil, "", "", fmt.Errorf("controller did not return a staging upload URL for %d-byte rootfs payload", fi.Size())
+	}
+	if err := e.uploadFalsimFileToURL(ctx, plan.GetUploadUrl(), plan.GetUploadToken(), "application/octet-stream", stagedPath); err != nil {
+		return nil, "", "", fmt.Errorf("upload staged rootfs payload: %w", err)
+	}
+	return nil, plan.GetUploadUrl(), plan.GetUploadToken(), nil
 }
 
 // bridgeOverrideArtifact accepts either a ManagedArtifact JSON object OR the

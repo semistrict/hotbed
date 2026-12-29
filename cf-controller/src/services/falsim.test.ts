@@ -1,14 +1,31 @@
 import { create } from "@bufbuild/protobuf";
+import { createContextValues, type HandlerContext } from "@connectrpc/connect";
 import { describe, expect, it } from "vitest";
+import { CALLER_KEY } from "../connect-adapter.ts";
+import type { ControllerContext } from "../context.ts";
+import { ErrorCode, hotbedError } from "../errors.ts";
 import {
+	AdmissionSchema,
+	CladefsCellSchema,
+	CommitFalsimRootfsRequestSchema,
 	FalsimProgressSchema,
+	FalsimRootfsSnapshotSchema,
 	FalsimShardSchema,
+	HeartbeatRequestSchema,
 	ManagedArtifactSchema,
+	NodeSchema,
+	NodeUsageSchema,
+	ResourcesSchema,
 	WorkerConfigSchema,
 	WorkerSystemConfigSchema,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { placementFromRunsOn } from "./ci.ts";
-import { aggregateProgress, diffManifests, extractSnapshotRefs } from "./falsim.ts";
+import {
+	aggregateProgress,
+	createFalsimService,
+	diffManifests,
+	extractSnapshotRefs,
+} from "./falsim.ts";
 import { mergeWorkerConfig, validateWorkerConfig } from "../worker-config.ts";
 
 describe("falsim controller helpers", () => {
@@ -183,5 +200,171 @@ describe("falsim controller helpers", () => {
 			runtime: "vm",
 			baseImage: "",
 		});
+	});
+
+	it("prefers falsim-l0 workers with memory headroom and fails over on Conflict (#20845)", async () => {
+		const GiB = 1024n * 1024n * 1024n;
+		const makeNode = (opts: {
+			id: string;
+			hostname: string;
+			memGiB: bigint;
+			usedGiB: bigint;
+			reservedGiB?: bigint;
+			caps: string[];
+			holding?: boolean;
+		}) => ({
+			node: create(NodeSchema, {
+				id: opts.id,
+				hostname: opts.hostname,
+				online: true,
+				draining: false,
+				reserved: false,
+			}),
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					os: "linux",
+					arch: "amd64",
+					memoryBytes: opts.memGiB * GiB,
+					capabilities: opts.caps,
+				}),
+				usage: create(NodeUsageSchema, {
+					memoryUsedBytes: opts.usedGiB * GiB,
+				}),
+				reservedMemoryBytes: (opts.reservedGiB ?? 0n) * GiB,
+				admission: create(AdmissionSchema, { holding: Boolean(opts.holding) }),
+			}),
+		});
+
+		const fleetNodes = [
+			// Non-L0 workspace host with high total RAM or tight RAM must lose to falsim-l0 workers.
+			makeNode({
+				id: "n-ubu2",
+				hostname: "ubu2",
+				memGiB: 8n,
+				usedGiB: 7n,
+				caps: ["falsim-rootfs", "falsim-rootfs-incr"],
+			}),
+			makeNode({
+				id: "n-nonl0-big",
+				hostname: "nonl0-big",
+				memGiB: 64n,
+				usedGiB: 2n,
+				caps: ["falsim-rootfs", "falsim-rootfs-incr"],
+			}),
+			makeNode({
+				id: "n-ubu1",
+				hostname: "ubu1",
+				memGiB: 18n,
+				usedGiB: 8n,
+				caps: ["falsim-l0", "falsim-rootfs", "falsim-rootfs-incr"],
+			}),
+			makeNode({
+				id: "n-vultr",
+				hostname: "vultr-ord-b92f",
+				memGiB: 167n,
+				usedGiB: 20n,
+				caps: ["falsim-l0", "falsim-rootfs", "falsim-rootfs-incr"],
+			}),
+		];
+
+		const calls: Array<{ nodeId: string; fencingToken: bigint }> = [];
+		let nextFence = 10n;
+		let failFirst: Error | null = null;
+		const ctrl = {
+			now: () => 1_800_000_000_000,
+			waitUntil: () => {},
+			withOnline: (n: unknown) => n,
+			tunnel: {
+				isConnected: () => true,
+				callUnary: async (
+					nodeId: string,
+					_host: string,
+					_proc: string,
+					_reqSchema: unknown,
+					req: { fencingToken?: bigint },
+				) => {
+					calls.push({ nodeId, fencingToken: req.fencingToken ?? 0n });
+					if (calls.length === 1 && failFirst) {
+						throw failFirst;
+					}
+					return create(FalsimRootfsSnapshotSchema, {
+						project: "cladefs",
+						name: "sancov-x86_64",
+						sizeBytes: 512n << 20n,
+						cell: create(CladefsCellSchema, { tenant: 0n, cell: 42n, version: 1n }),
+					});
+				},
+			},
+			store: {
+				meta: { get: () => null },
+				fleet: { list: () => fleetNodes },
+				cladefs: { nextFencingToken: () => ++nextFence },
+				falsim: {
+					insertRootfs: (rec: { id: string; project: string; name: string }) =>
+						create(FalsimRootfsSnapshotSchema, {
+							id: rec.id,
+							project: rec.project,
+							name: rec.name,
+						}),
+				},
+			},
+		} as unknown as ControllerContext;
+
+		const svc = createFalsimService(ctrl);
+		const values = createContextValues().set(CALLER_KEY, {
+			login: "test@example.com",
+			role: "admin",
+		} as never);
+		const ctx = {
+			signal: new AbortController().signal,
+			values,
+		} as unknown as HandlerContext;
+
+		// 1. Picks falsim-l0 worker with the most actual free RAM (vultr-ord-b92f) first.
+		await svc.commitFalsimRootfs(
+			create(CommitFalsimRootfsRequestSchema, {
+				project: "cladefs",
+				name: "sancov-x86_64",
+				sizeMib: 512,
+				tarData: new Uint8Array([1, 2, 3]),
+			}),
+			ctx,
+		);
+		expect(calls.map((c) => c.nodeId)).toEqual(["n-vultr"]);
+
+		// 2. When the top worker returns Conflict (e.g. insufficient memory budget),
+		//    fails over to the next falsim-l0 worker (ubu1) with a fresh fencing token.
+		calls.length = 0;
+		failFirst = hotbedError(
+			ErrorCode.Conflict,
+			"insufficient memory budget on node vultr-ord-b92f",
+		);
+		await svc.commitFalsimRootfs(
+			create(CommitFalsimRootfsRequestSchema, {
+				project: "cladefs",
+				name: "sancov-x86_64",
+				sizeMib: 512,
+				tarData: new Uint8Array([1, 2, 3]),
+			}),
+			ctx,
+		);
+		expect(calls.map((c) => c.nodeId)).toEqual(["n-vultr", "n-ubu1"]);
+		expect(calls[1].fencingToken).toBeGreaterThan(calls[0].fencingToken);
+
+		// 3. Non-retryable errors (e.g. InvalidArgs) are NOT retried on another node.
+		calls.length = 0;
+		failFirst = hotbedError(ErrorCode.InvalidArgs, "corrupt tar payload");
+		await expect(
+			svc.commitFalsimRootfs(
+				create(CommitFalsimRootfsRequestSchema, {
+					project: "cladefs",
+					name: "sancov-x86_64",
+					sizeMib: 512,
+					tarData: new Uint8Array([1, 2, 3]),
+				}),
+				ctx,
+			),
+		).rejects.toThrow(/corrupt tar payload/);
+		expect(calls.map((c) => c.nodeId)).toEqual(["n-vultr"]);
 	});
 });
