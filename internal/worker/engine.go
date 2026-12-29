@@ -531,7 +531,8 @@ type workspace struct {
 	// awaitingBase, guarded by e.mu, is set while its cladefs prepare waits
 	// for its project's base: what runs meanwhile is the base's build.
 	awaitingBase  bool
-	pendingFork   *forkOutcome  // guarded by e.mu: fork outcome deferred while releasing
+	pendingFork     *forkOutcome     // guarded by e.mu: fork outcome deferred while releasing
+	checkoutPending *checkoutPending // guarded by e.mu: branch-head checkout deferred until fork completes
 	releasing     bool          // guarded by e.mu: ReleaseWorkspace is in progress
 	releaseQueued bool          // guarded by e.mu: background release goroutine is queued
 	syncing       bool          // guarded by e.mu: Sync RPC is in flight (receiving, waiting on capture, or applying)

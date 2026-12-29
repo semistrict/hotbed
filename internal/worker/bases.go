@@ -83,15 +83,20 @@ func (e *Engine) baseFor(ctx context.Context, p *pb.HostedProject) (b *pb.Base, 
 }
 
 func (e *Engine) baseForWithOpts(ctx context.Context, p *pb.HostedProject, allowBackground, background bool) (b *pb.Base, note string, deferBG bool, err error) {
-	setup, err := e.projectAt(ctx, p)
+	b, note, deferBG, _, err = e.baseForWithSetup(ctx, p, allowBackground, background)
+	return b, note, deferBG, err
+}
+
+func (e *Engine) baseForWithSetup(ctx context.Context, p *pb.HostedProject, allowBackground, background bool) (b *pb.Base, note string, deferBG bool, setup projectSetup, err error) {
+	setup, err = e.projectAt(ctx, p)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, projectSetup{}, err
 	}
 	p, h := setup.project, setup.heads
 	if setup.configBase {
 		// This node's base image (BaseImage) is its own, as built: a local
 		// chroot base cannot take the one the config repo says.
-		return nil, "", false, api.Errorf(api.CodeInvalidArgs, "project %s's bases build from the base image the cluster's config repo says, which this node's chroot workspaces cannot", p.Name).
+		return nil, "", false, projectSetup{}, api.Errorf(api.CodeInvalidArgs, "project %s's bases build from the base image the cluster's config repo says, which this node's chroot workspaces cannot", p.Name).
 			WithSuggestion("run it on a node with vm workspaces, or empty the config repo's base/")
 	}
 	baseImgKey := e.baseImageKey()
@@ -134,22 +139,22 @@ func (e *Engine) baseForWithOpts(ctx context.Context, p *pb.HostedProject, allow
 	}
 	if !scratch && h.at(newestWarm) && len(toRun(p, newestWarm, h)) == 0 {
 		defer e.mu.Unlock()
-		return clone(newestWarm), "", false, nil
+		return clone(newestWarm), "", false, setup, nil
 	}
 	required := localBaseHasStructuralDrift(p, newestWarm, scratch)
 	if buildingWant != nil && (required || !allowBackground || newestWarm == nil) {
 		out := clone(buildingWant)
 		e.mu.Unlock()
-		return out, "", false, nil // already on its way
+		return out, "", false, setup, nil // already on its way
 	}
 	if newest != nil && newest.State == broken && newest.Recipe == want {
 		defer e.mu.Unlock()
 		why := baseFailure(newest)
 		if newestWarm == nil {
-			return nil, "", false, api.Errorf(api.CodeWorkspaceFailed, "%s", why).
+			return nil, "", false, projectSetup{}, api.Errorf(api.CodeWorkspaceFailed, "%s", why).
 				WithSuggestion(reposteps.FixFailed)
 		}
-		return clone(newestWarm), fmt.Sprintf("on %s, not up to date: %s", newestWarm.Id, why), false, nil
+		return clone(newestWarm), fmt.Sprintf("on %s, not up to date: %s", newestWarm.Id, why), false, setup, nil
 	}
 	prevID := ""
 	if newestWarm != nil {
@@ -168,12 +173,12 @@ func (e *Engine) baseForWithOpts(ctx context.Context, p *pb.HostedProject, allow
 					"project", p.Name, "warmBase", newestWarm.Id,
 					"nextAllowedAt", time.UnixMilli(dec.throttledUntilMs).Format(time.RFC3339))
 			}
-			return clone(newestWarm), dec.note, false, nil
+			return clone(newestWarm), dec.note, false, setup, nil
 		}
-		return nil, "", false, dec.err
+		return nil, "", false, projectSetup{}, dec.err
 	case freshenActionDeferBackground:
 		defer e.mu.Unlock()
-		return clone(newestWarm), "", true, nil
+		return clone(newestWarm), "", true, setup, nil
 	}
 	gen := int32(1)
 	if newest != nil {
@@ -189,7 +194,7 @@ func (e *Engine) baseForWithOpts(ctx context.Context, p *pb.HostedProject, allow
 		e.cancelBgFreshen(p.Name)
 	}
 	b, err = e.startFreshenWithOpts(ctx, p, gen, from, coldReason, h, want, !required)
-	return b, "", false, err
+	return b, "", false, setup, err
 }
 
 // baseInterruptedLocked settles b, whose freshen was stopped before it
@@ -618,43 +623,58 @@ func freshenScript(repos []*pb.Repo, h heads, had []string, run []*pb.Step) stri
 		}
 	}
 	b.WriteString("t_git=${EPOCHREALTIME//[!0-9]/}\n")
+	writeCheckoutReposScript(&b, WorkPath, repos, h, true)
+	b.WriteString("printf '::hotbed:: phase-done git %d\\n' \"$(( ${EPOCHREALTIME//[!0-9]/} - t_git ))\"\n")
+	fmt.Fprintf(&b, "cd %s\n", q(WorkPath))
+	b.WriteString(stepsScript(run))
+	return b.String()
+}
+
+// writeCheckoutReposScript appends bash commands that clone (if missing),
+// fetch, detach-checkout, and update submodules for each repo in repos at its
+// commit in h under workDir. When includeGC is true (base freshens), it also
+// compacts accumulated non-promisor sync packs and ensures a default rustup
+// toolchain.
+func writeCheckoutReposScript(b *strings.Builder, workDir string, repos []*pb.Repo, h heads, includeGC bool) {
+	q := shell.Quote
 	for _, r := range repos {
 		id, commit := q(r.GetId()), q(h[r.GetId()])
-		fmt.Fprintf(&b, "cd %s\n", q(WorkPath))
+		fmt.Fprintf(b, "cd %s\n", q(workDir))
 		// Blobless: a base needs the files of the commits it checks out, not every version of
 		// every file (cladefs's history is 2.5 GiB of packs); git fetches others when asked for.
 		// --progress streams live object/checkout counts into the freshen log so workspace
 		// status and Cockpit show progress on huge monorepos (board 16940).
-		fmt.Fprintf(&b, "if [ ! -d %s/.git ]; then printf '::hotbed:: git-phase %%s\\n' %s; git clone --progress --filter=blob:none --no-checkout -- %s %s; fi\n", id, q("cloning "+r.GetId()), q(r.GetUrl()), id)
-		fmt.Fprintf(&b, "cd %s\n", id)
+		fmt.Fprintf(b, "if [ ! -d %s/.git ]; then printf '::hotbed:: git-phase %%s\\n' %s; git clone --progress --filter=blob:none --no-checkout -- %s %s; fi\n", id, q("cloning "+r.GetId()), q(r.GetUrl()), id)
+		fmt.Fprintf(b, "cd %s\n", id)
 		if u := r.GetUrl(); u != "" {
 			// An incremental freshen forked from an auto-captured workspace base
 			// (e.g. one initialized by sync without cloning) may lack an origin
 			// remote or point it elsewhere; ensure origin targets the repo URL.
-			fmt.Fprintf(&b, "git remote set-url origin %s 2>/dev/null || git remote add origin %s\n", q(u), q(u))
+			fmt.Fprintf(b, "git remote set-url origin %s 2>/dev/null || git remote add origin %s\n", q(u), q(u))
 		}
 		// --no-lazy-fetch keeps cat-file -e strictly local: on a blobless partial
 		// clone, plain `git cat-file -e <missing-sha>^{commit}` silently runs an
 		// unfiltered promisor fetch from origin (downloading blobs without
 		// --filter=blob:none and hiding progress in /dev/null).
-		fmt.Fprintf(&b, "if ! git --no-lazy-fetch cat-file -e %s 2>/dev/null; then printf '::hotbed:: git-phase %%s\\n' %s; git fetch --progress --force --no-tags --filter=blob:none origin %s || git fetch --progress --force --no-tags --filter=blob:none origin; fi\n", q(h[r.GetId()]+"^{commit}"), q("fetching "+r.GetId()), commit)
-		fmt.Fprintf(&b, "printf '::hotbed:: git-phase %%s\\n' %s\n", q("checking out "+r.GetId()))
-		fmt.Fprintf(&b, "git checkout --progress --detach --force %s\n", commit)
-		// Incremental freshens built on auto-captured workspace bases can inherit
-		// dozens of overlapping non-promisor sync packfiles and dead sync reflogs.
-		// Count only non-promisor packs so blobless partial clones (which keep
-		// multiple .promisor packs permanently) do not run git gc on every freshen.
-		b.WriteString(`non_prom=0; for p in .git/objects/pack/*.pack; do [ -e "$p" ] || break; [ -e "${p%.pack}.promisor" ] || non_prom=$((non_prom+1)); done; if [ "$non_prom" -ge 8 ]; then git update-ref -d refs/hotbed/sync 2>/dev/null || true; git update-ref -d refs/hotbed/base 2>/dev/null || true; git reflog expire --expire=now --expire-unreachable=now --all 2>/dev/null || true; git gc --prune=now --quiet 2>/dev/null || true; fi` + "\n")
-		fmt.Fprintf(&b, "if [ -f .gitmodules ]; then printf '::hotbed:: git-phase %%s\\n' %s; git submodule update --progress --init --recursive --force --filter=blob:none --jobs=8; fi\n", q("updating submodules of "+r.GetId()))
-		// A workspace's own toolchain home starts empty; give rustup a default
-		// when the repo does not pin one.
-		b.WriteString(`if [ -f Cargo.toml ] && [ ! -f rust-toolchain.toml ] && [ ! -f rust-toolchain ] && command -v rustup >/dev/null; then rustup show active-toolchain >/dev/null 2>&1 || rustup default stable; fi` + "\n")
-		fmt.Fprintf(&b, "printf '%%s %%s\\n' %s \"$(git rev-parse HEAD)\"\n", q("::hotbed-head:: "+r.GetId()))
+		fmt.Fprintf(b, "if ! git --no-lazy-fetch cat-file -e %s 2>/dev/null; then printf '::hotbed:: git-phase %%s\\n' %s; git fetch --progress --force --no-tags --filter=blob:none origin %s || git fetch --progress --force --no-tags --filter=blob:none origin; fi\n", q(h[r.GetId()]+"^{commit}"), q("fetching "+r.GetId()), commit)
+		fmt.Fprintf(b, "printf '::hotbed:: git-phase %%s\\n' %s\n", q("checking out "+r.GetId()))
+		fmt.Fprintf(b, "git checkout --progress --detach --force %s\n", commit)
+		if includeGC {
+			// Incremental freshens built on auto-captured workspace bases can inherit
+			// dozens of overlapping non-promisor sync packfiles and dead sync reflogs.
+			// Count only non-promisor packs so blobless partial clones (which keep
+			// multiple .promisor packs permanently) do not run git gc on every freshen.
+			b.WriteString(`non_prom=0; for p in .git/objects/pack/*.pack; do [ -e "$p" ] || break; [ -e "${p%.pack}.promisor" ] || non_prom=$((non_prom+1)); done; if [ "$non_prom" -ge 8 ]; then git update-ref -d refs/hotbed/sync 2>/dev/null || true; git update-ref -d refs/hotbed/base 2>/dev/null || true; git reflog expire --expire=now --expire-unreachable=now --all 2>/dev/null || true; git gc --prune=now --quiet 2>/dev/null || true; fi` + "\n")
+		}
+		fmt.Fprintf(b, "if [ -f .gitmodules ]; then printf '::hotbed:: git-phase %%s\\n' %s; git submodule update --progress --init --recursive --force --filter=blob:none --jobs=8; fi\n", q("updating submodules of "+r.GetId()))
+		if includeGC {
+			// A workspace's own toolchain home starts empty; give rustup a default
+			// when the repo does not pin one.
+			b.WriteString(`if [ -f Cargo.toml ] && [ ! -f rust-toolchain.toml ] && [ ! -f rust-toolchain ] && command -v rustup >/dev/null; then rustup show active-toolchain >/dev/null 2>&1 || rustup default stable; fi` + "\n")
+		}
+		fmt.Fprintf(b, "printf '%%s %%s\\n' %s \"$(git rev-parse HEAD)\"\n", q("::hotbed-head:: "+r.GetId()))
+		fmt.Fprintf(b, "printf '%%s %%s\\n' %s \"$(git show -s --format=%%ct HEAD 2>/dev/null || echo 0)\"\n", q("::hotbed-head-time:: "+r.GetId()))
 	}
-	b.WriteString("printf '::hotbed:: phase-done git %d\\n' \"$(( ${EPOCHREALTIME//[!0-9]/} - t_git ))\"\n")
-	fmt.Fprintf(&b, "cd %s\n", q(WorkPath))
-	b.WriteString(stepsScript(run))
-	return b.String()
 }
 
 // repoIDs names the repos base b holds.

@@ -206,3 +206,69 @@ func TestResumeRefusesAnotherSessionsWorkspace(t *testing.T) {
 		t.Fatalf("resuming a workspace the node lacks: %v, want NOT_FOUND", err)
 	}
 }
+
+// CreateWorkspaceRequest.CheckoutHead brings a workspace forked from a stale
+// warm base up to the repo's remote branch head before queued commands start,
+// and skips the checkout command when the warm base is already at head (#20753).
+func TestCreateWorkspaceCheckoutHeadUpdatesStaleWarmBase(t *testing.T) {
+	t.Parallel()
+	eng := engine(t, t.TempDir())
+	ctx := t.Context()
+	url := origin(t)
+	p := setupProject(t, url, 1, &pb.Step{Name: "build", Script: "echo built >> app/steps.log", EveryPull: true})
+
+	// 1. Seed a warm base at origin's initial commit.
+	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id: "ws-seed", Repo: "app", SessionId: "s-seed", Agent: "a", Project: p,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedWS := waitIdle(t, eng, "ws-seed")
+	oldHead := seedWS.Repos[0].Head
+
+	// 2. Push a new script to origin (no setup step change). The freshen budget
+	// throttles optional freshens right after a build, so the volume backend
+	// hands out the stale warm base — and CheckoutHead must still update the
+	// workspace checkout to the new commit before the scheduled command runs.
+	commitFiles(t, url, map[string]string{
+		"tools/explore.sh": "#!/bin/sh\necho explored-at-head\n",
+	})
+
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id: "ws-sched", Repo: "app", SessionId: "s-sched", Agent: "schedule:nightly",
+		Project: p, CheckoutHead: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws.Id, Repo: "app", Args: []string{"sh", "tools/explore.sh"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "scheduled command to finish on branch head", func() bool {
+		c, ok := eng.Command(run.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_SUCCEEDED
+	})
+	ws = waitIdle(t, eng, "ws-sched")
+	if ws.Repos[0].Head == "" || ws.Repos[0].Head == oldHead {
+		t.Fatalf("workspace head after CheckoutHead = %q, want commit newer than %q", ws.Repos[0].Head, oldHead)
+	}
+	out, err := eng.QueryOutput(ctx, &pb.QueryOutputRequest{Id: run.Id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	for _, l := range out.Lines {
+		log.WriteString(l.Text + "\n")
+	}
+	if !strings.Contains(log.String(), "explored-at-head") {
+		t.Fatalf("scheduled command output = %q, want explored-at-head", log.String())
+	}
+	// The unchanged every-pull step from the warm base ran once during base
+	// build and was not re-run by CheckoutHead.
+	if got := stepsLog(t, eng, "ws-sched"); got != "built\n" {
+		t.Fatalf("steps.log = %q, want built once from base", got)
+	}
+}

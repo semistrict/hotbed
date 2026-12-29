@@ -10,8 +10,15 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/runtime"
+	"github.com/semistrict/hotbed/internal/shell"
 	"google.golang.org/protobuf/proto"
 )
+
+type checkoutPending struct {
+	project   *pb.HostedProject
+	heads     heads
+	placement *pb.Placement
+}
 
 // A workspace has the setup steps its base ran (WorkspaceRecord.step_hashes)
 // and gets the ones it lacks two ways, running them, preparing, before it is
@@ -244,6 +251,163 @@ func (e *Engine) syncedStepsLocked(w *workspace, h *pb.SyncHeader) (setup string
 	return e.startSetupLocked(w, lack, 0, h.SetupPlacement), nil
 }
 
+// maybeStartCheckoutHeadLocked checks whether w's repo checkouts or setup
+// steps are behind p/h (CreateWorkspaceRequest.checkout_head) and, if so,
+// queues a setup command to bring them up to date before w becomes ready.
+// Returns true when a checkout/setup command was started (leaving w in
+// preparing state). Call with e.mu held.
+func (e *Engine) maybeStartCheckoutHeadLocked(w *workspace, p *pb.HostedProject, h heads, size *pb.Placement) bool {
+	if p == nil {
+		return false
+	}
+	ws := w.ws()
+	var staleRepos []*pb.Repo
+	for _, r := range p.GetRepos() {
+		want := h[r.GetId()]
+		if want == "" {
+			continue
+		}
+		cur := repoOf(ws, r.GetId())
+		if cur == nil || cur.Head != want {
+			staleRepos = append(staleRepos, r)
+		}
+	}
+	var lackSteps []*pb.Step
+	if ws.Runtime != runtime.KindHost {
+		for _, s := range p.GetSteps() {
+			if w.rec.StepHashes[s.GetName()] != s.GetHash() {
+				lackSteps = append(lackSteps, s)
+			}
+		}
+	}
+	if len(staleRepos) == 0 && len(lackSteps) == 0 {
+		return false
+	}
+	var targetRev int64
+	if ws.Runtime != runtime.KindHost && p.GetSetupRevision() > 0 && (ws.SetupRevision == nil || ws.GetSetupRevision() < p.GetSetupRevision()) {
+		targetRev = p.GetSetupRevision()
+	}
+	e.startCheckoutHeadLocked(w, staleRepos, h, lackSteps, targetRev, size)
+	return true
+}
+
+// startCheckoutHeadLocked queues a Kind:"setup" command in w that fetches and
+// checks out staleRepos at h and runs any lacking setup steps before w becomes
+// ready for scheduled work (#20753). Call with e.mu held.
+func (e *Engine) startCheckoutHeadLocked(
+	w *workspace,
+	staleRepos []*pb.Repo,
+	h heads,
+	steps []*pb.Step,
+	revision int64,
+	size *pb.Placement,
+) string {
+	ws := w.ws()
+	workDir := WorkPath
+	if ws.Runtime == runtime.KindHost {
+		workDir = e.nativeHostWorkspaceDir(ws.Id)
+	}
+	repoNames := make([]string, len(staleRepos))
+	checkoutHeads := make(map[string]string, len(staleRepos))
+	for i, r := range staleRepos {
+		repoNames[i] = r.GetId()
+		checkoutHeads[r.GetId()] = h[r.GetId()]
+	}
+	stepNames := make([]string, len(steps))
+	hashes := make(map[string]string, len(steps))
+	for i, s := range steps {
+		stepNames[i] = s.GetName()
+		hashes[s.GetName()] = s.GetHash()
+	}
+
+	script := checkoutHeadScript(workDir, staleRepos, h, steps)
+	id := newID()
+	now := e.nowMs()
+	var argvParts, whyParts []string
+	if len(repoNames) > 0 {
+		argvParts = append(argvParts, "checkout "+strings.Join(repoNames, ", "))
+		whyParts = append(whyParts, fmt.Sprintf("updating checkout (%s) to branch head", strings.Join(repoNames, ", ")))
+	}
+	if len(stepNames) > 0 {
+		argvParts = append(argvParts, "setup "+strings.Join(stepNames, ", "))
+		whyParts = append(whyParts, fmt.Sprintf("running setup steps (%s)", strings.Join(stepNames, ", ")))
+	}
+	why := fmt.Sprintf("%s as command %s", strings.Join(whyParts, " and "), id)
+
+	var env []string
+	if ws.Runtime == runtime.KindHost && e.gitAuth != nil {
+		env = append(env, e.gitAuth.HostEnv()...)
+	}
+	c := e.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{
+			Id: id, WorkspaceId: ws.Id, NodeId: e.cfg.NodeID,
+			Argv: strings.Join(argvParts, " + "), Args: []string{"/bin/bash", "-c", script}, Kind: "setup",
+			State: queued, QueuedAt: now, Limits: &pb.CommandLimits{CpuWeight: 100, HardLimitSeconds: e.freshenBudget.hardLimitSeconds(false)},
+			SessionId: ws.SessionId, Runtime: e.workspaceRuntime(w),
+			VmCpus: size.GetVmCpus(), VmMemoryBytes: size.GetVmMemoryBytes(),
+			Timeline: []*pb.CommandEvent{{At: now, What: "queued", Detail: why}},
+		},
+		Project: ws.Project, Agent: ws.Agent, Volume: w.rec.Volume, Dir: WorkPath, Env: env,
+		NoCapture: true, SetupRevision: revision, SetupStepHashes: hashes, SetupCheckoutHeads: checkoutHeads,
+	})
+	// Only apply the project's full freshen memory guarantee when running
+	// setup steps; a pure git fetch+checkout is lightweight and must not stall
+	// behind a large Bazel/Cargo freshen peak reservation.
+	if c.cmd().Runtime == runtime.KindVM && len(steps) > 0 {
+		peak := e.freshenGuarantee(ws.Project)
+		if !slices.ContainsFunc(steps, (*pb.Step).GetEveryPull) {
+			key := setupKey{script: sha256.Sum256([]byte(script)), cpus: size.GetVmCpus(), memory: size.GetVmMemoryBytes()}
+			c.setupKey = &key
+			if prev, ok := e.setupPeaks[ws.Project]; ok && prev.key == key {
+				peak = prev.held
+				if limit := e.admitLimit(); limit > 0 {
+					peak = min(peak, limit)
+				}
+			}
+		}
+		if ram := c.cmd().VmMemoryBytes; ram > 0 {
+			peak = min(peak, ram)
+		}
+		if peak > defaultReservation {
+			c.cmd().Limits.MemoryLowBytes = peak
+		}
+	}
+	ws.State, ws.Reason = preparing, why
+	w.rec.SetupCommand = id
+	w.rec.SetupCheckoutRequired = len(staleRepos) > 0
+	e.queueLocked(w, c, change{what: "preparing", detail: why})
+	return id
+}
+
+func checkoutHeadScript(workDir string, repos []*pb.Repo, h heads, steps []*pb.Step) string {
+	var b strings.Builder
+	q := shell.Quote
+	fmt.Fprintf(&b, "set -euo pipefail\nmkdir -p %s\n", q(workDir))
+	if len(repos) > 0 {
+		for _, r := range repos {
+			if validateID(r.GetId()) != nil {
+				continue
+			}
+			for _, alias := range r.GetAliasIds() {
+				if alias == "" || alias == r.GetId() || validateID(alias) != nil {
+					continue
+				}
+				oldDir := q(workDir + "/" + alias)
+				newDir := q(workDir + "/" + r.GetId())
+				fmt.Fprintf(&b, "if [ ! -e %s ] && [ -d %s/.git ]; then mv %s %s; fi\n", newDir, oldDir, oldDir, newDir)
+			}
+		}
+		b.WriteString("t_git=${EPOCHREALTIME//[!0-9]/}\n")
+		writeCheckoutReposScript(&b, workDir, repos, h, false)
+		b.WriteString("printf '::hotbed:: phase-done git %d\\n' \"$(( ${EPOCHREALTIME//[!0-9]/} - t_git ))\"\n")
+	}
+	if len(steps) > 0 {
+		fmt.Fprintf(&b, "cd %s\n", q(workDir))
+		b.WriteString(stepsScript(steps))
+	}
+	return b.String()
+}
+
 // setupScript runs steps as a base does, stopping at the first that fails,
 // in the command's directory: /work.
 func setupScript(steps []*pb.Step) string {
@@ -255,15 +419,53 @@ func setupScript(steps []*pb.Step) string {
 // revision if all did. A failed step is not run again in w until the
 // project's setup moves on (a revision's) or its script changes (a sync's);
 // steps that did not finish otherwise run again when it is next handed out
-// (a revision's) or synced (a sync's). One no longer preparing (released or
-// failed meanwhile) stays as it is. Call with e.mu held.
+// (a revision's) or synced (a sync's). When the setup command was updating
+// repo checkouts to branch heads (CreateWorkspaceRequest.checkout_head), a
+// non-succeeded end fails the workspace so scheduled work never runs against
+// a stale base. One no longer preparing (released or failed meanwhile) stays
+// as it is. Call with e.mu held.
 func (e *Engine) setupEndedLocked(w *workspace, c *command, state pb.CommandState) {
 	ws := w.ws()
 	target, id := c.rec.SetupRevision, c.cmd().Id
+	isCheckout := len(c.rec.SetupCheckoutHeads) > 0 || w.rec.SetupCheckoutRequired
 	e.recordSetupPeakLocked(c, state)
 	w.rec.SetupCommand = ""
+	w.rec.SetupCheckoutRequired = false
 	if ws.State != preparing || w.releasing {
 		return
+	}
+	if isCheckout && state != succeeded {
+		why := fmt.Sprintf("updating workspace checkout to branch head failed (command %s)", id)
+		if r := strings.TrimSpace(c.cmd().Reason); r != "" {
+			why = fmt.Sprintf("updating workspace checkout to branch head failed (command %s: %s)", id, r)
+		} else if _, _, step, done := c.out.freshenStep(); step != "" && !done {
+			why = fmt.Sprintf("setup step %s after branch-head checkout failed (command %s)", step, id)
+		}
+		e.failWorkspaceLocked(w, why)
+		return
+	}
+	if len(c.rec.SetupCheckoutHeads) > 0 {
+		actualHeads := c.out.repoHeads()
+		actualTimes := c.out.repoHeadTimes()
+		for repo, wantCommit := range c.rec.SetupCheckoutHeads {
+			commit := actualHeads[repo]
+			if commit == "" {
+				commit = wantCommit
+			}
+			cur := repoOf(ws, repo)
+			if cur == nil {
+				cur = &pb.WorkspaceRepo{Repo: repo}
+				ws.Repos = append(ws.Repos, cur)
+			}
+			cur.Head = commit
+			cur.BaseCommit = commit
+			cur.AnchorCommit = commit
+			cur.Tree = ""
+			cur.FilesChanged = 0
+			if ts := actualTimes[repo]; ts > 0 {
+				cur.BaseCommitTime = ts
+			}
+		}
 	}
 	ran := maps.Clone(c.rec.SetupStepHashes)
 	if state != succeeded {

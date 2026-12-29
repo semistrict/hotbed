@@ -9009,7 +9009,13 @@ type CreateWorkspaceRequest struct {
 	// modifications, staged changes, untracked non-ignored files, or dirty
 	// submodules). Dirty runs never auto-capture into the project's shared base
 	// unless explicit capture_base / resume_capture is requested (#20218).
-	Dirty         bool `protobuf:"varint,34,opt,name=dirty,proto3" json:"dirty,omitempty"`
+	Dirty bool `protobuf:"varint,34,opt,name=dirty,proto3" json:"dirty,omitempty"`
+	// When true, bring the workspace's repo checkouts up to their remotes'
+	// current default-branch heads (and run any project/repo setup steps the
+	// forked base lacks at those heads) before the workspace becomes ready.
+	// Used by scheduled commands so they never silently run on a stale warm
+	// project base (#20753).
+	CheckoutHead  bool `protobuf:"varint,35,opt,name=checkout_head,json=checkoutHead,proto3" json:"checkout_head,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -9250,6 +9256,13 @@ func (x *CreateWorkspaceRequest) GetFromSnapshotMeta() *WorkspaceCaptureMeta {
 func (x *CreateWorkspaceRequest) GetDirty() bool {
 	if x != nil {
 		return x.Dirty
+	}
+	return false
+}
+
+func (x *CreateWorkspaceRequest) GetCheckoutHead() bool {
+	if x != nil {
+		return x.CheckoutHead
 	}
 	return false
 }
@@ -64970,7 +64983,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rfiles_changed\x18\x05 \x01(\x05R\ffilesChanged\x12\x19\n" +
 	"\bsync_dir\x18\x06 \x01(\tR\asyncDir\x12(\n" +
 	"\x10base_commit_time\x18\a \x01(\x03R\x0ebaseCommitTime\x12#\n" +
-	"\ranchor_commit\x18\b \x01(\tR\fanchorCommit\"\xdf\t\n" +
+	"\ranchor_commit\x18\b \x01(\tR\fanchorCommit\"\x84\n" +
+	"\n" +
 	"\x16CreateWorkspaceRequest\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x14\n" +
 	"\x05agent\x18\x02 \x01(\tR\x05agent\x122\n" +
@@ -65008,7 +65022,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"base_image\x18  \x01(\tR\tbaseImage\x12M\n" +
 	"\x12from_snapshot_meta\x18! \x01(\v2\x1f.hotbed.v1.WorkspaceCaptureMetaR\x10fromSnapshotMeta\x12\x14\n" +
-	"\x05dirty\x18\" \x01(\bR\x05dirtyJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
+	"\x05dirty\x18\" \x01(\bR\x05dirty\x12#\n" +
+	"\rcheckout_head\x18# \x01(\bR\fcheckoutHeadJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
 	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\xd4\x02\n" +
 	"\tPlacement\x12\x12\n" +
 	"\x04node\x18\x01 \x01(\tR\x04node\x12\x12\n" +

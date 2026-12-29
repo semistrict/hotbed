@@ -91,7 +91,7 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 	}
 	lock := e.projectLock(p.Name)
 	lock.Lock()
-	base, note, deferBG, err := e.baseForWithOpts(ctx, p, req.GetSyncDir() != "", false)
+	base, note, deferBG, setup, err := e.baseForWithSetup(ctx, p, req.GetSyncDir() != "", false)
 	lock.Unlock()
 	if err != nil {
 		return nil, err
@@ -100,16 +100,23 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 		e.scheduleOptionalFreshen(p, wsRuntime, nil)
 	}
 	now := e.nowMs()
-	w := &workspace{rec: &pb.WorkspaceRecord{
-		Workspace: &pb.Workspace{
-			Id: req.Id, Project: p.Name, BaseId: base.Id, NodeId: e.cfg.NodeID, Agent: req.Agent,
-			Repos: reposOf(base), State: preparing, CreatedAt: now, LastActiveAt: now,
-			SessionId: req.SessionId, SyncHost: req.SyncHost, Runtime: wsRuntime, Throwaway: req.Throwaway,
-			Reason: fmt.Sprintf("waiting for base %s to freshen", base.Id),
+	var cp *checkoutPending
+	if req.GetCheckoutHead() && setup.project != nil && len(p.GetRepos()) > 0 {
+		cp = &checkoutPending{project: setup.project, heads: setup.heads, placement: req.Placement}
+	}
+	w := &workspace{
+		rec: &pb.WorkspaceRecord{
+			Workspace: &pb.Workspace{
+				Id: req.Id, Project: p.Name, BaseId: base.Id, NodeId: e.cfg.NodeID, Agent: req.Agent,
+				Repos: reposOf(base), State: preparing, CreatedAt: now, LastActiveAt: now,
+				SessionId: req.SessionId, SyncHost: req.SyncHost, Runtime: wsRuntime, Throwaway: req.Throwaway,
+				Reason: fmt.Sprintf("waiting for base %s to freshen", base.Id),
+			},
+			Volume: wsVolume(req.Id), BaseSnapshot: base.Id, Note: note,
+			DiskReserveBytes: req.DiskReserveBytes,
 		},
-		Volume: wsVolume(req.Id), BaseSnapshot: base.Id, Note: note,
-		DiskReserveBytes: req.DiskReserveBytes,
-	}}
+		checkoutPending: cp,
+	}
 	e.mu.Lock()
 	if _, dup := e.workspaces[req.Id]; dup {
 		e.mu.Unlock()
@@ -210,15 +217,13 @@ func (e *Engine) fork(ctx context.Context, w *workspace) error {
 // wakes any waiting commands or watchers. Call with e.mu held.
 func (e *Engine) finishFork(w *workspace, snap, note string, forkMs int64, err error) {
 	ws := w.ws()
+	cp := w.checkoutPending
+	w.checkoutPending = nil
 	if err != nil {
 		e.failWorkspaceLocked(w, "could not fork its base: "+err.Error())
 		return
 	}
-	ws.State = idle
-	if e.workspaceBusy(ws.Id) {
-		ws.State = activeWS
-	}
-	ws.Reason, ws.ForkMillis = note, forkMs
+	ws.ForkMillis = forkMs
 	if b, ok := e.bases[snap]; ok {
 		ws.SharedBytes = b.SizeBytes
 		// The base it forked, which may be an older one than it waited for
@@ -227,6 +232,15 @@ func (e *Engine) finishFork(w *workspace, snap, note string, forkMs int64, err e
 		w.rec.StepHashes = applied(b)
 	}
 	ws.LastActiveAt = e.nowMs()
+	if cp != nil && e.maybeStartCheckoutHeadLocked(w, cp.project, cp.heads, cp.placement) {
+		e.stepSoon()
+		return
+	}
+	ws.State = idle
+	if e.workspaceBusy(ws.Id) {
+		ws.State = activeWS
+	}
+	ws.Reason = note
 	e.saveWorkspace(w, change{
 		what: "ready", detail: fmt.Sprintf("forked from %s in %d ms", snap, forkMs),
 		feed: feed(feedFork, fmt.Sprintf("fork %s ← %s in %d ms · %s", ws.Id, snap, forkMs, ws.Agent), ref("workspace", ws.Id)),
@@ -314,6 +328,9 @@ func (e *Engine) workspaceView(w *workspace) *pb.Workspace {
 		case setup && step > 0 && !allDone:
 			ws.Reason = fmt.Sprintf("running setup step %d/%d %s (command %s)", step, steps, name, cmd.Id)
 		case setup:
+			if gs, _, _ := c.out.gitLive(); gs != "" {
+				ws.Reason = fmt.Sprintf("updating checkout: %s (command %s)", gs, cmd.Id)
+			}
 		case allDone && isCladefsBase(e.bases[ws.BaseId]):
 			ws.Reason = fmt.Sprintf("syncing base %s to R2", ws.BaseId)
 		case allDone:
@@ -746,10 +763,17 @@ func (e *Engine) reconcileLoaded() {
 		ws := w.ws()
 		if ws.State == preparing && w.rec.SetupCommand != "" {
 			// Catching up on its setup: it is ready once that command ends.
-			if c, ok := e.commands[w.rec.SetupCommand]; ok && api.Live(c.cmd().State) {
+			c, ok := e.commands[w.rec.SetupCommand]
+			if ok && api.Live(c.cmd().State) {
 				continue
 			}
+			needsCheckout := w.rec.SetupCheckoutRequired || (ok && len(c.rec.SetupCheckoutHeads) > 0)
 			w.rec.SetupCommand = ""
+			w.rec.SetupCheckoutRequired = false
+			if needsCheckout {
+				e.failWorkspaceLocked(w, "branch-head checkout was interrupted by a worker restart")
+				continue
+			}
 			ws.State = idle
 			ws.Reason = "its setup steps were interrupted by a worker restart; they run when it is next handed out"
 			e.saveWorkspace(w, change{what: "idle", detail: ws.Reason})

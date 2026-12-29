@@ -974,6 +974,7 @@ export function createWorkspaceService(
 				(Boolean(req.fromSnapshot) && !explicitCapture) ||
 				(req.dirty && !explicitCapture),
 			dirty: req.dirty,
+			checkoutHead: req.checkoutHead,
 			captureBase,
 			captureId,
 			preserveCaptureCell: explicitCapture,

@@ -1579,6 +1579,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		note              string
 		captureBase       bool
 		preserveCapture   bool
+		checkoutSetup     projectSetup
 		cell              *pb.CladefsCell
 		err               error
 	)
@@ -1668,7 +1669,10 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		// (issue #23).
 		fastPath := customBaseImage != "" || projBase != nil || req.GetFresh() || (!hasSteps && (req.GetSyncDir() != "" || len(p.GetRepos()) == 0))
 		if fastPath {
-			if projBase != nil {
+			if req.GetCheckoutHead() && customBaseImage == "" && len(p.GetRepos()) > 0 {
+				checkoutSetup, err = e.prepareProject(forkCtx, w, p)
+			}
+			if err == nil && projBase != nil {
 				fromRef = projBase.Ref
 				baseID = projBase.BaseID
 				if projBase.BaseKey != "" {
@@ -1687,7 +1691,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 					e.saveWorkspace(w, change{what: "forking", detail: reason})
 				}
 				e.mu.Unlock()
-			} else {
+			} else if err == nil {
 				fromRef, err = b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov)
 				baseID = "baseimage-" + baseKey
 				baseSetupRevision = proto.Int64(0)
@@ -1751,6 +1755,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 			// The base build reads p's setup now.
 			setup, perr := e.prepareProject(forkCtx, w, p)
 			err = perr
+			checkoutSetup = setup
 			var baseRes ensureBaseResult
 			if err == nil {
 				baseSpec = setup.spec
@@ -1881,11 +1886,6 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		}
 	}
 	refreshWorkspaceCaptureMetaLocked(w)
-	w.ws().State = idle
-	if e.workspaceBusy(w.ws().Id) {
-		w.ws().State = activeWS
-	}
-	w.ws().Reason = note
 	w.ws().ForkMillis = forkMs
 	w.ws().CladefsCell = cell
 	if !skipBoot {
@@ -1898,6 +1898,16 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		e.cladefsd.clearForkStalled(now)
 		e.weighHold(now)
 	}
+	if req.GetCheckoutHead() && checkoutSetup.project != nil && e.maybeStartCheckoutHeadLocked(w, checkoutSetup.project, checkoutSetup.heads, req.Placement) {
+		e.stepSoon()
+		e.mu.Unlock()
+		return
+	}
+	w.ws().State = idle
+	if e.workspaceBusy(w.ws().Id) {
+		w.ws().State = activeWS
+	}
+	w.ws().Reason = note
 	e.saveWorkspace(w, change{
 		what:   "ready",
 		detail: fmt.Sprintf("%s ready in %d ms (cell %d/%d)", l.ready, forkMs, cell.Tenant, cell.Cell),

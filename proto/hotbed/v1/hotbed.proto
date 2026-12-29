@@ -1980,6 +1980,12 @@ message CreateWorkspaceRequest {
   // submodules). Dirty runs never auto-capture into the project's shared base
   // unless explicit capture_base / resume_capture is requested (#20218).
   bool dirty = 34;
+  // When true, bring the workspace's repo checkouts up to their remotes'
+  // current default-branch heads (and run any project/repo setup steps the
+  // forked base lacks at those heads) before the workspace becomes ready.
+  // Used by scheduled commands so they never silently run on a stale warm
+  // project base (#20753).
+  bool checkout_head = 35;
 }
 
 // Placement narrows where a run may go. The controller picks among the nodes

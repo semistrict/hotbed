@@ -80,9 +80,13 @@ type WorkspaceRecord struct {
 	// still end it.
 	Move []*CellMove `protobuf:"bytes,19,rep,name=move,proto3" json:"move,omitempty"`
 	// Its VM, while that has no process.
-	Suspended     *SuspendedVM `protobuf:"bytes,20,opt,name=suspended,proto3" json:"suspended,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Suspended *SuspendedVM `protobuf:"bytes,20,opt,name=suspended,proto3" json:"suspended,omitempty"`
+	// True while setup_command is updating repo checkouts to branch heads
+	// (CreateWorkspaceRequest.checkout_head): failure or loss across worker
+	// restart fails the workspace instead of running commands on a stale base.
+	SetupCheckoutRequired bool `protobuf:"varint,21,opt,name=setup_checkout_required,json=setupCheckoutRequired,proto3" json:"setup_checkout_required,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *WorkspaceRecord) Reset() {
@@ -255,6 +259,13 @@ func (x *WorkspaceRecord) GetSuspended() *SuspendedVM {
 	return nil
 }
 
+func (x *WorkspaceRecord) GetSetupCheckoutRequired() bool {
+	if x != nil {
+		return x.SetupCheckoutRequired
+	}
+	return false
+}
+
 type CommandRecord struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Command *Command               `protobuf:"bytes,1,opt,name=command,proto3" json:"command,omitempty"`
@@ -312,9 +323,12 @@ type CommandRecord struct {
 	// command across worker restarts and live migrations.
 	ProgressToken string `protobuf:"bytes,25,opt,name=progress_token,json=progressToken,proto3" json:"progress_token,omitempty"`
 	// What hotbed-keep in it is answered by, beside Command.kept.
-	KeptState     *KeptState `protobuf:"bytes,26,opt,name=kept_state,json=keptState,proto3" json:"kept_state,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	KeptState *KeptState `protobuf:"bytes,26,opt,name=kept_state,json=keptState,proto3" json:"kept_state,omitempty"`
+	// Of a setup command bringing repo checkouts up to their remote branch heads
+	// (CreateWorkspaceRequest.checkout_head): repo ID -> target commit SHA.
+	SetupCheckoutHeads map[string]string `protobuf:"bytes,27,rep,name=setup_checkout_heads,json=setupCheckoutHeads,proto3" json:"setup_checkout_heads,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *CommandRecord) Reset() {
@@ -522,6 +536,13 @@ func (x *CommandRecord) GetKeptState() *KeptState {
 	return nil
 }
 
+func (x *CommandRecord) GetSetupCheckoutHeads() map[string]string {
+	if x != nil {
+		return x.SetupCheckoutHeads
+	}
+	return nil
+}
+
 // BaseBuildRecord is a project base build whose freshen runs in a VM of its
 // own (base-<base_id>), kept from when its freshen command is queued until
 // the base is built and held, or given up: a worker that restarts carries the
@@ -690,7 +711,7 @@ var File_hotbed_v1_worker_proto protoreflect.FileDescriptor
 
 const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\x80\t\n" +
+	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\xb8\t\n" +
 	"\x0fWorkspaceRecord\x122\n" +
 	"\tworkspace\x18\x01 \x01(\v2\x14.hotbed.v1.WorkspaceR\tworkspace\x12\x16\n" +
 	"\x06volume\x18\x02 \x01(\tR\x06volume\x12#\n" +
@@ -715,7 +736,8 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\rprepare_heads\x18\x11 \x03(\v2,.hotbed.v1.WorkspaceRecord.PrepareHeadsEntryR\fprepareHeads\x122\n" +
 	"\x15preserve_capture_cell\x18\x12 \x01(\bR\x13preserveCaptureCell\x12'\n" +
 	"\x04move\x18\x13 \x03(\v2\x13.hotbed.v1.CellMoveR\x04move\x124\n" +
-	"\tsuspended\x18\x14 \x01(\v2\x16.hotbed.v1.SuspendedVMR\tsuspended\x1a=\n" +
+	"\tsuspended\x18\x14 \x01(\v2\x16.hotbed.v1.SuspendedVMR\tsuspended\x126\n" +
+	"\x17setup_checkout_required\x18\x15 \x01(\bR\x15setupCheckoutRequired\x1a=\n" +
 	"\x0fStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aC\n" +
@@ -724,7 +746,7 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a?\n" +
 	"\x11PrepareHeadsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xea\a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x95\t\n" +
 	"\rCommandRecord\x12,\n" +
 	"\acommand\x18\x01 \x01(\v2\x12.hotbed.v1.CommandR\acommand\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x18\n" +
@@ -753,8 +775,12 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x16waited_out_measurement\x18\x18 \x01(\tR\x14waitedOutMeasurement\x12%\n" +
 	"\x0eprogress_token\x18\x19 \x01(\tR\rprogressToken\x123\n" +
 	"\n" +
-	"kept_state\x18\x1a \x01(\v2\x14.hotbed.v1.KeptStateR\tkeptState\x1aB\n" +
+	"kept_state\x18\x1a \x01(\v2\x14.hotbed.v1.KeptStateR\tkeptState\x12b\n" +
+	"\x14setup_checkout_heads\x18\x1b \x03(\v20.hotbed.v1.CommandRecord.SetupCheckoutHeadsEntryR\x12setupCheckoutHeads\x1aB\n" +
 	"\x14SetupStepHashesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aE\n" +
+	"\x17SetupCheckoutHeadsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x15\x10\x16R\n" +
 	"setup_hash\"\x9a\x04\n" +
@@ -793,7 +819,7 @@ func file_hotbed_v1_worker_proto_rawDescGZIP() []byte {
 	return file_hotbed_v1_worker_proto_rawDescData
 }
 
-var file_hotbed_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_hotbed_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_hotbed_v1_worker_proto_goTypes = []any{
 	(*WorkspaceRecord)(nil),        // 0: hotbed.v1.WorkspaceRecord
 	(*CommandRecord)(nil),          // 1: hotbed.v1.CommandRecord
@@ -802,35 +828,37 @@ var file_hotbed_v1_worker_proto_goTypes = []any{
 	nil,                            // 4: hotbed.v1.WorkspaceRecord.FailedStepHashesEntry
 	nil,                            // 5: hotbed.v1.WorkspaceRecord.PrepareHeadsEntry
 	nil,                            // 6: hotbed.v1.CommandRecord.SetupStepHashesEntry
-	nil,                            // 7: hotbed.v1.BaseBuildRecord.HeadsEntry
-	(*Workspace)(nil),              // 8: hotbed.v1.Workspace
-	(*CreateWorkspaceRequest)(nil), // 9: hotbed.v1.CreateWorkspaceRequest
-	(*CellMove)(nil),               // 10: hotbed.v1.CellMove
-	(*SuspendedVM)(nil),            // 11: hotbed.v1.SuspendedVM
-	(*Command)(nil),                // 12: hotbed.v1.Command
-	(*KeptState)(nil),              // 13: hotbed.v1.KeptState
-	(*HostedProject)(nil),          // 14: hotbed.v1.HostedProject
-	(*CladefsCell)(nil),            // 15: hotbed.v1.CladefsCell
+	nil,                            // 7: hotbed.v1.CommandRecord.SetupCheckoutHeadsEntry
+	nil,                            // 8: hotbed.v1.BaseBuildRecord.HeadsEntry
+	(*Workspace)(nil),              // 9: hotbed.v1.Workspace
+	(*CreateWorkspaceRequest)(nil), // 10: hotbed.v1.CreateWorkspaceRequest
+	(*CellMove)(nil),               // 11: hotbed.v1.CellMove
+	(*SuspendedVM)(nil),            // 12: hotbed.v1.SuspendedVM
+	(*Command)(nil),                // 13: hotbed.v1.Command
+	(*KeptState)(nil),              // 14: hotbed.v1.KeptState
+	(*HostedProject)(nil),          // 15: hotbed.v1.HostedProject
+	(*CladefsCell)(nil),            // 16: hotbed.v1.CladefsCell
 }
 var file_hotbed_v1_worker_proto_depIdxs = []int32{
-	8,  // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
+	9,  // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
 	3,  // 1: hotbed.v1.WorkspaceRecord.step_hashes:type_name -> hotbed.v1.WorkspaceRecord.StepHashesEntry
 	4,  // 2: hotbed.v1.WorkspaceRecord.failed_step_hashes:type_name -> hotbed.v1.WorkspaceRecord.FailedStepHashesEntry
-	9,  // 3: hotbed.v1.WorkspaceRecord.prepare:type_name -> hotbed.v1.CreateWorkspaceRequest
+	10, // 3: hotbed.v1.WorkspaceRecord.prepare:type_name -> hotbed.v1.CreateWorkspaceRequest
 	5,  // 4: hotbed.v1.WorkspaceRecord.prepare_heads:type_name -> hotbed.v1.WorkspaceRecord.PrepareHeadsEntry
-	10, // 5: hotbed.v1.WorkspaceRecord.move:type_name -> hotbed.v1.CellMove
-	11, // 6: hotbed.v1.WorkspaceRecord.suspended:type_name -> hotbed.v1.SuspendedVM
-	12, // 7: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
+	11, // 5: hotbed.v1.WorkspaceRecord.move:type_name -> hotbed.v1.CellMove
+	12, // 6: hotbed.v1.WorkspaceRecord.suspended:type_name -> hotbed.v1.SuspendedVM
+	13, // 7: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
 	6,  // 8: hotbed.v1.CommandRecord.setup_step_hashes:type_name -> hotbed.v1.CommandRecord.SetupStepHashesEntry
-	13, // 9: hotbed.v1.CommandRecord.kept_state:type_name -> hotbed.v1.KeptState
-	14, // 10: hotbed.v1.BaseBuildRecord.project:type_name -> hotbed.v1.HostedProject
-	7,  // 11: hotbed.v1.BaseBuildRecord.heads:type_name -> hotbed.v1.BaseBuildRecord.HeadsEntry
-	15, // 12: hotbed.v1.BaseBuildRecord.cell:type_name -> hotbed.v1.CladefsCell
-	13, // [13:13] is the sub-list for method output_type
-	13, // [13:13] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	14, // 9: hotbed.v1.CommandRecord.kept_state:type_name -> hotbed.v1.KeptState
+	7,  // 10: hotbed.v1.CommandRecord.setup_checkout_heads:type_name -> hotbed.v1.CommandRecord.SetupCheckoutHeadsEntry
+	15, // 11: hotbed.v1.BaseBuildRecord.project:type_name -> hotbed.v1.HostedProject
+	8,  // 12: hotbed.v1.BaseBuildRecord.heads:type_name -> hotbed.v1.BaseBuildRecord.HeadsEntry
+	16, // 13: hotbed.v1.BaseBuildRecord.cell:type_name -> hotbed.v1.CladefsCell
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_hotbed_v1_worker_proto_init() }
@@ -845,7 +873,7 @@ func file_hotbed_v1_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hotbed_v1_worker_proto_rawDesc), len(file_hotbed_v1_worker_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -308,6 +308,7 @@ export function createScheduleService(
 						sessionId: run.sessionId,
 						repo: sc.repo,
 						waitForCapacity: true,
+						checkoutHead: true,
 						placement: create(PlacementSchema, {
 							node: sc.node,
 							arch: sc.arch,

@@ -2,6 +2,7 @@ import { create } from "@bufbuild/protobuf";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { CapacityWaiters } from "../src/capacity-waiters.ts";
 import type { ControllerContext } from "../src/context.ts";
+import { ErrorCode, hotbedError } from "../src/errors.ts";
 import {
 	AdmissionSchema,
 	AdmissionSignalSchema,
@@ -15,6 +16,8 @@ import {
 	RunScheduleRequestSchema,
 	ScheduledCommandSchema,
 	SessionSchema,
+	WorkspaceSchema,
+	type CreateWorkspaceRequest,
 	type ScheduledCommand,
 	type ScheduledRun,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
@@ -236,5 +239,178 @@ describe("a scheduled run while every node is full", () => {
 			outcome: RunOutcome.NOT_STARTED,
 			reason: "cancelled: nothing can queue for more than 6h",
 		});
+	});
+});
+
+describe("scheduled runs check out the repo branch head (#20753)", () => {
+	it("sets checkoutHead=true on CreateWorkspaceRequest and forwards it to the worker", async () => {
+		const forwarded: CreateWorkspaceRequest[] = [];
+		const sentCommands: string[] = [];
+		const runs: ScheduledRun[] = [];
+		const sched = create(ScheduledCommandSchema, {
+			name: "falsim-explore-nightly",
+			project: "cladefs",
+			repo: "cladefs",
+			cron: "CRON_TZ=UTC 0 1 * * *",
+			arch: "amd64",
+			command: { args: ["tools/falsim/run_kvm_explore.sh"] },
+		});
+		const readyNode = {
+			node: create(NodeSchema, { id: "n1", hostname: "vultr-ord-b92f", online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 48,
+					memoryBytes: 160n * GiB,
+					runtimes: ["vm"],
+				}),
+				admission: create(AdmissionSchema, { holding: false }),
+			}),
+			commands: [],
+			bases: [],
+			workspaces: [],
+		};
+		const background: Promise<unknown>[] = [];
+		const ctrl = {
+			now: () => Date.UTC(2026, 11, 29, 1, 0),
+			waitUntil: (p: Promise<unknown>) => background.push(p),
+			settleRuns: async () => {},
+			endSession: async () => {},
+			startingRuns: new Map(),
+			nodeChanges: new Wakeups(),
+			capacityChanges: new Wakeups(),
+			capacityWaiters: new CapacityWaiters(
+				() => Date.now(),
+				() => 0,
+				() => {},
+			),
+			sessionRaces: new Map(),
+			creatingWS: new Map(),
+			cladefsTenantId: null,
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			readonlyViews: () => [readyNode],
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			baseCaptureKey: () => "k",
+			isBaseCaptureInFlight: () => false,
+			baseCaptureIntervalMs: () => 3600_000,
+			markBaseCapture: () => {},
+			markCreatingWS: () => {},
+			unmarkCreatingWS: () => {},
+			reserveNodeClaim: () => {},
+			releaseNodeClaim: () => {},
+			withOnline: <T>(n: T) => n,
+			tunnel: {
+				callUnary: async (
+					_node: string,
+					_host: string,
+					proc: string,
+					_in: unknown,
+					req: unknown,
+				) => {
+					if (proc === "/hotbed.v1.WorkspaceService/CreateWorkspace") {
+						const cw = req as CreateWorkspaceRequest;
+						forwarded.push(cw);
+						return create(WorkspaceSchema, {
+							id: cw.id,
+							sessionId: cw.sessionId,
+							project: "cladefs",
+							nodeId: "n1",
+							node: "vultr-ord-b92f",
+						});
+					}
+					if (proc === "/hotbed.v1.CommandService/RunCommand") {
+						const rc = req as { id: string };
+						sentCommands.push(rc.id);
+						return { id: rc.id, workspaceId: "ws", nodeId: "n1" };
+					}
+					throw new Error(`unexpected rpc ${proc}`);
+				},
+			},
+			store: {
+				meta: { get: () => null },
+				fleet: { addPlacement: () => {}, get: () => ({ node: readyNode.node }) },
+				sessions: {
+					start: () => {},
+					live: (id: string) =>
+						create(SessionSchema, {
+							id,
+							project: "cladefs",
+							agent: "schedule:falsim-explore-nightly",
+						}),
+					tryGet: (id: string) =>
+						create(SessionSchema, {
+							id,
+							project: "cladefs",
+							agent: "schedule:falsim-explore-nightly",
+						}),
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/cladefs"] }),
+					listRepos: () => [
+						create(RepoSchema, { id: "cladefs", url: "https://github.com/semistrict/cladefs.git" }),
+					],
+				},
+				workspaces: {
+					ofSession: () => [],
+					diskEstimate: () => 0n,
+					addLive: () => true,
+					noteCreated: () => {},
+					save: () => {},
+					get: (id: string) => ({ id, node: "n1", project: "cladefs", released: false }),
+				},
+				cladefs: {
+					hasSharedBase: () => false,
+					latestSharedBaseWithMeta: () => undefined,
+					nextFencingToken: () => 1n,
+				},
+				workerConfigs: { get: () => null },
+				commands: {
+					lookup: () => {
+						throw hotbedError(ErrorCode.NotFound, "not found");
+					},
+					save: () => {},
+				},
+				schedules: {
+					get: () => sched,
+					allLiveRuns: () => runs.filter((r) => r.endedAt === undefined),
+					liveRun: () => runs.find((r) => r.endedAt === undefined) ?? null,
+					getRun: (id: bigint) => runs.find((r) => r.id === id)!,
+					listDue: () => [],
+					addRun: (run: ScheduledRun) => {
+						run.id = BigInt(runs.length + 1);
+						runs.push(run);
+						return run;
+					},
+					updateLiveRun: (run: ScheduledRun) => {
+						const idx = runs.findIndex((r) => r.id === run.id);
+						if (idx >= 0) runs[idx] = run;
+						return true;
+					},
+				},
+			},
+		} as unknown as ControllerContext;
+
+		const { helpers } = createWorkspaceService(ctrl);
+		const runCommandSpy = vi
+			.spyOn(helpers, "runCommandInternal")
+			.mockImplementation(async (req) => {
+				sentCommands.push(req.id);
+				return {} as never;
+			});
+		const { impl } = createScheduleService(ctrl, helpers);
+		await impl.runSchedule(create(RunScheduleRequestSchema, { name: sched.name }), {} as never);
+		await Promise.all(background);
+
+		expect(runs[0]?.reason).toBe("");
+		expect(forwarded).toHaveLength(1);
+		expect(forwarded[0]!.checkoutHead).toBe(true);
+		expect(forwarded[0]!.repo).toBe("cladefs");
+		expect(runCommandSpy).toHaveBeenCalledTimes(1);
+		expect(sentCommands).toHaveLength(1);
 	});
 });

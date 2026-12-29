@@ -44,7 +44,8 @@ type found struct {
 	started     map[string]bool    // freshen steps started
 	done        map[string]float64 // seconds each finished freshen step took
 	phaseDone   map[string]float64 // seconds each finished freshen phase took (e.g. "git")
-	repoHeads   map[string]string  // repo -> commit SHA from ::hotbed-head:: lines
+	repoHeads     map[string]string // repo -> commit SHA from ::hotbed-head:: lines
+	repoHeadTimes map[string]int64  // repo -> unix seconds from ::hotbed-head-time:: lines
 	gitPhase    string             // current git sub-phase from ::hotbed:: git-phase
 	gitProgress string             // latest git --progress line during the git phase
 	gitPct      float64            // latest percentage parsed from gitProgress
@@ -69,6 +70,7 @@ var (
 	failLowerToken       = []byte("failed")
 	hotbedPrefix         = []byte("::hotbed")
 	hotbedHeadPrefix     = []byte("::hotbed-head:: ")
+	hotbedHeadTimePrefix = []byte("::hotbed-head-time:: ")
 	hotbedGitPhasePrefix = []byte("::hotbed:: git-phase ")
 	hotbedPhaseDonePref  = []byte("::hotbed:: phase-done ")
 	hotbedStepPrefix     = []byte("::hotbed:: step")
@@ -351,6 +353,17 @@ func (o *output) repoHeads() map[string]string {
 	return out
 }
 
+// repoHeadTimes returns a copy of repo -> commit timestamp (unix seconds) markers.
+func (o *output) repoHeadTimes() map[string]int64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make(map[string]int64, len(o.found.repoHeadTimes))
+	for k, v := range o.found.repoHeadTimes {
+		out[k] = v
+	}
+	return out
+}
+
 // settle marks the steps a freshen ran as done, with their times; the one
 // it started and did not finish failed. Steps after it never ran, so the
 // base does not have them and they are left out. The freshen runs its
@@ -396,6 +409,18 @@ func (f *found) line(l []byte) {
 				f.repoHeads = map[string]string{}
 			}
 			f.repoHeads[string(fields[0])] = string(fields[1])
+		}
+		return
+	}
+	if bytes.HasPrefix(l, hotbedHeadTimePrefix) {
+		fields := bytes.Fields(l[len(hotbedHeadTimePrefix):])
+		if len(fields) == 2 {
+			if ts, err := strconv.ParseInt(string(fields[1]), 10, 64); err == nil && ts > 0 {
+				if f.repoHeadTimes == nil {
+					f.repoHeadTimes = map[string]int64{}
+				}
+				f.repoHeadTimes[string(fields[0])] = ts
+			}
 		}
 		return
 	}

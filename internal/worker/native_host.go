@@ -343,11 +343,19 @@ func (e *Engine) isNativeHostWorkspace(wsID string) bool {
 	return ok
 }
 
-func (e *Engine) createNativeHostWorkspace(_ context.Context, req *pb.CreateWorkspaceRequest) (*pb.Workspace, error) {
+func (e *Engine) createNativeHostWorkspace(ctx context.Context, req *pb.CreateWorkspaceRequest) (*pb.Workspace, error) {
 	if e.native == nil {
 		return nil, api.Errorf(api.CodePlatformNotSupported, "host runtime is not enabled on this worker")
 	}
 	p := req.Project
+	var checkoutSetup projectSetup
+	if req.GetCheckoutHead() && len(p.GetRepos()) > 0 {
+		var err error
+		checkoutSetup, err = e.projectAt(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+	}
 	wsDir := e.nativeHostWorkspaceDir(req.Id)
 	if err := os.MkdirAll(filepath.Join(wsDir, ".tmp"), 0o755); err != nil {
 		return nil, fmt.Errorf("create native host workspace dir: %w", err)
@@ -378,6 +386,11 @@ func (e *Engine) createNativeHostWorkspace(_ context.Context, req *pb.CreateWork
 	e.hostWorkspaces.Store(req.Id, struct{}{})
 	e.workspaces[req.Id] = w
 	e.saveWorkspace(w, change{what: "created", detail: "native host workspace"})
+	if req.GetCheckoutHead() && checkoutSetup.project != nil {
+		if e.maybeStartCheckoutHeadLocked(w, checkoutSetup.project, checkoutSetup.heads, req.Placement) {
+			e.stepSoon()
+		}
+	}
 	e.mu.Unlock()
 	return e.Workspace(req.Id)
 }
