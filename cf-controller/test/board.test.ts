@@ -8,6 +8,7 @@ import {
 	CommandSchema,
 	CommandState,
 	PushEventsRequestSchema,
+	StampSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import type { ControllerContext } from "../src/context.ts";
 import type { TestOverrides } from "../src/test-harness.ts";
@@ -1017,18 +1018,11 @@ describe("BoardService", () => {
 		expect(await claimReady()).toBe(fixed);
 	});
 
-	it("wakes active persistent agents mentioned by @slug on board posts, tasks, and issues (skipping self-mentions and replays)", async () => {
+	it("does not wake historical persistent agents on board posts, tasks, or issues", async () => {
 		const doName = "board-agent-mentions-test";
 		await seedProject(doName, "hotbed");
 		const ramon = ownerCaller("ramon@echophase.com");
 
-		const agentSess = await rpc<{ id: string }>(
-			doName,
-			"/hotbed.v1.SessionService/StartSession",
-			{ project: "hotbed", t3codeThreadId: "thread-fixer" },
-			ramon,
-		);
-		expect(agentSess.status).toBe(200);
 		const callerSess = await rpc<{ id: string }>(
 			doName,
 			"/hotbed.v1.SessionService/StartSession",
@@ -1037,11 +1031,12 @@ describe("BoardService", () => {
 		);
 		expect(callerSess.status).toBe(200);
 
+		// Creating a persistent agent is disabled (501 unimplemented / PLATFORM_NOT_SUPPORTED).
 		const setRes = await rpc(
 			doName,
 			"/hotbed.v1.AgentService/SetAgent",
 			{
-				sessionId: agentSess.data.id,
+				sessionId: callerSess.data.id,
 				name: "Hotbed Fixer",
 				slug: "hotbed-fixer",
 				description: "Owns Hotbed bugs.",
@@ -1050,9 +1045,26 @@ describe("BoardService", () => {
 			},
 			ramon,
 		);
-		expect(setRes.status).toBe(200);
+		expect(setRes.status).toBe(501);
 
-		// 1. Board post mentioning @hotbed-fixer from another session delivers an agent message.
+		// Seed a historical persistent agent in the store and verify board activity
+		// does not deliver legacy Hotbed agent messages.
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName(doName);
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const ctrl = (instance as unknown as { ctrl: ControllerContext }).ctrl;
+			ctrl.store.agents.create({
+				slug: "hotbed-fixer",
+				name: "Hotbed Fixer",
+				description: "Owns Hotbed bugs.",
+				avatarSeed: "",
+				project: "hotbed",
+				t3codeThreadId: "thread-fixer",
+				t3codeThreadUrl: "",
+				sessionId: "",
+				by: create(StampSchema, { at: BigInt(ctrl.now()) }),
+			});
+		});
+
 		const postRes = await rpc<{ message: { id: string } }>(
 			doName,
 			"/hotbed.v1.BoardService/PostBoardMessage",
@@ -1060,41 +1072,11 @@ describe("BoardService", () => {
 				project: "hotbed",
 				text: "Hey @hotbed-fixer please check placement latency on ubu1",
 				sessionId: callerSess.data.id,
-				idempotencyKey: "k-post-1",
 			},
 			ramon,
 		);
 		expect(postRes.status).toBe(200);
 
-		// Replaying the same idempotent post must not double-notify.
-		const postReplay = await rpc<{ outcome: string }>(
-			doName,
-			"/hotbed.v1.BoardService/PostBoardMessage",
-			{
-				project: "hotbed",
-				text: "Hey @hotbed-fixer please check placement latency on ubu1",
-				sessionId: callerSess.data.id,
-				idempotencyKey: "k-post-1",
-			},
-			ramon,
-		);
-		expect(postReplay.status).toBe(200);
-		expect(postReplay.data.outcome).toBe("posted");
-
-		// 2. Self-mention from the persistent agent's own session/thread must be skipped.
-		const selfPost = await rpc(
-			doName,
-			"/hotbed.v1.BoardService/PostBoardMessage",
-			{
-				project: "hotbed",
-				text: "Self note for @hotbed-fixer",
-				sessionId: agentSess.data.id,
-			},
-			ramon,
-		);
-		expect(selfPost.status).toBe(200);
-
-		// 3. Task targeted with forActor: "hotbed-fixer" delivers an agent message.
 		const taskRes = await rpc<{ task: { id: string } }>(
 			doName,
 			"/hotbed.v1.BoardService/CreateBoardTask",
@@ -1108,29 +1090,6 @@ describe("BoardService", () => {
 		);
 		expect(taskRes.status).toBe(200);
 
-		// 4. Issue report WITHOUT @mention still notifies project-scoped hotbed-fixer (and not global agents).
-		const globalSess = await rpc<{ id: string }>(
-			doName,
-			"/hotbed.v1.SessionService/StartSession",
-			{ project: "hotbed", t3codeThreadId: "thread-global" },
-			ramon,
-		);
-		expect(globalSess.status).toBe(200);
-		const setGlobalRes = await rpc(
-			doName,
-			"/hotbed.v1.AgentService/SetAgent",
-			{
-				sessionId: globalSess.data.id,
-				name: "Minder",
-				slug: "minder",
-				description: "Global watchdog.",
-				global: true,
-				t3codeThreadId: "thread-global",
-			},
-			ramon,
-		);
-		expect(setGlobalRes.status).toBe(200);
-
 		const issueRes = await rpc<{ task: { id: string } }>(
 			doName,
 			"/hotbed.v1.IssueService/ReportIssue",
@@ -1143,49 +1102,14 @@ describe("BoardService", () => {
 		);
 		expect(issueRes.status).toBe(200);
 
-		// 5. Unmentioned board task in hotbed also notifies project-scoped hotbed-fixer once.
-		const unmentionedTask = await rpc<{ task: { id: string } }>(
-			doName,
-			"/hotbed.v1.BoardService/CreateBoardTask",
-			{
-				project: "hotbed",
-				text: "Sticky DiskReserveBytes on mac",
-				sessionId: callerSess.data.id,
-			},
-			ramon,
-		);
-		expect(unmentionedTask.status).toBe(200);
-
-		const msgs = await rpc<{ messages: { body: string; senderSession: string }[] }>(
+		const msgs = await rpc<{ messages?: { body: string }[] }>(
 			doName,
 			"/hotbed.v1.AgentService/ListAgentMessages",
 			{ ref: "hotbed-fixer", limit: 10 },
 			ramon,
 		);
 		expect(msgs.status).toBe(200);
-		expect(msgs.data.messages).toHaveLength(4);
-		const bodies = msgs.data.messages.map((m) => m.body).join("\n===\n");
-		expect(bodies).toContain(`message #${postRes.data.message.id}`);
-		expect(bodies).toContain(`hotbed board read ${postRes.data.message.id}`);
-		expect(bodies).toContain(`hotbed board reply ${postRes.data.message.id}`);
-		expect(bodies).toContain(`task #${taskRes.data.task.id}`);
-		expect(bodies).toContain(
-			`New issue on board (project hotbed, issue #${issueRes.data.task.id})`,
-		);
-		expect(bodies).toContain(
-			`New task on board (project hotbed, task #${unmentionedTask.data.task.id})`,
-		);
-		expect(bodies).not.toContain("Self note");
-
-		// Global agent (minder) was not mentioned, so it must receive 0 messages.
-		const globalMsgs = await rpc<{ messages: { body: string }[] }>(
-			doName,
-			"/hotbed.v1.AgentService/ListAgentMessages",
-			{ ref: "minder", limit: 10 },
-			ramon,
-		);
-		expect(globalMsgs.status).toBe(200);
-		expect(globalMsgs.data.messages ?? []).toHaveLength(0);
+		expect(msgs.data.messages ?? []).toHaveLength(0);
 	});
 
 	it("handles long --text queries with underscores/wildcards without SQLITE_ERROR (#17114)", async () => {

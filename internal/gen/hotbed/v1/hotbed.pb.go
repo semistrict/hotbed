@@ -74604,16 +74604,12 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x11ReportCIJobResult\x12#.hotbed.v1.ReportCIJobResultRequest\x1a$.hotbed.v1.ReportCIJobResultResponse\x12F\n" +
 	"\tPutCIBlob\x12\x1b.hotbed.v1.PutCIBlobRequest\x1a\x1c.hotbed.v1.PutCIBlobResponse\x12K\n" +
 	"\tGetCIBlob\x12\x1b.hotbed.v1.GetCIBlobRequest\x1a\x1c.hotbed.v1.GetCIBlobResponse\"\x03\x90\x02\x02\x1aQ\x82\xb5\x18M\n" +
-	"\x02ci\x12GRun and inspect GitHub-compatible CI workflows and surgical DAG reruns.2\x92\x18\n" +
-	"\fAgentService\x12\xc5\x02\n" +
-	"\bSetAgent\x12\x1a.hotbed.v1.SetAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x80\x02\x82\xb5\x18\xfb\x01\n" +
-	"\tagent set\x18\x01b\xe6\x01#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}{{if .cockpitUrl}}\n" +
-	"{{.cockpitUrl}}{{end}}{{with .reminder}}\n" +
-	"{{.}}{{end}}z\x03add\x12\xfb\x02\n" +
-	"\rTakeoverAgent\x12\x1f.hotbed.v1.TakeoverAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\xac\x02\x82\xb5\x18\xa7\x02\n" +
-	"\x0eagent takeover\x18\x01b\x92\x02#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}  t3={{.t3codeThreadId}}{{if .previousT3codeThreadId}}  (from {{.previousT3codeThreadId}}){{end}}{{if .cockpitUrl}}\n" +
-	"{{.cockpitUrl}}{{end}}{{with .reminder}}\n" +
-	"{{.}}{{end}}\x12\x90\x02\n" +
+	"\x02ci\x12GRun and inspect GitHub-compatible CI workflows and surgical DAG reruns.2\xa0\x11\n" +
+	"\fAgentService\x12]\n" +
+	"\bSetAgent\x12\x1a.hotbed.v1.SetAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x19\x82\xb5\x18\x15\n" +
+	"\tagent set\x18\x01z\x03add\x80\x01\x01\x12g\n" +
+	"\rTakeoverAgent\x12\x1f.hotbed.v1.TakeoverAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x19\x82\xb5\x18\x15\n" +
+	"\x0eagent takeover\x18\x01\x80\x01\x01\x12\x90\x02\n" +
 	"\n" +
 	"ListAgents\x12\x1c.hotbed.v1.ListAgentsRequest\x1a\x1d.hotbed.v1.ListAgentsResponse\"\xc4\x01\x82\xb5\x18\xbc\x01\n" +
 	"\bagent ls\x18\x01P\x01b\xab\x01{{range .agents}}#{{pad 4 .id}}  {{pad 8 (state .state)}}  {{pad 12 (or .project \"all\")}}  {{pad 24 .slug}}  {{pad 22 (short 22 .name)}}  {{short 56 .description}}\n" +
@@ -74627,27 +74623,26 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"prev-thread  {{.previousT3codeThreadId}}{{end}}{{if .sessionId}}\n" +
 	"session      {{.sessionId}}{{end}}{{with .archived}}{{if .reason}}\n" +
 	"archived     {{.reason}}{{end}}{{end}}{{if .cockpitUrl}}\n" +
-	"cockpit      {{.cockpitUrl}}{{end}}\x90\x02\x02\x12\xe5\x01\n" +
-	"\tEditAgent\x12\x1b.hotbed.v1.EditAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x9e\x01\x82\xb5\x18\x99\x01\n" +
+	"cockpit      {{.cockpitUrl}}{{end}}\x90\x02\x02\x12[\n" +
+	"\tEditAgent\x12\x1b.hotbed.v1.EditAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x15\x82\xb5\x18\x11\n" +
 	"\n" +
-	"agent edit\x18\x01b\x88\x01#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{with .reminder}}\n" +
-	"{{.}}{{end}}\x12\xaf\x01\n" +
-	"\fArchiveAgent\x12\x1e.hotbed.v1.ArchiveAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"c\x82\xb5\x18_\n" +
-	"\ragent archive\x18\x01X\x01bC#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}z\x05clear\x12\xa6\x01\n" +
-	"\fRestoreAgent\x12\x1e.hotbed.v1.RestoreAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"Z\x82\xb5\x18V\n" +
-	"\ragent restore\x18\x01bC#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}\x12\x85\x01\n" +
-	"\vDeleteAgent\x12\x1d.hotbed.v1.DeleteAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\";\x82\xb5\x187\n" +
-	"\bagent rm\x18\x01X\x01b'#{{.id}}  removed  {{.slug}}  {{.name}}\x12\x85\x01\n" +
-	"\tMoveAgent\x12\x1b.hotbed.v1.MoveAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"?\x82\xb5\x18;\n" +
+	"agent edit\x18\x01\x80\x01\x01\x12m\n" +
+	"\fArchiveAgent\x12\x1e.hotbed.v1.ArchiveAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"!\x82\xb5\x18\x1d\n" +
+	"\ragent archive\x18\x01X\x01z\x05clear\x80\x01\x01\x12d\n" +
+	"\fRestoreAgent\x12\x1e.hotbed.v1.RestoreAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x18\x82\xb5\x18\x14\n" +
+	"\ragent restore\x18\x01\x80\x01\x01\x12_\n" +
+	"\vDeleteAgent\x12\x1d.hotbed.v1.DeleteAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x15\x82\xb5\x18\x11\n" +
+	"\bagent rm\x18\x01X\x01\x80\x01\x01\x12[\n" +
+	"\tMoveAgent\x12\x1b.hotbed.v1.MoveAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x15\x82\xb5\x18\x11\n" +
 	"\n" +
-	"agent move\x18\x01b+#{{.id}}  rank={{.rank}}  rev={{.revision}}\x12\x88\x02\n" +
-	"\x10SendAgentMessage\x12\".hotbed.v1.SendAgentMessageRequest\x1a#.hotbed.v1.SendAgentMessageResponse\"\xaa\x01\x82\xb5\x18\xa5\x01\n" +
+	"agent move\x18\x01\x80\x01\x01\x12r\n" +
+	"\x10SendAgentMessage\x12\".hotbed.v1.SendAgentMessageRequest\x1a#.hotbed.v1.SendAgentMessageResponse\"\x15\x82\xb5\x18\x11\n" +
 	"\n" +
-	"agent send\x18\x01b\x94\x01msg #{{with .message}}{{.id}}{{end}} -> {{.agentSlug}} ({{.agentName}})  delivery={{.delivery}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}\x12\xf5\x01\n" +
+	"agent send\x18\x01\x80\x01\x01\x12\xf5\x01\n" +
 	"\x11ListAgentMessages\x12#.hotbed.v1.ListAgentMessagesRequest\x1a$.hotbed.v1.ListAgentMessagesResponse\"\x94\x01\x82\xb5\x18\x8c\x01\n" +
 	"\x0eagent messages\x18\x01P\x01bv{{range .messages}}#{{pad 4 .id}}  {{pad 18 (or .senderSession (or .senderLogin \"user\"))}}  {{short 80 .body}}\n" +
-	"{{end}}\x90\x02\x02\x1a?\x82\xb5\x18;\n" +
-	"\x05agent\x122Manage persistent-identity agents across projects.2\x8d\r\n" +
+	"{{end}}\x90\x02\x02\x1a\xc4\x01\x82\xb5\x18\xbf\x01\n" +
+	"\x05agent\x12\xb5\x01View historical persistent-identity agents and messages (read-only). Creating or modifying Hotbed persistent agents is disabled; use Dockyard 7 persistent-agent workstreams instead.2\x8d\r\n" +
 	"\x10BenchmarkService\x12\xe7\x03\n" +
 	"\x0fRecordBenchmark\x12!.hotbed.v1.RecordBenchmarkRequest\x1a\x17.hotbed.v1.BenchmarkRun\"\x97\x03\x82\xb5\x18\x92\x03\n" +
 	"\fbench record\x18\x012\x1f\n" +

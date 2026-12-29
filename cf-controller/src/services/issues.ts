@@ -4,7 +4,6 @@ import { BoardTaskResultSchema, IssueService } from "../gen/hotbed/v1/hotbed_pb.
 import { getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
-import { notifyMentionedPersistentAgents } from "./agents.ts";
 import { resolveBoardIdentity, type BoardServiceBundle } from "./board.ts";
 
 /** The project whose board holds the problems reported with hotbed itself. */
@@ -41,7 +40,7 @@ export function createIssueService(
 				);
 			}
 			const caller = getCaller(ctx.values);
-			const { identity, sessionProject } = resolveBoardIdentity(ctrl, caller, {
+			const { identity } = resolveBoardIdentity(ctrl, caller, {
 				sessionId: req.sessionId,
 			});
 			const text = issueText(title, req.body.trim());
@@ -60,19 +59,6 @@ export function createIssueService(
 				nowMs: ctrl.now(),
 			});
 			board.wakeProjects([res.project]);
-			if (!res.replayed && res.task) {
-				notifyMentionedPersistentAgents(ctrl, {
-					text,
-					project: res.project,
-					itemId: res.task.id,
-					threadId: res.task.re > 0n ? res.task.re : res.task.id,
-					kind: "issue",
-					senderSession: req.sessionId,
-					senderT3codeThreadId: identity.author.t3codeThreadId,
-					senderLogin: caller.login || caller.hostname || "",
-					senderProject: sessionProject,
-				});
-			}
 			return create(BoardTaskResultSchema, {
 				task: res.task,
 				mentions: res.mentions,

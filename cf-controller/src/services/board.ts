@@ -27,7 +27,6 @@ import { listedProject } from "../project-scope.ts";
 import { MAX_WAIT_MS, type ControllerContext } from "../context.ts";
 import { ErrorCode, fromUnknownError, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
-import { notifyMentionedPersistentAgents } from "./agents.ts";
 
 function sanitizeHandlePart(raw: string): string {
 	const cleaned = raw
@@ -292,19 +291,6 @@ export function createBoardService(
 				nowMs: ctrl.now(),
 			});
 			wakeProjects([res.project]);
-			if (!res.replayed && res.message) {
-				notifyMentionedPersistentAgents(ctrl, {
-					text: req.text,
-					project: res.project,
-					itemId: res.message.id,
-					threadId: res.message.re > 0n ? res.message.re : res.message.id,
-					kind: re > 0 ? "reply" : "message",
-					senderSession: req.sessionId,
-					senderT3codeThreadId: identity.author.t3codeThreadId,
-					senderLogin: caller.login || caller.hostname || "",
-					senderProject: sessionProject,
-				});
-			}
 			return create(BoardMessageResultSchema, {
 				message: res.message,
 				mentions: res.mentions,
@@ -637,20 +623,6 @@ export function createBoardService(
 				nowMs: ctrl.now(),
 			});
 			wakeProjects([res.project]);
-			if (!res.replayed && res.task) {
-				notifyMentionedPersistentAgents(ctrl, {
-					text: req.text,
-					forActor: req.forActor,
-					project: res.project,
-					itemId: res.task.id,
-					threadId: res.task.re > 0n ? res.task.re : res.task.id,
-					kind: "task",
-					senderSession: req.sessionId,
-					senderT3codeThreadId: identity.author.t3codeThreadId,
-					senderLogin: caller.login || caller.hostname || "",
-					senderProject: sessionProject,
-				});
-			}
 			return create(BoardTaskResultSchema, {
 				task: res.task,
 				claim: res.claim,
@@ -676,27 +648,6 @@ export function createBoardService(
 				nowMs: ctrl.now(),
 			});
 			wakeProjects([res.project]);
-			if (!res.replayed) {
-				for (let i = 0; i < res.tasks.length; i++) {
-					const item = res.tasks[i];
-					const spec = req.tasks[i];
-					notifyMentionedPersistentAgents(ctrl, {
-						text: spec?.text ?? item.text,
-						forActor: spec?.forActor ?? item.task?.forActor ?? "",
-						project: res.project,
-						itemId: item.id,
-						threadId: item.re > 0n ? item.re : item.id,
-						kind: "task",
-						// Notify project-scoped agents only when batching a single task or explicitly mentioned,
-						// avoiding N-message spam for multi-task DAG plans.
-						notifyProjectAgents: res.tasks.length === 1,
-						senderSession: req.sessionId,
-						senderT3codeThreadId: identity.author.t3codeThreadId,
-						senderLogin: caller.login || caller.hostname || "",
-						senderProject: sessionProject,
-					});
-				}
-			}
 			return create(BatchCreateBoardTasksResponseSchema, { tasks: res.tasks });
 		},
 

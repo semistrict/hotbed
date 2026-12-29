@@ -128,7 +128,12 @@ func TestMCPServerIsASession(t *testing.T) {
 	if slices.Contains(names, "question_add") {
 		t.Errorf("tools %v must not advertise disabled question_add", names)
 	}
-	for _, want := range []string{"question_ls", "question_outbox", "question_move", "question_rm", "poll"} {
+	for _, disabled := range []string{"agent_set", "agent_takeover", "agent_edit", "agent_archive", "agent_restore", "agent_rm", "agent_move", "agent_send"} {
+		if slices.Contains(names, disabled) {
+			t.Errorf("tools %v must not advertise disabled %s", names, disabled)
+		}
+	}
+	for _, want := range []string{"question_ls", "question_outbox", "question_move", "question_rm", "agent_ls", "agent_show", "agent_messages", "poll"} {
 		if !slices.Contains(names, want) {
 			t.Errorf("tools %v lack %s", names, want)
 		}

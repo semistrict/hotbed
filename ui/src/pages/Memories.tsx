@@ -15,7 +15,6 @@ import {
   MEMORY_ORDER_FROM_SLUG,
   MemoryScope,
   MemoryState,
-  PersistentAgentState,
   placeBefore,
   projectScope,
   type ListMemoriesResponse,
@@ -678,14 +677,8 @@ function MemoryForm(
   const [preview, setPreview] = useState(false);
   const set = (patch: Partial<MemoryDraft>) => setD((prev) => ({ ...prev, ...patch }));
 
-  const agentsQuery = useQuery({
-    queryKey: ["agents", "memory-scope-picker"],
-    queryFn: () => clients.agents.listAgents({ states: [PersistentAgentState.ACTIVE, PersistentAgentState.ARCHIVED] }),
-  });
-
   const isGlobal = d.scope === GLOBAL;
   const isAgent = d.scope.startsWith(AGENT_SCOPE_PREFIX);
-  const agentRef = isAgent ? d.scope.slice(AGENT_SCOPE_PREFIX.length) : "";
   const projectRepos = isGlobal || isAgent ? [] : (s.projects.find((p) => p.name === d.scope)?.repos ?? []);
   const maxSummary = 280;
   const summaryLen = Array.from(d.summary).length;
@@ -715,7 +708,7 @@ function MemoryForm(
       const where = {
         global: isGlobal,
         project: isGlobal || isAgent ? "" : d.scope,
-        agent: isAgent ? agentRef : "",
+        agent: "",
         rationale: d.rationale.trim(),
       };
       const repo = d.repo === ALL_REPOS ? "" : d.repo;
@@ -737,10 +730,9 @@ function MemoryForm(
   const scopeItems = [
     { value: GLOBAL, label: "Global (all projects)" },
     ...s.projects.map((p) => ({ value: p.name, label: `Project: ${p.name}` })),
-    ...(agentsQuery.data?.agents ?? []).map((a) => ({
-      value: `${AGENT_SCOPE_PREFIX}${a.id}`,
-      label: `Agent: ${a.name} (${a.slug})`,
-    })),
+    ...(props.mode === "edit" && props.memory.scope === MemoryScope.AGENT && props.memory.agentId > 0
+      ? [{ value: `${AGENT_SCOPE_PREFIX}${props.memory.agentId}`, label: `Agent: ${props.memory.agentSlug || `#${props.memory.agentId}`} (legacy)` }]
+      : []),
   ];
   const repoItems = [{ value: ALL_REPOS, label: `All repos in ${d.scope}` }, ...projectRepos.map((r) => ({ value: r, label: remoteName(r) }))];
 

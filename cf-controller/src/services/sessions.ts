@@ -44,7 +44,6 @@ import {
 	MEMORY_FAILURE_REMINDER,
 	MEMORY_FEEDBACK_REMINDER,
 	MEMORY_SESSION_END_REMINDER,
-	persistentAgentSessionEndReminder,
 	sessionStartReminder,
 	UNRESOLVED_REVIEWS_SHOWN,
 	unresolvedReviewsReminder,
@@ -150,16 +149,12 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 	}
 
 	function briefSession(sess: Session, project: Project, req: StartSessionRequest): Session {
-		const selfAgent = sess.t3codeThreadId
-			? ctrl.store.agents.findActiveByT3CodeThread(sess.t3codeThreadId)
-			: null;
 		if (!req.omitMemories) {
-			sess.memories = ctrl.store.memories.briefing(project.name, selfAgent?.id ?? 0);
+			sess.memories = ctrl.store.memories.briefing(project.name, 0);
 		}
 		if (!req.omitSkills) sess.skills = ctrl.store.skills.briefing(project.name);
-		if (!req.omitAgents) sess.agents = ctrl.store.agents.briefing(sess.t3codeThreadId);
 		sess.reminder = joinReminders(
-			sessionStartReminder(project, selfAgent?.slug, sess.memories),
+			sessionStartReminder(project, undefined, sess.memories),
 			unresolvedReviews(sess.id, sess.t3codeThreadId),
 		);
 		return sess;
@@ -501,12 +496,7 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 
 		async endSession(req) {
 			const sess = await ctrl.endSession(req.id, "ended by its agent", true);
-			const selfAgent = sess.t3codeThreadId
-				? ctrl.store.agents.findActiveByT3CodeThread(sess.t3codeThreadId)
-				: null;
-			sess.reminder = selfAgent
-				? persistentAgentSessionEndReminder(selfAgent.slug)
-				: MEMORY_SESSION_END_REMINDER;
+			sess.reminder = MEMORY_SESSION_END_REMINDER;
 			return sess;
 		},
 

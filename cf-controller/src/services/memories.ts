@@ -527,7 +527,15 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			const rationale = req.rationale.trim();
 			const { by, project: sessProject } = ctrl.userStamp(caller, req.sessionId, rationale);
 			const isAgentScoped = Boolean(req.agent.trim());
-			if (!isAgentScoped && by.actorKind === ActorKind.AGENT && !rationale) {
+			if (isAgentScoped) {
+				throw hotbedError(
+					ErrorCode.PlatformNotSupported,
+					"creating agent-scoped hotbed memories is disabled; persistent agents now use Dockyard 7 workstream notes and checkpoints",
+				).withSuggestion(
+					"store coordinator notes via d7_add_workstream_item (kind: note) and checkpoints via d7_save_coordinator_state; existing historical agent memories remain readable via `hotbed memory ls --agent SLUG` and `hotbed memory get`",
+				);
+			}
+			if (by.actorKind === ActorKind.AGENT && !rationale) {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
 					"give --rationale explaining why you are adding this memory and what triggered it",
@@ -762,9 +770,14 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
 			const authorThreadId = callerT3ThreadId(req.sessionId, req.t3codeThreadId);
 			const callerAgent = resolveCallerAgent(req.t3codeThreadId, req.sessionId);
-			const targetAgent = req.agent.trim()
-				? resolveAgentRef(req.agent, req.t3codeThreadId, req.sessionId)
-				: null;
+			if (req.agent.trim()) {
+				throw hotbedError(
+					ErrorCode.PlatformNotSupported,
+					"assigning a hotbed memory to a persistent agent scope is disabled; use Dockyard 7 workstream notes and checkpoints instead",
+				).withSuggestion(
+					"store coordinator notes via d7_add_workstream_item (kind: note) or move this memory to a project or global scope",
+				);
+			}
 			const before: {
 				scope: MemoryScope;
 				project: string;
@@ -796,7 +809,7 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 
 				if (
 					item.state === MemoryState.APPROVED &&
-					(mayChangeWhenFiles || req.global || Boolean(targetAgent) || Boolean(req.project))
+					(mayChangeWhenFiles || req.global || Boolean(req.project))
 				) {
 					before.revokeNotice = buildMemoryBridgeNotice(item, "unscoped", {
 						authorThreadId,
@@ -810,12 +823,6 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					item.agentId = 0;
 					item.agentSlug = "";
 					item.repo = "";
-				} else if (targetAgent) {
-					item.scope = MemoryScope.AGENT;
-					item.project = "";
-					item.repo = "";
-					item.agentId = targetAgent.id;
-					item.agentSlug = targetAgent.slug;
 				} else if (req.project) {
 					const targetProj = ctrl.store.projects.get(req.project);
 					const projectChanged =

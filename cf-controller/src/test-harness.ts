@@ -20,6 +20,13 @@ import {
 	CommandSchema,
 	DaemonLogLevel,
 	FinishedCommandSchema,
+	MemoryContentSchema,
+	MemoryProvenanceSchema,
+	MemorySchema,
+	MemoryScope,
+	PersistentAgentMessageSchema,
+	PersistentAgentSchema,
+	PersistentAgentState,
 	PromptSchema,
 	QuestionSchema,
 	RunOutcome,
@@ -28,6 +35,9 @@ import {
 	SessionSchema,
 	StampSchema,
 	WorkspaceSchema,
+	type Memory,
+	type PersistentAgent,
+	type PersistentAgentMessage,
 	type Question,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { projectRepo } from "./services/project-items.ts";
@@ -290,9 +300,52 @@ interface SeedBody {
 		askedFrom?: JsonValue;
 		prompts: JsonValue[];
 	};
+	agent?: {
+		slug: string;
+		name: string;
+		description: string;
+		avatarSeed?: string;
+		project?: string;
+		t3codeThreadId?: string;
+		t3codeThreadUrl?: string;
+		sessionId?: string;
+		archived?: boolean;
+		reason?: string;
+		at?: number;
+	};
+	agentMessage?: {
+		agentId: number;
+		targetT3codeThreadId?: string;
+		senderSession?: string;
+		senderT3codeThreadId?: string;
+		senderLogin?: string;
+		senderProject?: string;
+		body: string;
+		at?: number;
+	};
+	agentMemory?: {
+		agentId: number;
+		slug: string;
+		title?: string;
+		summary: string;
+		body: string;
+		rationale?: string;
+		sessionId?: string;
+		t3codeThreadId?: string;
+		at?: number;
+	};
 }
 
-function seed(host: TestHarnessHost, b: SeedBody): { ok: true; questions?: JsonValue[] } {
+function seed(
+	host: TestHarnessHost,
+	b: SeedBody,
+): {
+	ok: true;
+	questions?: JsonValue[];
+	agent?: JsonValue;
+	agentMessage?: JsonValue;
+	agentMemory?: JsonValue;
+} {
 	const { store } = host;
 	const now = host.runtime().ctrl.now();
 	if (b.project) {
@@ -370,9 +423,93 @@ function seed(host: TestHarnessHost, b: SeedBody): { ok: true; questions?: JsonV
 			q.noAnswerWake ?? false,
 		);
 	}
-	return seededQuestions
-		? { ok: true, questions: seededQuestions.map((item) => toJson(QuestionSchema, item)) }
-		: { ok: true };
+	let seededAgent: PersistentAgent | undefined;
+	if (b.agent) {
+		const a = b.agent;
+		const by = create(StampSchema, {
+			at: BigInt(a.at ?? now),
+			session: a.sessionId ?? "",
+			host: "laptop",
+			actorKind: ActorKind.AGENT,
+			t3codeThreadId: a.t3codeThreadId ?? "",
+			reason: a.reason ?? "",
+		});
+		seededAgent = store.agents.create({
+			slug: a.slug,
+			name: a.name,
+			description: a.description,
+			avatarSeed: a.avatarSeed ?? "",
+			project: a.project ?? "",
+			t3codeThreadId: a.t3codeThreadId ?? "",
+			t3codeThreadUrl: a.t3codeThreadUrl ?? "",
+			sessionId: a.sessionId ?? "",
+			by,
+		});
+		if (a.archived) {
+			seededAgent = store.agents.change(seededAgent.id, "archived", by, (item) => {
+				item.state = PersistentAgentState.ARCHIVED;
+				item.archived = by;
+			});
+		}
+	}
+	let seededAgentMessage: PersistentAgentMessage | undefined;
+	if (b.agentMessage) {
+		const m = b.agentMessage;
+		const target = store.agents.get(m.agentId);
+		seededAgentMessage = store.agents.addMessage({
+			agentId: target.id,
+			targetT3codeThreadId: m.targetT3codeThreadId ?? target.t3codeThreadId,
+			senderSession: m.senderSession ?? "",
+			senderT3codeThreadId: m.senderT3codeThreadId ?? "",
+			senderLogin: m.senderLogin ?? "",
+			senderProject: m.senderProject ?? "",
+			body: m.body,
+			createdAt: BigInt(m.at ?? now),
+		});
+	}
+	let seededAgentMemory: Memory | undefined;
+	if (b.agentMemory) {
+		const mem = b.agentMemory;
+		const target = store.agents.get(mem.agentId);
+		const by = create(StampSchema, {
+			at: BigInt(mem.at ?? now),
+			session: mem.sessionId ?? "",
+			host: "laptop",
+			actorKind: ActorKind.AGENT,
+			t3codeThreadId: mem.t3codeThreadId ?? target.t3codeThreadId,
+			reason: mem.rationale ?? "",
+		});
+		seededAgentMemory = store.memories.propose({
+			scope: MemoryScope.AGENT,
+			project: "",
+			repo: "",
+			agentId: target.id,
+			agentSlug: target.slug,
+			content: create(MemoryContentSchema, {
+				slug: mem.slug,
+				title: mem.title ?? "",
+				summary: mem.summary,
+				body: mem.body,
+			}),
+			provenance: create(MemoryProvenanceSchema, {
+				t3codeThreadId: mem.t3codeThreadId ?? target.t3codeThreadId,
+				rationale: mem.rationale ?? "",
+			}),
+			supersedesIds: [],
+			by,
+		});
+	}
+	return {
+		ok: true,
+		...(seededQuestions
+			? { questions: seededQuestions.map((item) => toJson(QuestionSchema, item)) }
+			: {}),
+		...(seededAgent ? { agent: toJson(PersistentAgentSchema, seededAgent) } : {}),
+		...(seededAgentMessage
+			? { agentMessage: toJson(PersistentAgentMessageSchema, seededAgentMessage) }
+			: {}),
+		...(seededAgentMemory ? { agentMemory: toJson(MemorySchema, seededAgentMemory) } : {}),
+	};
 }
 
 async function inspect(host: TestHarnessHost, kind: string, id: string): Promise<Response> {

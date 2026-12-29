@@ -464,30 +464,36 @@ func TestT3BridgeMemoryNotificationsWithControllerDO(t *testing.T) {
 	}
 }
 
-func TestT3BridgePersistentAgentRosterAndDirectMessages(t *testing.T) {
+func TestT3BridgeDoesNotReplayHistoricalAgentMessages(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t)
 	c.ok(nil, "project", "add", "proj-a")
-	c.ok(nil, "project", "add", "proj-b")
 
-	// Three T3-linked live sessions:
-	// - thread-agent: the persistent agent (starts idle!)
-	// - thread-running: another running thread in proj-b
-	// - thread-idle: another idle thread in proj-a (must NOT receive roster updates)
 	c.setenv("T3CODE_THREAD_ID", "thread-agent")
 	c.ok(nil, "session", "start", "s-agent", "-p", "proj-a")
-
-	c.setenv("T3CODE_THREAD_ID", "thread-running")
-	c.ok(nil, "session", "start", "s-running", "-p", "proj-b")
-
-	c.setenv("T3CODE_THREAD_ID", "thread-idle")
-	c.ok(nil, "session", "start", "s-idle", "-p", "proj-a")
 	c.setenv("T3CODE_THREAD_ID", "")
+
+	seeded, err := c.store.SeedAgent(t.Context(), map[string]any{
+		"slug":           "storage-expert",
+		"name":           "Storage Expert",
+		"description":    "Owns CladeFS storage and ZFS pools.",
+		"project":        "proj-a",
+		"t3codeThreadId": "thread-agent",
+		"sessionId":      "s-agent",
+	})
+	if err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	if _, err := c.store.SeedAgentMessage(t.Context(), map[string]any{
+		"agentId":       seeded.Id,
+		"senderSession": "s-other",
+		"body":          "Historical message should not replay",
+	}); err != nil {
+		t.Fatalf("seed agent message: %v", err)
+	}
 
 	t3 := newBridgeTestT3()
 	t3.set("thread-agent", t3bridge.ThreadState{Exists: true, Status: "completed"})
-	t3.set("thread-running", t3bridge.ThreadState{Exists: true, Status: "running"})
-	t3.set("thread-idle", t3bridge.ThreadState{Exists: true, Status: "completed"})
 
 	stateFile := filepath.Join(t.TempDir(), "t3-bridge-agent-state.json")
 	store := &t3bridge.StateStore{Path: stateFile}
@@ -526,89 +532,10 @@ func TestT3BridgePersistentAgentRosterAndDirectMessages(t *testing.T) {
 		return res.Count == 1
 	})
 
-	// 1. Register thread-agent as a persistent agent from s-agent ->
-	//    thread-running (running) gets <persistent_agents_update>, while
-	//    thread-idle (idle) and thread-agent (caller + idle) do not.
-	c.setenv("T3CODE_THREAD_ID", "thread-agent")
-	c.ok(nil, "agent", "set", "-s", "s-agent",
-		"--name", "Storage Expert",
-		"-d", "Owns CladeFS storage and ZFS pools.",
-	)
-	c.setenv("T3CODE_THREAD_ID", "")
 	select {
 	case w := <-t3.sentCh:
-		if w.ThreadID != "thread-running" {
-			t.Fatalf("expected roster update for thread-running, got %+v", w)
-		}
-		if !strings.Contains(w.Message, "<persistent_agents_update>") || !strings.Contains(w.Message, "`storage-expert`") || !strings.Contains(w.Message, "thread-agent") {
-			t.Fatalf("unexpected roster update message:\n%s", w.Message)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for persistent agent roster update")
-	}
-	select {
-	case w := <-t3.sentCh:
-		t.Fatalf("idle thread should not receive roster update: %+v", w)
-	case <-time.After(180 * time.Millisecond):
-	}
-
-	// 2. Send a direct message to storage-expert while thread-agent is IDLE ->
-	//    bridge MUST wake thread-agent and deliver the message!
-	c.ok(nil, "agent", "send", "-s", "s-running", "storage-expert", "Can you inspect pool wear on ubu1?")
-	select {
-	case w := <-t3.sentCh:
-		if w.ThreadID != "thread-agent" {
-			t.Fatalf("expected direct message for thread-agent, got %+v", w)
-		}
-		if !strings.Contains(w.Message, "Can you inspect pool wear on ubu1?") || !strings.Contains(w.Message, "s-running") {
-			t.Fatalf("unexpected direct agent message:\n%s", w.Message)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for direct agent message delivery")
-	}
-
-	// 3. A new T3 session takes over storage-expert while thread-agent is running ->
-	//    thread-agent gets <your_persistent_identity_update> (taken over) and
-	//    thread-running gets <persistent_agents_update> pointing to thread-agent-v2.
-	t3.set("thread-agent", t3bridge.ThreadState{Exists: true, Status: "running"})
-	t3.set("thread-agent-v2", t3bridge.ThreadState{Exists: true, Status: "running"})
-	c.setenv("T3CODE_THREAD_ID", "thread-agent-v2")
-	c.ok(nil, "session", "start", "s-agent-v2", "-p", "proj-a")
-	c.ok(nil, "agent", "takeover", "-s", "s-agent-v2", "storage-expert", "--reason", "fresh session")
-	c.setenv("T3CODE_THREAD_ID", "")
-	gotTakeover := map[string]string{}
-	for range 2 {
-		select {
-		case w := <-t3.sentCh:
-			gotTakeover[w.ThreadID] = w.Message
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for 2 takeover notifications; got %v", gotTakeover)
-		}
-	}
-	if !strings.Contains(gotTakeover["thread-agent"], "<your_persistent_identity_update>") || !strings.Contains(gotTakeover["thread-agent"], "has taken over your persistent agent identity") {
-		t.Fatalf("unexpected displaced self notice:\n%s", gotTakeover["thread-agent"])
-	}
-	if !strings.Contains(gotTakeover["thread-running"], "<persistent_agents_update>") || !strings.Contains(gotTakeover["thread-running"], "thread-agent-v2") {
-		t.Fatalf("unexpected other takeover notice:\n%s", gotTakeover["thread-running"])
-	}
-
-	// 4. Archive storage-expert externally -> thread-agent-v2 gets <your_persistent_identity_update>
-	//    (cleared) and thread-running + thread-agent get <persistent_agents_update> (no longer active).
-	c.ok(nil, "agent", "archive", "storage-expert", "--reason", "done")
-	gotArchive := map[string]string{}
-	for range 3 {
-		select {
-		case w := <-t3.sentCh:
-			gotArchive[w.ThreadID] = w.Message
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for 3 archive notifications; got %v", gotArchive)
-		}
-	}
-	if !strings.Contains(gotArchive["thread-agent-v2"], "<your_persistent_identity_update>") || !strings.Contains(gotArchive["thread-agent-v2"], "has been cleared") {
-		t.Fatalf("unexpected self archive notice:\n%s", gotArchive["thread-agent-v2"])
-	}
-	if !strings.Contains(gotArchive["thread-running"], "<persistent_agents_update>") || !strings.Contains(gotArchive["thread-running"], "no longer active") {
-		t.Fatalf("unexpected other archive notice:\n%s", gotArchive["thread-running"])
+		t.Fatalf("historical agent message should not be replayed via bridge: %+v", w)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 

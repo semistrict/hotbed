@@ -1915,36 +1915,7 @@ Name the CI jobs that run this command anyway before a change lands: the jobs of
 
 ## `agent`
 
-Manage persistent-identity agents across projects.
-
-### `hotbed agent set`
-
-Give this T3 Code session a persistent agent identity with a name and description, or update its existing active identity. Must be called from inside a T3 Code session. ONLY invoke when the user explicitly asks to create or update a persistent agent.
-
-*MCP tool: `agent_set` · uses `-s/--session` · also `add`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `--name` |  | Display name of the persistent agent (required when creating; max 80 chars). |
-| `-d`, `--description` |  | What this agent owns and when other agents should contact it (required when creating; max 1000 chars). |
-| `--description-file` |  | Read `--description` from this file (`-` for stdin). |
-| `--slug` |  | Lowercase kebab-case handle (optional; auto-derived from name when creating). |
-| `--avatar-seed` |  | Optional seed for deterministic procedural avatar (max 128 chars). |
-| `-p`, `--project` |  | Project this agent belongs to (default: active session or checkout project). |
-| `--global` |  | Mark as cross-project (not tied to a single project). |
-| `--rationale` |  | Why this agent identity is being set or updated (optional metadata). |
-
-### `hotbed agent takeover REF`
-
-Take over the role of an existing persistent agent (active or archived) from this T3 Code session. Rebinds the agent's T3 thread and session to this thread while keeping its slug, name, description, avatar, and message history. ONLY invoke when the user explicitly asks to take over a persistent agent.
-
-*MCP tool: `agent_takeover` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `REF` |  | Existing persistent agent ID, slug, or previous T3 thread ID to take over. |
-| `--reason` |  | Optional reason for taking over this role (e.g. fresh thread after compaction). |
-| `--if-revision` |  | Refuse with CONFLICT unless the agent is at this revision. |
+View historical persistent-identity agents and messages (read-only). Creating or modifying Hotbed persistent agents is disabled; use Dockyard 7 persistent-agent workstreams instead.
 
 ### `hotbed agent ls`
 
@@ -1969,84 +1940,6 @@ Show one persistent agent by ID, slug, or T3 thread ID (default: this T3 thread'
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `REF` |  | Agent ID, slug, or T3 thread ID (omit for this T3 thread's persistent agent). |
-
-### `hotbed agent edit [REF]`
-
-Edit an existing persistent agent's name, description, slug, avatar seed, or project. Omit ref to edit this T3 thread's agent. To move an agent to a different T3 thread, run `hotbed agent takeover REF` from the new thread.
-
-*MCP tool: `agent_edit` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `REF` |  | Agent ID, slug, or T3 thread ID (omit for this T3 thread's persistent agent). |
-| `--name` |  |  |
-| `-d`, `--description` |  |  |
-| `--description-file` |  | Read `--description` from this file (`-` for stdin). |
-| `--slug` |  |  |
-| `--avatar-seed` |  |  |
-| `--clear-avatar-seed` |  | Clear the custom avatar seed (reverts to default seed from thread ID / agent ID). |
-| `-p`, `--project` |  | Move agent to this project. |
-| `--global` |  | Clear the project association (cross-project). |
-| `--if-revision` |  | Refuse with CONFLICT unless the agent is at this revision. |
-| `--rationale` |  | Why this change was made (optional metadata). |
-
-### `hotbed agent archive [REF]`
-
-Archive (clear) an active persistent agent so it leaves the active roster; history is preserved and it can be restored. Omit ref for this T3 thread.
-
-*MCP tool: `agent_archive` · uses `-s/--session` · also `clear`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `REF` |  | Agent ID, slug, or T3 thread ID (omit for this T3 thread's persistent agent). |
-| `--reason` |  | Why it is being archived (optional). |
-| `--if-revision` |  |  |
-
-### `hotbed agent restore REF`
-
-Restore an archived persistent agent back to active.
-
-*MCP tool: `agent_restore` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `REF` |  | Archived agent ID, slug, or T3 thread ID to restore. |
-| `--if-revision` |  |  |
-
-### `hotbed agent rm REF`
-
-Permanently remove a persistent agent, its messages, and its revision history.
-
-*MCP tool: `agent_rm` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `REF` |  | Agent ID, slug, or T3 thread ID to permanently remove. |
-| `--if-revision` |  |  |
-
-### `hotbed agent move ID`
-
-Move an active persistent agent in the startup roster order.
-
-*MCP tool: `agent_move` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `ID` |  | Active persistent agent ID to move. |
-| `--before` |  | Just before this active persistent agent. |
-| `--first` |  | First. |
-| `--last` |  | Last. |
-
-### `hotbed agent send REF MESSAGE`
-
-Send a message to an active persistent agent by ID, slug, or T3 thread ID. Delivers to the agent's T3 Code thread via the local hotbed daemon bridge (waking it if idle) and records a session event for its live session if any.
-
-*MCP tool: `agent_send` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `REF` |  | Target persistent agent ID, slug, or T3 thread ID. |
-| `MESSAGE` |  | Message text to deliver to the persistent agent. |
 
 ### `hotbed agent messages [REF]`
 

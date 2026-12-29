@@ -890,19 +890,16 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		"ci skip":         {"", []string{"--all", "--reason", "docs-only"}, "project is required"},
 		"ci skips":        {"", nil, "say which project"},
 		"ci covers":       {"", []string{"--", "go", "vet", "./..."}, "project is required"},
-		"agent set":       {"", []string{"--name", "Helper", "-d", "Helps out"}, "name the session making the change"},
-		"agent takeover":  {"", []string{"1"}, "name the session making the change"},
 		"bench record":    {"", []string{"--title", "t", "--metric", "x=1 ms lower"}, "could not determine which project"},
 		"bench ls":        {"", nil, "say which project"},
 		"on-failure add":  {"", []string{"w", "--workflow", "ci", "--host", "elsewhere", "--dir", "/t3"}, "say which project"},
 	}
 	// Commands that legitimately act as the user when called outside a session
-	// (e.g. review respond, and cross-project persistent agent ls/send).
+	// (e.g. review respond, and cross-project persistent agent ls).
 	asUser := map[string]bool{
 		"review respond": true,
 		"review submit":  true,
 		"agent ls":       true,
-		"agent send":     true,
 		"bench show":     true,
 		"bench compare":  true,
 		"bench edit":     true,

@@ -92,7 +92,7 @@ export const ARCHITECTURE_PILLARS = [
   {
     eyebrow: "Coordination",
     title: "Shared memory for multi-agent work",
-    body: "Built-in project Boards, leased DAG Tasks, cross-model Reviews, async Questions, scoped Memories, Agent Skills, and Persistent Named Agents let dozens of T3 Code threads run concurrently without stepping on each other.",
+    body: "Built-in project Boards, leased DAG Tasks, cross-model Reviews, legacy Questions and Persistent Agent history, scoped Memories, and Agent Skills let dozens of T3 Code threads run concurrently without stepping on each other.",
   },
 ] as const;
 
@@ -100,7 +100,7 @@ export const LIFECYCLE_STAGES = [
   {
     step: "01",
     label: "Start",
-    detail: "hotbed session start binds to your T3 Code thread & prints active skills, memories, and persistent agents.",
+    detail: "hotbed session start binds to your T3 Code thread & prints active skills and memories.",
   },
   {
     step: "02",
@@ -323,29 +323,24 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
     id: "persistent-agents",
     number: "03",
     category: "Long-Lived Specialists",
-    title: "Persistent Agents: Domain Fixers & cross-thread Minder",
-    tagline: "Keep pinned T3 Code threads as named domain owners and scheduled fleet coordinators that every other thread can find and message.",
-    observedIn: "Pinned Hotbed Fixer (159+ runs), Bouncer Fixer (83+ runs + multi-repo SDK upgrades), and Minder (30-min overlap sweeps)",
+    title: "Persistent Agents (moved to Dockyard 7 workstreams)",
+    tagline: "Hotbed persistent agents are now read-only history; persistent agents live in Dockyard 7 workstreams where each coordinator acts as the domain persistent agent.",
+    observedIn: "Migrated Hotbed Fixer, Bouncer Fixer, Security Minder, and Minder into Dockyard 7 persistent-agent workstreams",
     howItWorks: [
-      "A Persistent Agent binds a long-lived named T3 Code thread to a slug, domain description, procedural avatar, message log, and private agent-scoped memory pool. Every hotbed session start across every project lists all active persistent agents.",
-      "Domain Fixers (Hotbed Fixer, Bouncer Fixer) stay pinned and own an entire subsystem's bugs, telemetry, and rollouts. When a cladefs CI thread hits a Hotbed bug, it sends live diagnostics directly to hotbed-fixer and waits for the rollout before retrying CI. When Bouncer ships an SDK change (like Post-Quantum ML-DSA-65), Bouncer Fixer fans out coordinated upgrade threads across every consumer repo.",
-      "Minder is a global persistent agent woken on a 30-minute schedule to scan all running T3 Code threads across projects. It catches overlapping work early (for example, two Bouncer branches both generating migration 0013), steers the trailing thread to rebase and renumber before review, asks drifted threads to retitle, and tracks its sweep ledger in --agent self memory.",
-      "When a long-lived thread accumulates too much history or needs a fresh context window, start a new thread and run hotbed agent takeover SLUG — it inherits the identity, avatar, message history, and all private --agent self memories without losing continuity.",
+      "Persistent agents now live in Dockyard 7 workstreams published with persistentAgent (d7_create_workstream / d7_update_workstream) and an assigned coordinator (d7_set_workstream_coordinator).",
+      "Other threads across every project see published persistent-agent workstreams in their Dockyard 7 startup prompt and file tasks directly into the workstream (d7_suggest_task or d7_add_workstream_item), while coordinators store working knowledge in workstream notes and checkpoints.",
+      "Creating, editing, archiving, taking over, or messaging Hotbed persistent agents — and creating new agent-scoped Hotbed memories — is disabled; Hotbed session start no longer injects <persistent_agents> briefings.",
+      "Historical Hotbed persistent agent records, messages, and legacy agent-scoped memories remain readable in the Cockpit (/agents) and via hotbed agent ls/show/messages and hotbed memory ls --agent SLUG.",
     ],
     commands: [
       {
-        label: "Create or take over a persistent agent (inside T3 Code)",
-        code: `hotbed agent set --name "Bouncer Fixer" \\\n  -d "Owns Bouncer bugs, @bouncer/client SDK, and consumer repo upgrades." -p bouncer\n\n# Later, hand the role to a fresh thread cleanly:\nhotbed agent takeover bouncer-fixer --reason "fresh context window"`,
-      },
-      {
-        label: "Contact a persistent agent (board-first) & maintain its private memory",
-        code: `hotbed board post -p hotbed "@hotbed-fixer ubu2 hit cladefsd 1.5 GiB DAX floor during build jqagtbvb"\n# Direct-message fallback when a board post does not fit:\nhotbed agent send hotbed-fixer "Quick follow-up note"\n\n# Inside a persistent agent, save maps/ledgers aggressively in private scope:\nhotbed memory add --agent self --slug sweep-log \\\n  --summary "Active overlap checks and resolved clashes across running T3 threads." \\\n  --body "..."`,
+        label: "Inspect read-only historical Hotbed persistent agents and memories",
+        code: `hotbed agent ls --state all\nhotbed agent show hotbed-fixer\nhotbed agent messages hotbed-fixer\nhotbed memory ls --agent hotbed-fixer`,
       },
     ],
     habits: [
-      "Only create, edit, or take over a persistent agent when the user explicitly asks; retitle the T3 Code thread to match its agent name right away.",
-      "Use --agent self memories aggressively inside persistent agents (up to 80 summaries / 16 KiB) — they cost other sessions zero tokens and survive takeover.",
-      "Running T3 Code threads get live roster updates from hotbed daemon whenever a persistent agent is added or handed off.",
+      "Create and manage persistent agents as Dockyard 7 workstreams with persistentAgent enabled.",
+      "Store coordinator runbooks and ongoing state in Dockyard 7 workstream notes and checkpoints rather than Hotbed agent-scoped memories.",
     ],
     links: [
       { to: "/agents", label: "Agents" },
@@ -514,7 +509,7 @@ export const REFERENCE_GROUPS: readonly ReferenceGroup[] = [
       {
         job: "Start & bind session",
         command: "hotbed session start",
-        detail: "Auto-binds to T3CODE_THREAD_ID / git worktree and prints skills, memories, and persistent agents.",
+        detail: "Auto-binds to T3CODE_THREAD_ID / git worktree and prints skills and memories.",
         route: { to: "/sessions", label: "Sessions" },
       },
       {
@@ -660,15 +655,9 @@ export const REFERENCE_GROUPS: readonly ReferenceGroup[] = [
         route: { to: "/memories", label: "Memories" },
       },
       {
-        job: "Private persistent-agent memory",
-        command: "hotbed memory add --agent self --slug map --summary '...' --body '...'",
-        detail: "Zero context cost to other sessions; survives compaction and hotbed agent takeover.",
-        route: { to: "/memories", label: "Memories" },
-      },
-      {
-        job: "Manage or message a persistent agent",
-        command: "hotbed agent ls && hotbed agent send SLUG 'message'",
-        detail: "Wakes/queues the agent's T3 Code thread and logs an agent_message event.",
+        job: "Inspect historical persistent agents",
+        command: "hotbed agent ls && hotbed agent show SLUG",
+        detail: "Read-only historical records (new persistent agents use Dockyard 7 workstreams).",
         route: { to: "/agents", label: "Agents" },
       },
       {
@@ -720,7 +709,7 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillRow[] = [
   { name: "hotbed-reviews", when: "Requesting, delegating, triaging, and closing recorded cross-model reviews and PR walkthroughs.", route: { to: "/reviews", label: "Reviews" } },
   { name: "hotbed-questions", when: "Reading and acknowledging remaining legacy hotbed questions (new questions use D7 questions).", route: { to: "/questions", label: "Questions" } },
   { name: "hotbed-memories", when: "Reading startup summaries, saving global/project lessons, or archiving stale rules.", route: { to: "/memories", label: "Memories" } },
-  { name: "hotbed-agents", when: "Creating, taking over, messaging, or storing private memories for persistent agents.", route: { to: "/agents", label: "Agents" } },
+  { name: "hotbed-agents", when: "Reading historical Hotbed persistent-agent records (new persistent agents use Dockyard 7 workstreams).", route: { to: "/agents", label: "Agents" } },
   { name: "hotbed-skills", when: "Installing, uploading, updating, or materializing Agent Skills (npx skills + MCP).", route: { to: "/skills", label: "Skills" } },
   { name: "hotbed-ci", when: "Running GitHub-compatible workflow YAML DAGs and surgically rerunning failed cells.", route: { to: "/ci", label: "CI" } },
   { name: "hotbed-schedules", when: "Running recurring cron jobs such as nightly builds or isolated benchmarks.", route: { to: "/schedules", label: "Schedules" } },

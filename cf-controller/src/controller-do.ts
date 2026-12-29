@@ -753,7 +753,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				ws,
 				message,
 				() => this.store.questions.t3Outbox(),
-				() => this.store.agents.recentMessagesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
+				() => [],
 				() => this.store.reviews.recentBatchesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
 				() => this.recentCIFailures(),
 			);
@@ -1556,7 +1556,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				connectedAt: this.ctrl.now(),
 			},
 			this.store.questions.t3Outbox(),
-			this.store.agents.recentMessagesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
+			[],
 			this.store.reviews.recentBatchesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
 			this.recentCIFailures(),
 		);

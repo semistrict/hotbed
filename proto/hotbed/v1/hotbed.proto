@@ -11704,30 +11704,25 @@ message CoveredCIStep {
 service AgentService {
   option (group) = {
     name: "agent"
-    help: "Manage persistent-identity agents across projects."
+    help: "View historical persistent-identity agents and messages (read-only). Creating or modifying Hotbed persistent agents is disabled; use Dockyard 7 persistent-agent workstreams instead."
   };
-  // Give this T3 Code session a persistent agent identity with a name and
-  // description, or update its existing active identity. Must be called from
-  // inside a T3 Code session. ONLY invoke when the user explicitly asks to
-  // create or update a persistent agent.
+  // Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+  // persistent-agent workstreams instead.
   rpc SetAgent(SetAgentRequest) returns (PersistentAgent) {
     option (command) = {
       name: "agent set"
       aliases: ["add"]
       session: true
-      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}{{with .reminder}}\n{{.}}{{end}}"
+      disabled: true
     };
   }
-  // Take over the role of an existing persistent agent (active or archived)
-  // from this T3 Code session. Rebinds the agent's T3 thread and session to
-  // this thread while keeping its slug, name, description, avatar, and message
-  // history. ONLY invoke when the user explicitly asks to take over a
-  // persistent agent.
+  // Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+  // persistent-agent workstreams instead.
   rpc TakeoverAgent(TakeoverAgentRequest) returns (PersistentAgent) {
     option (command) = {
       name: "agent takeover"
       session: true
-      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}  t3={{.t3codeThreadId}}{{if .previousT3codeThreadId}}  (from {{.previousT3codeThreadId}}){{end}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}{{with .reminder}}\n{{.}}{{end}}"
+      disabled: true
     };
   }
   // List persistent agents across all projects (active by default).
@@ -11751,60 +11746,61 @@ service AgentService {
       format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}\ndescription  {{.description}}{{if .avatarSeed}}\navatar-seed  {{.avatarSeed}}{{end}}{{if .t3codeThreadId}}\nt3-thread    {{.t3codeThreadId}}{{if .t3codeThreadUrl}} ({{.t3codeThreadUrl}}){{end}}{{end}}{{if .previousT3codeThreadId}}\nprev-thread  {{.previousT3codeThreadId}}{{end}}{{if .sessionId}}\nsession      {{.sessionId}}{{end}}{{with .archived}}{{if .reason}}\narchived     {{.reason}}{{end}}{{end}}{{if .cockpitUrl}}\ncockpit      {{.cockpitUrl}}{{end}}"
     };
   }
-  // Edit an existing persistent agent's name, description, slug, avatar seed,
-  // or project. Omit ref to edit this T3 thread's agent. To move an agent to a
-  // different T3 thread, run `hotbed agent takeover REF` from the new thread.
+  // Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+  // persistent-agent workstreams instead.
   rpc EditAgent(EditAgentRequest) returns (PersistentAgent) {
     option (command) = {
       name: "agent edit"
       session: true
-      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{with .reminder}}\n{{.}}{{end}}"
+      disabled: true
     };
   }
-  // Archive (clear) an active persistent agent so it leaves the active roster;
-  // history is preserved and it can be restored. Omit ref for this T3 thread.
+  // Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+  // persistent-agent workstreams instead.
   rpc ArchiveAgent(ArchiveAgentRequest) returns (PersistentAgent) {
     option (command) = {
       name: "agent archive"
       aliases: ["clear"]
       session: true
       destructive: true
-      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}"
+      disabled: true
     };
   }
-  // Restore an archived persistent agent back to active.
+  // Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+  // persistent-agent workstreams instead.
   rpc RestoreAgent(RestoreAgentRequest) returns (PersistentAgent) {
     option (command) = {
       name: "agent restore"
       session: true
-      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}"
+      disabled: true
     };
   }
-  // Permanently remove a persistent agent, its messages, and its revision history.
+  // Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+  // persistent-agent workstreams instead.
   rpc DeleteAgent(DeleteAgentRequest) returns (PersistentAgent) {
     option (command) = {
       name: "agent rm"
       session: true
       destructive: true
-      format: "#{{.id}}  removed  {{.slug}}  {{.name}}"
+      disabled: true
     };
   }
-  // Move an active persistent agent in the startup roster order.
+  // Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+  // persistent-agent workstreams instead.
   rpc MoveAgent(MoveAgentRequest) returns (PersistentAgent) {
     option (command) = {
       name: "agent move"
       session: true
-      format: "#{{.id}}  rank={{.rank}}  rev={{.revision}}"
+      disabled: true
     };
   }
-  // Send a message to an active persistent agent by ID, slug, or T3 thread ID.
-  // Delivers to the agent's T3 Code thread via the local hotbed daemon bridge
-  // (waking it if idle) and records a session event for its live session if any.
+  // Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+  // persistent-agent workstreams instead.
   rpc SendAgentMessage(SendAgentMessageRequest) returns (SendAgentMessageResponse) {
     option (command) = {
       name: "agent send"
       session: true
-      format: "msg #{{with .message}}{{.id}}{{end}} -> {{.agentSlug}} ({{.agentName}})  delivery={{.delivery}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}"
+      disabled: true
     };
   }
   // List recent messages sent to a persistent agent through Hotbed.

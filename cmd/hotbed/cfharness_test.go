@@ -313,6 +313,48 @@ func (s *testStore) SeedQuestions(ctx context.Context, req *pb.AddQuestionsReque
 	return out, nil
 }
 
+func (s *testStore) SeedAgent(ctx context.Context, agent map[string]any) (*pb.PersistentAgent, error) {
+	var res struct {
+		Agent json.RawMessage `json:"agent"`
+	}
+	if err := s.h.DoJSON(ctx, s.doName, http.MethodPost, "/__test/seed", map[string]any{"agent": agent}, &res); err != nil {
+		return nil, err
+	}
+	out := &pb.PersistentAgent{}
+	if err := unmarshalRawProto(res.Agent, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *testStore) SeedAgentMessage(ctx context.Context, msg map[string]any) (*pb.PersistentAgentMessage, error) {
+	var res struct {
+		AgentMessage json.RawMessage `json:"agentMessage"`
+	}
+	if err := s.h.DoJSON(ctx, s.doName, http.MethodPost, "/__test/seed", map[string]any{"agentMessage": msg}, &res); err != nil {
+		return nil, err
+	}
+	out := &pb.PersistentAgentMessage{}
+	if err := unmarshalRawProto(res.AgentMessage, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *testStore) SeedAgentMemory(ctx context.Context, mem map[string]any) (*pb.Memory, error) {
+	var res struct {
+		AgentMemory json.RawMessage `json:"agentMemory"`
+	}
+	if err := s.h.DoJSON(ctx, s.doName, http.MethodPost, "/__test/seed", map[string]any{"agentMemory": mem}, &res); err != nil {
+		return nil, err
+	}
+	out := &pb.Memory{}
+	if err := unmarshalRawProto(res.AgentMemory, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *testStore) Session(ctx context.Context, id string) (*pb.Session, error) {
 	var res struct {
 		Found bool            `json:"found"`

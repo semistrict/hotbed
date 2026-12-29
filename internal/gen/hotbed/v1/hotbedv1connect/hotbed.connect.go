@@ -11052,38 +11052,34 @@ var (
 
 // AgentServiceClient is a client for the hotbed.v1.AgentService service.
 type AgentServiceClient interface {
-	// Give this T3 Code session a persistent agent identity with a name and
-	// description, or update its existing active identity. Must be called from
-	// inside a T3 Code session. ONLY invoke when the user explicitly asks to
-	// create or update a persistent agent.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	SetAgent(context.Context, *v1.SetAgentRequest) (*v1.PersistentAgent, error)
-	// Take over the role of an existing persistent agent (active or archived)
-	// from this T3 Code session. Rebinds the agent's T3 thread and session to
-	// this thread while keeping its slug, name, description, avatar, and message
-	// history. ONLY invoke when the user explicitly asks to take over a
-	// persistent agent.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	TakeoverAgent(context.Context, *v1.TakeoverAgentRequest) (*v1.PersistentAgent, error)
 	// List persistent agents across all projects (active by default).
 	ListAgents(context.Context, *v1.ListAgentsRequest) (*v1.ListAgentsResponse, error)
 	// Show one persistent agent by ID, slug, or T3 thread ID (default: this T3
 	// thread's agent), including provenance and revision history.
 	ShowAgent(context.Context, *v1.ShowAgentRequest) (*v1.PersistentAgent, error)
-	// Edit an existing persistent agent's name, description, slug, avatar seed,
-	// or project. Omit ref to edit this T3 thread's agent. To move an agent to a
-	// different T3 thread, run `hotbed agent takeover REF` from the new thread.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	EditAgent(context.Context, *v1.EditAgentRequest) (*v1.PersistentAgent, error)
-	// Archive (clear) an active persistent agent so it leaves the active roster;
-	// history is preserved and it can be restored. Omit ref for this T3 thread.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	ArchiveAgent(context.Context, *v1.ArchiveAgentRequest) (*v1.PersistentAgent, error)
-	// Restore an archived persistent agent back to active.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	RestoreAgent(context.Context, *v1.RestoreAgentRequest) (*v1.PersistentAgent, error)
-	// Permanently remove a persistent agent, its messages, and its revision history.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	DeleteAgent(context.Context, *v1.DeleteAgentRequest) (*v1.PersistentAgent, error)
-	// Move an active persistent agent in the startup roster order.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	MoveAgent(context.Context, *v1.MoveAgentRequest) (*v1.PersistentAgent, error)
-	// Send a message to an active persistent agent by ID, slug, or T3 thread ID.
-	// Delivers to the agent's T3 Code thread via the local hotbed daemon bridge
-	// (waking it if idle) and records a session event for its live session if any.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	SendAgentMessage(context.Context, *v1.SendAgentMessageRequest) (*v1.SendAgentMessageResponse, error)
 	// List recent messages sent to a persistent agent through Hotbed.
 	ListAgentMessages(context.Context, *v1.ListAgentMessagesRequest) (*v1.ListAgentMessagesResponse, error)
@@ -11097,38 +11093,34 @@ func NewAgentServiceClient(client *connect.Client) AgentServiceClient {
 
 // AgentServiceHandler is an implementation of the hotbed.v1.AgentService service.
 type AgentServiceHandler interface {
-	// Give this T3 Code session a persistent agent identity with a name and
-	// description, or update its existing active identity. Must be called from
-	// inside a T3 Code session. ONLY invoke when the user explicitly asks to
-	// create or update a persistent agent.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	SetAgent(context.Context, *v1.SetAgentRequest) (*v1.PersistentAgent, error)
-	// Take over the role of an existing persistent agent (active or archived)
-	// from this T3 Code session. Rebinds the agent's T3 thread and session to
-	// this thread while keeping its slug, name, description, avatar, and message
-	// history. ONLY invoke when the user explicitly asks to take over a
-	// persistent agent.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	TakeoverAgent(context.Context, *v1.TakeoverAgentRequest) (*v1.PersistentAgent, error)
 	// List persistent agents across all projects (active by default).
 	ListAgents(context.Context, *v1.ListAgentsRequest) (*v1.ListAgentsResponse, error)
 	// Show one persistent agent by ID, slug, or T3 thread ID (default: this T3
 	// thread's agent), including provenance and revision history.
 	ShowAgent(context.Context, *v1.ShowAgentRequest) (*v1.PersistentAgent, error)
-	// Edit an existing persistent agent's name, description, slug, avatar seed,
-	// or project. Omit ref to edit this T3 thread's agent. To move an agent to a
-	// different T3 thread, run `hotbed agent takeover REF` from the new thread.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	EditAgent(context.Context, *v1.EditAgentRequest) (*v1.PersistentAgent, error)
-	// Archive (clear) an active persistent agent so it leaves the active roster;
-	// history is preserved and it can be restored. Omit ref for this T3 thread.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	ArchiveAgent(context.Context, *v1.ArchiveAgentRequest) (*v1.PersistentAgent, error)
-	// Restore an archived persistent agent back to active.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	RestoreAgent(context.Context, *v1.RestoreAgentRequest) (*v1.PersistentAgent, error)
-	// Permanently remove a persistent agent, its messages, and its revision history.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	DeleteAgent(context.Context, *v1.DeleteAgentRequest) (*v1.PersistentAgent, error)
-	// Move an active persistent agent in the startup roster order.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	MoveAgent(context.Context, *v1.MoveAgentRequest) (*v1.PersistentAgent, error)
-	// Send a message to an active persistent agent by ID, slug, or T3 thread ID.
-	// Delivers to the agent's T3 Code thread via the local hotbed daemon bridge
-	// (waking it if idle) and records a session event for its live session if any.
+	// Disabled: Hotbed persistent agents are disabled; use Dockyard 7
+	// persistent-agent workstreams instead.
 	SendAgentMessage(context.Context, *v1.SendAgentMessageRequest) (*v1.SendAgentMessageResponse, error)
 	// List recent messages sent to a persistent agent through Hotbed.
 	ListAgentMessages(context.Context, *v1.ListAgentMessagesRequest) (*v1.ListAgentMessagesResponse, error)
