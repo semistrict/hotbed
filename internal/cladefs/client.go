@@ -416,10 +416,31 @@ func (s *Store) ImportImage(ctx context.Context, imagePath string, capBytes uint
 }
 
 // ImportRawImage imports a pre-formatted sparse raw disk image (for example an
-// XFS image populated by the caller as root) into a new cladefsd-managed disk
+// ext4 image populated by the caller as root) into a new cladefsd-managed disk
 // cell, creates a version, and syncs it to the shared bucket.
 func (s *Store) ImportRawImage(ctx context.Context, imagePath string, capBytes uint64) (CellRef, error) {
 	return s.importImageWithFS(ctx, imagePath, capBytes, cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_RAW)
+}
+
+// ImportRawImageCell imports a pre-formatted sparse raw disk image into a new
+// unversioned, mutable cladefsd-managed disk cell (without versioning or syncing
+// to the bucket yet). Used when a helper VM will populate the filesystem before
+// calling MakeVersionAndSync (#20816).
+func (s *Store) ImportRawImageCell(ctx context.Context, imagePath string, capBytes uint64) (CellRef, error) {
+	imp, err := s.api.ImportImage(ctx, &cladefsdv1.ImportImageRequest{
+		Capacity:   s.capacityOrDefault(capBytes),
+		Image:      imagePath,
+		Tenant:     s.cfg.TenantID,
+		Filesystem: cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_RAW,
+	})
+	if err != nil {
+		return CellRef{}, mapErr("import image "+imagePath, err)
+	}
+	return CellRef{
+		HostPath: FormatCellID(imp.GetTenant(), imp.GetCell()),
+		Tenant:   imp.GetTenant(),
+		Cell:     imp.GetCell(),
+	}, nil
 }
 
 func (s *Store) importImageWithFS(ctx context.Context, imagePath string, capBytes uint64, fs cladefsdv1.ImportFilesystem) (CellRef, error) {

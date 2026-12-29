@@ -246,6 +246,20 @@ func TestStoreLifecycleAndCellIDFormat(t *testing.T) {
 		t.Fatalf("ImportRawImage filesystem = %v, want IMPORT_FILESYSTEM_RAW", api.importReqs)
 	}
 
+	rawCell, err := st.ImportRawImageCell(ctx, "/tmp/empty.ext4", 64<<20)
+	if err != nil {
+		t.Fatalf("ImportRawImageCell: %v", err)
+	}
+	if rawCell.Cell == 0 || rawCell.Version != 0 || api.synced[cellKey{rawCell.Tenant, rawCell.Cell}] {
+		t.Fatalf("ImportRawImageCell should return unversioned, unsynced cell: %+v synced=%v", rawCell, api.synced[cellKey{rawCell.Tenant, rawCell.Cell}])
+	}
+	if rawCell.HostPath != FormatCellID(rawCell.Tenant, rawCell.Cell) {
+		t.Fatalf("rawCell.HostPath = %q, want %q", rawCell.HostPath, FormatCellID(rawCell.Tenant, rawCell.Cell))
+	}
+	if len(api.importReqs) != 3 || api.importReqs[2].GetFilesystem() != cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_RAW || api.importReqs[2].GetCapacity() != 64<<20 {
+		t.Fatalf("ImportRawImageCell req = %+v", api.importReqs[2])
+	}
+
 	ws, err := st.ForkVersion(ctx, base, true)
 	if err != nil {
 		t.Fatalf("ForkVersion: %v", err)

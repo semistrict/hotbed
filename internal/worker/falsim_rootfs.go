@@ -208,7 +208,7 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 		// eliminating host e2fsprogs 1.47.1 / mke2fs -d - version dependency (#20816)
 		// and avoiding host FUSE/loopback mounts of untrusted tarballs.
 		if e.cfg.VM == nil {
-			return nil, api.Errorf(api.CodePlatformNotSupported, "VM backend is required for incremental CladeFS ext4 rootfs updates")
+			return nil, api.Errorf(api.CodePlatformNotSupported, "VM backend is required for CladeFS ext4 rootfs builds")
 		}
 		if isCold && payloadPath == "" {
 			return nil, api.Errorf(api.CodeInvalidArgs, "cold rootfs build requires tar payload")
@@ -220,14 +220,22 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 
 		var target cladefs.CellRef
 		if isCold {
-			var tokPtr *uint64
-			if tok := req.GetFencingToken(); tok > 0 {
-				tokPtr = &tok
+			// Format an empty sparse ext4 image on the host (works on any
+			// e2fsprogs version, including Ubuntu 24.04's 1.47.0 without -d -)
+			// and import it as an unversioned cell before populating inside the
+			// locked-down Firecracker helper VM (#20816). Avoids both host
+			// mke2fs 1.47.1 and guest mke2fs requirements.
+			var rndImg [6]byte
+			_, _ = rand.Read(rndImg[:])
+			emptyPath := fmt.Sprintf("%s/.falsim-empty-%s.ext4", st.PickRoot(), hex.EncodeToString(rndImg[:]))
+			if ferr := vm.FormatEmptyExt4Image(ctx, emptyPath, capBytes); ferr != nil {
+				return nil, fmt.Errorf("format empty ext4 rootfs image (%d MiB): %w", sizeMiB, ferr)
 			}
-			var cerr error
-			target, cerr = st.CreateCell(ctx, capBytes, tokPtr, 0)
-			if cerr != nil {
-				return nil, fmt.Errorf("create empty rootfs cell (%d MiB): %w", sizeMiB, cerr)
+			var ierr error
+			target, ierr = st.ImportRawImageCell(ctx, emptyPath, capBytes)
+			_ = os.Remove(emptyPath)
+			if ierr != nil {
+				return nil, fmt.Errorf("import empty ext4 rootfs cell (%d MiB): %w", sizeMiB, ierr)
 			}
 		} else {
 			base := req.GetBaseCell()
@@ -241,13 +249,13 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 			if ferr != nil {
 				return nil, fmt.Errorf("fork base rootfs snapshot %d/%d@%d: %w", baseRef.Tenant, baseRef.Cell, baseRef.Version, ferr)
 			}
-			if tok := req.GetFencingToken(); tok > 0 {
-				if perr := st.PlaceCell(ctx, target.Tenant, target.Cell, tok); perr != nil {
-					cleanupCell("delete-target-after-place-err", func(cctx context.Context) error {
-						return st.DeleteCell(cctx, target.Tenant, target.Cell)
-					})
-					return nil, fmt.Errorf("place forked rootfs cell: %w", perr)
-				}
+		}
+		if tok := req.GetFencingToken(); tok > 0 {
+			if perr := st.PlaceCell(ctx, target.Tenant, target.Cell, tok); perr != nil {
+				cleanupCell("delete-target-after-place-err", func(cctx context.Context) error {
+					return st.DeleteCell(cctx, target.Tenant, target.Cell)
+				})
+				return nil, fmt.Errorf("place rootfs cell: %w", perr)
 			}
 		}
 
@@ -293,7 +301,7 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 		if isCold {
 			deletePaths = nil
 		}
-		_, applyErr := e.cfg.VM.applyRootfsDeltaInVM(ctx, vmID, ephemeralRoot, target, isCold, deletePaths, deltaReader)
+		_, applyErr := e.cfg.VM.applyRootfsDeltaInVM(ctx, vmID, ephemeralRoot, target, false, deletePaths, deltaReader)
 		if deltaFile != nil {
 			_ = deltaFile.Close()
 		}
