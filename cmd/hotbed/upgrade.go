@@ -167,10 +167,11 @@ func reexec(args ...string) error {
 	return nil
 }
 
-// buildSeen records the controller's build from its answers.
+// buildSeen records the controller's build and canonical origin from its answers.
 type buildSeen struct {
-	base http.RoundTripper
-	n    *atomic.Int64
+	base    http.RoundTripper
+	n       *atomic.Int64
+	cockpit cockpit
 }
 
 func (b buildSeen) Unwrap() http.RoundTripper { return b.base }
@@ -178,14 +179,20 @@ func (b buildSeen) Unwrap() http.RoundTripper { return b.base }
 func (b buildSeen) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := b.base.RoundTrip(r)
 	if err == nil {
-		if n, perr := strconv.ParseInt(resp.Header.Get(api.BuildHeader), 10, 64); perr == nil && n > 0 {
-			b.n.Store(n)
+		if b.n != nil {
+			if n, perr := strconv.ParseInt(resp.Header.Get(api.BuildHeader), 10, 64); perr == nil && n > 0 {
+				b.n.Store(n)
+			}
+		}
+		if origin := resp.Header.Get(api.OriginHeader); origin != "" {
+			b.cockpit.setCanonicalBase(origin)
 		}
 	}
 	return resp, err
 }
 
-// watchBuild has d's clients record the controller's build in seen.
+// watchBuild has d's clients record the controller's build in seen (when non-nil)
+// and canonical public origin in d.cockpit.
 func watchBuild(d deps, seen *atomic.Int64) deps {
 	wrap := func(c *http.Client) *http.Client {
 		if c == nil {
@@ -196,7 +203,7 @@ func watchBuild(d deps, seen *atomic.Int64) deps {
 			base = http.DefaultTransport
 		}
 		w := *c
-		w.Transport = buildSeen{base: base, n: seen}
+		w.Transport = buildSeen{base: base, n: seen, cockpit: d.cockpit}
 		return &w
 	}
 	d.http, d.stream = wrap(d.http), wrap(d.stream)

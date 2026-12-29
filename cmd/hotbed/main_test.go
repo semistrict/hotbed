@@ -107,3 +107,32 @@ func TestLocalControllerUsesLoginDefaultWithoutWorker(t *testing.T) {
 		t.Fatalf("localControllerIn = %q, want %q", got, want)
 	}
 }
+
+// #20754: When ~/.hotbed/worker/hotbed.json holds a legacy *.workers.dev URL
+// and `hotbed login` has recorded a custom-domain default controller, prefer
+// the custom-domain login default when HOTBED_CONTROLLER is unset.
+func TestLocalControllerPrefersCustomDomainLoginOverWorkersDevJoin(t *testing.T) {
+	const (
+		workersDev = "https://hotbed-controller.example.workers.dev"
+		custom     = "https://hotbed.semistrict.com"
+	)
+	got, err := selectLocalController("", workersDev, custom)
+	if err != nil || got != custom {
+		t.Fatalf("selectLocalController(workers.dev, custom) = (%q, %v), want %q", got, err, custom)
+	}
+	// Explicit HOTBED_CONTROLLER always wins.
+	got, err = selectLocalController(workersDev, custom, custom)
+	if err != nil || got != workersDev {
+		t.Fatalf("selectLocalController(env, ...) = (%q, %v), want %q", got, err, workersDev)
+	}
+	// Non-workers.dev worker join URL still takes precedence over login default.
+	got, err = selectLocalController("", "https://cluster.internal:7120", custom)
+	if err != nil || got != "https://cluster.internal:7120" {
+		t.Fatalf("selectLocalController(non-workers.dev, custom) = (%q, %v), want https://cluster.internal:7120", got, err)
+	}
+	// Without a login default, legacy workers.dev join still works.
+	got, err = selectLocalController("", workersDev, "")
+	if err != nil || got != workersDev {
+		t.Fatalf("selectLocalController(workers.dev, empty) = (%q, %v), want %q", got, err, workersDev)
+	}
+}

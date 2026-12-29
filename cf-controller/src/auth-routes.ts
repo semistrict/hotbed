@@ -8,6 +8,7 @@ import {
 	INTERNAL_DEFAULT_DO_HEADER,
 	INTERNAL_GLOBAL_ADMIN_HEADER,
 	INTERNAL_ORG_HEADER,
+	INTERNAL_ORIGIN_HEADER,
 	makeSessionCookie,
 	NOOP_TOKEN_LOOKUP,
 	timingSafeStringEqual,
@@ -181,7 +182,11 @@ export function edgeCaller(
 	});
 }
 
-export function buildInternalAuthHeaders(request: Request, routing: EdgeAuthResult): Headers {
+export function buildInternalAuthHeaders(
+	request: Request,
+	routing: EdgeAuthResult,
+	canonicalOrigin = "",
+): Headers {
 	const headers = new Headers(request.headers);
 	if (routing.orgId) {
 		headers.set(INTERNAL_ORG_HEADER, routing.orgId);
@@ -195,11 +200,20 @@ export function buildInternalAuthHeaders(request: Request, routing: EdgeAuthResu
 	if (routing.globalAdmin) {
 		headers.set(INTERNAL_GLOBAL_ADMIN_HEADER, "1");
 	}
+	if (canonicalOrigin) {
+		headers.set(INTERNAL_ORIGIN_HEADER, canonicalOrigin);
+	}
 	return headers;
 }
 
-export function attachInternalAuth(request: Request, routing: EdgeAuthResult): Request {
-	return new Request(request, { headers: buildInternalAuthHeaders(request, routing) });
+export function attachInternalAuth(
+	request: Request,
+	routing: EdgeAuthResult,
+	canonicalOrigin = "",
+): Request {
+	return new Request(request, {
+		headers: buildInternalAuthHeaders(request, routing, canonicalOrigin),
+	});
 }
 
 export function withSetCookie(res: Response, cookies?: readonly string[]): Response {

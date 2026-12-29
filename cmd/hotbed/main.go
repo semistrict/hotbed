@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -166,20 +168,46 @@ func localControllerIn(getenv func(string) string, workerDir string, authDir fun
 	if addr := getenv("HOTBED_CONTROLLER"); addr != "" {
 		return addr, nil
 	}
-	addr, err := setup.JoinedController(workerDir)
+	joined, err := setup.JoinedController(workerDir)
 	if err != nil {
 		return "", err
 	}
-	if addr != "" {
-		return addr, nil
-	}
+	var loginDefault string
 	if dir, derr := authDir(); derr == nil {
-		if def := cliauth.DefaultController(dir); def != "" {
-			return def, nil
-		}
+		loginDefault = cliauth.DefaultController(dir)
+	}
+	return selectLocalController("", joined, loginDefault)
+}
+
+func selectLocalController(envAddr, joined, loginDefault string) (string, error) {
+	if envAddr != "" {
+		return envAddr, nil
+	}
+	// Prefer a non-workers.dev login default over a legacy *.workers.dev worker
+	// join URL so machines initialized before the custom domain do not keep
+	// hitting *.workers.dev when HOTBED_CONTROLLER is unset (#20754).
+	if loginDefault != "" && isWorkersDevURL(joined) && !isWorkersDevURL(loginDefault) {
+		return loginDefault, nil
+	}
+	if joined != "" {
+		return joined, nil
+	}
+	if loginDefault != "" {
+		return loginDefault, nil
 	}
 	return "", api.Errorf(api.CodeNotInitialized, "this machine has no controller").
 		WithSuggestion("run `hotbed login https://...`, `hotbed worker init CONTROLLER`, or set HOTBED_CONTROLLER")
+}
+
+func isWorkersDevURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(u.Hostname()), ".workers.dev")
 }
 
 // signalCancelError is the context cause set by signalContext when an OS

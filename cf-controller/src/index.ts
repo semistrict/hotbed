@@ -2,6 +2,7 @@ import { WELL_KNOWN_BOUNCER_PATH } from "@bouncer/client";
 import { handleAdminAgentRoute } from "./admin-agent-routes.ts";
 import { handleArtifactWriteRoute } from "./artifacts.ts";
 import { stripInternalAuthHeaders } from "./auth.ts";
+import { canonicalBouncerOrigin } from "./bouncer.ts";
 import { servePublicBuildAsset } from "./builds.ts";
 import { handleCIArtifactRoute, handleCICacheRoute } from "./ci-artifacts-route.ts";
 import { type CellMessage, collectCells, sweepBucket } from "./collector.ts";
@@ -80,6 +81,20 @@ function isSpaFallbackCandidate(request: Request, pathname: string): boolean {
 	if (pathname.startsWith("/assets/") || pathname.startsWith("/_expo/")) return false;
 	if (STATIC_ASSET_EXT_RE.test(pathname)) return false;
 	return true;
+}
+
+/**
+ * Redirects browser GET/HEAD navigations that hit a non-canonical host (such as
+ * `*.workers.dev`) to `BOUNCER_ORIGIN` so Bouncer session/state cookies always
+ * live on the canonical custom domain and never trigger an `invalid_state` loop
+ * (#20754).
+ */
+function canonicalBrowserRedirect(request: Request, url: URL, env: ControllerEnv): Response | null {
+	if (request.method !== "GET" && request.method !== "HEAD") return null;
+	if (request.headers.has("Authorization")) return null;
+	const canonical = canonicalBouncerOrigin(env);
+	if (!canonical || url.origin === canonical) return null;
+	return Response.redirect(`${canonical}${url.pathname}${url.search}`, 302);
 }
 
 const UI_VARY_HEADERS = ["User-Agent", "Sec-CH-UA-Mobile", "Cookie"] as const;
@@ -318,6 +333,14 @@ export default {
 
 		// 2. Sign-in (Bouncer's routes and /.well-known/bouncer.json), who-am-I, and
 		// organization management.
+		if (
+			url.pathname === "/auth/login" ||
+			url.pathname === "/auth/orgs" ||
+			url.pathname === "/auth/callback"
+		) {
+			const redir = canonicalBrowserRedirect(request, url, env);
+			if (redir) return redir;
+		}
 		if (url.pathname.startsWith("/auth/") || url.pathname === WELL_KNOWN_BOUNCER_PATH) {
 			const authRes = await handleAuthRoute(request, url, env);
 			if (authRes) return authRes;
@@ -473,7 +496,8 @@ export default {
 
 			// WebSocket upgrades (status 101 with webSocket pair) must use stub.fetch()
 			// per Cloudflare Workers runtime; all other routes use typed Workers RPC.
-			const fwd = attachInternalAuth(request, routing);
+			const canonicalOrigin = canonicalBouncerOrigin(env);
+			const fwd = attachInternalAuth(request, routing, canonicalOrigin);
 			const isWsUpgrade = url.pathname === "/ws/questions";
 			let res: Response;
 			try {
@@ -494,7 +518,23 @@ export default {
 				}
 				throw err;
 			}
+			if (canonicalOrigin && res.status !== 101 && !res.headers.has("Hotbed-Origin")) {
+				const headers = new Headers(res.headers);
+				headers.set("Hotbed-Origin", canonicalOrigin);
+				res = new Response(res.body, {
+					status: res.status,
+					statusText: res.statusText,
+					headers,
+				});
+			}
 			return withSetCookie(res, routing.setCookie);
+		}
+
+		// 3.4. Canonicalize non-canonical browser Cockpit/docs requests (e.g.
+		// *.workers.dev) to BOUNCER_ORIGIN before auth or asset serving (#20754).
+		if (isSpaFallbackCandidate(request, url.pathname) || acceptsHtml(request)) {
+			const redir = canonicalBrowserRedirect(request, url, env);
+			if (redir) return redir;
 		}
 
 		// 3.5. Public documentation (/docs) and static bundle assets (/assets/*, favicon)

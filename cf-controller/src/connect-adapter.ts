@@ -182,7 +182,12 @@ const roleScopeInterceptor: Interceptor = (next) => async (req) => {
 
 export interface ConnectFetchDispatcher {
 	hasPath(pathname: string): boolean;
-	handle(req: Request, caller: CallerIdentity, buildNumber: number): Promise<Response>;
+	handle(
+		req: Request,
+		caller: CallerIdentity,
+		buildNumber: number,
+		canonicalOrigin?: string,
+	): Promise<Response>;
 }
 
 export function createConnectFetchDispatcher(
@@ -205,7 +210,12 @@ export function createConnectFetchDispatcher(
 		hasPath(pathname: string): boolean {
 			return byPath.has(pathname);
 		},
-		async handle(req: Request, caller: CallerIdentity, buildNumber: number): Promise<Response> {
+		async handle(
+			req: Request,
+			caller: CallerIdentity,
+			buildNumber: number,
+			canonicalOrigin = "",
+		): Promise<Response> {
 			const url = new URL(req.url);
 			const handler = byPath.get(url.pathname);
 			if (!handler) {
@@ -214,11 +224,14 @@ export function createConnectFetchDispatcher(
 			const uReq = universalServerRequestFromFetch(req, { httpVersion: "2.0" });
 			uReq.contextValues = createContextValues()
 				.set(CALLER_KEY, caller)
-				.set(ORIGIN_KEY, url.origin);
+				.set(ORIGIN_KEY, canonicalOrigin || url.origin);
 			const uRes = await handler(uReq);
 			const res = universalServerResponseToFetch(uRes);
 			const headers = new Headers(res.headers);
 			headers.set("Hotbed-Build", String(buildNumber));
+			if (canonicalOrigin) {
+				headers.set("Hotbed-Origin", canonicalOrigin);
+			}
 			return new Response(res.body, {
 				status: res.status,
 				statusText: res.statusText,

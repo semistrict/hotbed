@@ -634,4 +634,52 @@ describe("sign-in with Bouncer", () => {
 			expect(body.suggestion).toContain("hotbed login");
 		}
 	});
+
+	// #20754: Browser requests arriving on a non-canonical host (e.g. *.workers.dev)
+	// must redirect straight to BOUNCER_ORIGIN instead of setting an OAuth state
+	// cookie on *.workers.dev (which fails with invalid_state on callback), while
+	// API/worker/well-known routes stay served and advertise Hotbed-Origin.
+	it("redirects non-canonical browser requests to BOUNCER_ORIGIN and advertises Hotbed-Origin on RPCs (#20754)", async () => {
+		const testEnv = makeEnv();
+		const workersDev = "https://hotbed-controller.example.workers.dev";
+		for (const path of [
+			"/commands/abc123?tab=logs",
+			"/sessions/good-fish",
+			"/",
+			"/docs",
+			"/auth/login?return_to=%2Fcommands%2Fabc123",
+			"/auth/orgs?return_to=%2Fcommands%2Fabc123",
+		]) {
+			const res = await worker.fetch(
+				new Request(`${workersDev}${path}`, {
+					method: "GET",
+					headers: { Accept: "text/html,application/xhtml+xml" },
+				}),
+				testEnv,
+			);
+			expect(res.status, path).toBe(302);
+			expect(res.headers.get("Location"), path).toBe(`${ORIGIN}${path}`);
+		}
+
+		// Well-known, healthz, and Connect RPCs on *.workers.dev are NOT redirected.
+		const wk = await worker.fetch(new Request(`${workersDev}/.well-known/bouncer.json`), testEnv);
+		expect(wk.status).toBe(200);
+		const hz = await worker.fetch(new Request(`${workersDev}/healthz`), testEnv);
+		expect(hz.status).toBe(200);
+
+		const token = await deviceLogin(testEnv, "usr_alice", "org_acme");
+		const rpcRes = await worker.fetch(
+			new Request(`${workersDev}/hotbed.v1.ClusterService/ListNodes`, {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${token}`,
+					"Content-Type": "application/json",
+				},
+				body: "{}",
+			}),
+			testEnv,
+		);
+		expect(rpcRes.status).toBe(200);
+		expect(rpcRes.headers.get("Hotbed-Origin")).toBe(ORIGIN);
+	});
 });

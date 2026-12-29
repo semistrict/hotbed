@@ -22,6 +22,11 @@ import (
 // BuildHeader is the response header that says the controller's build number.
 const BuildHeader = "Hotbed-Build"
 
+// OriginHeader is the response header carrying the controller's canonical
+// public origin (e.g. https://hotbed.semistrict.com from BOUNCER_ORIGIN) so
+// CLI-generated cockpit URLs never emit legacy *.workers.dev origins (#20754).
+const OriginHeader = "Hotbed-Origin"
+
 // IsRemoteURL reports whether addr is an explicit HTTP(S) base URL (such as a
 // Cloudflare Workers controller URL) rather than a host[:port].
 func IsRemoteURL(addr string) bool {

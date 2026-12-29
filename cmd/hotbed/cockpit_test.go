@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/dynamicpb"
 
+	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
@@ -177,5 +180,41 @@ func TestOutputsCarryCockpitURLs(t *testing.T) {
 	c.ok(&ui, "ui", "--no-open")
 	if ui.URL != base+"/" {
 		t.Errorf("ui = %+v", ui)
+	}
+}
+
+// #20754: When the controller advertises its canonical public origin via
+// Hotbed-Origin, cockpit URLs use that origin even if the CLI dialed a legacy
+// *.workers.dev address.
+func TestCockpitAdoptsCanonicalOriginFromHeader(t *testing.T) {
+	t.Parallel()
+	const canonical = "https://hotbed.semistrict.com"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(api.OriginHeader, canonical)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cp, err := newCockpit("https://hotbed-controller.example.workers.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := watchBuild(deps{http: srv.Client(), cockpit: cp}, nil)
+	resp, err := d.http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	if got := cp.command("cmd-1"); got != canonical+"/commands/cmd-1" {
+		t.Fatalf("cp.command = %q, want %s/commands/cmd-1", got, canonical)
+	}
+	if got := d.cockpit.session("good-fish"); got != canonical+"/sessions/good-fish" {
+		t.Fatalf("d.cockpit.session = %q, want %s/sessions/good-fish", got, canonical)
+	}
+	cmd := &pb.Command{Id: "cmd-1"}
+	cp.fill(cmd)
+	if cmd.CockpitUrl != canonical+"/commands/cmd-1" {
+		t.Fatalf("filled CockpitUrl = %q, want %s/commands/cmd-1", cmd.CockpitUrl, canonical)
 	}
 }

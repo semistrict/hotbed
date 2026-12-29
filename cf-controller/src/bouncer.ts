@@ -35,6 +35,23 @@ export function isBouncerEnabled(env: BouncerEnv): boolean {
 	return Boolean((env.BOUNCER_ORIGIN_SEED ?? "").trim() && (env.BOUNCER_ORIGIN ?? "").trim());
 }
 
+/**
+ * The controller's canonical public origin (from BOUNCER_ORIGIN) when Bouncer
+ * sign-in is enabled, normalized to `scheme://host[:port]` without trailing
+ * slash. Empty when Bouncer is not enabled or BOUNCER_ORIGIN is invalid.
+ */
+export function canonicalBouncerOrigin(env: BouncerEnv): string {
+	if (!isBouncerEnabled(env)) return "";
+	const raw = (env.BOUNCER_ORIGIN ?? "").trim();
+	try {
+		const u = new URL(raw);
+		if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+		return u.origin;
+	} catch {
+		return "";
+	}
+}
+
 function bouncerAdmins(env: BouncerEnv): string[] {
 	return (env.BOUNCER_ADMINS ?? "")
 		.split(",")

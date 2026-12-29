@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/url"
+	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -14,12 +15,15 @@ import (
 // cockpit is the controller's UI, which has a page for each session,
 // workspace, command, node, memory, question and board message. Every such object a
 // command prints carries its page's URL (cockpit_url), made here from the
-// address the CLI calls the controller at: the controller does not know the
-// name it is reached by.
+// canonical origin the controller reports (Hotbed-Origin) when available, else
+// the address the CLI called it at (#20754).
 type cockpit struct {
-	// base is "http://HOST:PORT"; empty when the command calls no
-	// controller, and then nothing has a page.
+	// base is "http://HOST:PORT" or "https://..."; empty when the command calls
+	// no controller, and then nothing has a page.
 	base string
+	// override holds the canonical origin learned from the controller's
+	// Hotbed-Origin response header (shared across shallow copies of cockpit/deps).
+	override *atomic.Pointer[string]
 }
 
 func newCockpit(controllerAddr string) (cockpit, error) {
@@ -27,11 +31,34 @@ func newCockpit(controllerAddr string) (cockpit, error) {
 	if err != nil {
 		return cockpit{}, err
 	}
-	return cockpit{base: base}, nil
+	return cockpit{base: base, override: new(atomic.Pointer[string])}, nil
+}
+
+// setCanonicalBase records the controller's canonical public origin from
+// Hotbed-Origin so subsequently formatted cockpit URLs use it instead of a
+// legacy *.workers.dev address.
+func (c cockpit) setCanonicalBase(origin string) {
+	if c.override == nil || origin == "" {
+		return
+	}
+	base, err := api.ControllerBaseURL(origin)
+	if err != nil || base == "" {
+		return
+	}
+	c.override.Store(&base)
+}
+
+func (c cockpit) origin() string {
+	if c.override != nil {
+		if p := c.override.Load(); p != nil && *p != "" {
+			return *p
+		}
+	}
+	return c.base
 }
 
 // home is the cockpit's front page.
-func (c cockpit) home() string { return c.base + "/" }
+func (c cockpit) home() string { return c.origin() + "/" }
 
 func (c cockpit) session(id string) string   { return c.page("sessions", id) }
 func (c cockpit) workspace(id string) string { return c.page("workspaces", id) }
@@ -41,10 +68,11 @@ func (c cockpit) node(hostname string) string {
 }
 
 func (c cockpit) page(kind, id string) string {
-	if c.base == "" || id == "" {
+	base := c.origin()
+	if base == "" || id == "" {
 		return ""
 	}
-	return c.base + "/" + kind + "/" + url.PathEscape(id)
+	return base + "/" + kind + "/" + url.PathEscape(id)
 }
 
 // pages is, for each message that has a cockpit_url, the kind of page it
@@ -95,7 +123,7 @@ func (c cockpit) pageOf(m protoreflect.Message) (page string, ok bool) {
 // fill sets cockpit_url on every message in data that has one, when data is
 // a protobuf message; other data makes its own URLs.
 func (c cockpit) fill(data any) {
-	if m, ok := data.(proto.Message); ok && c.base != "" {
+	if m, ok := data.(proto.Message); ok && c.origin() != "" {
 		c.fillMessage(m.ProtoReflect())
 	}
 }

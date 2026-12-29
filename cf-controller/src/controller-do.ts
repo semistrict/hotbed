@@ -13,10 +13,12 @@ import {
 	authenticateRequest,
 	INTERNAL_DEFAULT_DO_HEADER,
 	INTERNAL_ORG_HEADER,
+	INTERNAL_ORIGIN_HEADER,
 	isOrgAdminCaller,
 	type AuthEnv,
 	type CallerIdentity,
 } from "./auth.ts";
+import { canonicalBouncerOrigin } from "./bouncer.ts";
 import { BuildDistributor, type BuildsEnv } from "./builds.ts";
 import { CommandStoreClient, type CommandDO } from "./command-do.ts";
 import { WorkerStoreClient, type WorkerDO } from "./worker-do.ts";
@@ -1686,15 +1688,19 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 					"Hotbed-Build": String(this.builds.currentBuildNumber()),
 				});
 			}
-			const origin = url.origin;
+			const bouncerOrigin =
+				(request.headers.get(INTERNAL_ORIGIN_HEADER) ?? "").trim() ||
+				canonicalBouncerOrigin(this.env);
+			const origin = bouncerOrigin || url.origin;
 			if (!this.cachedPublicOrigin) {
 				this.cachedPublicOrigin = this.store.meta.get("public_origin") ?? "";
 			}
 			const curOrigin = this.cachedPublicOrigin;
-			const isWorkersDev = url.hostname.endsWith(".workers.dev");
+			const isWorkersDev = !bouncerOrigin && url.hostname.endsWith(".workers.dev");
 			if (
-				(url.protocol === "https:" || url.protocol === "http:") &&
-				!url.hostname.endsWith(".internal") &&
+				(bouncerOrigin ||
+					((url.protocol === "https:" || url.protocol === "http:") &&
+						!url.hostname.endsWith(".internal"))) &&
 				curOrigin !== origin &&
 				!(isWorkersDev && curOrigin !== "" && !curOrigin.endsWith(".workers.dev"))
 			) {
@@ -1703,7 +1709,12 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			}
 			const rpcStart = Date.now();
 			const tunnel = this.tunnel;
-			const rpcPromise = this.dispatcher.handle(request, caller, this.builds.currentBuildNumber());
+			const rpcPromise = this.dispatcher.handle(
+				request,
+				caller,
+				this.builds.currentBuildNumber(),
+				bouncerOrigin,
+			);
 			let res: Response;
 			if (tunnel instanceof MortalTunnelClient) {
 				rpcPromise.catch(() => {});

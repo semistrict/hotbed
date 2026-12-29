@@ -103,13 +103,15 @@ func tryControllerClients(d deps) (clients, cockpit, bool, error) {
 		}
 		return clients{}, cockpit{}, false, err
 	}
-	cc := controllerClient{}
-	cc.callController(addr, d)
-	cl, err := cc.clients(d.http)
+	cp, err := newCockpit(addr)
 	if err != nil {
 		return clients{}, cockpit{}, false, err
 	}
-	cp, err := newCockpit(addr)
+	d.cockpit = cp
+	d = watchBuild(d, nil)
+	cc := controllerClient{}
+	cc.callController(addr, d)
+	cl, err := cc.clients(d.http)
 	if err != nil {
 		return clients{}, cockpit{}, false, err
 	}
