@@ -81,6 +81,8 @@ type falsimExploreCmd struct {
 	Minimize         bool     `help:"Minimize discovered failure reproducers."`
 	StrictProperties bool     `help:"Fail on unmet property checks."`
 	RecordFailure    bool     `help:"Record keyframes/logs for failing branches."`
+	SchedFuzzPPM     *uint32  `name:"sched-fuzz-ppm" help:"Deterministic guest kernel scheduler perturbation rate in ppm (0..=1000000)."`
+	TriggerProbe     []string `name:"trigger-probe" help:"Watched probe/syscall name triggering targeted fault forks (repeatable)."`
 	KnownProbesFile  string   `help:"Path to JSON array of pre-extracted guest probe names."`
 	ReportHTML       string   `name:"report-html" help:"Request and download report.html to this path."`
 	ReproOut         string   `help:"Request and download repro.json to this path."`
@@ -277,6 +279,12 @@ func (c *falsimExploreCmd) executeFalsimRun(ctx context.Context, d deps, kind st
 	}
 	if c.RecordFailure {
 		opts["record_failure"] = true
+	}
+	if c.SchedFuzzPPM != nil && *c.SchedFuzzPPM > 0 {
+		opts["sched_fuzz_ppm"] = *c.SchedFuzzPPM
+	}
+	if len(c.TriggerProbe) > 0 {
+		opts["trigger_probes"] = slices.Clone(c.TriggerProbe)
 	}
 
 	knownProbes := slices.Clone(c.KnownProbes)

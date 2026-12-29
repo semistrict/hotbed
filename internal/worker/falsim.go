@@ -1413,6 +1413,8 @@ type falsimDiskFaults struct {
 	PartialFlushOnCrashPPM uint32 `json:"partial_flush_on_crash_ppm"`
 	TornWriteOnCrashPPM    uint32 `json:"torn_write_on_crash_ppm"`
 	IOErrorPPM             uint32 `json:"io_error_ppm"`
+	ArmAfterMount          bool   `json:"arm_after_mount"`
+	FailWritesOnly         bool   `json:"fail_writes_only"`
 }
 
 type falsimExploreOptions struct {
@@ -1439,12 +1441,14 @@ type falsimExploreOptions struct {
 	JitterMs                 *int64            `json:"jitter_ms"`
 	JitterUs                 *int64            `json:"jitter_us"`
 	DiskFaults               *falsimDiskFaults `json:"disk_faults"`
+	TriggerProbes            []string          `json:"trigger_probes"`
 	All                      bool              `json:"all"`
 	MaxFailureGroups         *int              `json:"max_failure_groups"`
 	AbortOnSystematicFailure *bool             `json:"abort_on_systematic_failure"`
 	StrictProperties         bool              `json:"strict_properties"`
 	EdgePausePPM             *int              `json:"edge_pause_ppm"`
 	EdgePauseMode            string            `json:"edge_pause_mode"`
+	SchedFuzzPPM             *uint32           `json:"sched_fuzz_ppm"`
 	RecordFailure            bool              `json:"record_failure"`
 	RecordMaxGroups          *int              `json:"record_max_groups"`
 	Minimize                 bool              `json:"minimize"`
@@ -1585,6 +1589,17 @@ func buildFalsimArgv(kind, specPath, optionsJSON string, p falsimArgPaths) ([]st
 		if df.IOErrorPPM > 0 {
 			argv = append(argv, "--disk-io-error-ppm", strconv.FormatUint(uint64(df.IOErrorPPM), 10))
 		}
+		if df.ArmAfterMount {
+			argv = append(argv, "--disk-arm-after-mount")
+		}
+		if df.FailWritesOnly {
+			argv = append(argv, "--disk-fail-writes-only")
+		}
+	}
+	for _, tp := range opt.TriggerProbes {
+		if tp = strings.TrimSpace(tp); tp != "" {
+			argv = append(argv, "--trigger-probe", tp)
+		}
 	}
 	jobs := 0
 	if opt.Jobs != nil && *opt.Jobs > 0 {
@@ -1618,6 +1633,9 @@ func buildFalsimArgv(kind, specPath, optionsJSON string, p falsimArgPaths) ([]st
 		if opt.EdgePauseMode != "" {
 			argv = append(argv, "--edge-pause-mode", opt.EdgePauseMode)
 		}
+	}
+	if opt.SchedFuzzPPM != nil && *opt.SchedFuzzPPM > 0 {
+		argv = append(argv, "--sched-fuzz-ppm", strconv.FormatUint(uint64(*opt.SchedFuzzPPM), 10))
 	}
 	if opt.RecordFailure {
 		argv = append(argv, "--record-failure")
@@ -1903,8 +1921,10 @@ func extractFalsimReportSummary(raw []byte) string {
 	keys := []string{
 		"name", "mode", "workers", "total_branches", "passed", "failed",
 		"elapsed_ms", "branches_per_sec", "avg_rewind_ms", "features",
-		"points", "syscall_features", "buggify_sites", "aborted_reason",
-		"failure_groups", "recorded_run_id",
+		"points", "syscall_features", "buggify_sites",
+		"state_features", "cross_node_state_pairs", "sched_fuzz_events",
+		"max_probes", "max_probes_sum",
+		"aborted_reason", "failure_groups", "recorded_run_id",
 		"verdict", "seed", "schedule", "virtual_ms", "wall_ms",
 		"properties", "unmet_properties", "properties_failed",
 		"reproduced", "cluster_ns", "failure_reasons", "error",

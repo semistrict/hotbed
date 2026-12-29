@@ -5,13 +5,14 @@
 #
 # Usage:
 #   scripts/release-falsim-local.sh --tarball falsim-x86_64-linux.tar.gz --tag falsim-v0.1.0 [--apply]
-#   scripts/release-falsim-local.sh --repo ~/src/falsim [--tag falsim-<short8>] [--apply]
+#   scripts/release-falsim-local.sh --repo ~/src/falsim [--ref origin/main] [--tag falsim-<short8>] [--apply]
 set -euo pipefail
 
 HOTBED_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UPLOAD_SCRIPT="${HOTBED_ROOT}/scripts/upload-artifact.sh"
 
 REPO=""
+REF=""
 TARBALL=""
 TAG=""
 ARCH="amd64"
@@ -20,6 +21,7 @@ APPLY_CONFIG=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) REPO="${2:?}"; shift 2 ;;
+    --ref) REF="${2:?}"; shift 2 ;;
     --tarball) TARBALL="${2:?}"; shift 2 ;;
     --tag) TAG="${2:?}"; shift 2 ;;
     --arch) ARCH="${2:?}"; shift 2 ;;
@@ -38,7 +40,14 @@ sha256_file() {
 }
 
 OUT_DIR="$(mktemp -d)"
-trap 'rm -rf "$OUT_DIR"' EXIT
+TEMP_WT=""
+cleanup() {
+  if [[ -n "$TEMP_WT" && -d "$TEMP_WT" ]]; then
+    git -C "$REPO" worktree remove --force "$TEMP_WT" >/dev/null 2>&1 || rm -rf "$TEMP_WT"
+  fi
+  rm -rf "$OUT_DIR"
+}
+trap cleanup EXIT
 
 if [[ -n "$TARBALL" ]]; then
   [[ -f "$TARBALL" ]] || { echo "tarball not found: $TARBALL" >&2; exit 1; }
@@ -66,15 +75,24 @@ if [[ -n "$TARBALL" ]]; then
   TAG="${TAG:-falsim-$(sha256_file "$OUT_DIR/falsim-linux-${ARCH}" | cut -c1-8)}"
 elif [[ -n "$REPO" ]]; then
   [[ -d "$REPO/.git" || -f "$REPO/.git" ]] || { echo "not a git checkout: $REPO" >&2; exit 1; }
-  SHA="$(git -C "$REPO" rev-parse HEAD)"
+  BUILD_DIR="$REPO"
+  if [[ -n "$REF" ]]; then
+    SHA="$(git -C "$REPO" rev-parse "${REF}^{commit}")"
+    TEMP_WT="${OUT_DIR}/src-wt"
+    git -C "$REPO" worktree add --detach "$TEMP_WT" "$SHA" >/dev/null
+    BUILD_DIR="$TEMP_WT"
+  else
+    SHA="$(git -C "$REPO" rev-parse HEAD)"
+  fi
   TAG="${TAG:-falsim-${SHA:0:8}}"
-  echo "==> Building falsim (${ARCH}) on hotbed from ${REPO} (${SHA:0:12})..."
+  echo "==> Building falsim (${ARCH}) on hotbed from ${BUILD_DIR} (${SHA:0:12})..."
   (
-    cd "$REPO"
+    cd "$BUILD_DIR"
     unset T3CODE_THREAD_ID HOTBED_SESSION
     SESS="$(hotbed session start -p falsim --json | jq -r '.data.session // .data.id // empty')"
     trap '[[ -n "${SESS:-}" ]] && hotbed session end -s "$SESS" >/dev/null 2>&1 || true' EXIT
-    hotbed run -s "$SESS" --kind build --arch "$ARCH" --mem 16G --wait 0 --soft-limit 60m -- bash -euo pipefail -c '
+    hotbed run -s "$SESS" --kind build --arch "$ARCH" --mem 16G --wait 0 --soft-limit 60m \
+      --description "Build falsim binary, kernel, and initrd for ${TAG} (${ARCH})" -- bash -euo pipefail -c '
       mkdir -p .local-release-out
       cargo build --release --locked --bin falsim
       cp target/release/falsim .local-release-out/falsim-linux-'"$ARCH"'

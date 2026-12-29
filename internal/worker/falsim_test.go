@@ -819,3 +819,144 @@ func TestFalsimL0CPUCheckGatesCapabilityAndAdmission(t *testing.T) {
 		t.Fatalf("permCalls = %d, want 2 (retried after transient EPERM, then cached)", permCalls)
 	}
 }
+
+func TestFalsimBridgePR39To43OptionsSpecAndSummary(t *testing.T) {
+	// 1. Explore argv forwards PR #39/#43 options: sched_fuzz_ppm, trigger_probes,
+	//    and disk_faults.{arm_after_mount,fail_writes_only}.
+	optsJSON := `{
+		"mode": "guided",
+		"branches": 200,
+		"nemesis_enabled": true,
+		"sched_fuzz_ppm": 2500,
+		"trigger_probes": ["wal_recover", "syscall:rename"],
+		"disk_faults": {
+			"io_error_ppm": 1000,
+			"arm_after_mount": true,
+			"fail_writes_only": true
+		}
+	}`
+	argv, err := buildFalsimArgv("explore", "/tmp/spec.json", optsJSON, falsimArgPaths{
+		reportOut: "/tmp/report.json",
+	})
+	if err != nil {
+		t.Fatalf("buildFalsimArgv: %v", err)
+	}
+	joined := strings.Join(argv, " ")
+	for _, want := range []string{
+		"--sched-fuzz-ppm 2500",
+		"--trigger-probe wal_recover",
+		"--trigger-probe syscall:rename",
+		"--disk-io-error-ppm 1000",
+		"--disk-arm-after-mount",
+		"--disk-fail-writes-only",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("explore argv %q missing %q", joined, want)
+		}
+	}
+
+	// 2. prepareFalsimSpecAndNBD preserves PR #39/#41/#43 spec fields
+	//    (spec.sched_fuzz_ppm, spec.nemesis.{replace_prob_ppm,disk_stall_*,disk_error_*})
+	//    and resolves mixed-version per-node rootfs snapshots onto distinct NBD sockets.
+	eng := &Engine{
+		cfg: EngineConfig{
+			Dir:                 t.TempDir(),
+			FalsimVersionReader: &fakeFalsimVersionReader{data: make([]byte, 4096)},
+		},
+	}
+	specJSON := `{
+		"name": "mixed-version-test",
+		"sched_fuzz_ppm": 1500,
+		"nemesis": {
+			"replace_prob_ppm": 50000,
+			"disk_stall_prob_ppm": 20000,
+			"max_disk_stall_ms": 250,
+			"disk_error_prob_ppm": 10000,
+			"max_disk_error_ms": 100,
+			"disk_error_io_ppm": 500000
+		},
+		"nodes": [
+			{"name": "n1", "root": "cladefs-snap://fsnap-old"},
+			{"name": "n2", "root": "cladefs-snap://fsnap-new"}
+		]
+	}`
+	resolved := []*pb.ResolvedFalsimRootfs{
+		{
+			RootRef:  "cladefs-snap://fsnap-old",
+			RootHash: "sha256:oldhash",
+			Cell:     &pb.CladefsCell{Tenant: 0, Cell: 10, Version: 1},
+		},
+		{
+			RootRef:  "cladefs-snap://fsnap-new",
+			RootHash: "sha256:newhash",
+			Cell:     &pb.CladefsCell{Tenant: 0, Cell: 20, Version: 2},
+		},
+	}
+	rewritten, servers, _, err := eng.prepareFalsimSpecAndNBD(t.Context(), specJSON, resolved, t.TempDir())
+	if err != nil {
+		t.Fatalf("prepareFalsimSpecAndNBD: %v", err)
+	}
+	defer func() {
+		for _, s := range servers {
+			_ = s.Close()
+		}
+	}()
+	if len(servers) != 2 {
+		t.Fatalf("len(servers) = %d, want 2 (distinct per-node mixed-version NBD servers)", len(servers))
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rewritten, &parsed); err != nil {
+		t.Fatalf("unmarshal rewritten spec: %v", err)
+	}
+	if parsed["sched_fuzz_ppm"] != float64(1500) {
+		t.Fatalf("spec.sched_fuzz_ppm = %v, want 1500", parsed["sched_fuzz_ppm"])
+	}
+	nem, _ := parsed["nemesis"].(map[string]any)
+	for k, want := range map[string]float64{
+		"replace_prob_ppm":    50000,
+		"disk_stall_prob_ppm": 20000,
+		"max_disk_stall_ms":   250,
+		"disk_error_prob_ppm": 10000,
+		"max_disk_error_ms":   100,
+		"disk_error_io_ppm":   500000,
+	} {
+		if nem[k] != want {
+			t.Fatalf("spec.nemesis.%s = %v, want %v", k, nem[k], want)
+		}
+	}
+	nodes, _ := parsed["nodes"].([]any)
+	r0 := nodes[0].(map[string]any)["root"].(string)
+	r1 := nodes[1].(map[string]any)["root"].(string)
+	if !strings.HasPrefix(r0, "nbd+unix://") || !strings.HasPrefix(r1, "nbd+unix://") || r0 == r1 {
+		t.Fatalf("expected distinct nbd+unix:// sockets for mixed-version nodes, got %q and %q", r0, r1)
+	}
+
+	// 3. extractFalsimReportSummary preserves state_features, cross_node_state_pairs,
+	//    sched_fuzz_events, max_probes, and max_probes_sum.
+	rawReport := []byte(`{
+		"name": "mixed-version-test",
+		"mode": "guided",
+		"total_branches": 100,
+		"passed": 100,
+		"failed": 0,
+		"state_features": 42,
+		"cross_node_state_pairs": 17,
+		"sched_fuzz_events": 312,
+		"max_probes": {"commit_idx": 99},
+		"max_probes_sum": {"commit_idx": 4500}
+	}`)
+	sumJSON := extractFalsimReportSummary(rawReport)
+	var sum map[string]any
+	if err := json.Unmarshal([]byte(sumJSON), &sum); err != nil {
+		t.Fatalf("unmarshal summary %q: %v", sumJSON, err)
+	}
+	if sum["state_features"] != float64(42) || sum["cross_node_state_pairs"] != float64(17) || sum["sched_fuzz_events"] != float64(312) {
+		t.Fatalf("unexpected PR #39/#40 summary fields: %+v", sum)
+	}
+	if mp, _ := sum["max_probes"].(map[string]any); mp["commit_idx"] != float64(99) {
+		t.Fatalf("max_probes = %v, want {commit_idx:99}", sum["max_probes"])
+	}
+	if mps, _ := sum["max_probes_sum"].(map[string]any); mps["commit_idx"] != float64(4500) {
+		t.Fatalf("max_probes_sum = %v, want {commit_idx:4500}", sum["max_probes_sum"])
+	}
+}
