@@ -35,6 +35,7 @@ export interface StoredRootfsRecord {
 	imageFormat: string;
 	sizeMib: number;
 	files: StoredRootfsEntry[];
+	manifestR2Key: string;
 }
 
 export interface StoredFalsimRunMeta {
@@ -155,10 +156,15 @@ export class FalsimStore {
 			.get();
 		if (!row) return null;
 		let files: StoredRootfsEntry[] = [];
-		try {
-			files = JSON.parse(row.manifestJson) as StoredRootfsEntry[];
-		} catch {
-			files = [];
+		let manifestR2Key = "";
+		if (row.manifestJson.startsWith("r2:")) {
+			manifestR2Key = row.manifestJson.slice(3);
+		} else {
+			try {
+				files = JSON.parse(row.manifestJson) as StoredRootfsEntry[];
+			} catch {
+				files = [];
+			}
 		}
 		return {
 			snapshot: rowToRootfsSnapshot(row),
@@ -166,6 +172,7 @@ export class FalsimStore {
 			imageFormat: row.imageFormat || "ext4",
 			sizeMib: row.sizeMib || 512,
 			files,
+			manifestR2Key,
 		};
 	}
 
@@ -185,10 +192,15 @@ export class FalsimStore {
 			.get();
 		if (!row) return null;
 		let files: StoredRootfsEntry[] = [];
-		try {
-			files = JSON.parse(row.manifestJson) as StoredRootfsEntry[];
-		} catch {
-			files = [];
+		let manifestR2Key = "";
+		if (row.manifestJson.startsWith("r2:")) {
+			manifestR2Key = row.manifestJson.slice(3);
+		} else {
+			try {
+				files = JSON.parse(row.manifestJson) as StoredRootfsEntry[];
+			} catch {
+				files = [];
+			}
 		}
 		return {
 			snapshot: rowToRootfsSnapshot(row),
@@ -196,6 +208,7 @@ export class FalsimStore {
 			imageFormat: row.imageFormat || "ext4",
 			sizeMib: row.sizeMib || 512,
 			files,
+			manifestR2Key,
 		};
 	}
 
@@ -226,10 +239,14 @@ export class FalsimStore {
 		rootHash: string;
 		manifestSha256: string;
 		files: StoredRootfsEntry[];
+		manifestR2Key?: string;
 		baseSnapshotId: string;
 		createdAt: number;
 		createdBy: string;
 	}): FalsimRootfsSnapshot {
+		const manifestColumn = input.manifestR2Key
+			? `r2:${input.manifestR2Key}`
+			: JSON.stringify(input.files);
 		this.sql.db
 			.insert(falsimRootfsSnapshots)
 			.values({
@@ -244,7 +261,7 @@ export class FalsimStore {
 				imageFormat: input.imageFormat || "ext4",
 				rootHash: input.rootHash,
 				manifestSha256: input.manifestSha256,
-				manifestJson: JSON.stringify(input.files),
+				manifestJson: manifestColumn,
 				baseSnapshotId: input.baseSnapshotId,
 				fileCount: input.files.length,
 				createdAt: input.createdAt,
@@ -434,7 +451,7 @@ export class FalsimStore {
 						shardCount: s.shardCount,
 						nodeId: s.nodeId,
 						hostname: s.hostname,
-						state: "running",
+						state: "dispatching",
 						startedAt: input.createdAt,
 					})
 					.run();

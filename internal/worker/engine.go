@@ -24,6 +24,7 @@ import (
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cfauth"
 	"github.com/semistrict/hotbed/internal/cicache"
+	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/cladefsconf"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/cmdprogress"
@@ -376,13 +377,16 @@ type Engine struct {
 	baseDemands map[baseDemandKey]*baseDemand
 	// Managed L0 falsim artifacts, active shards/merges/rootfs ops, and bounded
 	// terminal status cache, guarded by mu.
-	falsimArt         falsimArtifacts
-	falsimShards      map[string]*falsimShardState
-	falsimDone        map[string]*pb.WorkerFalsimShardStatus
-	falsimDoneOrder   []string
-	falsimMerges      int
-	falsimRootfsOps   int
-	falsimAuxMemBytes int64
+	falsimArt            falsimArtifacts
+	falsimShards         map[string]*falsimShardState
+	falsimDone           map[string]*pb.WorkerFalsimShardStatus
+	falsimDoneOrder      []string
+	falsimMerges         int
+	falsimRootfsOps      int
+	falsimAuxMemBytes    int64
+	falsimReadVerStore   *cladefs.Store
+	falsimReadVerOK      bool
+	falsimReadVerProbing bool
 	// resumed is the base builds the last restart left running, which
 	// NewEngine carries on once the engine is up.
 	resumed []resumedBaseBuild

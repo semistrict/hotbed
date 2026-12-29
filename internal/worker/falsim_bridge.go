@@ -339,6 +339,19 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 		}
 	}
 
+	wantReportHTML := body.WantReportHTML
+	wantRepro := body.WantRepro
+	if len(body.Options) > 0 {
+		var optFlags struct {
+			WantReportHTML bool `json:"want_report_html"`
+			WantRepro      bool `json:"want_repro"`
+		}
+		if json.Unmarshal(body.Options, &optFlags) == nil {
+			wantReportHTML = wantReportHTML || optFlags.WantReportHTML
+			wantRepro = wantRepro || optFlags.WantRepro
+		}
+	}
+
 	run, err := e.cfg.FalsimClient.StartFalsimRun(r.Context(), &pb.StartFalsimRunRequest{
 		Project:        project,
 		SessionId:      sessionID,
@@ -353,8 +366,8 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 		Cpus:           body.CPUs,
 		TimeoutSeconds: body.TimeoutSeconds,
 		Override:       override,
-		WantReportHtml: body.WantReportHTML,
-		WantRepro:      body.WantRepro,
+		WantReportHtml: wantReportHTML,
+		WantRepro:      wantRepro,
 	})
 	if err != nil {
 		writeBridgeErr(w, http.StatusBadGateway, err.Error())
@@ -428,17 +441,32 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 			case "completed":
 				artMap := make(map[string]string, len(cur.GetArtifacts()))
 				hasReportArtifact := false
+				addArt := func(name string) {
+					rel := fmt.Sprintf("runs/%s/artifacts/%s", cur.GetId(), name)
+					if _, exists := artMap[name]; !exists {
+						artMap[name] = rel
+					}
+					// Expose normalized SDK keys alongside exact filenames (e.g. report_html, repro_json).
+					switch name {
+					case "report.json":
+						artMap["report_json"] = rel
+					case "report.html":
+						artMap["report_html"] = rel
+					case "repro.json":
+						artMap["repro_json"] = rel
+					case "recordings.tar.zst":
+						artMap["recordings"] = rel
+					}
+				}
 				for _, a := range cur.GetArtifacts() {
-					artMap[a.GetName()] = fmt.Sprintf("runs/%s/artifacts/%s", cur.GetId(), a.GetName())
+					addArt(a.GetName())
 					if a.GetName() == "report.json" {
 						hasReportArtifact = true
 					}
 				}
 				for _, s := range cur.GetShards() {
 					for _, a := range s.GetArtifacts() {
-						if _, exists := artMap[a.GetName()]; !exists {
-							artMap[a.GetName()] = fmt.Sprintf("runs/%s/artifacts/%s", cur.GetId(), a.GetName())
-						}
+						addArt(a.GetName())
 					}
 				}
 				var reportRaw json.RawMessage

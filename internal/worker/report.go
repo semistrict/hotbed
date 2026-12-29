@@ -53,10 +53,16 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 			h.Resources.Capabilities = append(h.Resources.Capabilities, CapFalsimL0)
 		}
 		h.Resources.FalsimVersion = e.falsimVersionLocked()
+		if e.falsimSnapReadReadyLocked() && !slices.Contains(h.Resources.Capabilities, CapFalsimSnapRead) {
+			h.Resources.Capabilities = append(h.Resources.Capabilities, CapFalsimSnapRead)
+		}
 	}
 	if h.Resources != nil && e.falsimRootfsReadyLocked() {
 		if !slices.Contains(h.Resources.Capabilities, CapFalsimRootfs) {
 			h.Resources.Capabilities = append(h.Resources.Capabilities, CapFalsimRootfs)
+		}
+		if e.falsimRootfsIncrReadyLocked() && !slices.Contains(h.Resources.Capabilities, CapFalsimRootfsIncr) {
+			h.Resources.Capabilities = append(h.Resources.Capabilities, CapFalsimRootfsIncr)
 		}
 	}
 	if e.objectStore != nil {

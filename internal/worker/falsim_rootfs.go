@@ -27,6 +27,7 @@ const (
 	maxFalsimRootfsMiB            = 8192
 	maxFalsimRootfsPayloadBytes   = 2 << 30
 	rootfsHelperDiskTag           = "rootfs"
+	rootfsStagingMemReserveBytes  = 256 << 20
 	rootfsHelperMemReserveBytes   = 1 << 30
 	rootfsCleanupTimeout          = 30 * time.Second
 )
@@ -58,10 +59,24 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 	}
 
 	e.mu.Lock()
+	if e.closing || e.restarting || e.systemUpgrading {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeWorkerUnreachable, "worker is draining or upgrading")
+	}
+	if e.cfg.FalsimRootfsBuilder == nil {
+		if err := e.checkFalsimAdmissionLocked(rootfsStagingMemReserveBytes); err != nil {
+			e.mu.Unlock()
+			return nil, err
+		}
+		e.falsimAuxMemBytes += rootfsStagingMemReserveBytes
+	}
 	e.falsimRootfsOps++
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
+		if e.cfg.FalsimRootfsBuilder == nil {
+			e.falsimAuxMemBytes = max(int64(0), e.falsimAuxMemBytes-rootfsStagingMemReserveBytes)
+		}
 		e.falsimRootfsOps--
 		e.mu.Unlock()
 	}()

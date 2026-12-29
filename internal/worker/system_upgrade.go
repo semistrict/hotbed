@@ -693,23 +693,39 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 			_ = artifacts.SaveActiveKernel(arch, stagedKernel)
 			res.KernelUpdated = true
 		}
-		if falsimChanged {
-			if err := installFn(stagedFalsim, falsimBin, res.FalsimSha256, 0o755); err != nil {
-				return fmt.Errorf("install falsim to %s: %w", falsimBin, err)
-			}
-			_ = artifacts.SaveActivePath(artifactFalsim, arch, stagedFalsim)
-			res.FalsimUpdated = true
-		}
-		if falsimKernelChanged {
-			_ = artifacts.SaveActivePath(artifactFalsimKernel, arch, stagedFalsimKernel)
-			res.FalsimKernelUpdated = true
-		}
-		if falsimInitrdChanged {
-			_ = artifacts.SaveActivePath(artifactFalsimInitrd, arch, stagedFalsimInitrd)
-			res.FalsimInitrdUpdated = true
-		}
 		if falsimChanged || falsimKernelChanged || falsimInitrdChanged {
-			e.setManagedFalsimArtifacts(stagedFalsim, stagedFalsimKernel, stagedFalsimInitrd, res.FalsimVersion)
+			if falsimChanged {
+				if err := installFn(stagedFalsim, falsimBin, res.FalsimSha256, 0o755); err != nil {
+					return fmt.Errorf("install falsim to %s: %w", falsimBin, err)
+				}
+				res.FalsimUpdated = true
+			}
+			if falsimKernelChanged {
+				res.FalsimKernelUpdated = true
+			}
+			if falsimInitrdChanged {
+				res.FalsimInitrdUpdated = true
+			}
+			if stagedFalsim != "" && stagedFalsimKernel != "" && stagedFalsimInitrd != "" {
+				if err := artifacts.SaveActiveFalsimBundle(arch, FalsimActiveBundle{
+					Bin:     stagedFalsim,
+					Kernel:  stagedFalsimKernel,
+					Initrd:  stagedFalsimInitrd,
+					Version: res.FalsimVersion,
+				}); err != nil {
+					return fmt.Errorf("persist active falsim bundle: %w", err)
+				}
+				e.setManagedFalsimArtifacts(stagedFalsim, stagedFalsimKernel, stagedFalsimInitrd, res.FalsimVersion)
+			} else {
+				_ = artifacts.ClearActiveFalsimBundle(arch)
+				e.clearManagedFalsimArtifacts()
+			}
+		} else if req.GetFalsim() == nil && req.GetFalsimKernel() == nil && req.GetFalsimInitrd() == nil && !stopOnly {
+			// If explicit upgrade was sent with all falsim pins cleared, withdraw readiness.
+			if artifacts != nil && artifacts.LoadActiveFalsimBundle(arch).Bin != "" {
+				_ = artifacts.ClearActiveFalsimBundle(arch)
+				e.clearManagedFalsimArtifacts()
+			}
 		}
 		if tomlChanged {
 			if _, err := syncCladefsTOML(cladefsTOML, true); err != nil {
@@ -831,6 +847,10 @@ func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, s
 			res.ReleasedWorkspaces++
 		}
 	}
+
+	// Drain active L0 Falsim shards (NBD ReadVersion users), merges, and rootfs
+	// helper VMs before tearing down cladefsd so snapshot I/O is never severed mid-flight.
+	e.drainFalsimWork(ctx)
 
 	// Stop any remaining VMs (e.g., base provisioning VMs) and detach remaining
 	// FUSE mounts + close cladefsd gRPC clients before stopping/restarting cladefsd.

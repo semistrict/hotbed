@@ -5,7 +5,7 @@ import { stripInternalAuthHeaders } from "./auth.ts";
 import { canonicalBouncerOrigin } from "./bouncer.ts";
 import { servePublicBuildAsset } from "./builds.ts";
 import { handleCIArtifactRoute, handleCICacheRoute } from "./ci-artifacts-route.ts";
-import { handleFalsimArtifactRoute } from "./falsim-artifacts-route.ts";
+import { handleFalsimArtifactRoute, sweepFalsimStagingObjects } from "./falsim-artifacts-route.ts";
 import { type CellMessage, collectCells, sweepBucket } from "./collector.ts";
 import { CommandDO } from "./command-do.ts";
 import {
@@ -625,6 +625,7 @@ export default {
 			await sweepBucket(env);
 		}
 		await sweepCIObjects(env.GC_BUCKET);
+		await sweepFalsimStagingObjects(env.GC_BUCKET);
 	},
 
 	// The only queue the controller consumes: the sweep's, a cell a message.

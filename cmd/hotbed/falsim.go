@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,7 +36,7 @@ type falsimCmd struct {
 type falsimRootfsCmd struct {
 	Sync    falsimRootfsSyncCmd    `cmd:"" help:"Incrementally sync a rootfs staging directory into an immutable CladeFS snapshot."`
 	Publish falsimRootfsPublishCmd `cmd:"" help:"Publish a raw .ext4 or .erofs rootfs image as an immutable CladeFS snapshot."`
-	Show    falsimRootfsShowCmd    `cmd:"" help:"Resolve a rootfs snapshot by ID or latest (project, name)."`
+	Show    falsimRootfsShowCmd    `cmd:"" aliases:"get" help:"Resolve a rootfs snapshot by ID or latest (project, name)."`
 	Ls      falsimRootfsLsCmd      `cmd:"" aliases:"list" help:"List immutable CladeFS rootfs snapshots."`
 	Rm      falsimRootfsRmCmd      `cmd:"" aliases:"delete" help:"Delete a rootfs snapshot record."`
 }
@@ -592,10 +593,14 @@ func (c *falsimRootfsSyncCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if plan.GetUpToDate() && plan.GetSnapshot() != nil {
 		return plan.GetSnapshot(), nil
 	}
-	tarBytes, err := buildDeltaTar(c.Dir, plan.GetUploadPaths())
+	// Spool delta tar to a temp file so large cold rootfs syncs never buffer
+	// hundreds of MiB in CLI memory, and stream via R2 multipart if > 64 MiB (#8066).
+	tarFile, tarSize, err := buildDeltaTarFile(c.Dir, plan.GetUploadPaths())
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = os.Remove(tarFile) }()
+
 	commitReq := &pb.CommitFalsimRootfsRequest{
 		Project:        c.Project,
 		Name:           c.Name,
@@ -608,16 +613,35 @@ func (c *falsimRootfsSyncCmd) Exec(ctx context.Context, d deps) (any, error) {
 		Node:           c.Node,
 	}
 	const maxInlineTar = 4 << 20
-	if len(tarBytes) > 0 && (len(tarBytes) > maxInlineTar || plan.GetUploadUrl() != "") && plan.GetUploadUrl() != "" {
-		if err := c.uploadStagedRootfsPayload(ctx, d, plan.GetUploadUrl(), plan.GetUploadToken(), bytes.NewReader(tarBytes), int64(len(tarBytes))); err != nil {
-			return nil, err
+	if tarSize > 0 && plan.GetUploadUrl() != "" {
+		tf, oerr := os.Open(tarFile)
+		if oerr != nil {
+			return nil, oerr
+		}
+		uerr := c.uploadStagedRootfsPayload(ctx, d, plan.GetUploadUrl(), plan.GetUploadToken(), tf, tarSize)
+		_ = tf.Close()
+		if uerr != nil {
+			return nil, uerr
 		}
 		commitReq.PayloadUrl = plan.GetUploadUrl()
 		commitReq.PayloadToken = plan.GetUploadToken()
-	} else {
-		commitReq.TarData = tarBytes
+	} else if tarSize > maxInlineTar {
+		return nil, api.Errorf(api.CodeInvalidArgs, "rootfs delta tar (%d bytes) exceeds inline limit and controller provided no upload_url", tarSize)
+	} else if tarSize > 0 {
+		raw, rerr := os.ReadFile(tarFile)
+		if rerr != nil {
+			return nil, rerr
+		}
+		commitReq.TarData = raw
 	}
-	return cl.falsim.CommitFalsimRootfs(ctx, commitReq)
+	// Use d.stream (no 35s response-header timeout) for the potentially multi-minute build/sync RPC (#8069).
+	longCl, err := c.clients(d.stream)
+	if err != nil {
+		return nil, err
+	}
+	commitCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	return longCl.falsim.CommitFalsimRootfs(commitCtx, commitReq)
 }
 
 type falsimRootfsPublishCmd struct {
@@ -694,10 +718,28 @@ func (c *falsimRootfsPublishCmd) Exec(ctx context.Context, d deps) (any, error) 
 		}
 		commitReq.TarData = raw
 	}
-	return cl.falsim.CommitFalsimRootfs(ctx, commitReq)
+	longCl, err := c.clients(d.stream)
+	if err != nil {
+		return nil, err
+	}
+	commitCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	return longCl.falsim.CommitFalsimRootfs(commitCtx, commitReq)
 }
 
+const (
+	cliMultipartThreshold = 64 << 20
+	cliMultipartChunkSize = 32 << 20
+)
+
 func (f controllerClient) uploadStagedRootfsPayload(ctx context.Context, d deps, uploadURL, token string, body io.Reader, contentLength int64) error {
+	hc := d.stream
+	if hc == nil {
+		hc = d.http
+	}
+	if contentLength > cliMultipartThreshold {
+		return uploadStagedMultipart(ctx, hc, uploadURL, token, body)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, body)
 	if err != nil {
 		return err
@@ -707,10 +749,6 @@ func (f controllerClient) uploadStagedRootfsPayload(ctx context.Context, d deps,
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	hc := d.stream
-	if hc == nil {
-		hc = d.http
-	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return err
@@ -719,6 +757,108 @@ func (f controllerClient) uploadStagedRootfsPayload(ctx context.Context, d deps,
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return api.Errorf(api.CodeInternal, "PUT %s: %s (%s)", uploadURL, resp.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+func uploadStagedMultipart(ctx context.Context, hc *http.Client, uploadURL, token string, r io.Reader) error {
+	createReq, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL+"?action=create", nil)
+	if err != nil {
+		return err
+	}
+	createReq.Header.Set("Content-Type", "application/octet-stream")
+	if token != "" {
+		createReq.Header.Set("Authorization", "Bearer "+token)
+	}
+	cResp, err := hc.Do(createReq)
+	if err != nil {
+		return err
+	}
+	var created struct {
+		UploadID string `json:"uploadId"`
+	}
+	decErr := json.NewDecoder(cResp.Body).Decode(&created)
+	_ = cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK || decErr != nil || created.UploadID == "" {
+		return api.Errorf(api.CodeInternal, "create multipart upload %s: status=%s err=%v", uploadURL, cResp.Status, decErr)
+	}
+	abortUpload := func() {
+		aCtx, aCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer aCancel()
+		if req, err := http.NewRequestWithContext(aCtx, http.MethodDelete, uploadURL+"?uploadId="+neturl.QueryEscape(created.UploadID), nil); err == nil {
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			if resp, err := hc.Do(req); err == nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}
+
+	type mpPart struct {
+		PartNumber int    `json:"partNumber"`
+		ETag       string `json:"etag"`
+	}
+	var parts []mpPart
+	buf := make([]byte, cliMultipartChunkSize)
+	for partNum := 1; ; partNum++ {
+		n, rerr := io.ReadFull(r, buf)
+		if n == 0 && rerr == io.EOF {
+			break
+		}
+		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+			abortUpload()
+			return rerr
+		}
+		pURL := fmt.Sprintf("%s?uploadId=%s&partNumber=%d", uploadURL, neturl.QueryEscape(created.UploadID), partNum)
+		pReq, err := http.NewRequestWithContext(ctx, http.MethodPut, pURL, bytes.NewReader(buf[:n]))
+		if err != nil {
+			abortUpload()
+			return err
+		}
+		pReq.ContentLength = int64(n)
+		if token != "" {
+			pReq.Header.Set("Authorization", "Bearer "+token)
+		}
+		pResp, err := hc.Do(pReq)
+		if err != nil {
+			abortUpload()
+			return err
+		}
+		var pr struct {
+			PartNumber int    `json:"partNumber"`
+			ETag       string `json:"etag"`
+		}
+		perr := json.NewDecoder(pResp.Body).Decode(&pr)
+		_ = pResp.Body.Close()
+		if pResp.StatusCode != http.StatusOK || perr != nil || pr.ETag == "" {
+			abortUpload()
+			return api.Errorf(api.CodeInternal, "upload part %d of %s: status=%s err=%v", partNum, uploadURL, pResp.Status, perr)
+		}
+		parts = append(parts, mpPart{PartNumber: pr.PartNumber, ETag: pr.ETag})
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			break
+		}
+	}
+	body, _ := json.Marshal(map[string]any{"parts": parts})
+	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL+"?action=complete&uploadId="+neturl.QueryEscape(created.UploadID), bytes.NewReader(body))
+	if err != nil {
+		abortUpload()
+		return err
+	}
+	compReq.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		compReq.Header.Set("Authorization", "Bearer "+token)
+	}
+	compResp, err := hc.Do(compReq)
+	if err != nil {
+		abortUpload()
+		return err
+	}
+	defer compResp.Body.Close()
+	if compResp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(compResp.Body, 512))
+		return api.Errorf(api.CodeInternal, "complete multipart %s: %s (%s)", uploadURL, compResp.Status, strings.TrimSpace(string(msg)))
 	}
 	return nil
 }
@@ -968,52 +1108,86 @@ func scanRootfsDir(dir string) ([]*pb.FalsimRootfsEntry, error) {
 	return entries, nil
 }
 
-func buildDeltaTar(dir string, paths []string) ([]byte, error) {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
+func buildDeltaTarFile(dir string, paths []string) (string, int64, error) {
+	f, err := os.CreateTemp("", "hotbed-falsim-delta-*.tar")
+	if err != nil {
+		return "", 0, err
+	}
+	tmpPath := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	tw := tar.NewWriter(f)
 	sorted := slices.Clone(paths)
 	sort.Strings(sorted)
 	for _, rel := range sorted {
 		clean := filepath.Clean(rel)
 		if clean == "." || strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
-			return nil, api.Errorf(api.CodeInvalidArgs, "invalid relative path %q in upload plan", rel)
+			_ = tw.Close()
+			_ = f.Close()
+			return "", 0, api.Errorf(api.CodeInvalidArgs, "invalid relative path %q in upload plan", rel)
 		}
 		full := filepath.Join(dir, clean)
 		fi, err := os.Lstat(full)
 		if err != nil {
-			return nil, err
+			_ = tw.Close()
+			_ = f.Close()
+			return "", 0, err
 		}
 		var link string
 		if fi.Mode()&os.ModeSymlink != 0 {
 			link, err = os.Readlink(full)
 			if err != nil {
-				return nil, err
+				_ = tw.Close()
+				_ = f.Close()
+				return "", 0, err
 			}
 		}
 		hdr, err := tar.FileInfoHeader(fi, link)
 		if err != nil {
-			return nil, err
+			_ = tw.Close()
+			_ = f.Close()
+			return "", 0, err
 		}
 		hdr.Name = filepath.ToSlash(clean)
 		hdr.Uid, hdr.Gid = 0, 0
 		hdr.Uname, hdr.Gname = "root", "root"
 		if err := tw.WriteHeader(hdr); err != nil {
-			return nil, err
+			_ = tw.Close()
+			_ = f.Close()
+			return "", 0, err
 		}
 		if fi.Mode().IsRegular() {
-			f, err := os.Open(full)
+			rf, err := os.Open(full)
 			if err != nil {
-				return nil, err
+				_ = tw.Close()
+				_ = f.Close()
+				return "", 0, err
 			}
-			_, cerr := io.Copy(tw, f)
-			_ = f.Close()
+			_, cerr := io.Copy(tw, rf)
+			_ = rf.Close()
 			if cerr != nil {
-				return nil, cerr
+				_ = tw.Close()
+				_ = f.Close()
+				return "", 0, cerr
 			}
 		}
 	}
 	if err := tw.Close(); err != nil {
-		return nil, err
+		_ = f.Close()
+		return "", 0, err
 	}
-	return buf.Bytes(), nil
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return "", 0, err
+	}
+	if err := f.Close(); err != nil {
+		return "", 0, err
+	}
+	ok = true
+	return tmpPath, fi.Size(), nil
 }

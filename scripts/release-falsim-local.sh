@@ -45,8 +45,16 @@ if [[ -n "$TARBALL" ]]; then
   EXTRACT="$OUT_DIR/extract"
   mkdir -p "$EXTRACT"
   tar -xzf "$TARBALL" -C "$EXTRACT"
-  BIN="$(find "$EXTRACT" -type f \( -path '*/libexec/falsim' -o -path '*/bin/falsim' \) | head -n 1)"
-  KERNEL="$(find "$EXTRACT" -type f \( -name vmlinux -o -name Image \) | head -n 1)"
+  # Prefer the actual static executable under libexec/falsim over bin/falsim (which may be a shell launcher).
+  BIN="$(find "$EXTRACT" -type f -path '*/libexec/falsim' | head -n 1)"
+  if [[ -z "$BIN" ]]; then
+    BIN="$(find "$EXTRACT" -type f -path '*/bin/falsim' | head -n 1)"
+  fi
+  if [[ "$ARCH" == "arm64" ]]; then
+    KERNEL="$(find "$EXTRACT" -type f -name Image | head -n 1)"
+  else
+    KERNEL="$(find "$EXTRACT" -type f -name vmlinux | head -n 1)"
+  fi
   INITRD="$(find "$EXTRACT" -type f \( -name initrd -o -name 'initrd.*' \) | head -n 1)"
   [[ -n "$BIN" && -n "$KERNEL" && -n "$INITRD" ]] || {
     echo "tarball missing falsim/kernel/initrd (found bin=$BIN kernel=$KERNEL initrd=$INITRD)" >&2
@@ -76,7 +84,13 @@ substituters = https://cache.nixos.org https://falsim.cachix.org
 extra-trusted-public-keys = falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdKpaCUplkFoDs="
       nix build --no-write-lock-file .#kernel -o .local-release-out/kernel-out
       nix build --no-write-lock-file .#initrd -o .local-release-out/initrd-out
-      cp -fL "$(find -L .local-release-out/kernel-out -type f \( -name vmlinux -o -name Image \) | head -n 1)" .local-release-out/vmlinux-linux-'"$ARCH"'
+      if [[ "'"$ARCH"'" == "arm64" ]]; then
+        KPATH="$(find -L .local-release-out/kernel-out -type f -name Image | head -n 1)"
+      else
+        KPATH="$(find -L .local-release-out/kernel-out -type f -name vmlinux | head -n 1)"
+      fi
+      [[ -n "$KPATH" ]] || { echo "missing kernel image for arch '"$ARCH"'" >&2; exit 1; }
+      cp -fL "$KPATH" .local-release-out/vmlinux-linux-'"$ARCH"'
       cp -fL "$(find -L .local-release-out/initrd-out -type f \( -name initrd -o -name "initrd.*" \) | head -n 1)" .local-release-out/initrd-linux-'"$ARCH"'
     '
     dl_tmp="$(mktemp -d)"

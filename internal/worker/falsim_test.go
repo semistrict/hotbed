@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/nbd"
@@ -252,6 +253,7 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 		cfg: EngineConfig{
 			Dir:                 t.TempDir(),
 			Host:                "baremetal-1",
+			Store:               &fake.Store{Root: t.TempDir()},
 			ControllerURL:       artSrv.URL,
 			FalsimClient:        ctrlClient,
 			FalsimHTTPClient:    artSrv.Client(),
@@ -314,12 +316,24 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 			if !hasRep || !hasHTML || !hasRepro {
 				t.Fatalf("missing uploaded artifacts: report=%v html=%v repro=%v", hasRep, hasHTML, hasRepro)
 			}
-			// Verify private scratch directory was wiped after completion.
+			// Wait briefly for the shard goroutine's deferred cleanup (NBD close,
+			// runDir removal, active map retirement) to finish after finishFalsimShard (#8077).
 			runDir := filepath.Join(eng.cfg.Dir, "falsim-runs", "fsim-abc123-s0")
+			cleanupDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(cleanupDeadline) {
+				eng.mu.Lock()
+				activeShards := len(eng.falsimShards)
+				hold := eng.restartHoldLocked()
+				eng.mu.Unlock()
+				_, statErr := os.Stat(runDir)
+				if activeShards == 0 && hold.none() && os.IsNotExist(statErr) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 			if _, err := os.Stat(runDir); !os.IsNotExist(err) {
 				t.Fatalf("expected runDir %s wiped after completion", runDir)
 			}
-			// Completed shards must be retired from the active map so restarts & auto-upgrades are never blocked (#8033/#8034).
 			eng.mu.Lock()
 			activeShards := len(eng.falsimShards)
 			hold := eng.restartHoldLocked()
@@ -327,10 +341,16 @@ func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
 			if activeShards != 0 || !hold.none() {
 				t.Fatalf("expected completed shard retired from active map; active=%d hold=%+v", activeShards, hold)
 			}
-			// 64-bit seed preservation in extractFalsimReportSummary (#8050).
+			// 64-bit seed preservation and strict validation in extractFalsimReportSummary (#8050, #8072).
 			sum64 := extractFalsimReportSummary([]byte(`{"seed":9007199254740993,"total_branches":1}`))
 			if !strings.Contains(sum64, "9007199254740993") {
 				t.Fatalf("expected exact 64-bit seed in summary, got %q", sum64)
+			}
+			if bad := extractFalsimReportSummary([]byte(`null`)); bad != "" {
+				t.Fatalf("expected empty summary for null JSON, got %q", bad)
+			}
+			if bad := extractFalsimReportSummary([]byte(`{"total_branches":1} trailing`)); bad != "" {
+				t.Fatalf("expected empty summary for trailing garbage, got %q", bad)
 			}
 			return
 		}
@@ -418,8 +438,8 @@ func TestFalsimBridgePlanCommitAndExplore(t *testing.T) {
 		t.Fatalf("commit root_ref = %v", commitBody)
 	}
 
-	// 3. POST /explore (NDJSON stream)
-	expResp, err := srv.Client().Post(srv.URL+"/explore", "application/json", strings.NewReader(`{"spec":{"name":"s","nodes":[{"name":"n1","root":"cladefs-snap://fsnap-test01"}]},"options":{"mode":"guided","branches":10}}`))
+	// 3. POST /explore with SDK-shaped nested options.want_report_html / want_repro (#8073)
+	expResp, err := srv.Client().Post(srv.URL+"/explore", "application/json", strings.NewReader(`{"spec":{"name":"s","nodes":[{"name":"n1","root":"cladefs-snap://fsnap-test01"}]},"options":{"mode":"guided","branches":10,"want_report_html":true,"want_repro":true}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +453,7 @@ func TestFalsimBridgePlanCommitAndExplore(t *testing.T) {
 	if len(lines) < 2 {
 		t.Fatalf("expected >= 2 NDJSON lines (started + result), got %q", rawNDJSON)
 	}
-	if !strings.Contains(lines[0], `"type":"started"`) || !strings.Contains(lines[len(lines)-1], `"type":"result"`) || !strings.Contains(lines[len(lines)-1], `"full":true`) {
+	if !strings.Contains(lines[0], `"type":"started"`) || !strings.Contains(lines[len(lines)-1], `"type":"result"`) || !strings.Contains(lines[len(lines)-1], `"full":true`) || !strings.Contains(lines[len(lines)-1], `"report_json"`) {
 		t.Fatalf("unexpected NDJSON stream:\n%s", rawNDJSON)
 	}
 

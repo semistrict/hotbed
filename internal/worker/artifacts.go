@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -278,6 +279,68 @@ func (s *ArtifactStore) EnsureFalsimInitrdOverride(ctx context.Context, arch str
 	return s.Ensure(ctx, artifactFalsimInitrdOverride, arch, art)
 }
 
+// FalsimActiveBundle persists the three managed L0 Falsim paths and version as
+// one atomic JSON document so restarts never mix components across releases.
+type FalsimActiveBundle struct {
+	Bin     string `json:"bin"`
+	Kernel  string `json:"kernel"`
+	Initrd  string `json:"initrd"`
+	Version string `json:"version"`
+}
+
+func (s *ArtifactStore) falsimBundlePath(arch string) string {
+	return filepath.Join(s.WorkerDir, "artifacts", "falsim-active-"+arch+".json")
+}
+
+// LoadActiveFalsimBundle loads the atomically persisted managed L0 Falsim set
+// for arch, returning zero if missing or if any of its three files is gone.
+func (s *ArtifactStore) LoadActiveFalsimBundle(arch string) FalsimActiveBundle {
+	if s == nil || s.WorkerDir == "" || arch == "" {
+		return FalsimActiveBundle{}
+	}
+	raw, err := os.ReadFile(s.falsimBundlePath(arch))
+	if err != nil {
+		return FalsimActiveBundle{}
+	}
+	var b FalsimActiveBundle
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return FalsimActiveBundle{}
+	}
+	if b.Bin == "" || b.Kernel == "" || b.Initrd == "" {
+		return FalsimActiveBundle{}
+	}
+	for _, p := range []string{b.Bin, b.Kernel, b.Initrd} {
+		if _, err := os.Stat(p); err != nil {
+			return FalsimActiveBundle{}
+		}
+	}
+	return b
+}
+
+// SaveActiveFalsimBundle writes all three managed L0 Falsim paths atomically.
+func (s *ArtifactStore) SaveActiveFalsimBundle(arch string, b FalsimActiveBundle) error {
+	if s == nil || s.WorkerDir == "" || arch == "" {
+		return nil
+	}
+	data, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	return s.saveActiveMarker(s.falsimBundlePath(arch), string(data))
+}
+
+// ClearActiveFalsimBundle removes the persisted managed L0 Falsim manifest.
+func (s *ArtifactStore) ClearActiveFalsimBundle(arch string) error {
+	if s == nil || s.WorkerDir == "" || arch == "" {
+		return nil
+	}
+	err := os.Remove(s.falsimBundlePath(arch))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // ClearActivePath removes the persisted active-path marker for kind/arch.
 func (s *ArtifactStore) ClearActivePath(kind artifactKind, arch string) error {
 	if s == nil || s.WorkerDir == "" || arch == "" {
@@ -364,18 +427,38 @@ func (s *ArtifactStore) resolveSource(art *pb.ManagedArtifact) (string, *http.Cl
 	return "", nil, fmt.Errorf("artifact has neither url nor path")
 }
 
+func (s *ArtifactStore) protectedDirsLocked(archDir string) map[string]bool {
+	out := map[string]bool{}
+	if raw, err := os.ReadFile(filepath.Join(archDir, "active-path")); err == nil {
+		if p := strings.TrimSpace(string(raw)); p != "" {
+			out[filepath.Base(filepath.Dir(p))] = true
+		}
+	}
+	arch := filepath.Base(archDir)
+	if b := s.LoadActiveFalsimBundle(arch); b.Bin != "" {
+		for _, p := range []string{b.Bin, b.Kernel, b.Initrd} {
+			if filepath.Dir(filepath.Dir(p)) == archDir {
+				out[filepath.Base(filepath.Dir(p))] = true
+			}
+		}
+	}
+	return out
+}
+
 func (s *ArtifactStore) pruneOldLocked(archDir, keepDir string, keepCount int) {
 	ents, err := os.ReadDir(archDir)
 	if err != nil || len(ents) <= keepCount {
 		return
 	}
+	protected := s.protectedDirsLocked(archDir)
+	protected[keepDir] = true
 	type entry struct {
 		name  string
 		mtime time.Time
 	}
 	var dirs []entry
 	for _, ent := range ents {
-		if !ent.IsDir() || ent.Name() == keepDir {
+		if !ent.IsDir() || protected[ent.Name()] {
 			continue
 		}
 		info, err := ent.Info()
@@ -385,7 +468,7 @@ func (s *ArtifactStore) pruneOldLocked(archDir, keepDir string, keepCount int) {
 		dirs = append(dirs, entry{name: ent.Name(), mtime: info.ModTime()})
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].mtime.After(dirs[j].mtime) })
-	// Keep (keepCount - 1) older dirs alongside keepDir.
+	// Keep (keepCount - 1) older unprotected dirs alongside protected/active dirs.
 	for i := max(keepCount-1, 0); i < len(dirs); i++ {
 		_ = os.RemoveAll(filepath.Join(archDir, dirs[i].name))
 	}

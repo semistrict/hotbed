@@ -4,6 +4,8 @@ import type { ControllerEnv } from "./controller-do.ts";
 const SEGMENT_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const TOKEN_PREFIX = "falsim-art-v1";
 const FALSIM_R2_PREFIX = "falsim-artifacts";
+const FALSIM_STAGING_PREFIX = "_falsim_staging";
+const STAGING_TTL_MS = 24 * 60 * 60 * 1000;
 
 function toBase64Url(bytes: Uint8Array): string {
 	let bin = "";
@@ -75,8 +77,14 @@ export async function verifyFalsimArtifactToken(
 	);
 }
 
+export function falsimArtifactR2Key(runId: string, name: string): string {
+	const prefix = runId.startsWith("rootfs-") ? FALSIM_STAGING_PREFIX : FALSIM_R2_PREFIX;
+	return `${prefix}/${runId}/${name}`;
+}
+
 /**
- * Handles run-scoped HMAC-authenticated uploads and downloads at
+ * Handles run-scoped HMAC-authenticated uploads (single PUT and R2 multipart
+ * for payloads > 100 MiB), downloads, and staging deletes at
  * `/falsim-artifacts/{runId}/{name}` backed by R2 (`GC_BUCKET`).
  */
 export async function handleFalsimArtifactRoute(
@@ -104,7 +112,62 @@ export async function handleFalsimArtifactRoute(
 	if (!bucket) {
 		return Response.json({ message: "GC_BUCKET is not configured" }, { status: 503 });
 	}
-	const key = `${FALSIM_R2_PREFIX}/${runId}/${name}`;
+	const key = falsimArtifactR2Key(runId, name);
+	const isStaging = runId.startsWith("rootfs-");
+	const customMetadata: Record<string, string> = isStaging
+		? { kind: "falsim-rootfs-staging", expiresAt: String(Date.now() + STAGING_TTL_MS) }
+		: { kind: "falsim-artifact", runId, name };
+
+	const action = url.searchParams.get("action") ?? "";
+	const uploadId = url.searchParams.get("uploadId") ?? "";
+
+	// R2 multipart upload protocol (bypasses Cloudflare's 100 MiB single-request limit).
+	if (request.method === "POST" && action === "create") {
+		const contentType = request.headers.get("Content-Type") || "application/octet-stream";
+		const mp = await bucket.createMultipartUpload(key, {
+			httpMetadata: { contentType },
+			customMetadata,
+		});
+		return Response.json({ ok: true, uploadId: mp.uploadId, key }, { status: 200 });
+	}
+
+	if (request.method === "PUT" && uploadId) {
+		const partNum = Number(url.searchParams.get("partNumber"));
+		if (!Number.isInteger(partNum) || partNum < 1 || partNum > 10_000) {
+			return Response.json({ message: "invalid partNumber" }, { status: 400 });
+		}
+		if (!request.body) {
+			return Response.json({ message: "empty part body" }, { status: 400 });
+		}
+		const mp = bucket.resumeMultipartUpload(key, uploadId);
+		const uploaded = await mp.uploadPart(partNum, request.body);
+		return Response.json(
+			{ ok: true, partNumber: uploaded.partNumber, etag: uploaded.etag },
+			{ status: 200 },
+		);
+	}
+
+	if (request.method === "POST" && action === "complete" && uploadId) {
+		const body = (await request.json()) as {
+			parts?: Array<{ partNumber: number; etag: string }>;
+		};
+		if (!Array.isArray(body?.parts) || body.parts.length === 0) {
+			return Response.json({ message: "parts array is required" }, { status: 400 });
+		}
+		const mp = bucket.resumeMultipartUpload(key, uploadId);
+		const obj = await mp.complete(body.parts);
+		return Response.json({ ok: true, key, size: obj.size }, { status: 200 });
+	}
+
+	if (request.method === "DELETE") {
+		if (uploadId) {
+			const mp = bucket.resumeMultipartUpload(key, uploadId);
+			await mp.abort();
+			return Response.json({ ok: true, aborted: true }, { status: 200 });
+		}
+		await bucket.delete(key);
+		return Response.json({ ok: true, deleted: true }, { status: 200 });
+	}
 
 	if (request.method === "PUT") {
 		if (!request.body) {
@@ -113,6 +176,7 @@ export async function handleFalsimArtifactRoute(
 		const contentType = request.headers.get("Content-Type") || "application/octet-stream";
 		const obj = await bucket.put(key, request.body, {
 			httpMetadata: { contentType },
+			customMetadata,
 		});
 		return Response.json({ ok: true, key, size: obj?.size ?? 0 }, { status: 200 });
 	}
@@ -132,4 +196,39 @@ export async function handleFalsimArtifactRoute(
 	}
 
 	return Response.json({ message: "method not allowed" }, { status: 405 });
+}
+
+/**
+ * Deletes expired temporary Falsim rootfs staging payloads (`_falsim_staging/*`)
+ * from `GC_BUCKET` during the controller's scheduled GC sweep.
+ */
+export async function sweepFalsimStagingObjects(
+	bucket: R2Bucket | undefined,
+	nowMs = Date.now(),
+): Promise<number> {
+	if (!bucket) return 0;
+	let deleted = 0;
+	let cursor: string | undefined;
+	do {
+		const list = await bucket.list({
+			prefix: `${FALSIM_STAGING_PREFIX}/`,
+			cursor,
+			include: ["customMetadata"],
+			limit: 500,
+		});
+		const expiredKeys: string[] = [];
+		for (const obj of list.objects) {
+			const rawExp = obj.customMetadata?.expiresAt;
+			const exp = rawExp ? Number(rawExp) : obj.uploaded.getTime() + STAGING_TTL_MS;
+			if (Number.isFinite(exp) && exp <= nowMs) {
+				expiredKeys.push(obj.key);
+			}
+		}
+		if (expiredKeys.length > 0) {
+			await bucket.delete(expiredKeys);
+			deleted += expiredKeys.length;
+		}
+		cursor = list.truncated ? list.cursor : undefined;
+	} while (cursor);
+	return deleted;
 }

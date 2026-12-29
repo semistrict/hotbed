@@ -457,21 +457,26 @@ func (c *ConfigSyncer) Reconcile(ctx context.Context, eng *Engine, reply *pb.Hea
 					fInitrd = p
 				}
 			}
-			// Activate all three together only when the complete set staged cleanly.
+			// Activate all three together atomically only when the complete set staged cleanly.
 			if stageErr == nil {
-				_ = c.Artifacts.SaveActivePath(artifactFalsim, arch, fBin)
-				_ = c.Artifacts.SaveActivePath(artifactFalsimKernel, arch, fKernel)
-				_ = c.Artifacts.SaveActivePath(artifactFalsimInitrd, arch, fInitrd)
-				dstBin := cmp.Or(strings.TrimSpace(sys.GetFalsimBin()), defaultFalsimBin)
-				_ = syncFileAtomically(fBin, dstBin, binArt.GetSha256(), 0o755)
-				if eng != nil {
-					eng.setManagedFalsimArtifacts(fBin, fKernel, fInitrd, binArt.GetVersion())
+				bundle := FalsimActiveBundle{
+					Bin:     fBin,
+					Kernel:  fKernel,
+					Initrd:  fInitrd,
+					Version: binArt.GetVersion(),
+				}
+				if serr := c.Artifacts.SaveActiveFalsimBundle(arch, bundle); serr != nil {
+					slog.Warn("persist active falsim bundle failed", "arch", arch, "err", serr)
+				} else {
+					dstBin := cmp.Or(strings.TrimSpace(sys.GetFalsimBin()), defaultFalsimBin)
+					_ = syncFileAtomically(fBin, dstBin, binArt.GetSha256(), 0o755)
+					if eng != nil {
+						eng.setManagedFalsimArtifacts(fBin, fKernel, fInitrd, binArt.GetVersion())
+					}
 				}
 			}
 		} else {
-			_ = c.Artifacts.ClearActivePath(artifactFalsim, arch)
-			_ = c.Artifacts.ClearActivePath(artifactFalsimKernel, arch)
-			_ = c.Artifacts.ClearActivePath(artifactFalsimInitrd, arch)
+			_ = c.Artifacts.ClearActiveFalsimBundle(arch)
 			if eng != nil {
 				eng.clearManagedFalsimArtifacts()
 			}

@@ -537,7 +537,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			review: createReviewService(this.ctrl, this.boardSvc),
 			issue: createIssueService(this.ctrl, this.boardSvc),
 			gitAuth: createGitAuthService(this.ctrl),
-			falsim: createFalsimService(this.ctrl, ciArtifactSigningSecret(this.env)),
+			falsim: createFalsimService(this.ctrl, ciArtifactSigningSecret(this.env), this.env.GC_BUCKET),
 		};
 		this.dispatcher = createConnectFetchDispatcher((router) => {
 			router.service(ClusterService, services.cluster);

@@ -434,6 +434,11 @@ func (s *Store) importImageWithFS(ctx context.Context, imagePath string, capByte
 	}
 	ver, err := s.MakeVersionAndSync(ctx, imp.GetTenant(), imp.GetCell(), 0)
 	if err != nil {
+		// Clean up the newly created cell with a bounded context independent of
+		// request cancellation so failed/cancelled imports never leak cells.
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		_ = s.DeleteCell(cleanCtx, imp.GetTenant(), imp.GetCell())
+		cancel()
 		return CellRef{}, err
 	}
 	return CellRef{

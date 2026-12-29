@@ -3,7 +3,7 @@ import type { HandlerContext, ServiceImpl } from "@connectrpc/connect";
 import { getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
-import { signFalsimArtifactToken } from "../falsim-artifacts-route.ts";
+import { falsimArtifactR2Key, signFalsimArtifactToken } from "../falsim-artifacts-route.ts";
 import {
 	DeleteFalsimRootfsResponseSchema,
 	FalsimProgressSchema,
@@ -30,15 +30,23 @@ import {
 	isTerminalFalsimState,
 	protoEntriesToStored,
 	type StoredRootfsEntry,
+	type StoredRootfsRecord,
 } from "../store/falsim.ts";
 
 const FALSIM_L0_CAPABILITY = "falsim-l0";
+const FALSIM_SNAP_READ_CAPABILITY = "falsim-snap-read";
 const FALSIM_ROOTFS_CAPABILITY = "falsim-rootfs";
+const FALSIM_ROOTFS_INCR_CAPABILITY = "falsim-rootfs-incr";
 const ARTIFACT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const ROOTFS_UPLOAD_TOKEN_TTL_MS = 60 * 60 * 1000;
 const MAX_INLINE_TAR_BYTES = 4 * 1024 * 1024;
+const MAX_INLINE_MANIFEST_BYTES = 512 * 1024;
+const MAX_SQLITE_FALLBACK_MANIFEST_BYTES = 1_500_000;
 const SHARD_RECONCILE_STALE_MS = 10_000;
+const SHARD_DISPATCH_GRACE_MS = 90_000;
 const SHARD_OFFLINE_FAIL_MS = 60_000;
+const SHARD_MAX_RPC_FAILURES = 3;
+const MERGE_STALE_RESUME_MS = 6 * 60_000;
 
 function randomId(prefix: string): string {
 	const bytes = new Uint8Array(8);
@@ -81,7 +89,6 @@ export function diffManifests(
 			continue;
 		}
 		if (entryKind(old) !== entryKind(cur)) {
-			// File/dir/symlink type changes must remove the old entry before extracting the new one.
 			deletePaths.push(path);
 			uploadPaths.push(path);
 			continue;
@@ -135,7 +142,7 @@ export function aggregateProgress(shards: FalsimRun["shards"], nowMs: number): F
 	let elapsedMs = 0n;
 	let active = 0;
 	for (const s of shards) {
-		if (s.state === "running" || s.state === "queued") active++;
+		if (!isTerminalFalsimState(s.state)) active++;
 		if (!s.progress) continue;
 		branches += s.progress.branches;
 		passed += s.progress.passed;
@@ -160,14 +167,67 @@ export function aggregateProgress(shards: FalsimRun["shards"], nowMs: number): F
 	});
 }
 
+function parseStagingKeyFromUrl(payloadUrl: string): string | null {
+	try {
+		const u = new URL(payloadUrl);
+		const prefix = "/falsim-artifacts/";
+		if (!u.pathname.startsWith(prefix)) return null;
+		const parts = u.pathname.slice(prefix.length).split("/").filter(Boolean);
+		if (parts.length !== 2 || !parts[0].startsWith("rootfs-")) return null;
+		return falsimArtifactR2Key(parts[0], parts[1]);
+	} catch {
+		return null;
+	}
+}
+
 export function createFalsimService(
 	ctrl: ControllerContext,
 	artifactSecret = "",
+	bucket?: R2Bucket,
 ): ServiceImpl<typeof FalsimService> {
+	// Per-DO runtime liveness tracking (separate from progress timestamps so
+	// quiet deterministic runs are never misclassified as disconnected).
+	const shardLastContact = new Map<string, number>();
+	const shardDisconnectedSince = new Map<string, number>();
+	const shardRpcFailures = new Map<string, number>();
+	const mergeInFlightStartedAt = new Map<string, number>();
+
+	const sKey = (runId: string, idx: number) => `${runId}#${idx}`;
+
+	const clearShardTracking = (runId: string, idx: number) => {
+		const k = sKey(runId, idx);
+		shardLastContact.delete(k);
+		shardDisconnectedSince.delete(k);
+		shardRpcFailures.delete(k);
+	};
+
 	const publicOrigin = (): string =>
 		(ctrl.store.meta.get("public_origin") ?? "https://hotbed.semistrict.com").replace(/\/+$/, "");
 
-	const selectL0Nodes = (arch: string, requestedNode: string, count: number) => {
+	const loadRootfsFiles = async (rec: StoredRootfsRecord): Promise<StoredRootfsEntry[]> => {
+		if (!rec.manifestR2Key) return rec.files;
+		if (!bucket) {
+			throw hotbedError(
+				ErrorCode.Internal,
+				`rootfs snapshot ${rec.snapshot.id} manifest is stored in R2 (${rec.manifestR2Key}) but GC_BUCKET is unavailable`,
+			);
+		}
+		const obj = await bucket.get(rec.manifestR2Key);
+		if (!obj) {
+			throw hotbedError(
+				ErrorCode.NotFound,
+				`rootfs snapshot ${rec.snapshot.id} manifest object ${rec.manifestR2Key} missing from R2`,
+			);
+		}
+		return (await obj.json()) as StoredRootfsEntry[];
+	};
+
+	const selectL0Nodes = (
+		arch: string,
+		requestedNode: string,
+		count: number,
+		requireSnapRead: boolean,
+	) => {
 		const targetArch = arch.trim() || "amd64";
 		const all = ctrl.store.fleet
 			.list()
@@ -184,20 +244,25 @@ export function createFalsimService(
 			if (!res) return false;
 			if (res.arch && res.arch !== targetArch) return false;
 			const caps = res.capabilities ?? [];
-			return caps.includes(FALSIM_L0_CAPABILITY);
+			if (!caps.includes(FALSIM_L0_CAPABILITY)) return false;
+			if (requireSnapRead && !caps.includes(FALSIM_SNAP_READ_CAPABILITY)) return false;
+			return true;
 		});
 		if (capable.length === 0) {
+			const needed = requireSnapRead
+				? `${FALSIM_L0_CAPABILITY} + ${FALSIM_SNAP_READ_CAPABILITY}`
+				: FALSIM_L0_CAPABILITY;
 			throw hotbedError(
 				ErrorCode.NotFound,
 				requestedNode
-					? `node "${requestedNode}" is not online or lacks L0 falsim capability (${FALSIM_L0_CAPABILITY})`
-					: `no online bare-metal ${targetArch} nodes with ${FALSIM_L0_CAPABILITY} capability`,
+					? `node "${requestedNode}" is not online or lacks required capabilities (${needed})`
+					: `no online bare-metal ${targetArch} nodes with ${needed} capability`,
 			).withSuggestion(
-				"configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`",
+				requireSnapRead
+					? "ensure managed falsim artifacts are staged and cladefsd supports Cladefsd.ReadVersion (`hotbed system upgrade`)"
+					: "configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`",
 			);
 		}
-		// Never dispatch onto nodes whose admission controller is actively holding
-		// for CPU/memory/disk/cladefs pressure.
 		const eligible = capable.filter((n) => !n.hb?.admission?.holding);
 		if (eligible.length === 0) {
 			const reasons = capable
@@ -208,13 +273,11 @@ export function createFalsimService(
 				`all eligible ${targetArch} ${FALSIM_L0_CAPABILITY} nodes are currently holding new work (${reasons})`,
 			);
 		}
-		// Prefer nodes with the most unreserved memory.
 		eligible.sort((a, b) => {
 			const aAvail = (a.hb?.resources?.memoryBytes ?? 0n) - (a.hb?.reservedMemoryBytes ?? 0n);
 			const bAvail = (b.hb?.resources?.memoryBytes ?? 0n) - (b.hb?.reservedMemoryBytes ?? 0n);
 			return aAvail > bAvail ? -1 : aAvail < bAvail ? 1 : 0;
 		});
-		// Spread shards across distinct nodes first, then round-robin if shards > nodes.
 		const picked: typeof eligible = [];
 		for (let i = 0; i < count; i++) {
 			picked.push(eligible[i % eligible.length]);
@@ -222,15 +285,16 @@ export function createFalsimService(
 		return picked;
 	};
 
-	const selectCladefsWorker = (arch: string, requestedNode: string) => {
+	const selectCladefsWorker = (arch: string, requestedNode: string, incremental: boolean) => {
 		const targetArch = arch.trim() || "amd64";
+		const requiredCap = incremental ? FALSIM_ROOTFS_INCR_CAPABILITY : FALSIM_ROOTFS_CAPABILITY;
 		const all = ctrl.store.fleet
 			.list()
 			.filter(
 				(n) =>
 					ctrl.withOnline(n.node).online && ctrl.tunnel.isConnected(n.node.id) && !n.node.draining,
 			);
-		const eligible = all.filter((n) => {
+		const capable = all.filter((n) => {
 			if (requestedNode && n.node.hostname !== requestedNode && n.node.id !== requestedNode) {
 				return false;
 			}
@@ -238,16 +302,33 @@ export function createFalsimService(
 			const res = n.hb?.resources;
 			if (!res || res.os === "darwin") return false;
 			if (res.arch && res.arch !== targetArch) return false;
-			return (res.capabilities ?? []).includes(FALSIM_ROOTFS_CAPABILITY);
+			return (res.capabilities ?? []).includes(requiredCap);
 		});
-		if (eligible.length === 0) {
+		if (capable.length === 0) {
 			throw hotbedError(
 				ErrorCode.NotFound,
-				`no online Linux ${targetArch} worker with ${FALSIM_ROOTFS_CAPABILITY} capability available to commit rootfs snapshot`,
+				`no online Linux ${targetArch} worker with ${requiredCap} capability available to commit rootfs snapshot`,
 			).withSuggestion(
-				"wait for Linux workers to upgrade to a build supporting falsim rootfs commits",
+				incremental
+					? "ensure a Linux worker has a cached VM base image or re-run plan for a cold build"
+					: "wait for Linux workers to upgrade to a build supporting falsim rootfs commits",
 			);
 		}
+		const eligible = capable.filter((n) => !n.hb?.admission?.holding);
+		if (eligible.length === 0) {
+			const reasons = capable
+				.map((n) => `${n.node.hostname}: ${n.hb?.admission?.reason || "admission hold"}`)
+				.join("; ");
+			throw hotbedError(
+				ErrorCode.Conflict,
+				`all eligible Linux ${targetArch} ${requiredCap} workers are holding new work (${reasons})`,
+			);
+		}
+		eligible.sort((a, b) => {
+			const aAvail = (a.hb?.resources?.memoryBytes ?? 0n) - (a.hb?.reservedMemoryBytes ?? 0n);
+			const bAvail = (b.hb?.resources?.memoryBytes ?? 0n) - (b.hb?.reservedMemoryBytes ?? 0n);
+			return aAvail > bAvail ? -1 : aAvail < bAvail ? 1 : 0;
+		});
 		return eligible[0];
 	};
 
@@ -263,6 +344,10 @@ export function createFalsimService(
 	};
 
 	const applyShardStatus = (st: WorkerFalsimShardStatus, fallbackStartedAt?: number) => {
+		const k = sKey(st.runId, st.shardIndex);
+		shardLastContact.set(k, ctrl.now());
+		shardDisconnectedSince.delete(k);
+		shardRpcFailures.delete(k);
 		ctrl.store.falsim.updateShard({
 			runId: st.runId,
 			shardIndex: st.shardIndex,
@@ -274,18 +359,29 @@ export function createFalsimService(
 			startedAt: Number(st.startedAt) || fallbackStartedAt || undefined,
 			finishedAt: Number(st.finishedAt) || undefined,
 		});
+		if (isTerminalFalsimState(st.state)) {
+			clearShardTracking(st.runId, st.shardIndex);
+		}
 		const meta = ctrl.store.falsim.getRun(st.runId);
 		if (meta && meta.run.shards.length <= 1 && st.summaryJson) {
 			ctrl.store.falsim.updateRun(st.runId, { summaryJson: st.summaryJson });
 		}
 	};
 
-	const maybeFinalizeOrMerge = async (runId: string) => {
+	const maybeFinalizeOrMerge = async (runId: string, resumeAbandonedMerge = false) => {
 		const meta = ctrl.store.falsim.getRun(runId);
 		if (!meta) return;
 		const { run } = meta;
-		if (isTerminalFalsimState(run.state) || run.state === "merging") {
+		if (isTerminalFalsimState(run.state)) {
+			mergeInFlightStartedAt.delete(runId);
 			return;
+		}
+		if (run.state === "merging") {
+			if (!resumeAbandonedMerge) return;
+			const inFlightSince = mergeInFlightStartedAt.get(runId);
+			if (inFlightSince !== undefined && ctrl.now() - inFlightSince < MERGE_STALE_RESUME_MS) {
+				return;
+			}
 		}
 		const allTerminal = run.shards.every((s) => isTerminalFalsimState(s.state));
 		if (!allTerminal) {
@@ -301,6 +397,7 @@ export function createFalsimService(
 		const badShard = run.shards.find((s) => s.state !== "completed");
 
 		if (allCancelled) {
+			mergeInFlightStartedAt.delete(runId);
 			ctrl.store.falsim.updateRun(runId, {
 				state: "cancelled",
 				progress,
@@ -310,8 +407,8 @@ export function createFalsimService(
 			return;
 		}
 
-		// Single shard: promote shard artifacts directly.
 		if (run.shards.length <= 1) {
+			mergeInFlightStartedAt.delete(runId);
 			const only = run.shards[0];
 			const shardState = only?.state === "completed" ? "completed" : "failed";
 			ctrl.store.falsim.updateRun(runId, {
@@ -324,7 +421,6 @@ export function createFalsimService(
 			return;
 		}
 
-		// Multi-shard: collect shard report/coverage/repro artifact names.
 		const reportNames: string[] = [];
 		const coverageNames: string[] = [];
 		const reproNames: string[] = [];
@@ -344,6 +440,7 @@ export function createFalsimService(
 				: "";
 
 		if (reportNames.length === 0) {
+			mergeInFlightStartedAt.delete(runId);
 			ctrl.store.falsim.updateRun(runId, {
 				state: "failed",
 				progress,
@@ -353,16 +450,20 @@ export function createFalsimService(
 			return;
 		}
 
-		if (!ctrl.store.falsim.updateRun(runId, { state: "merging", progress })) {
+		if (
+			run.state !== "merging" &&
+			!ctrl.store.falsim.updateRun(runId, { state: "merging", progress })
+		) {
 			return;
 		}
+		mergeInFlightStartedAt.set(runId, now);
 		const token = artifactSecret
 			? await signFalsimArtifactToken(artifactSecret, runId, now + ARTIFACT_TOKEN_TTL_MS)
 			: "";
 		const artifactBase = `${publicOrigin()}/falsim-artifacts/${runId}`;
 
 		try {
-			const [merger] = selectL0Nodes(run.arch, "", 1);
+			const [merger] = selectL0Nodes(run.arch, "", 1, false);
 			const merged = await ctrl.tunnel.callUnary(
 				merger.node.id,
 				merger.node.hostname,
@@ -382,7 +483,6 @@ export function createFalsimService(
 				WorkerMergeFalsimReportsResponseSchema,
 				5 * 60_000,
 			);
-			// updateRun refuses to overwrite if the run was cancelled while merging.
 			ctrl.store.falsim.updateRun(runId, {
 				state: missingReports || merged.error ? "failed" : "completed",
 				progress,
@@ -400,34 +500,54 @@ export function createFalsimService(
 					`merge shard reports: ${err instanceof Error ? err.message : String(err)}`,
 				finishedAt: ctrl.now(),
 			});
+		} finally {
+			mergeInFlightStartedAt.delete(runId);
 		}
 	};
 
 	const reconcileActiveShards = async (runId: string) => {
 		const meta = ctrl.store.falsim.getRun(runId);
-		if (!meta || isTerminalFalsimState(meta.run.state) || meta.run.state === "merging") {
+		if (!meta || isTerminalFalsimState(meta.run.state)) {
+			return;
+		}
+		if (meta.run.state === "merging") {
+			// If a controller restart interrupted an in-flight merge (so mergeInFlightStartedAt
+			// has no entry) or the merge exceeded its lease, resume/retry merge idempotently.
+			const inFlight = mergeInFlightStartedAt.get(runId);
+			if (inFlight === undefined || ctrl.now() - inFlight >= MERGE_STALE_RESUME_MS) {
+				ctrl.waitUntil(maybeFinalizeOrMerge(runId, true));
+			}
 			return;
 		}
 		const now = ctrl.now();
 		let changed = false;
 		for (const s of meta.run.shards) {
 			if (isTerminalFalsimState(s.state)) continue;
-			const lastSeen = Number(s.progress?.updatedAt || s.startedAt || meta.run.createdAt);
-			if (now - lastSeen < SHARD_RECONCILE_STALE_MS) continue;
+			const k = sKey(runId, s.shardIndex);
+			const lastContact =
+				shardLastContact.get(k) ??
+				Number(s.progress?.updatedAt || s.startedAt || meta.run.createdAt);
+			if (now - lastContact < SHARD_RECONCILE_STALE_MS) continue;
+
 			const connected = ctrl.tunnel.isConnected(s.nodeId);
 			if (!connected) {
-				if (now - lastSeen >= SHARD_OFFLINE_FAIL_MS) {
+				const discSince = shardDisconnectedSince.get(k) ?? now;
+				shardDisconnectedSince.set(k, discSince);
+				if (now - discSince >= SHARD_OFFLINE_FAIL_MS) {
 					ctrl.store.falsim.updateShard({
 						runId,
 						shardIndex: s.shardIndex,
 						state: "failed",
-						error: `worker ${s.hostname || s.nodeId} disconnected before shard completed`,
+						error: `worker ${s.hostname || s.nodeId} stayed disconnected for ${Math.round((now - discSince) / 1000)}s`,
 						finishedAt: now,
 					});
+					clearShardTracking(runId, s.shardIndex);
 					changed = true;
 				}
 				continue;
 			}
+			shardDisconnectedSince.delete(k);
+
 			try {
 				const st = await ctrl.tunnel.callUnary(
 					s.nodeId,
@@ -446,6 +566,13 @@ export function createFalsimService(
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
 				if (msg.includes("not found") || msg.includes("NOT_FOUND")) {
+					// Never fail a shard that is still in its initial dispatch window.
+					if (
+						s.state === "dispatching" &&
+						now - Number(s.startedAt || meta.run.createdAt) < SHARD_DISPATCH_GRACE_MS
+					) {
+						continue;
+					}
 					ctrl.store.falsim.updateShard({
 						runId,
 						shardIndex: s.shardIndex,
@@ -453,7 +580,22 @@ export function createFalsimService(
 						error: `worker ${s.hostname || s.nodeId} no longer tracks shard ${s.shardIndex} (worker restarted)`,
 						finishedAt: now,
 					});
+					clearShardTracking(runId, s.shardIndex);
 					changed = true;
+				} else {
+					const fails = (shardRpcFailures.get(k) ?? 0) + 1;
+					shardRpcFailures.set(k, fails);
+					if (fails >= SHARD_MAX_RPC_FAILURES) {
+						ctrl.store.falsim.updateShard({
+							runId,
+							shardIndex: s.shardIndex,
+							state: "failed",
+							error: `worker ${s.hostname || s.nodeId} status probe failed ${fails} times: ${msg}`,
+							finishedAt: now,
+						});
+						clearShardTracking(runId, s.shardIndex);
+						changed = true;
+					}
 				}
 			}
 		}
@@ -483,7 +625,6 @@ export function createFalsimService(
 				};
 			};
 
-			// Raw image publish requests only need a staged R2 upload URL + token.
 			if (req.rawImageFormat.trim()) {
 				const { uploadUrl, uploadToken } = await mintUpload();
 				return create(PlanFalsimRootfsResponseSchema, {
@@ -517,7 +658,8 @@ export function createFalsimService(
 					uploadToken,
 				});
 			}
-			const { uploadPaths, deletePaths } = diffManifests(latest.files, files);
+			const prevFiles = await loadRootfsFiles(latest);
+			const { uploadPaths, deletePaths } = diffManifests(prevFiles, files);
 			return create(PlanFalsimRootfsResponseSchema, {
 				upToDate: false,
 				baseSnapshotId: latest.snapshot.id,
@@ -540,6 +682,14 @@ export function createFalsimService(
 			const imageFormat = rawFmt ? (rawFmt === "ext4" ? "raw-ext4" : rawFmt) : "ext4";
 			const sizeMib = req.sizeMib > 0 ? req.sizeMib : 512;
 			const files = protoEntriesToStored(req.files);
+			const manifestJsonStr = JSON.stringify(files);
+			// Validate manifest storage before paying for an expensive worker import (#8068).
+			if (!bucket && manifestJsonStr.length > MAX_SQLITE_FALLBACK_MANIFEST_BYTES) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`rootfs manifest (${manifestJsonStr.length} bytes) exceeds SQLite inline row limit and GC_BUCKET is unavailable`,
+				);
+			}
 			const manifestSha256 =
 				req.manifestSha256.trim() ||
 				(files.length > 0 ? await sha256Hex(canonicalManifestJson(files, sizeMib)) : "");
@@ -572,47 +722,68 @@ export function createFalsimService(
 				baseCell = base.snapshot.cell;
 			}
 
-			// If caller did not supply an already-committed CladeFS cell (e.g. direct CLI
-			// commit), delegate the ext4/raw import to an online falsim-rootfs worker.
-			if (!cell || cell.cell === 0n) {
-				if (req.tarData.byteLength > MAX_INLINE_TAR_BYTES) {
-					throw hotbedError(
-						ErrorCode.InvalidArgs,
-						`inline tar_data (${req.tarData.byteLength} bytes) exceeds ${MAX_INLINE_TAR_BYTES}-byte limit; upload via PlanFalsimRootfs upload_url and pass payload_url/payload_token`,
+			const stagingKey = req.payloadUrl ? parseStagingKeyFromUrl(req.payloadUrl) : null;
+			try {
+				if (!cell || cell.cell === 0n) {
+					if (req.tarData.byteLength > MAX_INLINE_TAR_BYTES) {
+						throw hotbedError(
+							ErrorCode.InvalidArgs,
+							`inline tar_data (${req.tarData.byteLength} bytes) exceeds ${MAX_INLINE_TAR_BYTES}-byte limit; upload via PlanFalsimRootfs upload_url and pass payload_url/payload_token`,
+						);
+					}
+					const incremental = Boolean(baseCell && baseCell.cell > 0n);
+					const worker = selectCladefsWorker(req.arch, req.node.trim(), incremental);
+					const fencingToken = ctrl.store.cladefs.nextFencingToken();
+					const built = await ctrl.tunnel.callUnary(
+						worker.node.id,
+						worker.node.hostname,
+						"/hotbed.v1.WorkspaceService/CommitWorkerFalsimRootfs",
+						WorkerCommitFalsimRootfsRequestSchema,
+						create(WorkerCommitFalsimRootfsRequestSchema, {
+							project,
+							name,
+							sizeMib,
+							baseSnapshotId,
+							baseCell,
+							deletePaths: [...req.deletePaths],
+							tarData: req.tarData,
+							rawImageFormat: rawFmt,
+							fencingToken,
+							payloadUrl: req.payloadUrl,
+							payloadToken: req.payloadToken,
+						}),
+						FalsimRootfsSnapshotSchema,
+						10 * 60_000,
+						ctx.signal,
+					);
+					cell = built.cell;
+					sizeBytes = Number(built.sizeBytes);
+				}
+			} finally {
+				// Clean up temporary staged rootfs upload object immediately after consumption (#8067).
+				if (stagingKey && bucket) {
+					ctrl.waitUntil(
+						bucket.delete(stagingKey).catch(() => {
+							// Scheduled sweepFalsimStagingObjects will clean up if this fails.
+						}),
 					);
 				}
-				const worker = selectCladefsWorker(req.arch, req.node.trim());
-				const fencingToken = ctrl.store.cladefs.nextFencingToken();
-				const built = await ctrl.tunnel.callUnary(
-					worker.node.id,
-					worker.node.hostname,
-					"/hotbed.v1.WorkspaceService/CommitWorkerFalsimRootfs",
-					WorkerCommitFalsimRootfsRequestSchema,
-					create(WorkerCommitFalsimRootfsRequestSchema, {
-						project,
-						name,
-						sizeMib,
-						baseSnapshotId,
-						baseCell,
-						deletePaths: [...req.deletePaths],
-						tarData: req.tarData,
-						rawImageFormat: rawFmt,
-						fencingToken,
-						payloadUrl: req.payloadUrl,
-						payloadToken: req.payloadToken,
-					}),
-					FalsimRootfsSnapshotSchema,
-					10 * 60_000,
-					ctx.signal,
-				);
-				cell = built.cell;
-				sizeBytes = Number(built.sizeBytes);
 			}
+
 			if (!cell || cell.cell === 0n) {
 				throw hotbedError(ErrorCode.Internal, "rootfs commit produced an empty CladeFS cell");
 			}
 
 			const id = randomId("fsnap");
+			let manifestR2Key = "";
+			if (bucket && manifestJsonStr.length > MAX_INLINE_MANIFEST_BYTES) {
+				manifestR2Key = `_falsim_manifests/${id}.json`;
+				await bucket.put(manifestR2Key, manifestJsonStr, {
+					httpMetadata: { contentType: "application/json" },
+					customMetadata: { kind: "falsim-rootfs-manifest", snapshotId: id },
+				});
+			}
+
 			const rootHash = await sha256Hex(
 				`cladefs-snap:${cell.tenant.toString()}:${cell.cell.toString()}:${cell.version.toString()}:${manifestSha256}`,
 			);
@@ -629,6 +800,7 @@ export function createFalsimService(
 				rootHash,
 				manifestSha256,
 				files,
+				manifestR2Key,
 				baseSnapshotId,
 				createdAt: ctrl.now(),
 				createdBy: getCaller(ctx.values)?.login ?? "",
@@ -673,7 +845,11 @@ export function createFalsimService(
 			if (!id) {
 				throw hotbedError(ErrorCode.InvalidArgs, "id is required");
 			}
+			const existing = ctrl.store.falsim.getRootfs(id);
 			const deleted = ctrl.store.falsim.deleteRootfs(id, ctrl.now());
+			if (deleted && existing?.manifestR2Key && bucket) {
+				ctrl.waitUntil(bucket.delete(existing.manifestR2Key).catch(() => {}));
+			}
 			return create(DeleteFalsimRootfsResponseSchema, { id, deleted });
 		},
 
@@ -691,7 +867,6 @@ export function createFalsimService(
 			const shards = kind === "run" ? 1 : Math.max(1, Math.min(req.shards || 1, 32));
 			const arch = req.arch.trim() || "amd64";
 
-			// Resolve every cladefs-snap:// reference upfront; fail hard if any is missing.
 			const snapRefs = extractSnapshotRefs(req.specJson);
 			const resolvedRootfs: ResolvedFalsimRootfs[] = [];
 			for (const ref of snapRefs) {
@@ -709,7 +884,7 @@ export function createFalsimService(
 				);
 			}
 
-			const targets = selectL0Nodes(arch, req.node.trim(), shards);
+			const targets = selectL0Nodes(arch, req.node.trim(), shards, resolvedRootfs.length > 0);
 			const runId = randomId("fsim");
 			const now = ctrl.now();
 			const artifactToken = artifactSecret
@@ -742,9 +917,9 @@ export function createFalsimService(
 				})),
 			});
 
-			// Dispatch all shards in parallel to their chosen bare-metal L0 workers.
 			await Promise.all(
 				targets.map(async (target, idx) => {
+					shardLastContact.set(sKey(runId, idx), now);
 					try {
 						const st = await ctrl.tunnel.callUnary(
 							target.node.id,
@@ -773,6 +948,28 @@ export function createFalsimService(
 							60_000,
 							ctx.signal,
 						);
+						// If the run was cancelled while dispatch was in flight, immediately cancel on the worker!
+						const curRun = ctrl.store.falsim.getRun(runId)?.run;
+						if (curRun?.state === "cancelled") {
+							ctrl.waitUntil(
+								ctrl.tunnel
+									.callUnary(
+										target.node.id,
+										target.node.hostname,
+										"/hotbed.v1.WorkspaceService/CancelWorkerFalsimShard",
+										WorkerCancelFalsimShardRequestSchema,
+										create(WorkerCancelFalsimShardRequestSchema, {
+											runId,
+											shardIndex: idx,
+											reason: "cancelled during dispatch",
+										}),
+										WorkerFalsimShardStatusSchema,
+										15_000,
+									)
+									.catch(() => {}),
+							);
+							return;
+						}
 						applyShardStatus(st, now);
 					} catch (err) {
 						ctrl.store.falsim.updateShard({
@@ -782,6 +979,7 @@ export function createFalsimService(
 							error: err instanceof Error ? err.message : String(err),
 							finishedAt: ctrl.now(),
 						});
+						clearShardTracking(runId, idx);
 					}
 				}),
 			);
@@ -797,7 +995,7 @@ export function createFalsimService(
 			if (!meta) {
 				throw hotbedError(ErrorCode.NotFound, `falsim run "${req.id}" not found`);
 			}
-			if (!isTerminalFalsimState(meta.run.state) && meta.run.state !== "merging") {
+			if (!isTerminalFalsimState(meta.run.state)) {
 				await reconcileActiveShards(id);
 			}
 			const latest = ctrl.store.falsim.getRun(id)!;
@@ -811,6 +1009,13 @@ export function createFalsimService(
 				req.state.trim(),
 				req.limit,
 			);
+			// Reconcile any active/merging runs lazily in the background so detached
+			// runs never hold snapshot references forever after a controller restart.
+			for (const r of runs) {
+				if (!isTerminalFalsimState(r.state)) {
+					ctrl.waitUntil(reconcileActiveShards(r.id).catch(() => {}));
+				}
+			}
 			return create(ListFalsimRunsResponseSchema, { runs });
 		},
 
@@ -842,7 +1047,7 @@ export function createFalsimService(
 								ctx.signal,
 							);
 						} catch {
-							// Best-effort cancellation if worker is offline.
+							// Best-effort cancellation; startFalsimRun also checks cancelled state on dispatch completion.
 						}
 						ctrl.store.falsim.updateShard({
 							runId: meta.run.id,
@@ -851,8 +1056,10 @@ export function createFalsimService(
 							error: "cancelled",
 							finishedAt: ctrl.now(),
 						});
+						clearShardTracking(meta.run.id, s.shardIndex);
 					}),
 			);
+			mergeInFlightStartedAt.delete(meta.run.id);
 			ctrl.store.falsim.updateRun(meta.run.id, {
 				state: "cancelled",
 				error: "cancelled",
@@ -871,9 +1078,6 @@ export function createFalsimService(
 				return create(ReportFalsimShardStatusResponseSchema);
 			}
 			applyShardStatus(st);
-			// Promote single-shard completion synchronously (pure SQLite, zero network)
-			// so immediate GetFalsimRun sees final state + artifacts; multi-shard merges
-			// run in waitUntil since they invoke MergeWorkerFalsimReports over a tunnel.
 			if (meta.run.shards.length <= 1) {
 				await maybeFinalizeOrMerge(st.runId);
 			} else {

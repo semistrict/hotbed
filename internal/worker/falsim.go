@@ -40,9 +40,17 @@ import (
 // direct L0 (L1-KVM) simulation runs.
 const CapFalsimL0 = "falsim-l0"
 
+// CapFalsimSnapRead is advertised when this L0 worker can serve immutable
+// CladeFS snapshots over NBD via Cladefsd.ReadVersion.
+const CapFalsimSnapRead = "falsim-snap-read"
+
 // CapFalsimRootfs is the worker capability advertised when this worker
-// implements CommitWorkerFalsimRootfs (independent of L0 falsim binary staging).
+// implements CommitWorkerFalsimRootfs (cold/raw ext4/EROFS commits).
 const CapFalsimRootfs = "falsim-rootfs"
+
+// CapFalsimRootfsIncr is advertised when this worker can also perform
+// incremental ext4 rootfs updates (has a VM backend with a cached OS base image).
+const CapFalsimRootfsIncr = "falsim-rootfs-incr"
 
 // defaultFalsimShardMemBytes is the default memory reservation per L0 Falsim
 // shard when the caller does not specify mem_bytes.
@@ -127,24 +135,25 @@ func (e *Engine) clearManagedFalsimArtifacts() {
 }
 
 func (e *Engine) loadCachedFalsimArtifactsLocked() falsimArtifacts {
-	art := e.falsimArt
+	if e.falsimArt.bin != "" && e.falsimArt.kernel != "" && e.falsimArt.initrd != "" {
+		return e.falsimArt
+	}
 	store := e.cfg.Artifacts
 	if store == nil && e.cfg.Dir != "" {
 		store = &ArtifactStore{WorkerDir: e.cfg.Dir}
 	}
 	if store != nil {
 		arch := cmp.Or(e.cfg.SystemUpgradeArch, goruntime.GOARCH)
-		if art.bin == "" {
-			art.bin = store.ActivePath(artifactFalsim, arch)
-		}
-		if art.kernel == "" {
-			art.kernel = store.ActivePath(artifactFalsimKernel, arch)
-		}
-		if art.initrd == "" {
-			art.initrd = store.ActivePath(artifactFalsimInitrd, arch)
+		if b := store.LoadActiveFalsimBundle(arch); b.Bin != "" {
+			return falsimArtifacts{
+				bin:     b.Bin,
+				kernel:  b.Kernel,
+				initrd:  b.Initrd,
+				version: b.Version,
+			}
 		}
 	}
-	return art
+	return falsimArtifacts{}
 }
 
 func hasKVMAccessFor(userName string) bool {
@@ -204,8 +213,7 @@ func (e *Engine) falsimL0ReadyLocked() bool {
 }
 
 // falsimRootfsReadyLocked reports whether this worker implements
-// CommitWorkerFalsimRootfs (independent of L0 falsim binary staging).
-// Call with e.mu held.
+// CommitWorkerFalsimRootfs (cold/raw imports). Call with e.mu held.
 func (e *Engine) falsimRootfsReadyLocked() bool {
 	if e.cfg.FalsimRootfsBuilder != nil {
 		return true
@@ -215,6 +223,103 @@ func (e *Engine) falsimRootfsReadyLocked() bool {
 	}
 	b := e.cladefs()
 	return b != nil && b.currentStore() != nil
+}
+
+// falsimRootfsIncrReadyLocked reports whether this worker can perform
+// incremental ext4 rootfs updates (needs a cached VM base image). Call with e.mu held.
+func (e *Engine) falsimRootfsIncrReadyLocked() bool {
+	if e.cfg.FalsimRootfsBuilder != nil {
+		return true
+	}
+	if !e.falsimRootfsReadyLocked() || e.cfg.VM == nil {
+		return false
+	}
+	_, err := e.cfg.VM.anyCachedBaseImageRef()
+	return err == nil
+}
+
+// falsimSnapReadReadyLocked reports whether this worker can serve immutable
+// CladeFS snapshots via Cladefsd.ReadVersion without blocking Heartbeat.
+// Call with e.mu held.
+func (e *Engine) falsimSnapReadReadyLocked() bool {
+	if e.cfg.FalsimVersionReader != nil {
+		return true
+	}
+	b := e.cladefs()
+	if b == nil {
+		return false
+	}
+	st := b.currentStore()
+	if st == nil {
+		return false
+	}
+	if e.falsimReadVerStore == st {
+		return e.falsimReadVerOK
+	}
+	if !e.falsimReadVerProbing {
+		e.falsimReadVerProbing = true
+		go func(store *cladefs.Store) {
+			probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _, err := store.ReadVersion(probeCtx, 0, 0, 0, 0, 0)
+			cancel()
+			supported := err == nil || (!strings.Contains(err.Error(), "does not implement ReadVersion") && !strings.Contains(err.Error(), "Unimplemented"))
+			e.mu.Lock()
+			e.falsimReadVerStore = store
+			e.falsimReadVerOK = supported
+			e.falsimReadVerProbing = false
+			e.mu.Unlock()
+		}(st)
+	}
+	return false
+}
+
+// drainFalsimWork cancels all active L0 Falsim shards and waits for shards,
+// merges, and rootfs helper operations to exit before tearing down cladefsd.
+func (e *Engine) drainFalsimWork(ctx context.Context) {
+	e.mu.Lock()
+	var dones []chan struct{}
+	for _, st := range e.falsimShards {
+		st.mu.Lock()
+		st.cancelRequested = true
+		st.cancelReason = "cladefs system upgrade"
+		cancel := st.cancel
+		st.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		dones = append(dones, st.done)
+	}
+	e.mu.Unlock()
+
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
+	for _, ch := range dones {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			return
+		}
+	}
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		e.mu.Lock()
+		busy := len(e.falsimShards) + e.falsimMerges + e.falsimRootfsOps
+		e.mu.Unlock()
+		if busy == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			slog.Warn("timed out draining falsim operations before cladefs upgrade", "remaining", busy)
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // falsimVersionLocked returns the staged L0 Falsim version. Call with e.mu held.
@@ -383,9 +488,16 @@ func (e *Engine) StartWorkerFalsimShard(ctx context.Context, req *pb.WorkerStart
 		return nil, api.Errorf(api.CodeInvalidArgs, "shard_index %d out of range [0, %d)", shardIdx, shardCount)
 	}
 
-	art, err := e.resolveFalsimBinaries(ctx, req.GetOverride())
-	if err != nil {
-		return nil, err
+	// Verify managed artifacts are present (unless an override provides them)
+	// without doing slow network staging before registering the cancellable shard.
+	if req.GetOverride() == nil && e.cfg.FalsimRunner == nil {
+		e.mu.Lock()
+		art := e.loadCachedFalsimArtifactsLocked()
+		e.mu.Unlock()
+		if art.bin == "" || art.kernel == "" || art.initrd == "" {
+			return nil, api.Errorf(api.CodePlatformNotSupported, "managed L0 falsim artifacts (falsim, vmlinux, initrd) are not installed on this node").
+				WithSuggestion("configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`")
+		}
 	}
 
 	memBytes := req.GetMemBytes()
@@ -420,7 +532,7 @@ func (e *Engine) StartWorkerFalsimShard(ctx context.Context, req *pb.WorkerStart
 			State:      "running",
 			StartedAt:  nowMs,
 			Progress: &pb.FalsimProgress{
-				Status:    "starting",
+				Status:    "staging",
 				UpdatedAt: nowMs,
 			},
 		},
@@ -448,7 +560,7 @@ func (e *Engine) StartWorkerFalsimShard(ctx context.Context, req *pb.WorkerStart
 		if alreadyCancelled {
 			cancel()
 		}
-		e.runFalsimShard(runCtx, key, st, req, kind, shardIdx, shardCount, art)
+		e.runFalsimShard(runCtx, key, st, req, kind, shardIdx, shardCount)
 	}) {
 		delete(e.falsimShards, key)
 		e.mu.Unlock()
@@ -510,7 +622,6 @@ func (e *Engine) runFalsimShard(
 	req *pb.WorkerStartFalsimShardRequest,
 	kind string,
 	shardIdx, shardCount int32,
-	art falsimArtifacts,
 ) {
 	defer func() {
 		st.mu.Lock()
@@ -523,6 +634,17 @@ func (e *Engine) runFalsimShard(
 		e.retireFalsimShard(key, finalSnap)
 		close(st.done)
 	}()
+
+	// Stage any per-run overrides under runCtx so cancellation immediately aborts staging (#8060).
+	art, err := e.resolveFalsimBinaries(ctx, req.GetOverride())
+	if err != nil {
+		state := "failed"
+		if ctx.Err() != nil {
+			state = "cancelled"
+		}
+		e.finishFalsimShard(st, state, nil, "", err)
+		return
+	}
 
 	baseDir := filepath.Join(cmp.Or(e.cfg.Dir, os.TempDir()), "falsim-runs")
 	runDir := filepath.Join(baseDir, fmt.Sprintf("%s-s%d", req.GetRunId(), shardIdx))
@@ -700,17 +822,20 @@ func (e *Engine) runFalsimShard(
 			artifacts = append(artifacts, a)
 		}
 	}
+	var hasHTML, hasCov bool
 	if rawReport, rerr := os.ReadFile(reportPath); rerr == nil && len(rawReport) > 0 {
 		summaryJSON = extractFalsimReportSummary(rawReport)
 		uploadOne("report.json", "application/json", rawReport)
 	}
 	if rawHTML, rerr := os.ReadFile(htmlPath); rerr == nil && len(rawHTML) > 0 {
+		hasHTML = true
 		uploadOne("report.html", "text/html; charset=utf-8", rawHTML)
 	}
 	if rawRepro, rerr := os.ReadFile(reproPath); rerr == nil && len(rawRepro) > 0 {
 		uploadOne("repro.json", "application/json", rawRepro)
 	}
 	if rawCov, rerr := os.ReadFile(covPath); rerr == nil && len(rawCov) > 0 {
+		hasCov = true
 		uploadOne("coverage.json", "application/json", rawCov)
 	}
 	if recBytes, rerr := archiveFailureRecordings(filepath.Join(homeDir, "clusters")); rerr == nil && len(recBytes) > 0 {
@@ -737,21 +862,29 @@ func (e *Engine) runFalsimShard(
 		e.finishFalsimShard(st, "failed", artifacts, summaryJSON, fmt.Errorf("artifact upload failed: %w", uploadErr))
 		return
 	}
+	isBugFoundExit := false
 	if runErr != nil {
-		// If falsim produced a valid report.json and exited with code 1 (bug found),
-		// treat the shard execution as completed so the report and repros return cleanly.
 		var ee *exec.ExitError
 		if summaryJSON != "" && errors.As(runErr, &ee) && ee.ExitCode() == 1 {
-			e.finishFalsimShard(st, "completed", artifacts, summaryJSON, nil)
+			isBugFoundExit = true
+		} else {
+			e.finishFalsimShard(st, "failed", artifacts, summaryJSON, runErr)
 			return
 		}
-		e.finishFalsimShard(st, "failed", artifacts, summaryJSON, runErr)
-		return
 	}
 	if summaryJSON == "" {
-		e.finishFalsimShard(st, "failed", artifacts, "", errors.New("falsim exited 0 without producing a valid report.json"))
+		e.finishFalsimShard(st, "failed", artifacts, "", errors.New("falsim exited without producing a valid report.json"))
 		return
 	}
+	if req.GetWantReportHtml() && !hasHTML {
+		e.finishFalsimShard(st, "failed", artifacts, summaryJSON, errors.New("falsim did not produce requested report.html"))
+		return
+	}
+	if shardCount > 1 && !hasCov {
+		e.finishFalsimShard(st, "failed", artifacts, summaryJSON, errors.New("multi-shard falsim run did not produce required coverage.json"))
+		return
+	}
+	_ = isBugFoundExit
 	e.finishFalsimShard(st, "completed", artifacts, summaryJSON, nil)
 }
 
@@ -872,7 +1005,7 @@ func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMer
 	for _, name := range req.GetShardReproNames() {
 		p, err := download(name)
 		if err != nil {
-			continue // optional: not every shard has a repro
+			return nil, fmt.Errorf("download shard repro %s: %w", name, err)
 		}
 		argv = append(argv, "--repro", p)
 	}
@@ -896,7 +1029,7 @@ func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMer
 	if e.cfg.Dir != "" {
 		artifactsDir = filepath.Join(e.cfg.Dir, "artifacts")
 	}
-	if err := runner.Run(ctx, FalsimRunSpec{
+	mergeErr := runner.Run(ctx, FalsimRunSpec{
 		UnitName:     fmt.Sprintf("hotbed-falsim-merge-%s", req.GetRunId()),
 		Slice:        cmp.Or(e.cfg.Slice, unit.DefaultSlice),
 		Binary:       art.bin,
@@ -908,16 +1041,25 @@ func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMer
 		MemHighBytes: 1 << 30,
 		MemMaxBytes:  falsimMergeMemReserveBytes,
 		CPUWeight:    100,
-	}); err != nil {
-		return nil, fmt.Errorf("merge falsim reports: %w", err)
-	}
-
+	})
+	// `falsim cluster merge-reports` exits 1 when the merged report contains a
+	// discovered bug (mirroring `explore` exit 1). Inspect the merged report
+	// before failing so callers always receive the merged report, HTML & repro (#8059).
 	var artifacts []*pb.FalsimArtifact
-	rawReport, err := os.ReadFile(mergedReport)
-	if err != nil || len(rawReport) == 0 {
-		return nil, fmt.Errorf("merge-reports did not produce report.json: %w", err)
+	rawReport, readErr := os.ReadFile(mergedReport)
+	summary := ""
+	if readErr == nil && len(rawReport) > 0 {
+		summary = extractFalsimReportSummary(rawReport)
 	}
-	summary := extractFalsimReportSummary(rawReport)
+	if mergeErr != nil {
+		var ee *exec.ExitError
+		if !(summary != "" && errors.As(mergeErr, &ee) && ee.ExitCode() == 1) {
+			return nil, fmt.Errorf("merge falsim reports: %w", mergeErr)
+		}
+	}
+	if readErr != nil || len(rawReport) == 0 {
+		return nil, fmt.Errorf("merge-reports did not produce report.json: %w", readErr)
+	}
 	if summary == "" {
 		return nil, errors.New("merge-reports produced invalid report.json")
 	}
@@ -1374,37 +1516,93 @@ func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
 		return fmt.Errorf("start L0 falsim unit %s: %w", spec.UnitName, err)
 	}
 
-	// Stop the transient systemd unit concurrently on context cancellation so
-	// --pipe stdout/stderr held open by the service close promptly instead of
-	// deadlocking sc.Scan() / cmd.Wait().
+	// Stop the transient systemd unit concurrently on context cancellation using
+	// separate bounded stop and SIGKILL phases so --pipe stdout/stderr close
+	// promptly and the service is confirmed stopped before releasing memory (#8063).
 	waitDone := make(chan struct{})
 	stopDone := make(chan struct{})
 	go func() {
 		defer close(stopDone)
 		select {
 		case <-ctx.Done():
-			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = exec.CommandContext(stopCtx, "systemctl", "stop", spec.UnitName+".service").Run()
-			_ = exec.CommandContext(stopCtx, "systemctl", "kill", "--kill-who=all", "--signal=SIGKILL", spec.UnitName+".service").Run()
-			cancel()
+			cancelStop()
+
+			killCtx, cancelKill := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = exec.CommandContext(killCtx, "systemctl", "kill", "--kill-who=all", "--signal=SIGKILL", spec.UnitName+".service").Run()
+			cancelKill()
+
+			// Confirm unit is no longer active before releasing caller reservation.
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				chkCtx, cancelChk := context.WithTimeout(context.Background(), time.Second)
+				err := exec.CommandContext(chkCtx, "systemctl", "is-active", "--quiet", spec.UnitName+".service").Run()
+				cancelChk()
+				if err != nil {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
 		case <-waitDone:
 		}
 	}()
 
+	// Drain stderr completely to EOF even when a diagnostic line exceeds 1 MiB
+	// so the child process can never block on a full stderr pipe (#8064).
+	const maxLineKeep = 1 << 20
 	var tailLines []string
-	sc := bufio.NewScanner(stderr)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		if p := parseFalsimProgressLine(line); p != nil {
-			if spec.OnProgress != nil {
-				spec.OnProgress(p)
+	br := bufio.NewReaderSize(stderr, 64<<10)
+	for {
+		var lineBuf []byte
+		truncated := false
+		var rerr error
+		for {
+			part, isPrefix, err := br.ReadLine()
+			if len(part) > 0 {
+				if len(lineBuf) < maxLineKeep {
+					rem := maxLineKeep - len(lineBuf)
+					if len(part) > rem {
+						lineBuf = append(lineBuf, part[:rem]...)
+						truncated = true
+					} else {
+						lineBuf = append(lineBuf, part...)
+					}
+				} else {
+					truncated = true
+				}
 			}
-			continue
+			if err != nil {
+				rerr = err
+				break
+			}
+			if !isPrefix {
+				break
+			}
 		}
-		tailLines = append(tailLines, line)
-		if len(tailLines) > 40 {
-			tailLines = tailLines[1:]
+		if len(lineBuf) > 0 {
+			line := string(lineBuf)
+			if !truncated {
+				if p := parseFalsimProgressLine(line); p != nil {
+					if spec.OnProgress != nil {
+						spec.OnProgress(p)
+					}
+					if rerr != nil {
+						break
+					}
+					continue
+				}
+			}
+			if truncated {
+				line += " ...[truncated]"
+			}
+			tailLines = append(tailLines, line)
+			if len(tailLines) > 40 {
+				tailLines = tailLines[1:]
+			}
+		}
+		if rerr != nil {
+			break
 		}
 	}
 
@@ -1466,7 +1664,23 @@ func extractFalsimReportSummary(raw []byte) string {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var full map[string]any
-	if err := dec.Decode(&full); err != nil {
+	if err := dec.Decode(&full); err != nil || len(full) == 0 {
+		return ""
+	}
+	// Reject trailing garbage after the JSON object (#8072).
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return ""
+	}
+	// Require at least one recognized report field so `{}` / unrelated objects fail validation.
+	hasRecognized := false
+	for _, reqKey := range []string{"total_branches", "verdict", "mode", "passed", "failed"} {
+		if _, ok := full[reqKey]; ok {
+			hasRecognized = true
+			break
+		}
+	}
+	if !hasRecognized {
 		return ""
 	}
 	keys := []string{
@@ -1499,6 +1713,11 @@ func (e *Engine) falsimHTTPClient() *http.Client {
 	return &http.Client{Timeout: 5 * time.Minute}
 }
 
+const (
+	falsimMultipartThreshold = 64 << 20
+	falsimMultipartChunkSize = 32 << 20
+)
+
 func (e *Engine) uploadFalsimArtifact(baseURL, token, name, contentType string, data []byte) (*pb.FalsimArtifact, error) {
 	sum := sha256.Sum256(data)
 	art := &pb.FalsimArtifact{
@@ -1510,32 +1729,145 @@ func (e *Engine) uploadFalsimArtifact(baseURL, token, name, contentType string, 
 	if strings.TrimSpace(baseURL) == "" {
 		return art, nil
 	}
-	url := strings.TrimRight(baseURL, "/") + "/" + name
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(data))
-	if err != nil {
-		return nil, err
+	u := strings.TrimRight(baseURL, "/") + "/" + name
+	if len(data) > falsimMultipartThreshold {
+		if err := e.uploadFalsimMultipart(u, token, contentType, bytes.NewReader(data), int64(len(data))); err != nil {
+			return nil, err
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", contentType)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := e.falsimHTTPClient().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			return nil, fmt.Errorf("PUT %s: %s (%s)", u, resp.Status, strings.TrimSpace(string(body)))
+		}
 	}
-	req.Header.Set("Content-Type", contentType)
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := e.falsimHTTPClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("PUT %s: %s (%s)", url, resp.Status, strings.TrimSpace(string(body)))
-	}
-	if parsed, perr := neturl.Parse(url); perr == nil && parsed.Path != "" {
+	if parsed, perr := neturl.Parse(u); perr == nil && parsed.Path != "" {
 		art.Path = parsed.Path
 	} else {
 		art.Path = "/falsim-artifacts/" + name
 	}
 	return art, nil
+}
+
+func (e *Engine) uploadFalsimMultipart(baseURL, token, contentType string, r io.Reader, totalSize int64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	hc := e.falsimHTTPClient()
+	createReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"?action=create", nil)
+	if err != nil {
+		return err
+	}
+	createReq.Header.Set("Content-Type", contentType)
+	if token != "" {
+		createReq.Header.Set("Authorization", "Bearer "+token)
+	}
+	cResp, err := hc.Do(createReq)
+	if err != nil {
+		return err
+	}
+	var created struct {
+		UploadID string `json:"uploadId"`
+	}
+	decErr := json.NewDecoder(cResp.Body).Decode(&created)
+	_ = cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK || decErr != nil || created.UploadID == "" {
+		return fmt.Errorf("create multipart upload %s: status=%s err=%v", baseURL, cResp.Status, decErr)
+	}
+	abortUpload := func() {
+		aCtx, aCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer aCancel()
+		if req, err := http.NewRequestWithContext(aCtx, http.MethodDelete, baseURL+"?uploadId="+neturl.QueryEscape(created.UploadID), nil); err == nil {
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			if resp, err := hc.Do(req); err == nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}
+
+	type mpPart struct {
+		PartNumber int    `json:"partNumber"`
+		ETag       string `json:"etag"`
+	}
+	var parts []mpPart
+	buf := make([]byte, falsimMultipartChunkSize)
+	for partNum := 1; ; partNum++ {
+		n, rerr := io.ReadFull(r, buf)
+		if n == 0 && errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+			abortUpload()
+			return rerr
+		}
+		pURL := fmt.Sprintf("%s?uploadId=%s&partNumber=%d", baseURL, neturl.QueryEscape(created.UploadID), partNum)
+		pReq, err := http.NewRequestWithContext(ctx, http.MethodPut, pURL, bytes.NewReader(buf[:n]))
+		if err != nil {
+			abortUpload()
+			return err
+		}
+		pReq.ContentLength = int64(n)
+		if token != "" {
+			pReq.Header.Set("Authorization", "Bearer "+token)
+		}
+		pResp, err := hc.Do(pReq)
+		if err != nil {
+			abortUpload()
+			return err
+		}
+		var pr struct {
+			PartNumber int    `json:"partNumber"`
+			ETag       string `json:"etag"`
+		}
+		perr := json.NewDecoder(pResp.Body).Decode(&pr)
+		_ = pResp.Body.Close()
+		if pResp.StatusCode != http.StatusOK || perr != nil || pr.ETag == "" {
+			abortUpload()
+			return fmt.Errorf("upload part %d of %s: status=%s err=%v", partNum, baseURL, pResp.Status, perr)
+		}
+		parts = append(parts, mpPart{PartNumber: pr.PartNumber, ETag: pr.ETag})
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			break
+		}
+	}
+	_ = totalSize
+	body, _ := json.Marshal(map[string]any{"parts": parts})
+	compURL := baseURL + "?action=complete&uploadId=" + neturl.QueryEscape(created.UploadID)
+	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, compURL, bytes.NewReader(body))
+	if err != nil {
+		abortUpload()
+		return err
+	}
+	compReq.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		compReq.Header.Set("Authorization", "Bearer "+token)
+	}
+	compResp, err := hc.Do(compReq)
+	if err != nil {
+		abortUpload()
+		return err
+	}
+	defer compResp.Body.Close()
+	if compResp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(compResp.Body, 512))
+		return fmt.Errorf("complete multipart %s: %s (%s)", baseURL, compResp.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
 }
 
 func (e *Engine) downloadFalsimArtifact(ctx context.Context, baseURL, token, name string) ([]byte, error) {
