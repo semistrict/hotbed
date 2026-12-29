@@ -480,8 +480,8 @@ func (e *Engine) StartWorkerFalsimShard(ctx context.Context, req *pb.WorkerStart
 		return nil, api.Errorf(api.CodeInvalidArgs, "spec_json is required")
 	}
 	kind := cmp.Or(strings.TrimSpace(req.GetKind()), "explore")
-	if kind != "explore" && kind != "run" {
-		return nil, api.Errorf(api.CodeInvalidArgs, "unknown falsim kind %q (want explore or run)", kind)
+	if kind != "explore" && kind != "run" && kind != "replay-repro" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "unknown falsim kind %q (want explore, run, or replay-repro)", kind)
 	}
 	shardCount := max(req.GetShardCount(), int32(1))
 	shardIdx := req.GetShardIndex()
@@ -778,7 +778,7 @@ func (e *Engine) runFalsimShard(
 		artifactsDir = filepath.Join(e.cfg.Dir, "artifacts")
 	}
 	stdoutPath := ""
-	if kind == "run" {
+	if kind == "run" || kind == "replay-repro" {
 		stdoutPath = reportPath
 	}
 	unitName := fmt.Sprintf("hotbed-falsim-%s-s%d", req.GetRunId(), shardIdx)
@@ -1131,7 +1131,16 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 		byRef[r.GetRootRef()] = r
 	}
 
-	nodesAny, _ := spec["nodes"].([]any)
+	// Support both top-level ClusterSpecFile ("nodes") and MinimizedReproducer ("spec.nodes") (#8128).
+	var nodeLists [][]any
+	if topNodes, ok := spec["nodes"].([]any); ok {
+		nodeLists = append(nodeLists, topNodes)
+	}
+	if nestedSpec, ok := spec["spec"].(map[string]any); ok {
+		if nestedNodes, ok := nestedSpec["nodes"].([]any); ok {
+			nodeLists = append(nodeLists, nestedNodes)
+		}
+	}
 	serversByRef := make(map[string]string)
 	nbdToSnap := make(map[string]string)
 	var servers []*nbd.Server
@@ -1146,58 +1155,60 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 		uid, gid = int(e.cred.Uid), int(e.cred.Gid)
 	}
 
-	for _, nAny := range nodesAny {
-		node, ok := nAny.(map[string]any)
-		if !ok {
-			continue
-		}
-		rootVal, _ := node["root"].(string)
-		if !strings.HasPrefix(rootVal, "cladefs-snap://") {
-			continue
-		}
-		res, ok := byRef[rootVal]
-		if !ok || res.GetCell() == nil {
-			cleanup()
-			return nil, nil, nil, api.Errorf(api.CodeInvalidArgs, "unresolved rootfs snapshot reference %q", rootVal)
-		}
-		sockURI, already := serversByRef[rootVal]
-		if !already {
-			var vr nbd.VersionReader
-			if e.cfg.FalsimVersionReader != nil {
-				vr = e.cfg.FalsimVersionReader
-			} else if b := e.cladefs(); b != nil && b.currentStore() != nil {
-				vr = b.currentStore()
+	for _, nodesAny := range nodeLists {
+		for _, nAny := range nodesAny {
+			node, ok := nAny.(map[string]any)
+			if !ok {
+				continue
 			}
-			if vr == nil {
+			rootVal, _ := node["root"].(string)
+			if !strings.HasPrefix(rootVal, "cladefs-snap://") {
+				continue
+			}
+			res, ok := byRef[rootVal]
+			if !ok || res.GetCell() == nil {
 				cleanup()
-				return nil, nil, nil, api.Errorf(api.CodeWorkerUnreachable, "host cladefsd is unavailable to serve rootfs snapshot %s", rootVal)
+				return nil, nil, nil, api.Errorf(api.CodeInvalidArgs, "unresolved rootfs snapshot reference %q", rootVal)
 			}
-			c := res.GetCell()
-			rawReader, err := nbd.OpenCladefsReader(ctx, vr, c.GetTenant(), c.GetCell(), c.GetVersion())
-			if err != nil {
-				cleanup()
-				return nil, nil, nil, fmt.Errorf("open cladefs snapshot %s: %w", rootVal, err)
+			sockURI, already := serversByRef[rootVal]
+			if !already {
+				var vr nbd.VersionReader
+				if e.cfg.FalsimVersionReader != nil {
+					vr = e.cfg.FalsimVersionReader
+				} else if b := e.cladefs(); b != nil && b.currentStore() != nil {
+					vr = b.currentStore()
+				}
+				if vr == nil {
+					cleanup()
+					return nil, nil, nil, api.Errorf(api.CodeWorkerUnreachable, "host cladefsd is unavailable to serve rootfs snapshot %s", rootVal)
+				}
+				c := res.GetCell()
+				rawReader, err := nbd.OpenCladefsReader(ctx, vr, c.GetTenant(), c.GetCell(), c.GetVersion())
+				if err != nil {
+					cleanup()
+					return nil, nil, nil, fmt.Errorf("open cladefs snapshot %s: %w", rootVal, err)
+				}
+				cached := nbd.NewCachedReader(rawReader, nbd.DefaultChunkSize, nbd.DefaultMaxCacheBytes)
+				srv, err := nbd.NewServer(nbd.Export{Name: "", Reader: cached})
+				if err != nil {
+					cleanup()
+					return nil, nil, nil, err
+				}
+				sockPath := filepath.Join(nbdDir, fmt.Sprintf("r%d.nbd", len(servers)))
+				if err := srv.ListenUnix(sockPath, uid, gid, 0o600); err != nil {
+					cleanup()
+					return nil, nil, nil, err
+				}
+				servers = append(servers, srv)
+				sockURI = "nbd+unix://" + sockPath
+				serversByRef[rootVal] = sockURI
+				nbdToSnap[sockURI] = rootVal
 			}
-			cached := nbd.NewCachedReader(rawReader, nbd.DefaultChunkSize, nbd.DefaultMaxCacheBytes)
-			srv, err := nbd.NewServer(nbd.Export{Name: "", Reader: cached})
-			if err != nil {
-				cleanup()
-				return nil, nil, nil, err
-			}
-			sockPath := filepath.Join(nbdDir, fmt.Sprintf("r%d.nbd", len(servers)))
-			if err := srv.ListenUnix(sockPath, uid, gid, 0o600); err != nil {
-				cleanup()
-				return nil, nil, nil, err
-			}
-			servers = append(servers, srv)
-			sockURI = "nbd+unix://" + sockPath
-			serversByRef[rootVal] = sockURI
-			nbdToSnap[sockURI] = rootVal
-		}
-		node["root"] = sockURI
-		if res.GetRootHash() != "" {
-			if _, has := node["root_hash"]; !has {
-				node["root_hash"] = res.GetRootHash()
+			node["root"] = sockURI
+			if res.GetRootHash() != "" {
+				if existing, _ := node["root_hash"].(string); existing == "" {
+					node["root_hash"] = res.GetRootHash()
+				}
 			}
 		}
 	}
@@ -1274,6 +1285,11 @@ func reportExecutionError(raw []byte) string {
 		}
 		return "falsim execution error (verdict=error)"
 	}
+	if vm, ok := full["verdict"].(map[string]any); ok {
+		if state, _ := vm["state"].(string); strings.EqualFold(state, "error") {
+			return "falsim execution error (verdict=error)"
+		}
+	}
 	if ar, _ := full["aborted_reason"].(string); ar != "" {
 		failedCount := int64(0)
 		if n, ok := full["failed"].(json.Number); ok {
@@ -1346,6 +1362,7 @@ type falsimExploreOptions struct {
 	MinimizeBudgetMs         *int64            `json:"minimize_budget_ms"`
 	WallTimeoutMs            *int64            `json:"wall_timeout_ms"`
 	Schedule                 *uint64           `json:"schedule"`
+	Record                   bool              `json:"record"`
 }
 
 func buildFalsimArgv(kind, specPath, optionsJSON string, p falsimArgPaths) ([]string, error) {
@@ -1354,6 +1371,17 @@ func buildFalsimArgv(kind, specPath, optionsJSON string, p falsimArgPaths) ([]st
 		if err := json.Unmarshal([]byte(optionsJSON), &opt); err != nil {
 			return nil, api.Errorf(api.CodeInvalidArgs, "invalid options_json: %v", err)
 		}
+	}
+	if kind == "replay-repro" {
+		argv := []string{"cluster", "replay-repro", specPath, "--json"}
+		if opt.Record {
+			argv = append(argv, "--record")
+		}
+		if opt.WallTimeoutMs != nil && *opt.WallTimeoutMs > 0 {
+			secs := max((*opt.WallTimeoutMs+999)/1000, 1)
+			argv = append(argv, "--timeout", strconv.FormatInt(secs, 10))
+		}
+		return argv, nil
 	}
 	nemesis := opt.NemesisEnabled || opt.Nemesis
 	if kind == "run" {
@@ -1773,7 +1801,7 @@ func extractFalsimReportSummary(raw []byte) string {
 	}
 	// Require at least one recognized report field so `{}` / unrelated objects fail validation.
 	hasRecognized := false
-	for _, reqKey := range []string{"total_branches", "verdict", "mode", "passed", "failed"} {
+	for _, reqKey := range []string{"total_branches", "verdict", "mode", "passed", "failed", "reproduced"} {
 		if _, ok := full[reqKey]; ok {
 			hasRecognized = true
 			break
@@ -1787,7 +1815,9 @@ func extractFalsimReportSummary(raw []byte) string {
 		"elapsed_ms", "branches_per_sec", "avg_rewind_ms", "features",
 		"points", "syscall_features", "buggify_sites", "aborted_reason",
 		"failure_groups", "recorded_run_id",
-		"verdict", "seed", "schedule", "virtual_ms", "wall_ms", "properties", "unmet_properties", "error",
+		"verdict", "seed", "schedule", "virtual_ms", "wall_ms",
+		"properties", "unmet_properties", "properties_failed",
+		"reproduced", "cluster_ns", "failure_reasons", "error",
 	}
 	summary := make(map[string]any, len(keys))
 	for _, k := range keys {

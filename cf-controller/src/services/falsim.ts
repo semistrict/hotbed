@@ -114,22 +114,28 @@ export function diffManifests(
 
 export function extractSnapshotRefs(specJson: string): string[] {
 	const refs = new Set<string>();
-	let parsed: { nodes?: Array<{ root?: unknown }> };
+	let parsed: {
+		nodes?: Array<{ root?: unknown }>;
+		spec?: { nodes?: Array<{ root?: unknown }> };
+	};
 	try {
-		parsed = JSON.parse(specJson) as { nodes?: Array<{ root?: unknown }> };
+		parsed = JSON.parse(specJson) as typeof parsed;
 	} catch (err) {
 		throw hotbedError(
 			ErrorCode.InvalidArgs,
 			`invalid spec_json: ${err instanceof Error ? err.message : String(err)}`,
 		);
 	}
-	if (Array.isArray(parsed.nodes)) {
-		for (const n of parsed.nodes) {
+	const addNodes = (nodes: Array<{ root?: unknown }> | undefined) => {
+		if (!Array.isArray(nodes)) return;
+		for (const n of nodes) {
 			if (typeof n?.root === "string" && n.root.startsWith("cladefs-snap://")) {
 				refs.add(n.root);
 			}
 		}
-	}
+	};
+	addNodes(parsed.nodes);
+	addNodes(parsed.spec?.nodes);
 	return [...refs];
 }
 
@@ -877,16 +883,17 @@ export function createFalsimService(
 
 		async startFalsimRun(req, ctx: HandlerContext) {
 			const kind = req.kind.trim() || "explore";
-			if (kind !== "explore" && kind !== "run") {
+			if (kind !== "explore" && kind !== "run" && kind !== "replay-repro") {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
-					`invalid kind "${kind}" (want "explore" or "run")`,
+					`invalid kind "${kind}" (want "explore", "run", or "replay-repro")`,
 				);
 			}
 			if (!req.specJson.trim()) {
 				throw hotbedError(ErrorCode.InvalidArgs, "spec_json is required");
 			}
-			const shards = kind === "run" ? 1 : Math.max(1, Math.min(req.shards || 1, 32));
+			const shards =
+				kind === "run" || kind === "replay-repro" ? 1 : Math.max(1, Math.min(req.shards || 1, 32));
 			const arch = req.arch.trim() || "amd64";
 
 			const snapRefs = extractSnapshotRefs(req.specJson);

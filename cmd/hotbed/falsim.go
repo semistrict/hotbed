@@ -24,13 +24,14 @@ import (
 )
 
 type falsimCmd struct {
-	Explore  falsimExploreCmd  `cmd:"" help:"Run L0 bare-metal Falsim cluster exploration (optionally sharded across bare-metal nodes)."`
-	Run      falsimRunCmd      `cmd:"" help:"Run a single deterministic L0 Falsim cluster execution."`
-	Status   falsimStatusCmd   `cmd:"" help:"Inspect a Falsim run's state, shards, progress, and artifacts."`
-	Ls       falsimLsCmd       `cmd:"" aliases:"list" help:"List recent Falsim runs."`
-	Cancel   falsimCancelCmd   `cmd:"" help:"Cancel an in-progress Falsim run and all its active shards."`
-	Download falsimDownloadCmd `cmd:"" help:"Download an archived artifact (report.json, report.html, repro.json, recordings.tar.zst) from a Falsim run."`
-	Rootfs   falsimRootfsCmd   `cmd:"" help:"Manage immutable CladeFS rootfs snapshots for L0 Falsim runs."`
+	Explore     falsimExploreCmd     `cmd:"" help:"Run L0 bare-metal Falsim cluster exploration (optionally sharded across bare-metal nodes)."`
+	Run         falsimRunCmd         `cmd:"" help:"Run a single deterministic L0 Falsim cluster execution."`
+	ReplayRepro falsimReplayReproCmd `cmd:"" name:"replay-repro" help:"Replay an archived Falsim repro.json artifact on L0 bare metal (resolving cladefs-snap:// rootfs references)."`
+	Status      falsimStatusCmd      `cmd:"" help:"Inspect a Falsim run's state, shards, progress, and artifacts."`
+	Ls          falsimLsCmd          `cmd:"" aliases:"list" help:"List recent Falsim runs."`
+	Cancel      falsimCancelCmd      `cmd:"" help:"Cancel an in-progress Falsim run and all its active shards."`
+	Download    falsimDownloadCmd    `cmd:"" help:"Download an archived artifact (report.json, report.html, repro.json, recordings.tar.zst) from a Falsim run."`
+	Rootfs      falsimRootfsCmd      `cmd:"" help:"Manage immutable CladeFS rootfs snapshots for L0 Falsim runs."`
 }
 
 type falsimRootfsCmd struct {
@@ -140,6 +141,53 @@ func (c *falsimRunCmd) Exec(ctx context.Context, d deps) (any, error) {
 		opts["buggify"] = true
 	}
 	req, err := c.buildStartRequest(ctx, d, "run", specJSON, opts, 1, nil, false, false)
+	if err != nil {
+		return nil, err
+	}
+	run, err := cl.falsim.StartFalsimRun(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if !c.Wait {
+		return run, nil
+	}
+	run, err = c.waitFalsimRun(ctx, cl, d, run)
+	if err != nil {
+		return nil, err
+	}
+	if c.ReportOut != "" {
+		if err := c.downloadRunArtifact(ctx, d, run, "report.json", c.ReportOut, run.GetState() == "completed"); err != nil {
+			return nil, err
+		}
+	}
+	if err := falsimTerminalError(run); err != nil {
+		return nil, err
+	}
+	return run, nil
+}
+
+type falsimReplayReproCmd struct {
+	falsimCommonFlags
+	Record bool `help:"Record full keyframes into FALSIM_HOME/clusters/ when the failure reproduces."`
+}
+
+func (c *falsimReplayReproCmd) Exec(ctx context.Context, d deps) (any, error) {
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	specJSON, err := loadSpecJSON(ctx, cl, d, c.Spec, c.Project, c.RootSnapshot)
+	if err != nil {
+		return nil, err
+	}
+	opts, err := loadBaseOptions(d, c.OptionsFile, c.OptionsJSON)
+	if err != nil {
+		return nil, err
+	}
+	if c.Record {
+		opts["record"] = true
+	}
+	req, err := c.buildStartRequest(ctx, d, "replay-repro", specJSON, opts, 1, nil, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -411,13 +459,33 @@ func falsimSummaryFailureReason(summaryJSON string) string {
 	if err := dec.Decode(&s); err != nil {
 		return ""
 	}
-	if v, _ := s["verdict"].(string); v != "" {
+	// Handle both string verdict ("failed" / "fail" / "error" from explore) and
+	// tagged object ClusterVerdict ({"state":"failed","reasons":[...]} from cluster run) (#8126).
+	switch v := s["verdict"].(type) {
+	case string:
 		lv := strings.ToLower(v)
-		if lv == "fail" || lv == "failed" || lv == "error" {
+		if lv == "fail" || lv == "failed" || lv == "error" || lv == "unfinished" {
 			if msg, _ := s["error"].(string); msg != "" {
 				return fmt.Sprintf("verdict=%s (%s)", v, msg)
 			}
 			return fmt.Sprintf("verdict=%s", v)
+		}
+	case map[string]any:
+		state, _ := v["state"].(string)
+		ls := strings.ToLower(state)
+		if ls == "fail" || ls == "failed" || ls == "error" || ls == "unfinished" {
+			var reasons []string
+			if rawReasons, ok := v["reasons"].([]any); ok {
+				for _, r := range rawReasons {
+					if str, ok := r.(string); ok && str != "" {
+						reasons = append(reasons, str)
+					}
+				}
+			}
+			if len(reasons) > 0 {
+				return fmt.Sprintf("verdict=%s (%s)", state, strings.Join(reasons, "; "))
+			}
+			return fmt.Sprintf("verdict=%s", state)
 		}
 	}
 	if n, ok := s["failed"].(json.Number); ok {
@@ -425,8 +493,20 @@ func falsimSummaryFailureReason(summaryJSON string) string {
 			return fmt.Sprintf("%d failed branch(es)", v)
 		}
 	}
-	if unmet, ok := s["unmet_properties"].([]any); ok && len(unmet) > 0 {
-		return fmt.Sprintf("%d unmet property check(s)", len(unmet))
+	// Only treat unmet_properties as a failure when Falsim flagged properties_failed
+	// (strict properties mode); non-strict explorations report unmet_properties with verdict="passed" (#8127).
+	if pf, ok := s["properties_failed"].(bool); ok && pf {
+		if unmet, ok := s["unmet_properties"].([]any); ok && len(unmet) > 0 {
+			return fmt.Sprintf("%d unmet property check(s) (strict)", len(unmet))
+		}
+		return "strict property check(s) failed"
+	}
+	// replay-repro reports {"reproduced": bool, "passed": bool, "failure_reasons": [...]} (#8128).
+	if reproduced, ok := s["reproduced"].(bool); ok && !reproduced {
+		if passed, _ := s["passed"].(bool); passed {
+			return "reproducer did not reproduce expected failure (passed)"
+		}
+		return "reproducer produced a different failure than expected"
 	}
 	if ar, _ := s["aborted_reason"].(string); ar != "" {
 		return "aborted: " + ar

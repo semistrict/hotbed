@@ -62,9 +62,11 @@ type cliFakeFalsimRunner struct {
 	mu           sync.Mutex
 	calls        []worker.FalsimRunSpec
 	blockCh      chan struct{}
-	nbdVerified  atomic.Int32
-	mergeCount   atomic.Int32
-	expectedHead []byte
+	nbdVerified     atomic.Int32
+	reproVerified   atomic.Int32
+	mergeCount      atomic.Int32
+	expectedHead    []byte
+	failSingleRun   atomic.Bool
 }
 
 func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec) error {
@@ -110,9 +112,68 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 		return nil
 	}
 
+	// Replay minimized reproducer: falsim cluster replay-repro <repro.json> --json (#8128)
+	if len(spec.Argv) >= 3 && spec.Argv[0] == "cluster" && spec.Argv[1] == "replay-repro" {
+		rawRepro, err := os.ReadFile(spec.Argv[2])
+		if err != nil {
+			return err
+		}
+		var parsed struct {
+			Lineage []any `json:"lineage"`
+			Spec    struct {
+				Nodes []struct {
+					Name     string `json:"name"`
+					Root     string `json:"root"`
+					RootHash string `json:"root_hash"`
+				} `json:"nodes"`
+			} `json:"spec"`
+		}
+		if err := json.Unmarshal(rawRepro, &parsed); err != nil {
+			return err
+		}
+		if len(parsed.Lineage) == 0 {
+			return fmt.Errorf("reproducer lineage was dropped")
+		}
+		for _, n := range parsed.Spec.Nodes {
+			if !strings.HasPrefix(n.Root, "nbd+unix://") {
+				return fmt.Errorf("repro node root not rewritten to fresh nbd+unix:// socket: %q", n.Root)
+			}
+			if n.RootHash == "" {
+				return fmt.Errorf("repro node root_hash missing")
+			}
+			sock := strings.TrimPrefix(n.Root, "nbd+unix://")
+			cl, err := nbd.DialUnix(ctx, sock, "")
+			if err != nil {
+				return fmt.Errorf("dial fresh repro NBD socket %s: %w", sock, err)
+			}
+			got := make([]byte, len(f.expectedHead))
+			_, err = cl.ReadAt(got, 0)
+			_ = cl.Close()
+			if err != nil {
+				return fmt.Errorf("read fresh repro NBD socket %s: %w", sock, err)
+			}
+			if len(f.expectedHead) > 0 && !bytes.Equal(got, f.expectedHead) {
+				return fmt.Errorf("repro NBD content mismatch: got %q, want %q", got, f.expectedHead)
+			}
+			f.reproVerified.Add(1)
+		}
+		b := []byte(`{"name":"repro-suite","reproduced":true,"passed":false,"cluster_ns":1500000,"wall_ms":42,"failure_reasons":["assertion failed"]}`)
+		if spec.StdoutPath != "" {
+			return os.WriteFile(spec.StdoutPath, b, 0o600)
+		}
+		return nil
+	}
+
 	// Single cluster run: falsim cluster run <spec> --json
 	if len(spec.Argv) >= 3 && spec.Argv[0] == "cluster" && spec.Argv[1] == "run" {
-		b := []byte(`{"verdict":"pass","seed":42,"schedule":7,"virtual_ms":1200}`)
+		if f.failSingleRun.Load() {
+			b := []byte(`{"verdict":{"state":"failed","reasons":["node n1 panicked"]},"seed":42,"schedule":7,"virtual_ms":1200}`)
+			if spec.StdoutPath != "" {
+				_ = os.WriteFile(spec.StdoutPath, b, 0o600)
+			}
+			return nil
+		}
+		b := []byte(`{"verdict":{"state":"passed"},"seed":42,"schedule":7,"virtual_ms":1200}`)
 		if spec.StdoutPath != "" {
 			return os.WriteFile(spec.StdoutPath, b, 0o600)
 		}
@@ -121,6 +182,7 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 
 	// Explore mode: verify rewritten spec's nbd+unix:// root actually serves
 	// the immutable CladeFS snapshot bytes read-only over Unix socket!
+	var firstNBDURI, firstRootHash string
 	specIdx := slices.Index(spec.Argv, "explore")
 	if specIdx >= 0 && specIdx+1 < len(spec.Argv) {
 		rawSpec, err := os.ReadFile(spec.Argv[specIdx+1])
@@ -139,6 +201,10 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 		}
 		for _, n := range parsed.Nodes {
 			if strings.HasPrefix(n.Root, "nbd+unix://") {
+				if firstNBDURI == "" {
+					firstNBDURI = n.Root
+					firstRootHash = n.RootHash
+				}
 				sock := strings.TrimPrefix(n.Root, "nbd+unix://")
 				cl, err := nbd.DialUnix(ctx, sock, "")
 				if err != nil {
@@ -176,7 +242,21 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 		_ = os.WriteFile(hp, []byte("<html>report-html</html>"), 0o600)
 	}
 	if rep := flagVal(spec.Argv, "--repro-out"); rep != "" {
-		_ = os.WriteFile(rep, []byte(`{"seed":1,"events":[]}`), 0o600)
+		reproDoc := map[string]any{
+			"seed":    1,
+			"events":  []any{},
+			"lineage": []any{map[string]any{"seed": 1, "step": 0}},
+		}
+		if firstNBDURI != "" {
+			reproDoc["spec"] = map[string]any{
+				"name": "cladefs-test",
+				"nodes": []any{
+					map[string]any{"name": "n1", "root": firstNBDURI, "root_hash": firstRootHash},
+				},
+			}
+		}
+		rb, _ := json.Marshal(reproDoc)
+		_ = os.WriteFile(rep, rb, 0o600)
 	}
 	if cov := flagVal(spec.Argv, "--coverage-out"); cov != "" {
 		_ = os.WriteFile(cov, []byte(`{"features":[1,2,3]}`), 0o600)
@@ -354,8 +434,25 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 	if b, err := os.ReadFile(htmlOut); err != nil || !strings.Contains(string(b), "report-html") {
 		t.Fatalf("downloaded report.html invalid: err=%v body=%q", err, string(b))
 	}
-	if b, err := os.ReadFile(reproOut); err != nil || !strings.Contains(string(b), `"seed":1`) {
-		t.Fatalf("downloaded repro.json invalid: err=%v body=%q", err, string(b))
+	if b, err := os.ReadFile(reproOut); err != nil || !strings.Contains(string(b), "cladefs-snap://") || strings.Contains(string(b), "nbd+unix://") {
+		t.Fatalf("downloaded repro.json must contain immutable cladefs-snap:// ref (no ephemeral nbd+unix://): err=%v body=%q", err, string(b))
+	}
+
+	// Replay the archived snapshot-backed repro.json AFTER the exploration run's NBD
+	// sockets have closed (#8128): verifies fresh NBD socket creation + lineage/hash preservation!
+	reproReportOut := filepath.Join(outDir, "replay-repro-report.json")
+	var reproRun pb.FalsimRun
+	c.ok(&reproRun,
+		"falsim", "replay-repro",
+		"-p", "test",
+		"--spec", reproOut,
+		"--report-out", reproReportOut,
+	)
+	if reproRun.GetState() != "completed" || !strings.Contains(reproRun.GetSummaryJson(), `"reproduced":true`) {
+		t.Fatalf("unexpected replay-repro result: state=%s summary=%q err=%q", reproRun.GetState(), reproRun.GetSummaryJson(), reproRun.GetError())
+	}
+	if runner.reproVerified.Load() < 1 {
+		t.Fatalf("expected replay-repro to verify fresh NBD socket read from CladeFS snapshot")
 	}
 
 	// Explicit `hotbed falsim download` + `status` + `ls`.
@@ -420,9 +517,29 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 		"--schedule", "7",
 		"--epoch", "1795651200",
 	)
-	if singleRun.GetState() != "completed" || !strings.Contains(singleRun.GetSummaryJson(), `"verdict":"pass"`) {
+	if singleRun.GetState() != "completed" || !strings.Contains(singleRun.GetSummaryJson(), `"state":"passed"`) {
 		t.Fatalf("unexpected single run result: state=%s summary=%q err=%q", singleRun.GetState(), singleRun.GetSummaryJson(), singleRun.GetError())
 	}
+
+	// A single cluster run whose ClusterVerdict is {"state":"failed","reasons":[...]}
+	// must download --report-out AND exit non-zero (#8126)!
+	runner.failSingleRun.Store(true)
+	t.Cleanup(func() { runner.failSingleRun.Store(false) })
+	failedReportOut := filepath.Join(outDir, "failed-run-report.json")
+	code, apiErr := c.fails(
+		"falsim", "run",
+		"-p", "test",
+		"--spec", specPath,
+		"--root-snapshot", "cladefs-base",
+		"--report-out", failedReportOut,
+	)
+	if code == 0 || apiErr == nil || !strings.Contains(apiErr.Message, "node n1 panicked") {
+		t.Fatalf("expected non-zero exit with tagged verdict reason, got code=%d err=%+v", code, apiErr)
+	}
+	if b, err := os.ReadFile(failedReportOut); err != nil || !strings.Contains(string(b), "node n1 panicked") {
+		t.Fatalf("expected failed run report.json to still be downloaded: err=%v body=%q", err, string(b))
+	}
+	runner.failSingleRun.Store(false)
 }
 
 func TestFalsimCancelAndFailHard(t *testing.T) {
@@ -497,18 +614,60 @@ func TestFalsimTerminalError(t *testing.T) {
 			run: &pb.FalsimRun{
 				Id:          "fsim-2",
 				State:       "completed",
-				SummaryJson: `{"verdict":"fail","branches":10,"passed":9,"failed":1}`,
+				SummaryJson: `{"verdict":"failed","branches":10,"passed":9,"failed":1}`,
 			},
-			wantErr: "verdict=fail",
+			wantErr: "verdict=failed",
 		},
 		{
-			name: "unmet_properties",
+			name: "tagged_cluster_verdict_failed",
 			run: &pb.FalsimRun{
-				Id:          "fsim-3",
+				Id:          "fsim-2b",
 				State:       "completed",
-				SummaryJson: `{"verdict":"pass","unmet_properties":["linearizable"]}`,
+				SummaryJson: `{"verdict":{"state":"failed","reasons":["node n1 panicked"]},"seed":42}`,
+			},
+			wantErr: "node n1 panicked",
+		},
+		{
+			name: "tagged_cluster_verdict_passed",
+			run: &pb.FalsimRun{
+				Id:          "fsim-2c",
+				State:       "completed",
+				SummaryJson: `{"verdict":{"state":"passed"},"seed":42}`,
+			},
+		},
+		{
+			name: "nonstrict_unmet_properties_passes",
+			run: &pb.FalsimRun{
+				Id:          "fsim-3a",
+				State:       "completed",
+				SummaryJson: `{"verdict":"passed","properties_failed":false,"unmet_properties":["reachable_rare"]}`,
+			},
+		},
+		{
+			name: "strict_unmet_properties_fails",
+			run: &pb.FalsimRun{
+				Id:          "fsim-3b",
+				State:       "completed",
+				SummaryJson: `{"verdict":"passed","properties_failed":true,"unmet_properties":["linearizable"]}`,
 			},
 			wantErr: "unmet property check",
+		},
+		{
+			name: "replay_repro_reproduced",
+			run: &pb.FalsimRun{
+				Id:          "fsim-6a",
+				State:       "completed",
+				SummaryJson: `{"reproduced":true,"passed":false}`,
+			},
+		},
+		{
+			name: "replay_repro_not_reproduced",
+			run: &pb.FalsimRun{
+				Id:          "fsim-6b",
+				State:       "completed",
+				SummaryJson: `{"reproduced":false,"passed":true}`,
+			},
+			wantErr: "did not reproduce",
 		},
 		{
 			name: "aborted",

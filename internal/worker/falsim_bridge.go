@@ -55,6 +55,9 @@ func (e *Engine) falsimBridgeHandler(project, sessionID string) http.Handler {
 	mux.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
 		e.handleBridgeRun(w, r, project, sessionID, "run")
 	})
+	mux.HandleFunc("POST /replay-repro", func(w http.ResponseWriter, r *http.Request) {
+		e.handleBridgeRun(w, r, project, sessionID, "replay-repro")
+	})
 	mux.HandleFunc("GET /runs/{runID}/artifacts/{name}", func(w http.ResponseWriter, r *http.Request) {
 		e.handleBridgeArtifactDownload(w, r)
 	})
@@ -346,6 +349,7 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 
 	var body struct {
 		Spec           json.RawMessage `json:"spec"`
+		Repro          json.RawMessage `json:"repro"`
 		Options        json.RawMessage `json:"options"`
 		KnownProbes    []string        `json:"known_probes"`
 		Shards         int32           `json:"shards"`
@@ -366,7 +370,11 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 		writeBridgeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
-	if len(body.Spec) == 0 {
+	specBytes := body.Spec
+	if len(specBytes) == 0 && kind == "replay-repro" {
+		specBytes = body.Repro
+	}
+	if len(specBytes) == 0 {
 		writeBridgeErr(w, http.StatusBadRequest, "spec is required")
 		return
 	}
@@ -397,7 +405,7 @@ func (e *Engine) handleBridgeRun(w http.ResponseWriter, r *http.Request, project
 		Project:        project,
 		SessionId:      sessionID,
 		Kind:           kind,
-		SpecJson:       string(body.Spec),
+		SpecJson:       string(specBytes),
 		OptionsJson:    string(body.Options),
 		KnownProbes:    body.KnownProbes,
 		Shards:         body.Shards,

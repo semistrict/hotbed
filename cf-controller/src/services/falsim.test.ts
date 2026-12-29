@@ -58,6 +58,15 @@ describe("falsim controller helpers", () => {
 			"cladefs-snap://fsnap-abc",
 			"cladefs-snap://fsnap-def",
 		]);
+		// MinimizedReproducer nests ClusterSpecFile under top-level "spec" (#8128).
+		const repro = JSON.stringify({
+			lineage: [{ seed: 1 }],
+			spec: {
+				name: "cladefs-3n",
+				nodes: [{ name: "n1", root: "cladefs-snap://fsnap-repro", root_hash: "deadbeef" }],
+			},
+		});
+		expect(extractSnapshotRefs(repro)).toEqual(["cladefs-snap://fsnap-repro"]);
 		expect(() => extractSnapshotRefs("{not-json")).toThrow(/invalid spec_json/);
 	});
 

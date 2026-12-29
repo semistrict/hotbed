@@ -60,6 +60,9 @@ hotbed falsim explore -p cladefs --spec spec.json --shards 2 --time-budget 10m \
 # Single deterministic seed/schedule run
 hotbed falsim run -p cladefs --spec spec.json --seed 42 --epoch 1795651200 --report-out run.json
 
+# Replay an archived repro.json artifact (resolves cladefs-snap:// refs onto fresh NBD sockets)
+hotbed falsim replay-repro -p cladefs --spec repro.json --report-out replay.json
+
 # Inspect, list, cancel, or download archived R2 artifacts
 hotbed falsim ls -p cladefs
 hotbed falsim status fsim-<id>
@@ -73,7 +76,7 @@ Every Hotbed VM workspace exports `HOTBED_FALSIM_URL` (mounted alongside `HOTBED
 
 - `POST $HOTBED_FALSIM_URL/rootfs/plan` — compare staging manifest against latest snapshot
 - `POST $HOTBED_FALSIM_URL/rootfs/commit` — multipart `meta` JSON + `tar`/`image` bytes -> `{snapshot_id, root_ref, root_hash, size_bytes, cell}`
-- `POST $HOTBED_FALSIM_URL/explore` and `/run` — dispatch to L0 bare metal and stream NDJSON events (`started`, `progress`, `result`, `error`)
+- `POST $HOTBED_FALSIM_URL/explore`, `/run`, and `/replay-repro` — dispatch to L0 bare metal and stream NDJSON events (`started`, `progress`, `result`, `error`)
 - `GET $HOTBED_FALSIM_URL/runs/{runID}/artifacts/{name}` — stream archived R2 artifacts back into the VM
 
 Inside a workspace VM, setting `FALSIM_BACKEND=hotbed` lets `falsim` SDK callers and `tools/falsim/explore.py` transparently dispatch to L0.
