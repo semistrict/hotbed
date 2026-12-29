@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,10 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
+	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/nbd"
+	"github.com/semistrict/hotbed/internal/vm"
 )
 
 type fakeFalsimRunner struct {
@@ -514,5 +519,121 @@ func TestFalsimReportExecutionErrorAndReproRewrite(t *testing.T) {
 	}
 	if strings.Count(string(rewritten), "cladefs-snap://fsnap-abc123") != 2 {
 		t.Fatalf("expected both node and top-level refs rewritten, got %s", rewritten)
+	}
+}
+
+// TestCommitWorkerFalsimRootfsColdUsesHelperVM verifies that cold ext4 rootfs
+// builds create an empty CladeFS disk cell and populate it inside the helper VM
+// with format_ext4=true (never calling cladefsd.ImportImage), and that
+// dropRootfsHelper reaps both cells if a worker restarts mid-build.
+func TestCommitWorkerFalsimRootfsColdUsesHelperVM(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu         sync.Mutex
+		gotFormat  bool
+		gotTag     string
+		gotPayload []byte
+		applyCalls int
+	)
+
+	sockDir := shortTempDir(t)
+	guestWork := filepath.Join(sockDir, "work")
+	guestState := filepath.Join(sockDir, "state")
+	guestRun := filepath.Join(sockDir, "run")
+	for _, d := range []string{guestWork, guestState, guestRun} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctrlSock := filepath.Join(sockDir, "ctrl.sock")
+	ln, err := net.Listen("unix", ctrlSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	srv, err := guestd.NewServer(guestd.ServerConfig{
+		WorkDir:  guestWork,
+		StateDir: guestState,
+		RunDir:   guestRun,
+		ApplyRootfsDelta: func(_ context.Context, hdr *guestdv1.ApplyRootfsDeltaHeader, r io.Reader) (*guestdv1.ApplyRootfsDeltaResponse, error) {
+			b, rerr := io.ReadAll(r)
+			if rerr != nil {
+				return nil, rerr
+			}
+			mu.Lock()
+			applyCalls++
+			gotFormat = hdr.GetFormatExt4()
+			gotTag = hdr.GetDiskTag()
+			gotPayload = b
+			mu.Unlock()
+			return &guestdv1.ApplyRootfsDeltaResponse{FilesWritten: 1, BytesWritten: int64(len(b))}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.ServeControl(ctx, ln) }()
+
+	capi := newStrictVMCladefsClient()
+	vmm := newFakeVMLauncher()
+	vmBackend := newTestVMBackendAt(t, capi, vmm, t.TempDir(), shortTempDir(t), func(_ string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
+	})
+	vmBackend.imagesMu.Lock()
+	vmBackend.baseImages["fake-base"] = cladefs.CellRef{Tenant: 0, Cell: 1, Version: 1}
+	vmBackend.imagesMu.Unlock()
+
+	eng := &Engine{
+		cfg: EngineConfig{
+			Host:  "ubu-test",
+			Dir:   t.TempDir(),
+			Store: &fake.Store{Root: t.TempDir()},
+			VM:    vmBackend,
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 16 << 30},
+	}
+
+	payload := []byte("fake-cold-rootfs-tar-bytes")
+	snap, err := eng.CommitWorkerFalsimRootfs(ctx, &pb.WorkerCommitFalsimRootfsRequest{
+		Project:      "cladefs",
+		Name:         "falsim-x86_64",
+		SizeMib:      512,
+		TarData:      payload,
+		FencingToken: 42,
+	})
+	if err != nil {
+		t.Fatalf("CommitWorkerFalsimRootfs cold build failed: %v", err)
+	}
+	if snap.GetCell() == nil || snap.GetCell().GetCell() == 0 || snap.GetCell().GetVersion() == 0 {
+		t.Fatalf("expected non-zero cell+version, got %+v", snap.GetCell())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if applyCalls != 1 || !gotFormat || gotTag != rootfsHelperDiskTag || !bytes.Equal(gotPayload, payload) {
+		t.Fatalf("unexpected helper VM call: calls=%d format=%v tag=%q payload=%q", applyCalls, gotFormat, gotTag, gotPayload)
+	}
+
+	ephRef, err := vmBackend.currentStore().CreateCell(ctx, 64<<20, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgtRef, err := vmBackend.currentStore().CreateCell(ctx, 512<<20, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmBackend.dropRootfsHelper(ctx, vm.ReapedVM{
+		ID:       "rootfs-interrupted",
+		CellPath: ephRef.CellID(),
+		Disks:    []vm.Disk{{Tag: rootfsHelperDiskTag, CellHostPath: tgtRef.CellID()}},
+	})
+	capi.mu.Lock()
+	ephStill := capi.cells[ephRef.Cell]
+	tgtStill := capi.cells[tgtRef.Cell]
+	capi.mu.Unlock()
+	if ephStill || tgtStill {
+		t.Fatalf("expected dropRootfsHelper to delete both cells, still present: eph=%v tgt=%v", ephStill, tgtStill)
 	}
 }

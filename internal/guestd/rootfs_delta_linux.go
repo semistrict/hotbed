@@ -17,16 +17,25 @@ import (
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 )
 
+func findMke2fs() string {
+	for _, p := range []string{"/sbin/mke2fs", "/usr/sbin/mke2fs", "/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	if p, err := exec.LookPath("mke2fs"); err == nil {
+		return p
+	}
+	return "mkfs.ext4"
+}
+
 func applyAttachedRootfsDelta(ctx context.Context, hdr *guestdv1.ApplyRootfsDeltaHeader, tarReader io.Reader) (resp *guestdv1.ApplyRootfsDeltaResponse, err error) {
 	dev, err := diskDevice("/sys/block", hdr.GetDiskTag())
 	if err != nil {
 		return nil, err
 	}
 	if hdr.GetFormatExt4() {
-		mkfs := "mke2fs"
-		if _, lookErr := exec.LookPath(mkfs); lookErr != nil {
-			mkfs = "mkfs.ext4"
-		}
+		mkfs := findMke2fs()
 		cmd := exec.CommandContext(ctx, mkfs, "-t", "ext4", "-b", "4096", "-q", "-F", "-O", "^has_journal,^inline_data", "-E", "lazy_itable_init=0,nodiscard", dev)
 		if out, mErr := cmd.CombinedOutput(); mErr != nil {
 			return nil, fmt.Errorf("format ext4 %s: %w (%s)", dev, mErr, strings.TrimSpace(string(out)))

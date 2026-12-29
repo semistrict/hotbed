@@ -295,9 +295,9 @@ export function createFalsimService(
 		return picked;
 	};
 
-	const selectCladefsWorker = (arch: string, requestedNode: string, incremental: boolean) => {
+	const selectCladefsWorker = (arch: string, requestedNode: string, needsHelperVM: boolean) => {
 		const targetArch = arch.trim() || "amd64";
-		const requiredCap = incremental ? FALSIM_ROOTFS_INCR_CAPABILITY : FALSIM_ROOTFS_CAPABILITY;
+		const requiredCap = needsHelperVM ? FALSIM_ROOTFS_INCR_CAPABILITY : FALSIM_ROOTFS_CAPABILITY;
 		const all = ctrl.store.fleet
 			.list()
 			.filter(
@@ -319,8 +319,8 @@ export function createFalsimService(
 				ErrorCode.NotFound,
 				`no online Linux ${targetArch} worker with ${requiredCap} capability available to commit rootfs snapshot`,
 			).withSuggestion(
-				incremental
-					? "ensure a Linux worker has a cached VM base image or re-run plan for a cold build"
+				needsHelperVM
+					? "ensure an online Linux worker has a cached VM base image (provisioned on first workspace boot)"
 					: "wait for Linux workers to upgrade to a build supporting falsim rootfs commits",
 			);
 		}
@@ -759,8 +759,10 @@ export function createFalsimService(
 							`inline tar_data (${req.tarData.byteLength} bytes) exceeds ${MAX_INLINE_TAR_BYTES}-byte limit; upload via PlanFalsimRootfs upload_url and pass payload_url/payload_token`,
 						);
 					}
-					const incremental = Boolean(baseCell && baseCell.cell > 0n);
-					const worker = selectCladefsWorker(req.arch, req.node.trim(), incremental);
+					// Both cold and incremental ext4 tar builds run inside the helper VM
+					// (requiring falsim-rootfs-incr); only raw image publishes use cladefsd directly.
+					const needsHelperVM = !rawFmt;
+					const worker = selectCladefsWorker(req.arch, req.node.trim(), needsHelperVM);
 					const fencingToken = ctrl.store.cladefs.nextFencingToken();
 					const built = await ctrl.tunnel.callUnary(
 						worker.node.id,

@@ -452,3 +452,20 @@ func (b *VMBackend) applyRootfsDeltaInVM(
 	defer func() { err = errors.Join(err, b.stopBuildVM(ctx, vmID, false)) }()
 	return inst.Client.ApplyRootfsDelta(ctx, rootfsHelperDiskTag, formatExt4, deletePaths, tarData)
 }
+
+// dropRootfsHelper deletes the cells of an interrupted Falsim rootfs helper VM
+// reaped by ReconcileOrphans: its ephemeral boot root and its unregistered
+// target ext4 disk cell.
+func (b *VMBackend) dropRootfsHelper(ctx context.Context, r vm.ReapedVM) {
+	paths := []string{r.CellPath}
+	for _, d := range r.Disks {
+		if d.Tag == rootfsHelperDiskTag {
+			paths = append(paths, d.CellHostPath)
+		}
+	}
+	for _, p := range paths {
+		if tenant, cell, ok := cladefs.ParseCellID(p); ok {
+			b.cleanupCell(ctx, tenant, cell)
+		}
+	}
+}
