@@ -1102,7 +1102,7 @@ export function createFalsimService(
 			return withArtifactToken(ctrl.store.falsim.getRun(meta.run.id)!.run);
 		},
 
-		async reportFalsimShardStatus(req) {
+		async reportFalsimShardStatus(req, ctx) {
 			const st = req.status;
 			if (!st || !st.runId) {
 				throw hotbedError(ErrorCode.InvalidArgs, "status.run_id is required");
@@ -1110,6 +1110,16 @@ export function createFalsimService(
 			const meta = ctrl.store.falsim.getRun(st.runId);
 			if (!meta) {
 				return create(ReportFalsimShardStatusResponseSchema);
+			}
+			const caller = getCaller(ctx.values);
+			if (caller.role === "worker" && caller.nodeId) {
+				const shard = meta.run.shards.find((s) => s.shardIndex === st.shardIndex);
+				if (!shard || shard.nodeId !== caller.nodeId) {
+					throw hotbedError(
+						ErrorCode.NotAuthorized,
+						`worker ${caller.nodeId} is not assigned shard ${st.shardIndex} of run ${st.runId}`,
+					);
+				}
 			}
 			applyShardStatus(st);
 			if (meta.run.shards.length <= 1) {

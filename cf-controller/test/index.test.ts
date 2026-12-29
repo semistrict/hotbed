@@ -29,6 +29,7 @@ import {
 	CheckpointSchema,
 	CIService,
 	CladefsCellSchema,
+	CloudflareAuthService,
 	ClusterService,
 	CommandChangeSchema,
 	CommandEventSchema,
@@ -42,6 +43,8 @@ import {
 	CreateWorkspaceRequestSchema,
 	DownloadFilesRequestSchema,
 	EventSchema,
+	FalsimRootfsEntrySchema,
+	FalsimService,
 	FileArchiveChunkSchema,
 	FindingDecision,
 	FindingSeverity,
@@ -91,6 +94,7 @@ import {
 	TraceCommandChunkSchema,
 	OrgControllerConfigSchema,
 	WorkerConfigSchema,
+	WorkerFalsimShardStatusSchema,
 	WorkerFreshenConfigSchema,
 	WorkerSystemConfigSchema,
 	WorkerUpgradeSystemRequestSchema,
@@ -198,6 +202,8 @@ function workerClients(token: string, nodeId: string, hostname: string) {
 	return {
 		cluster: createClient(ClusterService, transport),
 		workspaces: createClient(WorkspaceService, transport),
+		falsim: createClient(FalsimService, transport),
+		cfauth: createClient(CloudflareAuthService, transport),
 	};
 }
 
@@ -6403,5 +6409,103 @@ describe("workspace setup revisions", () => {
 		} finally {
 			qws.close(1000, "test done");
 		}
+	});
+
+	it("allows worker tokens on FalsimService bridge/status RPCs and CloudflareAuthService metadata while blocking DeleteFalsimRootfs (#20815)", async () => {
+		const mintRes = await SELF.fetch("https://controller.test/admin/worker-token", {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${OWNER_TOKEN}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({ nodeId: "node-falsim-1", hostname: "vultr-falsim-1" }),
+		});
+		expect(mintRes.status).toBe(201);
+		const { token: workerToken } = (await mintRes.json()) as { token: string };
+		const worker = workerClients(workerToken, "node-falsim-1", "vultr-falsim-1");
+
+		// 1. PlanFalsimRootfs, CommitFalsimRootfs (with pre-built cell), GetFalsimRootfs succeed on worker token.
+		const plan = await worker.falsim.planFalsimRootfs({
+			project: "cladefs",
+			name: "falsim-x86_64",
+			sizeMib: 512,
+			files: [
+				create(FalsimRootfsEntrySchema, {
+					path: "bin/init",
+					sha256: "a".repeat(64),
+					mode: 0o755,
+					size: 1234n,
+				}),
+			],
+		});
+		expect(plan.upToDate).toBe(false);
+		expect(plan.uploadPaths).toEqual(["bin/init"]);
+
+		const committed = await worker.falsim.commitFalsimRootfs({
+			project: "cladefs",
+			name: "falsim-x86_64",
+			sizeMib: 512,
+			files: [
+				create(FalsimRootfsEntrySchema, {
+					path: "bin/init",
+					sha256: "a".repeat(64),
+					mode: 0o755,
+					size: 1234n,
+				}),
+			],
+			manifestSha256: plan.manifestSha256,
+			cell: create(CladefsCellSchema, { tenant: 1n, cell: 42n, version: 1n }),
+			sizeBytes: 512n * 1024n * 1024n,
+		});
+		expect(committed.id).toMatch(/^fsnap-/);
+
+		const fetched = await worker.falsim.getFalsimRootfs({ id: committed.id });
+		expect(fetched.id).toBe(committed.id);
+
+		// 2. PlanFalsimRootfs now sees upToDate=true for the same manifest.
+		const plan2 = await worker.falsim.planFalsimRootfs({
+			project: "cladefs",
+			name: "falsim-x86_64",
+			sizeMib: 512,
+			files: [
+				create(FalsimRootfsEntrySchema, {
+					path: "bin/init",
+					sha256: "a".repeat(64),
+					mode: 0o755,
+					size: 1234n,
+				}),
+			],
+		});
+		expect(plan2.upToDate).toBe(true);
+		expect(plan2.snapshot?.id).toBe(committed.id);
+
+		// 3. StartFalsimRun, GetFalsimRun, CancelFalsimRun, ReportFalsimShardStatus pass roleScopeInterceptor.
+		await expect(
+			worker.falsim.startFalsimRun({
+				project: "cladefs",
+				kind: "explore",
+				specJson: "{}",
+			}),
+		).rejects.not.toThrow(/worker token is not authorized/);
+		await expect(worker.falsim.getFalsimRun({ id: "fsim-nonexistent" })).rejects.toThrow(
+			/not found/,
+		);
+		await expect(worker.falsim.cancelFalsimRun({ id: "fsim-nonexistent" })).rejects.toThrow(
+			/not found/,
+		);
+		await expect(
+			worker.falsim.reportFalsimShardStatus({
+				status: create(WorkerFalsimShardStatusSchema, { runId: "fsim-nonexistent", shardIndex: 0 }),
+			}),
+		).resolves.toBeDefined();
+
+		// 4. ListCloudflareCredentials (read-only metadata for worker cfauth proxy) is allowed.
+		const creds = await worker.cfauth.listCloudflareCredentials({});
+		expect(Array.isArray(creds.credentials)).toBe(true);
+
+		// 5. DeleteFalsimRootfs stays forbidden for worker tokens.
+		await expect(worker.falsim.deleteFalsimRootfs({ id: committed.id })).rejects.toThrow(
+			/worker token is not authorized/,
+		);
 	});
 });

@@ -70,6 +70,18 @@ const WORKER_ALLOWED_PROCEDURES = new Set([
 	// whose cached config enables no runtime asks for it before it can serve.
 	"/hotbed.v1.ClusterService/GetWorkerConfig",
 	"/hotbed.v1.GitAuthService/MintGitToken",
+	// Non-secret Cloudflare credential metadata for the worker-side cfauth proxy.
+	"/hotbed.v1.CloudflareAuthService/ListCloudflareCredentials",
+	// L0 Falsim shard status reporting + in-VM Falsim bridge (/rootfs/plan,
+	// /rootfs/commit, /explore, /run, /replay-repro, artifact download) (#20815).
+	// DeleteFalsimRootfs stays intentionally disallowed for worker tokens.
+	"/hotbed.v1.FalsimService/ReportFalsimShardStatus",
+	"/hotbed.v1.FalsimService/PlanFalsimRootfs",
+	"/hotbed.v1.FalsimService/GetFalsimRootfs",
+	"/hotbed.v1.FalsimService/CommitFalsimRootfs",
+	"/hotbed.v1.FalsimService/StartFalsimRun",
+	"/hotbed.v1.FalsimService/GetFalsimRun",
+	"/hotbed.v1.FalsimService/CancelFalsimRun",
 	// A cloud node's first boot, with its join token (the service checks it is that node's).
 	"/hotbed.v1.CloudService/ReportCloudBoot",
 	"/hotbed.v1.CloudService/TakeCloudBootSecrets",
@@ -135,6 +147,13 @@ export const VIEWER_ALLOWED_PROCEDURES = new Set([
 	"/hotbed.v1.ReviewService/GetWalkthrough",
 	// GitAuthService (read-only metadata)
 	"/hotbed.v1.GitAuthService/ListGitCredentials",
+	// CloudflareAuthService (read-only metadata)
+	"/hotbed.v1.CloudflareAuthService/ListCloudflareCredentials",
+	// FalsimService (read-only)
+	"/hotbed.v1.FalsimService/GetFalsimRun",
+	"/hotbed.v1.FalsimService/ListFalsimRuns",
+	"/hotbed.v1.FalsimService/GetFalsimRootfs",
+	"/hotbed.v1.FalsimService/ListFalsimRootfs",
 	// MemoryService (read-only)
 	"/hotbed.v1.MemoryService/ListMemories",
 	"/hotbed.v1.MemoryService/GetMemories",
