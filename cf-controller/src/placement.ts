@@ -225,6 +225,12 @@ export interface Candidate {
 	tunnelConnected: boolean;
 	cpus: number;
 	cpuBusy: number;
+	/**
+	 * Effective CPUs committed on this node across live commands, controller-side
+	 * pending workspace claims, and measured host CPU utilization. Populated by
+	 * buildCandidates; undefined on synthetic unit-test candidates.
+	 */
+	committedCpus?: number;
 	running?: number;
 	queued: number;
 	parked: number;
@@ -764,10 +770,19 @@ function fitsOnline(
 export interface PendingNodeResources {
 	memoryBytes: bigint;
 	diskBytes: bigint;
+	/** Committed vCPUs for in-flight workspace claims whose commands have not yet appeared. */
+	vcpus?: number;
 	count: number;
 	/** Workspaces already counted in this pending summary (deduplicated against nv.workspaces). */
 	workspaceIds?: ReadonlySet<string>;
 }
+
+/**
+ * Duration after command start during which an unbounded (vmCpus === 0)
+ * running command is conservatively charged its full node CPU footprint in
+ * committedCpus before live heartbeat cpuCores settles (#20846).
+ */
+export const COMMAND_CPU_WARMUP_MS = 90_000;
 
 /**
  * True when a workspace is actively syncing a repo checkout (reason `"syncing <repo>"`),
@@ -841,6 +856,7 @@ export function buildCandidates(
 	 * neither takes room it could have nor counts as work it waits behind.
 	 */
 	goesBefore: (cmd: Command) => boolean = () => false,
+	nowMs = Date.now(),
 ): Candidate[] {
 	// Track active required base builds (cold or required incremental setup-step
 	// freshens) per (arch, runtime) across healthy online nodes so sibling nodes
@@ -996,6 +1012,12 @@ export function buildCandidates(
 			nv.online && nv.hb && nv.hb.commands.length > 0
 				? new Map(nv.hb.commands.map((u) => [u.id, u.memoryBytes]))
 				: undefined;
+		const hbCmdCpu =
+			nv.online && nv.hb && nv.hb.commands.length > 0
+				? new Map(nv.hb.commands.map((u) => [u.id, u.cpuCores]))
+				: undefined;
+		const nodeCpus = nv.hb?.resources?.cpus ?? 0;
+		let cmdCommittedCpus = 0;
 		for (const cmd of nv.commands) {
 			const memLow = cmd.limits?.memoryLowBytes ?? 0n;
 			const cmdMem = hbCmdMem?.get(cmd.id) ?? cmd.memoryBytes;
@@ -1005,11 +1027,25 @@ export function buildCandidates(
 				let need = memLow > cmdMem ? memLow : cmdMem;
 				if (vmFloor > need) need = vmFloor;
 				if (need > 0n) knownRunningMem += need;
+				if (nodeCpus > 0) {
+					if (cmd.vmCpus > 0) {
+						cmdCommittedCpus += Math.min(cmd.vmCpus, nodeCpus);
+					} else {
+						const liveCpu = hbCmdCpu?.get(cmd.id);
+						const startedAt = Number(cmd.startedAt ?? 0n);
+						const warming =
+							liveCpu === undefined || startedAt <= 0 || nowMs - startedAt < COMMAND_CPU_WARMUP_MS;
+						cmdCommittedCpus += warming ? nodeCpus : Math.max(0, liveCpu);
+					}
+				}
 			} else if (cmd.state === CommandState.QUEUED) {
 				if (cmd.workspaceId) accountedWorkspaces.add(cmd.workspaceId);
 				if (!goesBefore(cmd)) {
 					queued++;
 					queuedMem += memLow > 0n ? memLow : vmFloor;
+					if (nodeCpus > 0) {
+						cmdCommittedCpus += cmd.vmCpus > 0 ? Math.min(cmd.vmCpus, nodeCpus) : nodeCpus;
+					}
 				}
 			} else if (cmd.state === CommandState.PARKED) {
 				parked++;
@@ -1017,6 +1053,9 @@ export function buildCandidates(
 				let need = memLow > cmdMem ? memLow : cmdMem;
 				if (vmFloor > need) need = vmFloor;
 				if (need > 0n) knownRunningMem += need;
+				if (nodeCpus > 0) {
+					cmdCommittedCpus += cmd.vmCpus > 0 ? Math.min(cmd.vmCpus, nodeCpus) : nodeCpus;
+				}
 			}
 			if (
 				mineId &&
@@ -1033,6 +1072,9 @@ export function buildCandidates(
 		const pending = pendingByNode?.get(nv.node.id);
 		if (pending && pending.count > 0) {
 			queued += pending.count;
+			if (pending.vcpus && pending.vcpus > 0) {
+				cmdCommittedCpus += pending.vcpus;
+			}
 			if (pending.workspaceIds) {
 				for (const wsId of pending.workspaceIds) accountedWorkspaces.add(wsId);
 			}
@@ -1045,12 +1087,19 @@ export function buildCandidates(
 			if (!isWorkspaceSyncingCheckout(ws) || accountedWorkspaces.has(ws.id)) continue;
 			queued++;
 			queuedMem += vmFloor;
+			if (nodeCpus > 0) {
+				cmdCommittedCpus += Math.min(nodeCpus, 16);
+			}
 			accountedWorkspaces.add(ws.id);
 		}
+		let committedCpus: number | undefined;
 		if (nv.hb) {
 			cpus = nv.hb.resources?.cpus ?? 0;
 			cpuBusy = nv.hb.usage?.cpuBusy ?? 0;
 			pressure = nv.hb.usage?.cpuPressure ?? 0;
+			if (cpus > 0) {
+				committedCpus = Math.max(cpuBusy * cpus, cmdCommittedCpus);
+			}
 			admission = nv.hb.admission;
 			ram = nv.hb.resources?.memoryBytes ?? 0n;
 			const used = nv.hb.usage?.memoryUsedBytes ?? 0n;
@@ -1098,6 +1147,7 @@ export function buildCandidates(
 			tunnelConnected: nv.tunnelConnected !== false,
 			cpus,
 			cpuBusy,
+			committedCpus,
 			running,
 			queued,
 			parked,
@@ -1445,6 +1495,74 @@ export interface CIPlacementWait {
 	scheduled?: boolean;
 	/** Asking session whose live priority this CI job inherits ("" for scheduled/webhook CI). */
 	sessionId?: string;
+	/**
+	 * Upper bound on default VM vCPUs when the job did not request an explicit
+	 * vmCpus (e.g. 16 for scheduled or multi-job matrix CI on 48-CPU hosts so
+	 * parallel shards don't each spawn 48 workers and thrash the node, #20846).
+	 */
+	maxDefaultVmCpus?: number;
+}
+
+/** Share of host CPUs reserved for interactive work and system daemons against scheduled CI (#20846). */
+export const SCHEDULED_CI_CPU_HEADROOM_FRAC = 0.25;
+
+/** vCPUs this CI job will occupy on candidate c. */
+export function ciJobVcpus(c: Candidate, p?: Placement, ci?: CIPlacementWait): number {
+	if (c.cpus <= 0) return 0;
+	if ((p?.vmCpus ?? 0) > 0) return Math.min(p!.vmCpus, c.cpus);
+	if ((ci?.maxDefaultVmCpus ?? 0) > 0) return Math.min(ci!.maxDefaultVmCpus!, c.cpus);
+	return c.cpus;
+}
+
+/**
+ * Prevents CI job bursts (such as 20-shard nightly madsim-soak matrices) from
+ * oversubscribing a high-RAM node's CPUs before reactive CPU PSI holds kick in
+ * (#20846). Scheduled CI keeps 25% of host CPUs free for interactive headroom
+ * (allowing one solo job on an idle node so 16-CPU peers like ubu1 can run a
+ * single shard); non-scheduled CI caps at 100% of physical CPUs (allowing an
+ * unbounded solo PR job on a lightly loaded node under 50% committed).
+ */
+function filterCICpuCapacity(
+	available: Candidate[],
+	p: Placement | undefined,
+	ci: CIPlacementWait,
+): { available: Candidate[]; reasons: string[] } {
+	const kept: Candidate[] = [];
+	const reasons: string[] = [];
+	for (const c of available) {
+		if (c.cpus <= 0 || c.committedCpus === undefined) {
+			kept.push(c);
+			continue;
+		}
+		const committed = c.committedCpus;
+		const need = ciJobVcpus(c, p, ci);
+		if (need <= 0) {
+			kept.push(c);
+			continue;
+		}
+		if (ci.scheduled) {
+			const budget = Math.floor(c.cpus * (1 - SCHEDULED_CI_CPU_HEADROOM_FRAC));
+			if (committed + need <= budget || (committed < 1 && need <= c.cpus)) {
+				kept.push(c);
+				continue;
+			}
+			const capLabel = budget > 0 ? budget : c.cpus;
+			reasons.push(
+				`${c.host}: reserving CPU headroom from scheduled CI (${Math.round(committed)}/${capLabel} CPUs committed, needs ${need})`,
+			);
+			continue;
+		}
+		const unboundedFullHost =
+			(p?.vmCpus ?? 0) === 0 && !(ci.maxDefaultVmCpus && ci.maxDefaultVmCpus < c.cpus);
+		if (committed + need <= c.cpus || (unboundedFullHost && committed < c.cpus * 0.5)) {
+			kept.push(c);
+			continue;
+		}
+		reasons.push(
+			`${c.host}: CPU capacity committed for CI (${Math.round(committed)}/${c.cpus} CPUs committed, needs ${need})`,
+		);
+	}
+	return { available: kept, reasons };
 }
 
 /**
@@ -1595,6 +1713,22 @@ export function chooseCandidate(
 		if (!available.length) {
 			// A scheduled job held back for interactive headroom must not reserve
 			// a node in CIMemoryQueue against PR CI jobs.
+			ci.queue.forget(ci.jobId);
+			return {
+				allBusy: true,
+				why: "",
+				busyHosts: allFit.map((c) => c.host),
+				busyReasons: reasons,
+			};
+		}
+	}
+	if (ci) {
+		const cpuFiltered = filterCICpuCapacity(available, p, ci);
+		available = cpuFiltered.available;
+		reasons.push(...cpuFiltered.reasons);
+		if (!available.length) {
+			// A CI job held back for per-node CPU capacity must not hold a memory
+			// reservation in CIMemoryQueue against jobs that fit elsewhere.
 			ci.queue.forget(ci.jobId);
 			return {
 				allBusy: true,

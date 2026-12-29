@@ -25,8 +25,11 @@ import {
 import { type Candidate, candidateUnfit, chooseCandidate } from "../src/placement.ts";
 import {
 	createCIService,
+	DEFAULT_SHARED_CI_VM_CPUS,
+	defaultCIVMCpusCap,
 	isPreStartWorkspaceInfraFailure,
 	jobSessionId,
+	jobVMCpus,
 	jobVMMemoryBytes,
 	MAX_LOST_WORKSPACE_LAUNCHES,
 	placementFromRunsOn,
@@ -2182,6 +2185,145 @@ describe("CI multi-run fairness & global concurrency", () => {
 		}
 		expect(() => jobVMMemoryBytes({ HOTBED_VM_MEMORY: "56G" }, "host")).toThrow(/VM runner/);
 		expect(jobVMMemoryBytes({ HOTBED_VM_MEMORY: "512M" }, "vm")).toBe(512 * 2 ** 20);
+	});
+
+	it("validates HOTBED_VM_CPUS and caps default vCPUs for scheduled/matrix CI jobs (#20846)", async () => {
+		for (const value of [null, "", "0", "-4", "16.5", "257", "8 cores", "${{ matrix.cpus }}"]) {
+			expect(() => jobVMCpus({ HOTBED_VM_CPUS: value }, "vm")).toThrow(/HOTBED_VM_CPUS/);
+		}
+		expect(() => jobVMCpus({ HOTBED_VM_CPUS: "16" }, "host")).toThrow(/VM runner/);
+		expect(jobVMCpus({ HOTBED_VM_CPUS: "16" }, "vm")).toBe(16);
+		expect(jobVMCpus({ HOTBED_VM_CPUS: 8 }, "vm")).toBe(8);
+
+		const soloJob = mkJob("r1", "build", "queued", 1);
+		expect(defaultCIVMCpusCap({ event: "pull_request" }, soloJob, [soloJob], "vm", "amd64")).toBe(
+			0,
+		);
+		expect(defaultCIVMCpusCap({ event: "schedule" }, soloJob, [soloJob], "vm", "amd64")).toBe(
+			DEFAULT_SHARED_CI_VM_CPUS,
+		);
+		const matrixJobs = [
+			mkJob("r1", "madsim-soak", "queued", 1),
+			mkJob("r1", "madsim-soak", "queued", 2),
+		];
+		expect(
+			defaultCIVMCpusCap({ event: "pull_request" }, matrixJobs[0]!, matrixJobs, "vm", "amd64"),
+		).toBe(DEFAULT_SHARED_CI_VM_CPUS);
+		expect(defaultCIVMCpusCap({ event: "schedule" }, soloJob, [soloJob], "host", "arm64")).toBe(0);
+
+		// End-to-end launchJob: scheduled shard without HOTBED_VM_CPUS gets maxDefaultVmCpus=16
+		// and boots with vmCpus=16 on 48-CPU vultr, 0 on 16-CPU ubu1; explicit HOTBED_VM_CPUS=12 is honored.
+		const run = mkRun("ci-cpus", 1000);
+		run.event = "schedule";
+		run.workflowYaml = `jobs:
+  madsim-soak:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo soak
+  explicit:
+    runs-on: ubuntu-24.04
+    env:
+      HOTBED_VM_CPUS: "12"
+    steps:
+      - run: echo explicit`;
+		const jobs: CIJobRow[] = [
+			{ ...mkJob("ci-cpus", "madsim-soak", "queued", 1), id: "ci-cpus/madsim-soak-1" },
+			{ ...mkJob("ci-cpus", "madsim-soak", "queued", 2), id: "ci-cpus/madsim-soak-2" },
+			mkJob("ci-cpus", "explicit", "queued", 3),
+		];
+		const jobMap = new Map(jobs.map((j) => [j.id, { ...j }]));
+		const pending: Array<Promise<unknown>> = [];
+		const seenCiWaits: Array<{ jobId: string; maxDefaultVmCpus?: number }> = [];
+		const seenPlacements: Array<{ vmCpus?: number }> = [];
+		const commands: RunCommandRequest[] = [];
+		const targetNodes = ["n-vultr", "n-ubu1", "n-vultr"];
+
+		const ctrl = {
+			now: () => 10_000,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			capacityWaiters: { waitingFor: () => false, delete: () => {} },
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => [run],
+					getRun: () => run,
+					tryGetRun: () => run,
+					updateRun: () => {},
+					listJobs: () => [...jobMap.values()],
+					getJob: (id: string) => jobMap.get(id)!,
+					tryGetJob: (id: string) => jobMap.get(id),
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: () => [],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				fleet: {
+					list: () => [],
+					tryGetActive: (id: string) =>
+						id === "n-vultr"
+							? { hb: { resources: create(ResourcesSchema, { cpus: 48 }) } }
+							: id === "n-ubu1"
+								? { hb: { resources: create(ResourcesSchema, { cpus: 16 }) } }
+								: undefined,
+				},
+				commands: { finished: () => undefined },
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async (
+				req: { placement?: { vmCpus?: number } },
+				opts?: { ciWait?: { jobId: string; maxDefaultVmCpus?: number } },
+			) => {
+				const idx = seenPlacements.length;
+				seenPlacements.push({ vmCpus: req.placement?.vmCpus });
+				if (opts?.ciWait) {
+					seenCiWaits.push({
+						jobId: opts.ciWait.jobId,
+						maxDefaultVmCpus: opts.ciWait.maxDefaultVmCpus,
+					});
+				}
+				return { id: `ws-${idx + 1}`, nodeId: targetNodes[idx] ?? "n-vultr" };
+			},
+			runCommandInternal: async (req: RunCommandRequest) => {
+				commands.push(req);
+				return { id: `cmd-${commands.length}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		// Shard 1 placed on 48-CPU vultr -> capped to 16 vCPUs.
+		expect(seenCiWaits[0]).toEqual({ jobId: "ci-cpus/madsim-soak-1", maxDefaultVmCpus: 16 });
+		expect(seenPlacements[0]).toEqual({ vmCpus: 0 });
+		expect(commands[0]?.vmCpus).toBe(16);
+		// Shard 2 placed on 16-CPU ubu1 -> stays 0 (uses all 16 CPUs).
+		expect(seenCiWaits[1]).toEqual({ jobId: "ci-cpus/madsim-soak-2", maxDefaultVmCpus: 16 });
+		expect(commands[1]?.vmCpus).toBe(0);
+		// Explicit HOTBED_VM_CPUS: "12" sets both placement.vmCpus and cmd.vmCpus = 12.
+		expect(seenCiWaits[2]).toEqual({ jobId: "ci-cpus/explicit", maxDefaultVmCpus: undefined });
+		expect(seenPlacements[2]).toEqual({ vmCpus: 12 });
+		expect(commands[2]?.vmCpus).toBe(12);
 	});
 
 	it.each([

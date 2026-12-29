@@ -724,6 +724,73 @@ export interface RunsOnPlacement {
 	baseImage: string;
 }
 
+// Default vCPU cap for scheduled or multi-job concurrent CI VMs when neither
+// HOTBED_VM_CPUS nor --vm-cpus is set (mirrors worker defaultFreshenMaxVCPUs).
+// Prevents each shard of a matrix (e.g. 20-shard madsim-soak) from booting a
+// 48-vCPU VM on a 48-CPU host and spawning 48*N workers (#20846).
+export const DEFAULT_SHARED_CI_VM_CPUS = 16;
+
+// Only literal job env is available before placement. A rerun can replace
+// the request, including for a run whose original value was invalid.
+export function jobVMCpus(env: unknown, runtime: string): number | undefined {
+	if (!env || typeof env !== "object" || !Object.hasOwn(env, "HOTBED_VM_CPUS")) return;
+	const value = (env as Record<string, unknown>).HOTBED_VM_CPUS;
+	if (runtime === "host")
+		throw hotbedError(ErrorCode.InvalidArgs, "HOTBED_VM_CPUS requires a VM runner");
+	const raw =
+		typeof value === "number" && Number.isInteger(value)
+			? String(value)
+			: typeof value === "string"
+				? value.trim()
+				: "";
+	if (!/^[1-9][0-9]*$/.test(raw))
+		throw hotbedError(
+			ErrorCode.InvalidArgs,
+			"HOTBED_VM_CPUS must be a positive whole number of vCPUs, e.g. 8 or 16",
+		);
+	const cpus = Number(raw);
+	if (!Number.isSafeInteger(cpus) || cpus > 256)
+		throw hotbedError(ErrorCode.InvalidArgs, "HOTBED_VM_CPUS must be at most 256");
+	return cpus;
+}
+
+/**
+ * Returns the automatic default vCPU cap for a CI VM job when the caller did
+ * not explicitly set HOTBED_VM_CPUS or --vm-cpus (#20846). Solo PR/push jobs
+ * return 0 (unbounded, full host CPUs); scheduled runs and multi-job/matrix
+ * fan-outs on the same architecture return DEFAULT_SHARED_CI_VM_CPUS so shards
+ * share high-core hosts cleanly without 48*N oversubscription.
+ */
+export function defaultCIVMCpusCap(
+	run: Pick<CIRunRow, "event">,
+	job: Pick<CIJobRow, "jobKey" | "layer">,
+	allJobs: readonly Pick<
+		CIJobRow,
+		"jobKey" | "layer" | "runsOn" | "overridesJson" | "status" | "conclusion"
+	>[],
+	runtime: string,
+	targetArch: string,
+): number {
+	if (runtime !== "vm") return 0;
+	if (run.event === "schedule") return DEFAULT_SHARED_CI_VM_CPUS;
+	let sameKey = 0;
+	let sameLayer = 0;
+	for (const other of allJobs) {
+		if (other.status === "completed" && other.conclusion === "skipped") continue;
+		const otherInferred = placementFromRunsOn(other.runsOn);
+		const otherOverrides = parseJsonObject<CIJobOverrides>(other.overridesJson, {});
+		const otherRt =
+			otherOverrides.vmCpus || otherOverrides.vmMemoryBytes ? "vm" : otherInferred.runtime;
+		if (otherRt !== "vm") continue;
+		const otherArch = otherOverrides.arch || otherInferred.arch;
+		if (otherArch !== targetArch) continue;
+		if (other.jobKey === job.jobKey) sameKey++;
+		if (other.layer === job.layer) sameLayer++;
+		if (sameKey >= 2 || sameLayer >= 2) return DEFAULT_SHARED_CI_VM_CPUS;
+	}
+	return 0;
+}
+
 // Only literal job env is available before placement. A rerun can replace
 // the request, including for a run whose original value was invalid.
 export function jobVMMemoryBytes(env: unknown, runtime: string): number | undefined {
@@ -2210,13 +2277,13 @@ export function createCIService(
 				}
 			}
 
-			const needsPayload = await buildNeedsPayload(needs, ctrl.store.ci.listJobs(run.id));
+			const allRunJobs = ctrl.store.ci.listJobs(run.id);
+			const needsPayload = await buildNeedsPayload(needs, allRunJobs);
 
 			const inferred = placementFromRunsOn(job.runsOn);
-			overrides.vmMemoryBytes ??= jobVMMemoryBytes(
-				plan?.jobs.get(job.jobKey)?.rawJob.env,
-				inferred.runtime,
-			);
+			const jobRawEnv = plan?.jobs.get(job.jobKey)?.rawJob.env;
+			overrides.vmCpus ??= jobVMCpus(jobRawEnv, inferred.runtime);
+			overrides.vmMemoryBytes ??= jobVMMemoryBytes(jobRawEnv, inferred.runtime);
 			// Placement checks host capacity. The command also needs the same
 			// shape for guest boot and the build tool memory budget (#18589).
 			const vmSize = {
@@ -2228,6 +2295,8 @@ export function createCIService(
 			const repoUrl = resolveRepoUrl(run.project, run.repo);
 
 			const targetArch = overrides.arch || inferred.arch;
+			const maxDefaultVmCpus =
+				vmSize.vmCpus === 0 ? defaultCIVMCpusCap(run, job, allRunJobs, runtime, targetArch) : 0;
 			const memEst = estimateJobMemoryBytes(run, job, overrides, runtime, inferred.os, targetArch);
 			const plannedSessionId = jobSessionId(run.id, job.jobKey);
 			let startedSession: Session | undefined;
@@ -2262,6 +2331,7 @@ export function createCIService(
 						now: ctrl.now(),
 						scheduled: run.event === "schedule",
 						sessionId: run.event === "schedule" ? "" : run.requestedSessionId,
+						...(maxDefaultVmCpus > 0 ? { maxDefaultVmCpus } : {}),
 					},
 					lazySession: {
 						project: run.project,
@@ -2370,9 +2440,17 @@ export function createCIService(
 				"elif command -v hotbed-guestd >/dev/null 2>&1; then exec hotbed-guestd __ci-exec;",
 				"else exec hotbed __ci-exec; fi",
 			].join(" ");
+			let effectiveVmCpus = vmSize.vmCpus;
+			if (effectiveVmCpus === 0 && runtime === "vm" && maxDefaultVmCpus > 0 && w.nodeId) {
+				const chosenNodeCpus = ctrl.store.fleet?.tryGetActive?.(w.nodeId)?.hb?.resources?.cpus ?? 0;
+				if (chosenNodeCpus > maxDefaultVmCpus) {
+					effectiveVmCpus = maxDefaultVmCpus;
+				}
+			}
 			const cmdReq = create(RunCommandRequestSchema, {
 				workspaceId: w.id,
-				...vmSize,
+				vmCpus: effectiveVmCpus,
+				vmMemoryBytes: vmSize.vmMemoryBytes,
 				repo: baseImage ? "" : run.repo,
 				args: ["sh", "-c", execCmd],
 				env: [

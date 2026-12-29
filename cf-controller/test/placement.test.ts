@@ -2937,3 +2937,282 @@ describe("automatic workspace migration size caps (#20731)", () => {
 		).toBe("ubu1");
 	});
 });
+
+describe("CI per-node CPU capacity accounting (#20846)", () => {
+	const GiB = 1024n * 1024n * 1024n;
+	const nowMs = 1_800_000_000_000;
+
+	function makeFleetNode(opts: {
+		id: string;
+		host: string;
+		cpus: number;
+		ramGiB: bigint;
+		usedGiB?: bigint;
+		cpuBusy?: number;
+		commands?: ReturnType<typeof create<typeof CommandSchema>>[];
+		hbCommands?: ReturnType<typeof create<typeof CommandUsageSchema>>[];
+	}): NodeView {
+		const ram = opts.ramGiB * GiB;
+		const used = (opts.usedGiB ?? 0n) * GiB;
+		return {
+			node: create(NodeSchema, { id: opts.id, hostname: opts.host, online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					os: "linux",
+					arch: "amd64",
+					cpus: opts.cpus,
+					memoryBytes: ram,
+					runtimes: ["vm"],
+				}),
+				usage: create(NodeUsageSchema, {
+					cpuBusy: opts.cpuBusy ?? 0,
+					memoryUsedBytes: used,
+				}),
+				commands: opts.hbCommands ?? [],
+			}),
+			bases: [
+				create(BaseSchema, {
+					id: `b-${opts.host}`,
+					project: "cladefs",
+					generation: 1,
+					state: BaseState.WARM,
+					runtime: "vm",
+				}),
+			],
+			workspaces: [],
+			commands: opts.commands ?? [],
+		};
+	}
+
+	it("caps scheduled madsim-soak shards to 2x16 vCPUs on 48-CPU vultr, spills shard 3 to ubu1, and holds shard 4", () => {
+		const queue = new CIMemoryQueue();
+		const placement = create(PlacementSchema, {
+			os: "linux",
+			arch: "amd64",
+			runtime: "vm",
+			memoryEstimateBytes: 4n * GiB,
+		});
+		const ciOpts = (jobId: string) => ({
+			ciWait: { queue, jobId, now: nowMs, scheduled: true, maxDefaultVmCpus: 16 },
+		});
+
+		const vultr = makeFleetNode({ id: "n-vultr", host: "vultr-ord-b92f", cpus: 48, ramGiB: 167n });
+		const ubu1 = makeFleetNode({ id: "n-ubu1", host: "ubu1", cpus: 16, ramGiB: 18n });
+		const ubu2 = makeFleetNode({ id: "n-ubu2", host: "ubu2", cpus: 8, ramGiB: 8n });
+
+		// Simulate tick bursts where pendingNodeClaims reserve 16 vCPUs immediately
+		// before worker heartbeats report CPU utilization.
+		const pending = new Map([
+			["n-vultr", { memoryBytes: 32n * GiB, diskBytes: 0n, vcpus: 32, count: 2 }],
+		]);
+		const cs2 = buildCandidates(
+			[vultr, ubu1, ubu2],
+			"cladefs",
+			new Map(),
+			undefined,
+			0n,
+			pending,
+			undefined,
+			undefined,
+			nowMs,
+		);
+		expect(cs2.find((c) => c.host === "vultr-ord-b92f")?.committedCpus).toBe(32);
+
+		// Shard 3: vultr already has 32/36 CPUs committed (32 + 16 > 36), so it spills to idle 16-CPU ubu1!
+		const shard3 = chooseCandidate(cs2, placement, [], false, ciOpts("ci-soak/shard-3"));
+		expect(shard3.chosen?.host).toBe("ubu1");
+
+		// Shard 4: vultr has 32/36 CPUs committed, ubu1 has 16/16 committed, ubu2 is protected by 4 GiB RAM floor.
+		pending.set("n-ubu1", { memoryBytes: 4n * GiB, diskBytes: 0n, vcpus: 16, count: 1 });
+		const cs3 = buildCandidates(
+			[vultr, ubu1, ubu2],
+			"cladefs",
+			new Map(),
+			undefined,
+			0n,
+			pending,
+			undefined,
+			undefined,
+			nowMs,
+		);
+		const shard4 = chooseCandidate(cs3, placement, [], false, ciOpts("ci-soak/shard-4"));
+		expect(shard4.allBusy).toBe(true);
+		expect(shard4.busyReasons?.join("\n")).toContain(
+			"vultr-ord-b92f: reserving CPU headroom from scheduled CI (32/36 CPUs committed, needs 16)",
+		);
+		expect(shard4.busyReasons?.join("\n")).toContain(
+			"ubu1: reserving CPU headroom from scheduled CI (16/12 CPUs committed, needs 16)",
+		);
+	});
+
+	it("does not block CI behind a steady-state idle interactive VM, but blocks behind warming or busy ones", () => {
+		const queue = new CIMemoryQueue();
+		const placement = create(PlacementSchema, {
+			os: "linux",
+			arch: "amd64",
+			runtime: "vm",
+			memoryEstimateBytes: 4n * GiB,
+		});
+
+		// Steady-state idle interactive dev server (vmCpus=0, started 10m ago, 0.2 CPU cores):
+		// counts 0.2 CPUs, so scheduled CI still places on vultr.
+		const vultrIdleDev = makeFleetNode({
+			id: "n-vultr",
+			host: "vultr-ord-b92f",
+			cpus: 48,
+			ramGiB: 167n,
+			cpuBusy: 0.01,
+			commands: [
+				create(CommandSchema, {
+					id: "cmd-dev",
+					state: CommandState.RUNNING,
+					vmCpus: 0,
+					startedAt: BigInt(nowMs - 10 * 60_000),
+				}),
+			],
+			hbCommands: [create(CommandUsageSchema, { id: "cmd-dev", cpuCores: 0.2 })],
+		});
+		const csIdle = buildCandidates(
+			[vultrIdleDev],
+			"cladefs",
+			new Map(),
+			undefined,
+			0n,
+			undefined,
+			undefined,
+			undefined,
+			nowMs,
+		);
+		expect(csIdle[0]?.committedCpus).toBeCloseTo(0.48, 2);
+		const placed = chooseCandidate(csIdle, placement, [], false, {
+			ciWait: { queue, jobId: "ci-soak/1", now: nowMs, scheduled: true, maxDefaultVmCpus: 16 },
+		});
+		expect(placed.chosen?.host).toBe("vultr-ord-b92f");
+
+		// Freshly started interactive command (<90s warmup, vmCpus=0) conservatively reserves full host CPUs.
+		const vultrWarming = makeFleetNode({
+			id: "n-vultr",
+			host: "vultr-ord-b92f",
+			cpus: 48,
+			ramGiB: 167n,
+			cpuBusy: 0.02,
+			commands: [
+				create(CommandSchema, {
+					id: "cmd-new",
+					state: CommandState.RUNNING,
+					vmCpus: 0,
+					startedAt: BigInt(nowMs - 15_000),
+				}),
+			],
+			hbCommands: [create(CommandUsageSchema, { id: "cmd-new", cpuCores: 1.0 })],
+		});
+		const csWarm = buildCandidates(
+			[vultrWarming],
+			"cladefs",
+			new Map(),
+			undefined,
+			0n,
+			undefined,
+			undefined,
+			undefined,
+			nowMs,
+		);
+		expect(csWarm[0]?.committedCpus).toBe(48);
+		const held = chooseCandidate(csWarm, placement, [], false, {
+			ciWait: { queue, jobId: "ci-soak/2", now: nowMs, scheduled: true, maxDefaultVmCpus: 16 },
+		});
+		expect(held.allBusy).toBe(true);
+	});
+
+	it("allows 3x16 vCPU PR matrix shards on 48-CPU vultr and lets solo unbounded PR builds run on lightly loaded nodes", () => {
+		const queue = new CIMemoryQueue();
+		const placement = create(PlacementSchema, {
+			os: "linux",
+			arch: "amd64",
+			runtime: "vm",
+			memoryEstimateBytes: 4n * GiB,
+		});
+
+		// 2x16 vCPU shards running (32/48 committed) -> 3rd PR shard (16 vCPUs) fits (48/48).
+		const vultr2 = makeFleetNode({
+			id: "n-vultr",
+			host: "vultr-ord-b92f",
+			cpus: 48,
+			ramGiB: 167n,
+			commands: [
+				create(CommandSchema, { id: "c1", state: CommandState.RUNNING, vmCpus: 16 }),
+				create(CommandSchema, { id: "c2", state: CommandState.RUNNING, vmCpus: 16 }),
+			],
+		});
+		const ubu1 = makeFleetNode({ id: "n-ubu1", host: "ubu1", cpus: 16, ramGiB: 18n });
+		const cs2 = buildCandidates(
+			[vultr2, ubu1],
+			"cladefs",
+			new Map(),
+			undefined,
+			0n,
+			undefined,
+			undefined,
+			undefined,
+			nowMs,
+		);
+		const pr3 = chooseCandidate(cs2, placement, [], false, {
+			ciWait: { queue, jobId: "pr/shard-3", now: nowMs, scheduled: false, maxDefaultVmCpus: 16 },
+		});
+		expect(pr3.chosen?.host).toBe("vultr-ord-b92f");
+
+		// 3x16 vCPU shards running (48/48 committed) -> 4th PR shard spills to ubu1.
+		const vultr3 = makeFleetNode({
+			id: "n-vultr",
+			host: "vultr-ord-b92f",
+			cpus: 48,
+			ramGiB: 167n,
+			commands: [
+				create(CommandSchema, { id: "c1", state: CommandState.RUNNING, vmCpus: 16 }),
+				create(CommandSchema, { id: "c2", state: CommandState.RUNNING, vmCpus: 16 }),
+				create(CommandSchema, { id: "c3", state: CommandState.RUNNING, vmCpus: 16 }),
+			],
+		});
+		const cs3 = buildCandidates(
+			[vultr3, ubu1],
+			"cladefs",
+			new Map(),
+			undefined,
+			0n,
+			undefined,
+			undefined,
+			undefined,
+			nowMs,
+		);
+		const pr4 = chooseCandidate(cs3, placement, [], false, {
+			ciWait: { queue, jobId: "pr/shard-4", now: nowMs, scheduled: false, maxDefaultVmCpus: 16 },
+		});
+		expect(pr4.chosen?.host).toBe("ubu1");
+
+		// Solo unbounded PR build (maxDefaultVmCpus=0) still runs on vultr when only 4/48 CPUs are busy (<50%).
+		const vultrLight = makeFleetNode({
+			id: "n-vultr",
+			host: "vultr-ord-b92f",
+			cpus: 48,
+			ramGiB: 167n,
+			cpuBusy: 4 / 48,
+		});
+		const csLight = buildCandidates(
+			[vultrLight],
+			"cladefs",
+			new Map(),
+			undefined,
+			0n,
+			undefined,
+			undefined,
+			undefined,
+			nowMs,
+		);
+		const soloPR = chooseCandidate(csLight, placement, [], false, {
+			ciWait: { queue, jobId: "pr/solo-build", now: nowMs, scheduled: false },
+		});
+		expect(soloPR.chosen?.host).toBe("vultr-ord-b92f");
+	});
+});

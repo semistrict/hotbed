@@ -72,6 +72,7 @@ interface PendingClaim {
 	nodeId: string;
 	memoryBytes: bigint;
 	diskBytes: bigint;
+	vcpus: number;
 }
 export const PROJECT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const REPO_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -193,7 +194,7 @@ export class ControllerContext {
 	 */
 	readonly pendingNodeClaims = new Map<
 		string,
-		{ nodeId: string; memoryBytes: bigint; diskBytes: bigint; expiresAtMs: number }
+		{ nodeId: string; memoryBytes: bigint; diskBytes: bigint; vcpus: number; expiresAtMs: number }
 	>();
 	/**
 	 * Ref-counted workspaces with an in-flight Sync RPC, keyed by workspace ID.
@@ -685,12 +686,14 @@ export class ControllerContext {
 		diskBytes: bigint,
 		nowMs = this.now(),
 		ttlMs = 120_000,
+		vcpus = 0,
 	): void {
 		if (!wsId || !nodeId) return;
 		this.pendingNodeClaims.set(wsId, {
 			nodeId,
 			memoryBytes: memoryBytes > 0n ? memoryBytes : 0n,
 			diskBytes: diskBytes > 0n ? diskBytes : 0n,
+			vcpus: vcpus > 0 ? vcpus : 0,
 			expiresAtMs: nowMs + ttlMs,
 		});
 	}
@@ -705,19 +708,27 @@ export class ControllerContext {
 	): Map<string, PendingNodeResources> {
 		const out = new Map<
 			string,
-			{ memoryBytes: bigint; diskBytes: bigint; count: number; workspaceIds: Set<string> }
+			{
+				memoryBytes: bigint;
+				diskBytes: bigint;
+				vcpus: number;
+				count: number;
+				workspaceIds: Set<string>;
+			}
 		>();
 		for (const c of this.pendingClaims(views, nowMs)) {
 			const cur = out.get(c.nodeId);
 			if (cur) {
 				cur.memoryBytes += c.memoryBytes;
 				cur.diskBytes += c.diskBytes;
+				cur.vcpus += c.vcpus;
 				cur.count += 1;
 				cur.workspaceIds.add(c.workspaceId);
 			} else {
 				out.set(c.nodeId, {
 					memoryBytes: c.memoryBytes,
 					diskBytes: c.diskBytes,
+					vcpus: c.vcpus,
 					count: 1,
 					workspaceIds: new Set([c.workspaceId]),
 				});
@@ -808,7 +819,13 @@ export class ControllerContext {
 			if (out.some((c) => c.workspaceId === wsId && c.nodeId === entry.nodeId)) continue;
 			if (liveCmdWsByNode.get(entry.nodeId)?.has(wsId)) continue;
 			const mem = vmNodes.has(entry.nodeId) ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
-			out.push({ workspaceId: wsId, nodeId: entry.nodeId, memoryBytes: mem, diskBytes: 0n });
+			out.push({
+				workspaceId: wsId,
+				nodeId: entry.nodeId,
+				memoryBytes: mem,
+				diskBytes: 0n,
+				vcpus: 0,
+			});
 		}
 		return out;
 	}

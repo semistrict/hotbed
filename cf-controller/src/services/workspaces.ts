@@ -920,6 +920,7 @@ export function createWorkspaceService(
 		node: Candidate,
 		req: CreateWorkspaceRequest,
 		syncHost: string,
+		ciMaxDefaultVmCpus = 0,
 	): CreateWorkspaceRequest {
 		const chosenArch = node.view.hb?.resources?.arch ?? "";
 		const reqRuntime = req.placement?.runtime || req.runtime || "";
@@ -1044,7 +1045,23 @@ export function createWorkspaceService(
 				? req.placement!.memoryLowBytes
 				: (req.placement?.memoryEstimateBytes ?? 0n);
 		const diskClaim = req.placement?.diskEstimateBytes ?? 0n;
-		ctrl.reserveNodeClaim(fwd.id, node.view.node.id, memClaim, diskClaim, nowMs);
+		const vcpuClaim =
+			node.cpus > 0
+				? (req.placement?.vmCpus ?? 0) > 0
+					? Math.min(req.placement!.vmCpus, node.cpus)
+					: ciMaxDefaultVmCpus > 0
+						? Math.min(ciMaxDefaultVmCpus, node.cpus)
+						: node.cpus
+				: 0;
+		ctrl.reserveNodeClaim(
+			fwd.id,
+			node.view.node.id,
+			memClaim,
+			diskClaim,
+			nowMs,
+			120_000,
+			vcpuClaim,
+		);
 		return fwd;
 	}
 
@@ -2448,6 +2465,7 @@ export function createWorkspaceService(
 					pendingByNode,
 					movable,
 					(cmd) => capacityWaiters.priorityOf(cmd.sessionId) < priority,
+					ctrl.now(),
 				);
 				for (const c of cs) {
 					c.keptFor = capacityWaiters.keptFor(c.host, prioritySessionId);
@@ -2556,7 +2574,16 @@ export function createWorkspaceService(
 					}
 					return { kind: "done" as const, node: chosen, migrate: chosen.moveFrom, decision: d };
 				}
-				const fwd = allocateWorkspaceLocked(activeSess, p.name, hosted, chosen, req, syncHost);
+				const ciMaxDefaultVmCpus = ciWait?.maxDefaultVmCpus ?? 0;
+				const fwd = allocateWorkspaceLocked(
+					activeSess,
+					p.name,
+					hosted,
+					chosen,
+					req,
+					syncHost,
+					ciMaxDefaultVmCpus,
+				);
 				let runnerUpFwd: CreateWorkspaceRequest | undefined;
 				if (runnerUp && raceImmediate) {
 					runnerUpFwd = allocateWorkspaceLocked(
@@ -2566,6 +2593,7 @@ export function createWorkspaceService(
 						runnerUp,
 						req,
 						syncHost,
+						ciMaxDefaultVmCpus,
 					);
 				}
 				return {
