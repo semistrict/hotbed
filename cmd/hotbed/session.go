@@ -588,7 +588,18 @@ func (c *sessionEndCmd) Exec(ctx context.Context, d deps) (any, error) {
 func waitReady(ctx context.Context, w workerClients, ws *pb.Workspace, stderr io.Writer) (*pb.Workspace, error) {
 	// The worker's copy lacks what the controller filled in.
 	node, project := ws.Node, ws.Project
-	startupPhase(stderr, "waiting for workspace %s on %s to be ready", ws.Id, ws.Node)
+	where := ""
+	if node != "" {
+		where = " on " + node
+	}
+	updateWaitPhase := func(reason string) {
+		if reason != "" {
+			startupPhase(stderr, "waiting for workspace %s%s (%s)", ws.Id, where, reason)
+		} else {
+			startupPhase(stderr, "waiting for workspace %s%s to be ready", ws.Id, where)
+		}
+	}
+	updateWaitPhase(ws.Reason)
 	defer func() {
 		if ws == nil {
 			return
@@ -604,11 +615,8 @@ func waitReady(ctx context.Context, w workerClients, ws *pb.Workspace, stderr io
 		in, err := w.stream.WatchWorkspace(ctx, &pb.WatchWorkspaceRequest{Id: ws.Id})
 		if err == nil {
 			for ws.State == pb.WorkspaceState_WORKSPACE_STATE_PREPARING {
-				if ws.Reason != said {
-					where := ""
-					if node != "" {
-						where = " on " + node
-					}
+				updateWaitPhase(ws.Reason)
+				if ws.Reason != "" && ws.Reason != said {
 					fmt.Fprintf(stderr, "hotbed: %s%s is preparing: %s\n", ws.Id, where, ws.Reason)
 					said = ws.Reason
 				}
@@ -616,7 +624,16 @@ func waitReady(ctx context.Context, w workerClients, ws *pb.Workspace, stderr io
 				if next, err = in.Receive(); err != nil {
 					break
 				}
+				reconnected := !lost.IsZero()
 				ws, lost = next, time.Time{}
+				if reconnected && ws.State == pb.WorkspaceState_WORKSPACE_STATE_PREPARING {
+					// Re-announce current status after a dropped watch so the user
+					// sees the watch recovered and what setup/freshen step is active (#20858).
+					said = ""
+					if ws.Reason == "" {
+						fmt.Fprintf(stderr, "hotbed: reconnected watch of %s%s (still preparing)\n", ws.Id, where)
+					}
+				}
 			}
 			in.Close()
 		}

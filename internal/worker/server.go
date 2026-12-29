@@ -590,6 +590,12 @@ func (s *Service) WatchWorkspace(ctx context.Context, req *pb.WatchWorkspaceRequ
 			return connect.NewError(connect.CodeUnavailable, "worker shutting down")
 		case <-updated:
 		case <-keepalive.C:
+			// Re-read the workspace view so setup-step or git progress updates
+			// parsed from command output (which do not trigger e.updated) are
+			// reflected on the watch stream (#20858).
+			if latest, _, lerr := s.E.WatchWorkspace(req.Id); lerr == nil {
+				sent = latest
+			}
 			if err := stream.Send(sent); err != nil {
 				return nil // the caller went away
 			}
