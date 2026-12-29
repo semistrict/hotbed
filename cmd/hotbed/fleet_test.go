@@ -319,12 +319,23 @@ func newFleetWith(t *testing.T, n int, opts clusterOpts) *cluster {
 		if nd.cluster, _, err = api.Controller(ctrl, hc); err != nil {
 			t.Fatal(err)
 		}
-		if nd.cfg.GitAuth == nil {
+		if nd.cfg.GitAuth == nil || nd.cfg.FalsimClient == nil {
 			conn, err := api.Dial(ctrl, api.DefaultPort, hc)
 			if err != nil {
 				t.Fatal(err)
 			}
-			nd.cfg.GitAuth = hotbedv1connect.NewGitAuthServiceClient(conn)
+			if nd.cfg.GitAuth == nil {
+				nd.cfg.GitAuth = hotbedv1connect.NewGitAuthServiceClient(conn)
+			}
+			if nd.cfg.FalsimClient == nil {
+				nd.cfg.FalsimClient = hotbedv1connect.NewFalsimServiceClient(conn)
+			}
+		}
+		if nd.cfg.FalsimHTTPClient == nil {
+			nd.cfg.FalsimHTTPClient = hc
+		}
+		if nd.cfg.ControllerURL == "" {
+			nd.cfg.ControllerURL = c.ctrlSrv.URL
 		}
 		// Joining is not cut off: it is how a worker comes to be.
 		joiner, _, err := api.Controller(ctrl, peerClient(nd.peer))

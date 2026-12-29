@@ -671,6 +671,51 @@ func (c *Client) CopyDisk(ctx context.Context, from, to string) (*guestdv1.CopyD
 	return c.rpc.CopyDisk(ctx, &guestdv1.CopyDiskRequest{From: from, To: to})
 }
 
+// ApplyRootfsDelta streams tarData (plus deletePaths) to guestd to update an
+// attached ext4 extra disk cleanly inside a helper VM.
+func (c *Client) ApplyRootfsDelta(ctx context.Context, diskTag string, formatExt4 bool, deletePaths []string, tarData io.Reader) (*guestdv1.ApplyRootfsDeltaResponse, error) {
+	stream, err := c.rpc.ApplyRootfsDelta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := stream.Send(&guestdv1.ApplyRootfsDeltaRequest{
+		Payload: &guestdv1.ApplyRootfsDeltaRequest_Header{
+			Header: &guestdv1.ApplyRootfsDeltaHeader{
+				DiskTag:     diskTag,
+				FormatExt4:  formatExt4,
+				DeletePaths: deletePaths,
+			},
+		},
+	}); err != nil {
+		_, _ = stream.CloseAndReceive()
+		return nil, err
+	}
+	if tarData != nil {
+		buf := make([]byte, 256<<10)
+		for {
+			n, rerr := tarData.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				if err := stream.Send(&guestdv1.ApplyRootfsDeltaRequest{
+					Payload: &guestdv1.ApplyRootfsDeltaRequest_TarChunk{TarChunk: chunk},
+				}); err != nil {
+					_, _ = stream.CloseAndReceive()
+					return nil, err
+				}
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				_, _ = stream.CloseAndReceive()
+				return nil, rerr
+			}
+		}
+	}
+	return stream.CloseAndReceive()
+}
+
 // Shutdown asks the guest agent to flush filesystems and optionally stop
 // commands / power off the VM.
 func (c *Client) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) error {

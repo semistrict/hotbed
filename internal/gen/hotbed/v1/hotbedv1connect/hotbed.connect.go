@@ -51,6 +51,8 @@ const (
 	BenchmarkServiceName = "hotbed.v1.BenchmarkService"
 	// FailureWatchServiceName is the fully-qualified name of the FailureWatchService service.
 	FailureWatchServiceName = "hotbed.v1.FailureWatchService"
+	// FalsimServiceName is the fully-qualified name of the FalsimService service.
+	FalsimServiceName = "hotbed.v1.FalsimService"
 )
 
 // These constants are the procedure names of the RPCs defined in this package. They're exposed at
@@ -342,6 +344,21 @@ const (
 	// WorkspaceServiceImportOSBaseImageProcedure is the procedure name of the WorkspaceService's
 	// ImportOSBaseImage RPC.
 	WorkspaceServiceImportOSBaseImageProcedure = "/hotbed.v1.WorkspaceService/ImportOSBaseImage"
+	// WorkspaceServiceStartWorkerFalsimShardProcedure is the procedure name of the WorkspaceService's
+	// StartWorkerFalsimShard RPC.
+	WorkspaceServiceStartWorkerFalsimShardProcedure = "/hotbed.v1.WorkspaceService/StartWorkerFalsimShard"
+	// WorkspaceServiceGetWorkerFalsimShardProcedure is the procedure name of the WorkspaceService's
+	// GetWorkerFalsimShard RPC.
+	WorkspaceServiceGetWorkerFalsimShardProcedure = "/hotbed.v1.WorkspaceService/GetWorkerFalsimShard"
+	// WorkspaceServiceCancelWorkerFalsimShardProcedure is the procedure name of the WorkspaceService's
+	// CancelWorkerFalsimShard RPC.
+	WorkspaceServiceCancelWorkerFalsimShardProcedure = "/hotbed.v1.WorkspaceService/CancelWorkerFalsimShard"
+	// WorkspaceServiceMergeWorkerFalsimReportsProcedure is the procedure name of the WorkspaceService's
+	// MergeWorkerFalsimReports RPC.
+	WorkspaceServiceMergeWorkerFalsimReportsProcedure = "/hotbed.v1.WorkspaceService/MergeWorkerFalsimReports"
+	// WorkspaceServiceCommitWorkerFalsimRootfsProcedure is the procedure name of the WorkspaceService's
+	// CommitWorkerFalsimRootfs RPC.
+	WorkspaceServiceCommitWorkerFalsimRootfsProcedure = "/hotbed.v1.WorkspaceService/CommitWorkerFalsimRootfs"
 	// ScheduleServicePutScheduleProcedure is the procedure name of the ScheduleService's PutSchedule
 	// RPC.
 	ScheduleServicePutScheduleProcedure = "/hotbed.v1.ScheduleService/PutSchedule"
@@ -757,6 +774,35 @@ const (
 	// FailureWatchServiceReportThreadLaunchProcedure is the procedure name of the FailureWatchService's
 	// ReportThreadLaunch RPC.
 	FailureWatchServiceReportThreadLaunchProcedure = "/hotbed.v1.FailureWatchService/ReportThreadLaunch"
+	// FalsimServiceStartFalsimRunProcedure is the procedure name of the FalsimService's StartFalsimRun
+	// RPC.
+	FalsimServiceStartFalsimRunProcedure = "/hotbed.v1.FalsimService/StartFalsimRun"
+	// FalsimServiceGetFalsimRunProcedure is the procedure name of the FalsimService's GetFalsimRun RPC.
+	FalsimServiceGetFalsimRunProcedure = "/hotbed.v1.FalsimService/GetFalsimRun"
+	// FalsimServiceListFalsimRunsProcedure is the procedure name of the FalsimService's ListFalsimRuns
+	// RPC.
+	FalsimServiceListFalsimRunsProcedure = "/hotbed.v1.FalsimService/ListFalsimRuns"
+	// FalsimServiceCancelFalsimRunProcedure is the procedure name of the FalsimService's
+	// CancelFalsimRun RPC.
+	FalsimServiceCancelFalsimRunProcedure = "/hotbed.v1.FalsimService/CancelFalsimRun"
+	// FalsimServicePlanFalsimRootfsProcedure is the procedure name of the FalsimService's
+	// PlanFalsimRootfs RPC.
+	FalsimServicePlanFalsimRootfsProcedure = "/hotbed.v1.FalsimService/PlanFalsimRootfs"
+	// FalsimServiceCommitFalsimRootfsProcedure is the procedure name of the FalsimService's
+	// CommitFalsimRootfs RPC.
+	FalsimServiceCommitFalsimRootfsProcedure = "/hotbed.v1.FalsimService/CommitFalsimRootfs"
+	// FalsimServiceGetFalsimRootfsProcedure is the procedure name of the FalsimService's
+	// GetFalsimRootfs RPC.
+	FalsimServiceGetFalsimRootfsProcedure = "/hotbed.v1.FalsimService/GetFalsimRootfs"
+	// FalsimServiceListFalsimRootfsProcedure is the procedure name of the FalsimService's
+	// ListFalsimRootfs RPC.
+	FalsimServiceListFalsimRootfsProcedure = "/hotbed.v1.FalsimService/ListFalsimRootfs"
+	// FalsimServiceDeleteFalsimRootfsProcedure is the procedure name of the FalsimService's
+	// DeleteFalsimRootfs RPC.
+	FalsimServiceDeleteFalsimRootfsProcedure = "/hotbed.v1.FalsimService/DeleteFalsimRootfs"
+	// FalsimServiceReportFalsimShardStatusProcedure is the procedure name of the FalsimService's
+	// ReportFalsimShardStatus RPC.
+	FalsimServiceReportFalsimShardStatusProcedure = "/hotbed.v1.FalsimService/ReportFalsimShardStatus"
 )
 
 var (
@@ -3458,6 +3504,41 @@ var (
 			Procedure:  WorkspaceServiceImportOSBaseImageProcedure,
 		}
 	})
+	workspaceServiceStartWorkerFalsimShardSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("StartWorkerFalsimShard"),
+			Procedure:  WorkspaceServiceStartWorkerFalsimShardProcedure,
+		}
+	})
+	workspaceServiceGetWorkerFalsimShardSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("GetWorkerFalsimShard"),
+			Procedure:  WorkspaceServiceGetWorkerFalsimShardProcedure,
+		}
+	})
+	workspaceServiceCancelWorkerFalsimShardSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("CancelWorkerFalsimShard"),
+			Procedure:  WorkspaceServiceCancelWorkerFalsimShardProcedure,
+		}
+	})
+	workspaceServiceMergeWorkerFalsimReportsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("MergeWorkerFalsimReports"),
+			Procedure:  WorkspaceServiceMergeWorkerFalsimReportsProcedure,
+		}
+	})
+	workspaceServiceCommitWorkerFalsimRootfsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("CommitWorkerFalsimRootfs"),
+			Procedure:  WorkspaceServiceCommitWorkerFalsimRootfsProcedure,
+		}
+	})
 )
 
 // WorkspaceServiceClient is a client for the hotbed.v1.WorkspaceService service.
@@ -3642,6 +3723,12 @@ type WorkspaceServiceClient interface {
 	// syncs it to the shared bucket, and returns the resulting CladefsCell.
 	// Called only by the controller on behalf of ClusterService.EnsureOSBaseImage.
 	ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error)
+	// Controller-to-worker L0 Falsim execution RPCs (orchestrated by FalsimService).
+	StartWorkerFalsimShard(context.Context, *v1.WorkerStartFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error)
+	GetWorkerFalsimShard(context.Context, *v1.WorkerGetFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error)
+	CancelWorkerFalsimShard(context.Context, *v1.WorkerCancelFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error)
+	MergeWorkerFalsimReports(context.Context, *v1.WorkerMergeFalsimReportsRequest) (*v1.WorkerMergeFalsimReportsResponse, error)
+	CommitWorkerFalsimRootfs(context.Context, *v1.WorkerCommitFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error)
 }
 
 // NewWorkspaceServiceClient constructs a client for the hotbed.v1.WorkspaceService service.
@@ -3966,6 +4053,12 @@ type WorkspaceServiceHandler interface {
 	// syncs it to the shared bucket, and returns the resulting CladefsCell.
 	// Called only by the controller on behalf of ClusterService.EnsureOSBaseImage.
 	ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error)
+	// Controller-to-worker L0 Falsim execution RPCs (orchestrated by FalsimService).
+	StartWorkerFalsimShard(context.Context, *v1.WorkerStartFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error)
+	GetWorkerFalsimShard(context.Context, *v1.WorkerGetFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error)
+	CancelWorkerFalsimShard(context.Context, *v1.WorkerCancelFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error)
+	MergeWorkerFalsimReports(context.Context, *v1.WorkerMergeFalsimReportsRequest) (*v1.WorkerMergeFalsimReportsResponse, error)
+	CommitWorkerFalsimRootfs(context.Context, *v1.WorkerCommitFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error)
 }
 
 // RegisterWorkspaceServiceHandler registers svc as the hotbed.v1.WorkspaceService implementation on
@@ -4022,6 +4115,11 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceReadKeptLogSpec(), Handler: adapter.readKeptLog},
 		connect.Method{Spec: workspaceServiceWriteKeptLogSpec(), Handler: adapter.writeKeptLog},
 		connect.Method{Spec: workspaceServiceImportOSBaseImageSpec(), Handler: adapter.importOSBaseImage},
+		connect.Method{Spec: workspaceServiceStartWorkerFalsimShardSpec(), Handler: adapter.startWorkerFalsimShard},
+		connect.Method{Spec: workspaceServiceGetWorkerFalsimShardSpec(), Handler: adapter.getWorkerFalsimShard},
+		connect.Method{Spec: workspaceServiceCancelWorkerFalsimShardSpec(), Handler: adapter.cancelWorkerFalsimShard},
+		connect.Method{Spec: workspaceServiceMergeWorkerFalsimReportsSpec(), Handler: adapter.mergeWorkerFalsimReports},
+		connect.Method{Spec: workspaceServiceCommitWorkerFalsimRootfsSpec(), Handler: adapter.commitWorkerFalsimRootfs},
 	)
 }
 
@@ -4316,6 +4414,26 @@ func (UnimplementedWorkspaceServiceHandler) WriteKeptLog(context.Context, *v1.Wr
 
 func (UnimplementedWorkspaceServiceHandler) ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.ImportOSBaseImage is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) StartWorkerFalsimShard(context.Context, *v1.WorkerStartFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.StartWorkerFalsimShard is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) GetWorkerFalsimShard(context.Context, *v1.WorkerGetFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.GetWorkerFalsimShard is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) CancelWorkerFalsimShard(context.Context, *v1.WorkerCancelFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.CancelWorkerFalsimShard is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) MergeWorkerFalsimReports(context.Context, *v1.WorkerMergeFalsimReportsRequest) (*v1.WorkerMergeFalsimReportsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.MergeWorkerFalsimReports is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) CommitWorkerFalsimRootfs(context.Context, *v1.WorkerCommitFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.CommitWorkerFalsimRootfs is not implemented")
 }
 
 type workspaceServiceClient struct {
@@ -4709,6 +4827,46 @@ func (c *workspaceServiceClient) WriteKeptLog(ctx context.Context, req *v1.Write
 func (c *workspaceServiceClient) ImportOSBaseImage(ctx context.Context, req *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error) {
 	var res v1.ImportOSBaseImageResponse
 	if err := c.client.CallUnary(ctx, workspaceServiceImportOSBaseImageSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) StartWorkerFalsimShard(ctx context.Context, req *v1.WorkerStartFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error) {
+	var res v1.WorkerFalsimShardStatus
+	if err := c.client.CallUnary(ctx, workspaceServiceStartWorkerFalsimShardSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) GetWorkerFalsimShard(ctx context.Context, req *v1.WorkerGetFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error) {
+	var res v1.WorkerFalsimShardStatus
+	if err := c.client.CallUnary(ctx, workspaceServiceGetWorkerFalsimShardSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) CancelWorkerFalsimShard(ctx context.Context, req *v1.WorkerCancelFalsimShardRequest) (*v1.WorkerFalsimShardStatus, error) {
+	var res v1.WorkerFalsimShardStatus
+	if err := c.client.CallUnary(ctx, workspaceServiceCancelWorkerFalsimShardSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) MergeWorkerFalsimReports(ctx context.Context, req *v1.WorkerMergeFalsimReportsRequest) (*v1.WorkerMergeFalsimReportsResponse, error) {
+	var res v1.WorkerMergeFalsimReportsResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceMergeWorkerFalsimReportsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) CommitWorkerFalsimRootfs(ctx context.Context, req *v1.WorkerCommitFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error) {
+	var res v1.FalsimRootfsSnapshot
+	if err := c.client.CallUnary(ctx, workspaceServiceCommitWorkerFalsimRootfsSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -5274,6 +5432,66 @@ func (h workspaceServiceHandler) importOSBaseImage(ctx context.Context, _ connec
 		return err
 	}
 	res, err := h.svc.ImportOSBaseImage(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) startWorkerFalsimShard(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.WorkerStartFalsimShardRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.StartWorkerFalsimShard(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) getWorkerFalsimShard(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.WorkerGetFalsimShardRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetWorkerFalsimShard(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) cancelWorkerFalsimShard(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.WorkerCancelFalsimShardRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CancelWorkerFalsimShard(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) mergeWorkerFalsimReports(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.WorkerMergeFalsimReportsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.MergeWorkerFalsimReports(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) commitWorkerFalsimRootfs(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.WorkerCommitFalsimRootfsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CommitWorkerFalsimRootfs(ctx, &req)
 	if err != nil {
 		return err
 	}
@@ -11802,6 +12020,423 @@ func (h failureWatchServiceHandler) reportThreadLaunch(ctx context.Context, _ co
 		return err
 	}
 	res, err := h.svc.ReportThreadLaunch(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+var (
+	falsimServiceStartFalsimRunSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("StartFalsimRun"),
+			Procedure:  FalsimServiceStartFalsimRunProcedure,
+		}
+	})
+	falsimServiceGetFalsimRunSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("GetFalsimRun"),
+			Procedure:        FalsimServiceGetFalsimRunProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	falsimServiceListFalsimRunsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("ListFalsimRuns"),
+			Procedure:        FalsimServiceListFalsimRunsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	falsimServiceCancelFalsimRunSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("CancelFalsimRun"),
+			Procedure:  FalsimServiceCancelFalsimRunProcedure,
+		}
+	})
+	falsimServicePlanFalsimRootfsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("PlanFalsimRootfs"),
+			Procedure:        FalsimServicePlanFalsimRootfsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	falsimServiceCommitFalsimRootfsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("CommitFalsimRootfs"),
+			Procedure:  FalsimServiceCommitFalsimRootfsProcedure,
+		}
+	})
+	falsimServiceGetFalsimRootfsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("GetFalsimRootfs"),
+			Procedure:        FalsimServiceGetFalsimRootfsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	falsimServiceListFalsimRootfsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("ListFalsimRootfs"),
+			Procedure:        FalsimServiceListFalsimRootfsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	falsimServiceDeleteFalsimRootfsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("DeleteFalsimRootfs"),
+			Procedure:  FalsimServiceDeleteFalsimRootfsProcedure,
+		}
+	})
+	falsimServiceReportFalsimShardStatusSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("FalsimService").Methods().ByName("ReportFalsimShardStatus"),
+			Procedure:  FalsimServiceReportFalsimShardStatusProcedure,
+		}
+	})
+)
+
+// FalsimServiceClient is a client for the hotbed.v1.FalsimService service.
+type FalsimServiceClient interface {
+	// StartFalsimRun places and launches a Falsim exploration or single cluster
+	// run on one or more bare-metal L0 KVM workers (spreading shards across
+	// distinct "falsim-l0" nodes when shards > 1).
+	StartFalsimRun(context.Context, *v1.StartFalsimRunRequest) (*v1.FalsimRun, error)
+	// GetFalsimRun returns a Falsim run's state, shard progress, summary, and
+	// archived R2 artifact descriptors.
+	GetFalsimRun(context.Context, *v1.GetFalsimRunRequest) (*v1.FalsimRun, error)
+	// ListFalsimRuns lists recent Falsim runs (optionally filtered by project or state).
+	ListFalsimRuns(context.Context, *v1.ListFalsimRunsRequest) (*v1.ListFalsimRunsResponse, error)
+	// CancelFalsimRun stops all active shards of a running Falsim run.
+	CancelFalsimRun(context.Context, *v1.CancelFalsimRunRequest) (*v1.FalsimRun, error)
+	// PlanFalsimRootfs compares a file manifest against the latest immutable
+	// CladeFS rootfs snapshot for (project, name) and returns only the files
+	// that changed (or up_to_date=true on exact match).
+	PlanFalsimRootfs(context.Context, *v1.PlanFalsimRootfsRequest) (*v1.PlanFalsimRootfsResponse, error)
+	// CommitFalsimRootfs records a committed immutable CladeFS rootfs snapshot
+	// (or delegates to an L0 worker to import/update the CladeFS disk cell).
+	CommitFalsimRootfs(context.Context, *v1.CommitFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error)
+	// GetFalsimRootfs resolves a snapshot ID (fsnap-...) or latest (project, name)
+	// to its immutable CladeFS cell version and content digest.
+	GetFalsimRootfs(context.Context, *v1.GetFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error)
+	// ListFalsimRootfs lists immutable CladeFS rootfs snapshots.
+	ListFalsimRootfs(context.Context, *v1.ListFalsimRootfsRequest) (*v1.ListFalsimRootfsResponse, error)
+	// DeleteFalsimRootfs removes a rootfs snapshot record and deletes its
+	// backing CladeFS cell when unreferenced.
+	DeleteFalsimRootfs(context.Context, *v1.DeleteFalsimRootfsRequest) (*v1.DeleteFalsimRootfsResponse, error)
+	// ReportFalsimShardStatus is called by workers to push live shard progress,
+	// completion, and uploaded artifact metadata back to the controller.
+	ReportFalsimShardStatus(context.Context, *v1.ReportFalsimShardStatusRequest) (*v1.ReportFalsimShardStatusResponse, error)
+}
+
+// NewFalsimServiceClient constructs a client for the hotbed.v1.FalsimService service. Multiple
+// service clients may share a single connect.Client.
+func NewFalsimServiceClient(client *connect.Client) FalsimServiceClient {
+	return &falsimServiceClient{client: client}
+}
+
+// FalsimServiceHandler is an implementation of the hotbed.v1.FalsimService service.
+type FalsimServiceHandler interface {
+	// StartFalsimRun places and launches a Falsim exploration or single cluster
+	// run on one or more bare-metal L0 KVM workers (spreading shards across
+	// distinct "falsim-l0" nodes when shards > 1).
+	StartFalsimRun(context.Context, *v1.StartFalsimRunRequest) (*v1.FalsimRun, error)
+	// GetFalsimRun returns a Falsim run's state, shard progress, summary, and
+	// archived R2 artifact descriptors.
+	GetFalsimRun(context.Context, *v1.GetFalsimRunRequest) (*v1.FalsimRun, error)
+	// ListFalsimRuns lists recent Falsim runs (optionally filtered by project or state).
+	ListFalsimRuns(context.Context, *v1.ListFalsimRunsRequest) (*v1.ListFalsimRunsResponse, error)
+	// CancelFalsimRun stops all active shards of a running Falsim run.
+	CancelFalsimRun(context.Context, *v1.CancelFalsimRunRequest) (*v1.FalsimRun, error)
+	// PlanFalsimRootfs compares a file manifest against the latest immutable
+	// CladeFS rootfs snapshot for (project, name) and returns only the files
+	// that changed (or up_to_date=true on exact match).
+	PlanFalsimRootfs(context.Context, *v1.PlanFalsimRootfsRequest) (*v1.PlanFalsimRootfsResponse, error)
+	// CommitFalsimRootfs records a committed immutable CladeFS rootfs snapshot
+	// (or delegates to an L0 worker to import/update the CladeFS disk cell).
+	CommitFalsimRootfs(context.Context, *v1.CommitFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error)
+	// GetFalsimRootfs resolves a snapshot ID (fsnap-...) or latest (project, name)
+	// to its immutable CladeFS cell version and content digest.
+	GetFalsimRootfs(context.Context, *v1.GetFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error)
+	// ListFalsimRootfs lists immutable CladeFS rootfs snapshots.
+	ListFalsimRootfs(context.Context, *v1.ListFalsimRootfsRequest) (*v1.ListFalsimRootfsResponse, error)
+	// DeleteFalsimRootfs removes a rootfs snapshot record and deletes its
+	// backing CladeFS cell when unreferenced.
+	DeleteFalsimRootfs(context.Context, *v1.DeleteFalsimRootfsRequest) (*v1.DeleteFalsimRootfsResponse, error)
+	// ReportFalsimShardStatus is called by workers to push live shard progress,
+	// completion, and uploaded artifact metadata back to the controller.
+	ReportFalsimShardStatus(context.Context, *v1.ReportFalsimShardStatusRequest) (*v1.ReportFalsimShardStatusResponse, error)
+}
+
+// RegisterFalsimServiceHandler registers svc as the hotbed.v1.FalsimService implementation on
+// server.
+func RegisterFalsimServiceHandler(server *connect.Server, svc FalsimServiceHandler) {
+	adapter := falsimServiceHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: falsimServiceStartFalsimRunSpec(), Handler: adapter.startFalsimRun},
+		connect.Method{Spec: falsimServiceGetFalsimRunSpec(), Handler: adapter.getFalsimRun},
+		connect.Method{Spec: falsimServiceListFalsimRunsSpec(), Handler: adapter.listFalsimRuns},
+		connect.Method{Spec: falsimServiceCancelFalsimRunSpec(), Handler: adapter.cancelFalsimRun},
+		connect.Method{Spec: falsimServicePlanFalsimRootfsSpec(), Handler: adapter.planFalsimRootfs},
+		connect.Method{Spec: falsimServiceCommitFalsimRootfsSpec(), Handler: adapter.commitFalsimRootfs},
+		connect.Method{Spec: falsimServiceGetFalsimRootfsSpec(), Handler: adapter.getFalsimRootfs},
+		connect.Method{Spec: falsimServiceListFalsimRootfsSpec(), Handler: adapter.listFalsimRootfs},
+		connect.Method{Spec: falsimServiceDeleteFalsimRootfsSpec(), Handler: adapter.deleteFalsimRootfs},
+		connect.Method{Spec: falsimServiceReportFalsimShardStatusSpec(), Handler: adapter.reportFalsimShardStatus},
+	)
+}
+
+// UnimplementedFalsimServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedFalsimServiceHandler struct{}
+
+func (UnimplementedFalsimServiceHandler) StartFalsimRun(context.Context, *v1.StartFalsimRunRequest) (*v1.FalsimRun, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.StartFalsimRun is not implemented")
+}
+
+func (UnimplementedFalsimServiceHandler) GetFalsimRun(context.Context, *v1.GetFalsimRunRequest) (*v1.FalsimRun, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.GetFalsimRun is not implemented")
+}
+
+func (UnimplementedFalsimServiceHandler) ListFalsimRuns(context.Context, *v1.ListFalsimRunsRequest) (*v1.ListFalsimRunsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.ListFalsimRuns is not implemented")
+}
+
+func (UnimplementedFalsimServiceHandler) CancelFalsimRun(context.Context, *v1.CancelFalsimRunRequest) (*v1.FalsimRun, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.CancelFalsimRun is not implemented")
+}
+
+func (UnimplementedFalsimServiceHandler) PlanFalsimRootfs(context.Context, *v1.PlanFalsimRootfsRequest) (*v1.PlanFalsimRootfsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.PlanFalsimRootfs is not implemented")
+}
+
+func (UnimplementedFalsimServiceHandler) CommitFalsimRootfs(context.Context, *v1.CommitFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.CommitFalsimRootfs is not implemented")
+}
+
+func (UnimplementedFalsimServiceHandler) GetFalsimRootfs(context.Context, *v1.GetFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.GetFalsimRootfs is not implemented")
+}
+
+func (UnimplementedFalsimServiceHandler) ListFalsimRootfs(context.Context, *v1.ListFalsimRootfsRequest) (*v1.ListFalsimRootfsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.ListFalsimRootfs is not implemented")
+}
+
+func (UnimplementedFalsimServiceHandler) DeleteFalsimRootfs(context.Context, *v1.DeleteFalsimRootfsRequest) (*v1.DeleteFalsimRootfsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.DeleteFalsimRootfs is not implemented")
+}
+
+func (UnimplementedFalsimServiceHandler) ReportFalsimShardStatus(context.Context, *v1.ReportFalsimShardStatusRequest) (*v1.ReportFalsimShardStatusResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.FalsimService.ReportFalsimShardStatus is not implemented")
+}
+
+type falsimServiceClient struct {
+	client *connect.Client
+}
+
+func (c *falsimServiceClient) StartFalsimRun(ctx context.Context, req *v1.StartFalsimRunRequest) (*v1.FalsimRun, error) {
+	var res v1.FalsimRun
+	if err := c.client.CallUnary(ctx, falsimServiceStartFalsimRunSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *falsimServiceClient) GetFalsimRun(ctx context.Context, req *v1.GetFalsimRunRequest) (*v1.FalsimRun, error) {
+	var res v1.FalsimRun
+	if err := c.client.CallUnary(ctx, falsimServiceGetFalsimRunSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *falsimServiceClient) ListFalsimRuns(ctx context.Context, req *v1.ListFalsimRunsRequest) (*v1.ListFalsimRunsResponse, error) {
+	var res v1.ListFalsimRunsResponse
+	if err := c.client.CallUnary(ctx, falsimServiceListFalsimRunsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *falsimServiceClient) CancelFalsimRun(ctx context.Context, req *v1.CancelFalsimRunRequest) (*v1.FalsimRun, error) {
+	var res v1.FalsimRun
+	if err := c.client.CallUnary(ctx, falsimServiceCancelFalsimRunSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *falsimServiceClient) PlanFalsimRootfs(ctx context.Context, req *v1.PlanFalsimRootfsRequest) (*v1.PlanFalsimRootfsResponse, error) {
+	var res v1.PlanFalsimRootfsResponse
+	if err := c.client.CallUnary(ctx, falsimServicePlanFalsimRootfsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *falsimServiceClient) CommitFalsimRootfs(ctx context.Context, req *v1.CommitFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error) {
+	var res v1.FalsimRootfsSnapshot
+	if err := c.client.CallUnary(ctx, falsimServiceCommitFalsimRootfsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *falsimServiceClient) GetFalsimRootfs(ctx context.Context, req *v1.GetFalsimRootfsRequest) (*v1.FalsimRootfsSnapshot, error) {
+	var res v1.FalsimRootfsSnapshot
+	if err := c.client.CallUnary(ctx, falsimServiceGetFalsimRootfsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *falsimServiceClient) ListFalsimRootfs(ctx context.Context, req *v1.ListFalsimRootfsRequest) (*v1.ListFalsimRootfsResponse, error) {
+	var res v1.ListFalsimRootfsResponse
+	if err := c.client.CallUnary(ctx, falsimServiceListFalsimRootfsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *falsimServiceClient) DeleteFalsimRootfs(ctx context.Context, req *v1.DeleteFalsimRootfsRequest) (*v1.DeleteFalsimRootfsResponse, error) {
+	var res v1.DeleteFalsimRootfsResponse
+	if err := c.client.CallUnary(ctx, falsimServiceDeleteFalsimRootfsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *falsimServiceClient) ReportFalsimShardStatus(ctx context.Context, req *v1.ReportFalsimShardStatusRequest) (*v1.ReportFalsimShardStatusResponse, error) {
+	var res v1.ReportFalsimShardStatusResponse
+	if err := c.client.CallUnary(ctx, falsimServiceReportFalsimShardStatusSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type falsimServiceHandler struct{ svc FalsimServiceHandler }
+
+func (h falsimServiceHandler) startFalsimRun(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.StartFalsimRunRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.StartFalsimRun(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h falsimServiceHandler) getFalsimRun(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetFalsimRunRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetFalsimRun(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h falsimServiceHandler) listFalsimRuns(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListFalsimRunsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListFalsimRuns(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h falsimServiceHandler) cancelFalsimRun(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CancelFalsimRunRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CancelFalsimRun(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h falsimServiceHandler) planFalsimRootfs(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PlanFalsimRootfsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PlanFalsimRootfs(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h falsimServiceHandler) commitFalsimRootfs(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CommitFalsimRootfsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CommitFalsimRootfs(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h falsimServiceHandler) getFalsimRootfs(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetFalsimRootfsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetFalsimRootfs(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h falsimServiceHandler) listFalsimRootfs(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListFalsimRootfsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListFalsimRootfs(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h falsimServiceHandler) deleteFalsimRootfs(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteFalsimRootfsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteFalsimRootfs(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h falsimServiceHandler) reportFalsimShardStatus(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ReportFalsimShardStatusRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ReportFalsimShardStatus(ctx, &req)
 	if err != nil {
 		return err
 	}

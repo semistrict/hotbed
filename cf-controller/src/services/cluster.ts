@@ -2204,15 +2204,27 @@ export function createClusterService(
 				const cladefsd = arch ? sys?.cladefsd[arch] : undefined;
 				const firecracker = arch ? sys?.firecracker[arch] : undefined;
 				const kernel = arch ? vm?.kernels[arch] : undefined;
+				const falsim = arch ? sys?.falsim[arch] : undefined;
+				const falsimKernel = arch ? sys?.falsimKernel[arch] : undefined;
+				const falsimInitrd = arch ? sys?.falsimInitrd[arch] : undefined;
 
-				if (!cladefsd && !firecracker && !kernel && !opts.force && !opts.wipeLocalData) {
+				if (
+					!cladefsd &&
+					!firecracker &&
+					!kernel &&
+					!falsim &&
+					!falsimKernel &&
+					!falsimInitrd &&
+					!opts.force &&
+					!opts.wipeLocalData
+				) {
 					return {
 						arch,
 						skipped: create(NodeSystemUpgradeSchema, {
 							node: node.hostname,
 							arch,
 							status: "skipped",
-							error: `no system/cladefs artifacts configured for ${arch || "unknown arch"}`,
+							error: `no system/cladefs/falsim artifacts configured for ${arch || "unknown arch"}`,
 						}),
 					};
 				}
@@ -2222,9 +2234,13 @@ export function createClusterService(
 						cladefsd,
 						firecracker,
 						kernel,
+						falsim,
+						falsimKernel,
+						falsimInitrd,
 						cladefsdBin: sys?.cladefsdBin ?? "",
 						cladefsdService: sys?.cladefsdService ?? "",
 						firecrackerBin: sys?.firecrackerBin ?? vm?.firecrackerBin ?? "",
+						falsimBin: sys?.falsimBin ?? "",
 						force: opts.force,
 						dryRun: opts.dryRun,
 						wipeLocalData: opts.wipeLocalData,
@@ -2273,6 +2289,19 @@ export function createClusterService(
 				}
 				if (res.kernelUpdated) {
 					parts.push(`kernel=${res.kernelVersion || res.kernelSha256.slice(0, 12)}`);
+				}
+				if (res.falsimUpdated) {
+					parts.push(`falsim=${res.falsimVersion || res.falsimSha256.slice(0, 12)}`);
+				}
+				if (res.falsimKernelUpdated) {
+					parts.push(
+						`falsim-kernel=${res.falsimKernelVersion || res.falsimKernelSha256.slice(0, 12)}`,
+					);
+				}
+				if (res.falsimInitrdUpdated) {
+					parts.push(
+						`falsim-initrd=${res.falsimInitrdVersion || res.falsimInitrdSha256.slice(0, 12)}`,
+					);
 				}
 				if (wiped) {
 					parts.push("wiped cladefs data");

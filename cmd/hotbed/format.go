@@ -83,6 +83,17 @@ var defaultFormatSpecs = map[string]formatSpec{
 	"daemon status":           {daemon.ServiceStatus{Live: &daemon.Snapshot{}}, "installed={{.installed}}  running={{.running}}{{if .unitPath}}\nunit:  {{.unitPath}}{{end}}{{if .logPath}}\nlog:   {{.logPath}}{{end}}{{with .live}}\ncontroller: {{or .controller \"-\"}}{{with .t3Bridge}}\nt3-bridge:  {{.state}}{{if .trackedQuestions}} ({{.trackedQuestions}} tracked){{end}}{{if .pendingQuestions}} ({{.pendingQuestions}} pending){{end}}{{end}}{{with .worker}}\nworker:     {{if .configured}}{{.state}}{{if .detail}} ({{.detail}}){{end}}{{else}}unconfigured{{end}}{{end}}{{end}}"},
 	"daemon install":          {daemon.ServiceStatus{}, "installed={{.installed}}  running={{.running}}{{if .unitPath}}\nunit:  {{.unitPath}}{{end}}{{if .logPath}}\nlog:   {{.logPath}}{{end}}"},
 	"daemon uninstall":        {daemon.ServiceStatus{}, "installed={{.installed}}  running={{.running}}{{if .unitPath}}\nunit:  {{.unitPath}}{{end}}"},
+	"falsim explore":          {&pb.FalsimRun{}, "{{.id}}  {{.state}}  {{.kind}}  shards={{.shardsRequested}}{{with .progress}}  {{.status}}{{end}}{{if .error}}\nerror: {{.error}}{{end}}{{range .artifacts}}\nartifact: {{.name}} ({{bytes .sizeBytes}})  {{.path}}{{end}}"},
+	"falsim run":              {&pb.FalsimRun{}, "{{.id}}  {{.state}}  {{.kind}}{{with .progress}}  {{.status}}{{end}}{{if .error}}\nerror: {{.error}}{{end}}{{range .artifacts}}\nartifact: {{.name}} ({{bytes .sizeBytes}})  {{.path}}{{end}}"},
+	"falsim status":           {&pb.FalsimRun{}, "{{.id}}  {{.state}}  {{.kind}}  project={{.project}}  arch={{.arch}}  shards={{.shardsRequested}}{{with .progress}}\nprogress: {{.status}}{{end}}{{if .error}}\nerror: {{.error}}{{end}}{{range .shards}}\n  shard {{.shardIndex}}  {{pad 14 .hostname}}  {{.state}}{{if .error}}  err={{.error}}{{end}}{{end}}{{range .artifacts}}\n  artifact {{.name}}  {{bytes .sizeBytes}}  {{.path}}{{end}}"},
+	"falsim ls":               {&pb.ListFalsimRunsResponse{}, "{{range .runs}}{{pad 22 .id}}  {{pad 10 .state}}  {{pad 8 .kind}}  {{pad 14 .project}}  shards={{.shardsRequested}}{{with .progress}}  {{.status}}{{end}}\n{{else}}(no falsim runs)\n{{end}}"},
+	"falsim cancel":           {&pb.FalsimRun{}, "{{.id}}  {{.state}}"},
+	"falsim download":         {falsimDownloadResult{}, "{{.runId}}  {{.name}} -> {{.path}} ({{bytes .sizeBytes}})"},
+	"falsim rootfs sync":      {&pb.FalsimRootfsSnapshot{}, "{{.id}}  {{.rootRef}}  {{.name}}  files={{.fileCount}}  {{bytes .sizeBytes}}{{with .cell}}  cell={{.tenant}}/{{.cell}}@v{{.version}}{{end}}"},
+	"falsim rootfs publish":   {&pb.FalsimRootfsSnapshot{}, "{{.id}}  {{.rootRef}}  {{.name}}  {{bytes .sizeBytes}}{{with .cell}}  cell={{.tenant}}/{{.cell}}@v{{.version}}{{end}}"},
+	"falsim rootfs show":      {&pb.FalsimRootfsSnapshot{}, "{{.id}}  {{.rootRef}}  {{.project}}/{{.name}}  hash={{.rootHash}}  files={{.fileCount}}  {{bytes .sizeBytes}}{{with .cell}}  cell={{.tenant}}/{{.cell}}@v{{.version}}{{end}}"},
+	"falsim rootfs ls":        {&pb.ListFalsimRootfsResponse{}, "{{range .snapshots}}{{pad 24 .id}}  {{pad 14 .project}}  {{pad 18 .name}}  files={{.fileCount}}  {{bytes .sizeBytes}}  {{.rootRef}}\n{{else}}(no falsim rootfs snapshots)\n{{end}}"},
+	"falsim rootfs rm":        {&pb.DeleteFalsimRootfsResponse{}, "{{.id}}  {{if .deleted}}deleted{{else}}not found{{end}}"},
 }
 
 var compiledFormats = sync.OnceValue(func() map[string]*template.Template {

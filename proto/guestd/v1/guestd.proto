@@ -110,6 +110,12 @@ service GuestService {
   // its disk.
   rpc CopyDisk(CopyDiskRequest) returns (CopyDiskResponse);
 
+  // ApplyRootfsDelta mounts an attached ext4 extra disk (formatting it as clean
+  // ext4 when format_ext4 is true), extracts a streamed tar delta of changed
+  // files/symlinks/directories, removes delete_paths, syncs, and cleanly
+  // unmounts the filesystem so the cell can be versioned read-only.
+  rpc ApplyRootfsDelta(stream ApplyRootfsDeltaRequest) returns (ApplyRootfsDeltaResponse);
+
   // Shutdown flushes filesystems and optionally stops commands and powers off the VM.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse) {
     option idempotency_level = IDEMPOTENT;
@@ -372,6 +378,28 @@ message CopyDiskResponse {
   int64 removed = 3;
   int64 bytes_read = 4;
   int64 bytes_written = 5;
+}
+
+message ApplyRootfsDeltaHeader {
+  // Tag of the extra disk attached to the helper VM (vm.Disk.Tag).
+  string disk_tag = 1;
+  // When true, format the disk as a fresh ext4 filesystem before applying files.
+  bool format_ext4 = 2;
+  // Relative paths to remove from the ext4 filesystem before applying tar_chunk.
+  repeated string delete_paths = 3;
+}
+
+message ApplyRootfsDeltaRequest {
+  oneof payload {
+    ApplyRootfsDeltaHeader header = 1;
+    bytes tar_chunk = 2;
+  }
+}
+
+message ApplyRootfsDeltaResponse {
+  int64 files_written = 1;
+  int64 files_deleted = 2;
+  int64 bytes_written = 3;
 }
 
 message ShutdownRequest {

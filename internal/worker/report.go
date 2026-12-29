@@ -48,6 +48,12 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 			}
 		}
 	}
+	if h.Resources != nil && e.falsimL0ReadyLocked() {
+		if !slices.Contains(h.Resources.Capabilities, CapFalsimL0) {
+			h.Resources.Capabilities = append(h.Resources.Capabilities, CapFalsimL0)
+		}
+		h.Resources.FalsimVersion = e.falsimVersionLocked()
+	}
 	if e.objectStore != nil {
 		h.ObjectStore = clone(e.objectStore)
 	}

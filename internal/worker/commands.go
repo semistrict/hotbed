@@ -1001,7 +1001,7 @@ func (e *Engine) reservedWith(extra *command) int64 {
 	if extra != nil && !reserves(extra.cmd().State) {
 		add(extra)
 	}
-	return owed + int64(math.Sqrt(squares))
+	return owed + e.falsimReservedLocked() + int64(math.Sqrt(squares))
 }
 
 // admitLimit is the memory reservations may take: the work slice's memory
@@ -2230,6 +2230,9 @@ func (e *Engine) commandEnv(c *command) []string {
 		env = append(env, cmdprogress.EnvVar+"="+u)
 		if e.ciCache != nil && ciCacheRepo(c) != "" {
 			env = append(env, "HOTBED_CI_CACHE_URL="+u+"/cache")
+		}
+		if fu := e.falsimURL(c); fu != "" {
+			env = append(env, "HOTBED_FALSIM_URL="+fu)
 		}
 	}
 	vmMem := cmd.VmMemoryBytes

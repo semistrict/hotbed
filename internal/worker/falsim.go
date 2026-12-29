@@ -1,0 +1,1324 @@
+package worker
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	neturl "net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cladefs"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/nbd"
+	"github.com/semistrict/hotbed/internal/unit"
+)
+
+// CapFalsimL0 is the worker capability advertised when this bare-metal Linux
+// node has /dev/kvm access and managed falsim + vmlinux + initrd staged for
+// direct L0 (L1-KVM) simulation runs.
+const CapFalsimL0 = "falsim-l0"
+
+// defaultFalsimShardMemBytes is the default memory reservation per L0 Falsim
+// shard when the caller does not specify mem_bytes.
+const defaultFalsimShardMemBytes int64 = 4 << 30
+
+// FalsimRunSpec is the locked-down execution specification handed to a
+// FalsimRunner on L0.
+type FalsimRunSpec struct {
+	UnitName     string
+	Slice        string
+	Binary       string
+	Argv         []string
+	Env          []string
+	RunDir       string
+	ArtifactsDir string
+	StdoutPath   string
+	User         string
+	MemHighBytes int64
+	MemMaxBytes  int64
+	CPUWeight    int
+	OnProgress   func(*pb.FalsimProgress)
+}
+
+// FalsimRunner executes a single verified falsim binary invocation in isolation.
+// Production Linux workers use systemdFalsimRunner; tests may inject a fake.
+type FalsimRunner interface {
+	Run(ctx context.Context, spec FalsimRunSpec) error
+}
+
+type falsimArtifacts struct {
+	bin     string
+	kernel  string
+	initrd  string
+	version string
+}
+
+type falsimShardState struct {
+	mu       sync.Mutex
+	runID    string
+	shardIdx int32
+	memBytes int64
+	status   *pb.WorkerFalsimShardStatus
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+func (s *falsimShardState) snapshot() *pb.WorkerFalsimShardStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return clone(s.status)
+}
+
+func shardKey(runID string, idx int32) string {
+	return fmt.Sprintf("%s#%d", runID, idx)
+}
+
+func (e *Engine) setManagedFalsimArtifacts(bin, kernel, initrd, version string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if bin != "" {
+		e.falsimArt.bin = bin
+	}
+	if kernel != "" {
+		e.falsimArt.kernel = kernel
+	}
+	if initrd != "" {
+		e.falsimArt.initrd = initrd
+	}
+	if version != "" {
+		e.falsimArt.version = version
+	}
+}
+
+func (e *Engine) loadCachedFalsimArtifactsLocked() falsimArtifacts {
+	art := e.falsimArt
+	store := e.cfg.Artifacts
+	if store == nil && e.cfg.Dir != "" {
+		store = &ArtifactStore{WorkerDir: e.cfg.Dir}
+	}
+	if store != nil {
+		arch := cmp.Or(e.cfg.SystemUpgradeArch, goruntime.GOARCH)
+		if art.bin == "" {
+			art.bin = store.ActivePath(artifactFalsim, arch)
+		}
+		if art.kernel == "" {
+			art.kernel = store.ActivePath(artifactFalsimKernel, arch)
+		}
+		if art.initrd == "" {
+			art.initrd = store.ActivePath(artifactFalsimInitrd, arch)
+		}
+	}
+	return art
+}
+
+func hasKVMAccess() bool {
+	if goruntime.GOOS != "linux" {
+		return false
+	}
+	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
+// falsimL0ReadyLocked reports whether this node can accept L0 Falsim runs.
+// Call with e.mu held.
+func (e *Engine) falsimL0ReadyLocked() bool {
+	if e.cfg.FalsimRunner != nil {
+		return true
+	}
+	if goruntime.GOOS != "linux" {
+		return false
+	}
+	art := e.loadCachedFalsimArtifactsLocked()
+	if art.bin == "" || art.kernel == "" || art.initrd == "" {
+		return false
+	}
+	return hasKVMAccess()
+}
+
+// falsimVersionLocked returns the staged L0 Falsim version. Call with e.mu held.
+func (e *Engine) falsimVersionLocked() string {
+	if e.falsimArt.version != "" {
+		return e.falsimArt.version
+	}
+	if e.cfg.FalsimRunner != nil {
+		return "custom"
+	}
+	return ""
+}
+
+// falsimReservedLocked returns total memory reserved by running L0 Falsim shards.
+// Call with e.mu held.
+func (e *Engine) falsimReservedLocked() int64 {
+	var sum int64
+	for _, s := range e.falsimShards {
+		s.mu.Lock()
+		if s.status.GetState() == "running" || s.status.GetState() == "queued" {
+			sum += s.memBytes
+		}
+		s.mu.Unlock()
+	}
+	return sum
+}
+
+func (e *Engine) resolveFalsimBinaries(ctx context.Context, override *pb.FalsimArtifactOverride) (falsimArtifacts, error) {
+	e.mu.Lock()
+	art := e.loadCachedFalsimArtifactsLocked()
+	e.mu.Unlock()
+
+	store := e.cfg.Artifacts
+	if store == nil && e.cfg.Dir != "" {
+		store = &ArtifactStore{WorkerDir: e.cfg.Dir}
+	}
+	arch := cmp.Or(e.cfg.SystemUpgradeArch, goruntime.GOARCH)
+
+	if override != nil {
+		if a := override.GetFalsim(); a != nil && strings.TrimSpace(a.GetSha256()) != "" {
+			if store == nil {
+				return falsimArtifacts{}, api.Errorf(api.CodeInternal, "worker has no artifact store for falsim override")
+			}
+			p, err := store.EnsureFalsim(ctx, arch, a)
+			if err != nil {
+				return falsimArtifacts{}, fmt.Errorf("stage falsim override: %w", err)
+			}
+			art.bin = p
+			art.version = cmp.Or(a.GetVersion(), "override")
+		}
+		if a := override.GetKernel(); a != nil && strings.TrimSpace(a.GetSha256()) != "" {
+			if store == nil {
+				return falsimArtifacts{}, api.Errorf(api.CodeInternal, "worker has no artifact store for falsim kernel override")
+			}
+			p, err := store.EnsureFalsimKernel(ctx, arch, a)
+			if err != nil {
+				return falsimArtifacts{}, fmt.Errorf("stage falsim kernel override: %w", err)
+			}
+			art.kernel = p
+		}
+		if a := override.GetInitrd(); a != nil && strings.TrimSpace(a.GetSha256()) != "" {
+			if store == nil {
+				return falsimArtifacts{}, api.Errorf(api.CodeInternal, "worker has no artifact store for falsim initrd override")
+			}
+			p, err := store.EnsureFalsimInitrd(ctx, arch, a)
+			if err != nil {
+				return falsimArtifacts{}, fmt.Errorf("stage falsim initrd override: %w", err)
+			}
+			art.initrd = p
+		}
+	}
+
+	if e.cfg.FalsimRunner == nil {
+		if art.bin == "" || art.kernel == "" || art.initrd == "" {
+			return falsimArtifacts{}, api.Errorf(api.CodePlatformNotSupported, "managed L0 falsim artifacts (falsim, vmlinux, initrd) are not installed on this node").
+				WithSuggestion("configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`")
+		}
+	}
+	return art, nil
+}
+
+// StartWorkerFalsimShard validates, admits, and asynchronously launches a
+// locked-down L0 Falsim shard on this worker.
+func (e *Engine) StartWorkerFalsimShard(ctx context.Context, req *pb.WorkerStartFalsimShardRequest) (*pb.WorkerFalsimShardStatus, error) {
+	runID := strings.TrimSpace(req.GetRunId())
+	if runID == "" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "run_id is required")
+	}
+	if err := validateID(runID); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.GetSpecJson()) == "" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "spec_json is required")
+	}
+	kind := cmp.Or(strings.TrimSpace(req.GetKind()), "explore")
+	if kind != "explore" && kind != "run" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "unknown falsim kind %q (want explore or run)", kind)
+	}
+	shardCount := max(req.GetShardCount(), int32(1))
+	shardIdx := req.GetShardIndex()
+	if shardIdx < 0 || shardIdx >= shardCount {
+		return nil, api.Errorf(api.CodeInvalidArgs, "shard_index %d out of range [0, %d)", shardIdx, shardCount)
+	}
+
+	art, err := e.resolveFalsimBinaries(ctx, req.GetOverride())
+	if err != nil {
+		return nil, err
+	}
+
+	memBytes := req.GetMemBytes()
+	if memBytes <= 0 {
+		memBytes = defaultFalsimShardMemBytes
+	}
+
+	key := shardKey(runID, shardIdx)
+	nowMs := e.nowMs()
+
+	e.mu.Lock()
+	if e.closing || e.restarting || e.systemUpgrading {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeWorkerUnreachable, "worker is draining or upgrading")
+	}
+	if existing, ok := e.falsimShards[key]; ok {
+		e.mu.Unlock()
+		return existing.snapshot(), nil
+	}
+	if limit := e.admitLimit(); limit > 0 {
+		if e.reserved()+memBytes > limit {
+			e.mu.Unlock()
+			return nil, api.Errorf(api.CodeConflict, "insufficient memory budget on node %s for L0 falsim shard (%d MiB requested)", e.cfg.Host, memBytes>>20)
+		}
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	if req.GetTimeoutSeconds() > 0 {
+		runCtx, cancel = context.WithTimeout(runCtx, time.Duration(req.GetTimeoutSeconds())*time.Second)
+	}
+	st := &falsimShardState{
+		runID:    runID,
+		shardIdx: shardIdx,
+		memBytes: memBytes,
+		status: &pb.WorkerFalsimShardStatus{
+			RunId:      runID,
+			ShardIndex: shardIdx,
+			State:      "running",
+			StartedAt:  nowMs,
+			Progress: &pb.FalsimProgress{
+				Status:    "starting",
+				UpdatedAt: nowMs,
+			},
+		},
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	if e.falsimShards == nil {
+		e.falsimShards = make(map[string]*falsimShardState)
+	}
+	e.falsimShards[key] = st
+	e.mu.Unlock()
+
+	go e.runFalsimShard(runCtx, st, req, kind, shardIdx, shardCount, art)
+	return st.snapshot(), nil
+}
+
+// GetWorkerFalsimShard returns the current status of a shard on this worker.
+func (e *Engine) GetWorkerFalsimShard(_ context.Context, req *pb.WorkerGetFalsimShardRequest) (*pb.WorkerFalsimShardStatus, error) {
+	key := shardKey(req.GetRunId(), req.GetShardIndex())
+	e.mu.Lock()
+	st, ok := e.falsimShards[key]
+	e.mu.Unlock()
+	if !ok {
+		return nil, api.Errorf(api.CodeNotFound, "falsim shard %s not found on worker %s", key, e.cfg.Host)
+	}
+	return st.snapshot(), nil
+}
+
+// CancelWorkerFalsimShard cancels a running L0 Falsim shard on this worker.
+func (e *Engine) CancelWorkerFalsimShard(_ context.Context, req *pb.WorkerCancelFalsimShardRequest) (*pb.WorkerFalsimShardStatus, error) {
+	key := shardKey(req.GetRunId(), req.GetShardIndex())
+	e.mu.Lock()
+	st, ok := e.falsimShards[key]
+	e.mu.Unlock()
+	if !ok {
+		return nil, api.Errorf(api.CodeNotFound, "falsim shard %s not found on worker %s", key, e.cfg.Host)
+	}
+	st.mu.Lock()
+	cancel := st.cancel
+	if st.status.GetState() == "running" || st.status.GetState() == "queued" {
+		st.status.State = "cancelled"
+		st.status.Error = cmp.Or(strings.TrimSpace(req.GetReason()), "cancelled")
+		st.status.FinishedAt = e.nowMs()
+	}
+	snap := clone(st.status)
+	st.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return snap, nil
+}
+
+func (e *Engine) runFalsimShard(
+	ctx context.Context,
+	st *falsimShardState,
+	req *pb.WorkerStartFalsimShardRequest,
+	kind string,
+	shardIdx, shardCount int32,
+	art falsimArtifacts,
+) {
+	defer close(st.done)
+	defer st.cancel()
+
+	baseDir := filepath.Join(cmp.Or(e.cfg.Dir, os.TempDir()), "falsim-runs")
+	runDir := filepath.Join(baseDir, fmt.Sprintf("%s-s%d", req.GetRunId(), shardIdx))
+	_ = os.RemoveAll(runDir)
+	homeDir := filepath.Join(runDir, "home")
+	outDir := filepath.Join(runDir, "out")
+	nbdDir := filepath.Join(runDir, "nbd")
+	for _, d := range []string{runDir, homeDir, outDir, nbdDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			e.finishFalsimShard(st, "failed", nil, "", fmt.Errorf("mkdir %s: %w", d, err))
+			return
+		}
+	}
+	defer func() { _ = os.RemoveAll(runDir) }()
+
+	// Resolve cladefs-snap:// rootfs references in spec_json into per-run
+	// read-only NBD Unix sockets backed by host cladefsd.ReadVersion.
+	rewrittenSpec, nbdServers, err := e.prepareFalsimSpecAndNBD(ctx, req.GetSpecJson(), req.GetResolvedRootfs(), nbdDir)
+	defer func() {
+		for _, srv := range nbdServers {
+			_ = srv.Close()
+		}
+	}()
+	if err != nil {
+		e.finishFalsimShard(st, "failed", nil, "", err)
+		return
+	}
+
+	specPath := filepath.Join(runDir, "spec.json")
+	if err := os.WriteFile(specPath, rewrittenSpec, 0o644); err != nil {
+		e.finishFalsimShard(st, "failed", nil, "", fmt.Errorf("write spec.json: %w", err))
+		return
+	}
+
+	var knownProbesPath string
+	if len(req.GetKnownProbes()) > 0 {
+		kb, _ := json.Marshal(req.GetKnownProbes())
+		knownProbesPath = filepath.Join(runDir, "known-probes.json")
+		if err := os.WriteFile(knownProbesPath, kb, 0o644); err != nil {
+			e.finishFalsimShard(st, "failed", nil, "", fmt.Errorf("write known-probes.json: %w", err))
+			return
+		}
+	}
+
+	reportPath := filepath.Join(outDir, "report.json")
+	htmlPath := filepath.Join(outDir, "report.html")
+	reproPath := filepath.Join(outDir, "repro.json")
+	covPath := filepath.Join(outDir, "coverage.json")
+
+	argv, err := buildFalsimArgv(kind, specPath, req.GetOptionsJson(), falsimArgPaths{
+		reportOut:       reportPath,
+		reportHTML:      htmlPath,
+		reproOut:        reproPath,
+		coverageOut:     covPath,
+		knownProbesFile: knownProbesPath,
+		wantReportHTML:  req.GetWantReportHtml(),
+		wantRepro:       req.GetWantRepro(),
+		shardIdx:        shardIdx,
+		shardCount:      shardCount,
+		cpus:            req.GetCpus(),
+	})
+	if err != nil {
+		e.finishFalsimShard(st, "failed", nil, "", err)
+		return
+	}
+
+	env := []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"FALSIM_HOME=" + homeDir,
+		"FALSIM_KERNEL=" + art.kernel,
+		"FALSIM_INITRD=" + art.initrd,
+		"FALSIM_BIN=" + art.bin,
+		"TMPDIR=" + filepath.Join(runDir, "tmp"),
+	}
+	_ = os.MkdirAll(filepath.Join(runDir, "tmp"), 0o755)
+
+	var lastPush time.Time
+	onProgress := func(p *pb.FalsimProgress) {
+		if p == nil {
+			return
+		}
+		p.UpdatedAt = e.nowMs()
+		st.mu.Lock()
+		st.status.Progress = clone(p)
+		snap := clone(st.status)
+		st.mu.Unlock()
+		if time.Since(lastPush) >= time.Second {
+			lastPush = time.Now()
+			e.pushFalsimShardStatus(snap)
+		}
+	}
+
+	runner := e.cfg.FalsimRunner
+	if runner == nil {
+		runner = systemdFalsimRunner{}
+	}
+	artifactsDir := ""
+	if e.cfg.Dir != "" {
+		artifactsDir = filepath.Join(e.cfg.Dir, "artifacts")
+	}
+	stdoutPath := ""
+	if kind == "run" {
+		stdoutPath = reportPath
+	}
+	unitName := fmt.Sprintf("hotbed-falsim-%s-s%d", req.GetRunId(), shardIdx)
+	runErr := runner.Run(ctx, FalsimRunSpec{
+		UnitName:     unitName,
+		Slice:        cmp.Or(e.cfg.Slice, unit.DefaultSlice),
+		Binary:       art.bin,
+		Argv:         argv,
+		Env:          env,
+		RunDir:       runDir,
+		ArtifactsDir: artifactsDir,
+		StdoutPath:   stdoutPath,
+		User:         e.cfg.User,
+		MemHighBytes: st.memBytes,
+		MemMaxBytes:  st.memBytes + (st.memBytes / 4),
+		CPUWeight:    100,
+		OnProgress:   onProgress,
+	})
+
+	// Archive produced artifacts (report.json, report.html, repro.json,
+	// coverage.json, and any failure recordings in FALSIM_HOME/clusters/) even
+	// when falsim exited non-zero (e.g. exit 1 when a bug was found!).
+	prefix := ""
+	if shardCount > 1 {
+		prefix = fmt.Sprintf("shard-%d-", shardIdx)
+	}
+	var artifacts []*pb.FalsimArtifact
+	var summaryJSON string
+	var uploadErr error
+	uploadOne := func(name, contentType string, data []byte) {
+		a, uerr := e.uploadFalsimArtifact(req.GetArtifactUploadBaseUrl(), req.GetArtifactToken(), prefix+name, contentType, data)
+		if uerr != nil {
+			slog.Warn("upload falsim artifact failed", "run", req.GetRunId(), "shard", shardIdx, "name", prefix+name, "err", uerr)
+			if uploadErr == nil {
+				uploadErr = uerr
+			}
+			return
+		}
+		if a != nil {
+			artifacts = append(artifacts, a)
+		}
+	}
+	if rawReport, rerr := os.ReadFile(reportPath); rerr == nil && len(rawReport) > 0 {
+		summaryJSON = extractFalsimReportSummary(rawReport)
+		uploadOne("report.json", "application/json", rawReport)
+	}
+	if rawHTML, rerr := os.ReadFile(htmlPath); rerr == nil && len(rawHTML) > 0 {
+		uploadOne("report.html", "text/html; charset=utf-8", rawHTML)
+	}
+	if rawRepro, rerr := os.ReadFile(reproPath); rerr == nil && len(rawRepro) > 0 {
+		uploadOne("repro.json", "application/json", rawRepro)
+	}
+	if rawCov, rerr := os.ReadFile(covPath); rerr == nil && len(rawCov) > 0 {
+		uploadOne("coverage.json", "application/json", rawCov)
+	}
+	if recBytes, rerr := archiveFailureRecordings(filepath.Join(homeDir, "clusters")); rerr == nil && len(recBytes) > 0 {
+		uploadOne("recordings.tar.zst", "application/zstd", recBytes)
+	}
+
+	if ctx.Err() != nil {
+		e.finishFalsimShard(st, "cancelled", artifacts, summaryJSON, ctx.Err())
+		return
+	}
+	if runErr != nil {
+		// If falsim produced a valid report.json and exited with code 1 (bug found),
+		// treat the shard execution as completed so the report and repros return cleanly.
+		var ee *exec.ExitError
+		if summaryJSON != "" && errors.As(runErr, &ee) && ee.ExitCode() == 1 {
+			e.finishFalsimShard(st, "completed", artifacts, summaryJSON, nil)
+			return
+		}
+		e.finishFalsimShard(st, "failed", artifacts, summaryJSON, runErr)
+		return
+	}
+	if uploadErr != nil {
+		e.finishFalsimShard(st, "failed", artifacts, summaryJSON, uploadErr)
+		return
+	}
+	e.finishFalsimShard(st, "completed", artifacts, summaryJSON, nil)
+}
+
+func (e *Engine) finishFalsimShard(st *falsimShardState, state string, artifacts []*pb.FalsimArtifact, summaryJSON string, err error) {
+	st.mu.Lock()
+	if st.status.GetState() != "cancelled" {
+		st.status.State = state
+	}
+	st.status.Artifacts = artifacts
+	st.status.SummaryJson = summaryJSON
+	if err != nil && st.status.Error == "" {
+		st.status.Error = err.Error()
+	}
+	st.status.FinishedAt = e.nowMs()
+	snap := clone(st.status)
+	st.mu.Unlock()
+	e.pushFalsimShardStatus(snap)
+}
+
+func (e *Engine) pushFalsimShardStatus(st *pb.WorkerFalsimShardStatus) {
+	if e.cfg.FalsimClient == nil || st == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := e.cfg.FalsimClient.ReportFalsimShardStatus(ctx, &pb.ReportFalsimShardStatusRequest{Status: st}); err != nil {
+		slog.Warn("report falsim shard status failed", "run", st.GetRunId(), "shard", st.GetShardIndex(), "err", err)
+	}
+}
+
+// MergeWorkerFalsimReports downloads shard reports/coverages/repros from R2,
+// runs managed `falsim cluster merge-reports` in a private scratch dir, and
+// uploads the merged report.json / report.html / repro.json back to R2.
+func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMergeFalsimReportsRequest) (*pb.WorkerMergeFalsimReportsResponse, error) {
+	if req.GetRunId() == "" || len(req.GetShardReportNames()) == 0 {
+		return nil, api.Errorf(api.CodeInvalidArgs, "run_id and shard_report_names are required")
+	}
+	art, err := e.resolveFalsimBinaries(ctx, req.GetOverride())
+	if err != nil {
+		return nil, err
+	}
+	workDir, err := os.MkdirTemp(cmp.Or(e.cfg.Dir, os.TempDir()), "falsim-merge-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	download := func(name string) (string, error) {
+		raw, err := e.downloadFalsimArtifact(ctx, req.GetArtifactBaseUrl(), req.GetArtifactToken(), name)
+		if err != nil {
+			return "", err
+		}
+		p := filepath.Join(workDir, filepath.Base(name))
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			return "", err
+		}
+		return p, nil
+	}
+
+	argv := []string{"cluster", "merge-reports"}
+	for _, name := range req.GetShardReportNames() {
+		p, err := download(name)
+		if err != nil {
+			return nil, fmt.Errorf("download shard report %s: %w", name, err)
+		}
+		argv = append(argv, p)
+	}
+	for _, name := range req.GetShardCoverageNames() {
+		p, err := download(name)
+		if err != nil {
+			return nil, fmt.Errorf("download shard coverage %s: %w", name, err)
+		}
+		argv = append(argv, "--coverage", p)
+	}
+	for _, name := range req.GetShardReproNames() {
+		p, err := download(name)
+		if err != nil {
+			continue // optional: not every shard has a repro
+		}
+		argv = append(argv, "--repro", p)
+	}
+
+	mergedReport := filepath.Join(workDir, "report.json")
+	mergedHTML := filepath.Join(workDir, "report.html")
+	mergedRepro := filepath.Join(workDir, "repro.json")
+	argv = append(argv, "-o", mergedReport)
+	if req.GetWantReportHtml() {
+		argv = append(argv, "--report-html", mergedHTML)
+	}
+	if req.GetWantRepro() {
+		argv = append(argv, "--repro-out", mergedRepro)
+	}
+
+	runner := e.cfg.FalsimRunner
+	if runner == nil {
+		runner = systemdFalsimRunner{}
+	}
+	if err := runner.Run(ctx, FalsimRunSpec{
+		UnitName:     fmt.Sprintf("hotbed-falsim-merge-%s", req.GetRunId()),
+		Slice:        cmp.Or(e.cfg.Slice, unit.DefaultSlice),
+		Binary:       art.bin,
+		Argv:         argv,
+		Env:          []string{"PATH=/usr/local/bin:/usr/bin:/bin", "FALSIM_HOME=" + filepath.Join(workDir, "home")},
+		RunDir:       workDir,
+		User:         e.cfg.User,
+		MemHighBytes: 1 << 30,
+		MemMaxBytes:  2 << 30,
+		CPUWeight:    100,
+	}); err != nil {
+		return nil, fmt.Errorf("merge falsim reports: %w", err)
+	}
+
+	var artifacts []*pb.FalsimArtifact
+	var summary string
+	if raw, err := os.ReadFile(mergedReport); err == nil && len(raw) > 0 {
+		summary = extractFalsimReportSummary(raw)
+		if a, err := e.uploadFalsimArtifact(req.GetArtifactBaseUrl(), req.GetArtifactToken(), "report.json", "application/json", raw); err == nil && a != nil {
+			artifacts = append(artifacts, a)
+		}
+	}
+	if raw, err := os.ReadFile(mergedHTML); err == nil && len(raw) > 0 {
+		if a, err := e.uploadFalsimArtifact(req.GetArtifactBaseUrl(), req.GetArtifactToken(), "report.html", "text/html; charset=utf-8", raw); err == nil && a != nil {
+			artifacts = append(artifacts, a)
+		}
+	}
+	if raw, err := os.ReadFile(mergedRepro); err == nil && len(raw) > 0 {
+		if a, err := e.uploadFalsimArtifact(req.GetArtifactBaseUrl(), req.GetArtifactToken(), "repro.json", "application/json", raw); err == nil && a != nil {
+			artifacts = append(artifacts, a)
+		}
+	}
+	return &pb.WorkerMergeFalsimReportsResponse{
+		Artifacts:   artifacts,
+		SummaryJson: summary,
+	}, nil
+}
+
+// prepareFalsimSpecAndNBD scans specJSON's nodes[*].root for "cladefs-snap://"
+// references, starts a per-snapshot read-only NBD Unix socket server backed by
+// host cladefsd.ReadVersion, rewrites node.root to "nbd+unix://<sock>", and
+// sets node.root_hash. Plain file/URL rootfs inputs are passed through unchanged.
+func (e *Engine) prepareFalsimSpecAndNBD(
+	ctx context.Context,
+	specJSON string,
+	resolved []*pb.ResolvedFalsimRootfs,
+	nbdDir string,
+) ([]byte, []*nbd.Server, error) {
+	var spec map[string]any
+	if err := json.Unmarshal([]byte(specJSON), &spec); err != nil {
+		return nil, nil, api.Errorf(api.CodeInvalidArgs, "invalid spec_json: %v", err)
+	}
+	byRef := make(map[string]*pb.ResolvedFalsimRootfs, len(resolved))
+	for _, r := range resolved {
+		byRef[r.GetRootRef()] = r
+	}
+
+	nodesAny, _ := spec["nodes"].([]any)
+	serversByRef := make(map[string]string)
+	var servers []*nbd.Server
+	cleanup := func() {
+		for _, s := range servers {
+			_ = s.Close()
+		}
+	}
+
+	uid, gid := -1, -1
+	if e.cred != nil {
+		uid, gid = int(e.cred.Uid), int(e.cred.Gid)
+	}
+
+	for _, nAny := range nodesAny {
+		node, ok := nAny.(map[string]any)
+		if !ok {
+			continue
+		}
+		rootVal, _ := node["root"].(string)
+		if !strings.HasPrefix(rootVal, "cladefs-snap://") {
+			continue
+		}
+		res, ok := byRef[rootVal]
+		if !ok || res.GetCell() == nil {
+			cleanup()
+			return nil, nil, api.Errorf(api.CodeInvalidArgs, "unresolved rootfs snapshot reference %q", rootVal)
+		}
+		sockURI, already := serversByRef[rootVal]
+		if !already {
+			var vr nbd.VersionReader
+			if e.cfg.FalsimVersionReader != nil {
+				vr = e.cfg.FalsimVersionReader
+			} else if b := e.cladefs(); b != nil && b.currentStore() != nil {
+				vr = b.currentStore()
+			}
+			if vr == nil {
+				cleanup()
+				return nil, nil, api.Errorf(api.CodeWorkerUnreachable, "host cladefsd is unavailable to serve rootfs snapshot %s", rootVal)
+			}
+			c := res.GetCell()
+			rawReader, err := nbd.OpenCladefsReader(ctx, vr, c.GetTenant(), c.GetCell(), c.GetVersion())
+			if err != nil {
+				cleanup()
+				return nil, nil, fmt.Errorf("open cladefs snapshot %s: %w", rootVal, err)
+			}
+			cached := nbd.NewCachedReader(rawReader, nbd.DefaultChunkSize, nbd.DefaultMaxCacheBytes)
+			srv, err := nbd.NewServer(nbd.Export{Name: "", Reader: cached})
+			if err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+			// Keep socket path short (< 100 bytes) for Unix sun_path limit.
+			sockPath := filepath.Join(nbdDir, fmt.Sprintf("r%d.nbd", len(servers)))
+			if len(sockPath) > 95 {
+				shortDir, err := os.MkdirTemp("/tmp", "hb-fnbd-")
+				if err != nil {
+					cleanup()
+					return nil, nil, err
+				}
+				sockPath = filepath.Join(shortDir, fmt.Sprintf("r%d.nbd", len(servers)))
+			}
+			if err := srv.ListenUnix(sockPath, uid, gid, 0o600); err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+			servers = append(servers, srv)
+			sockURI = "nbd+unix://" + sockPath
+			serversByRef[rootVal] = sockURI
+		}
+		node["root"] = sockURI
+		if res.GetRootHash() != "" {
+			if _, has := node["root_hash"]; !has {
+				node["root_hash"] = res.GetRootHash()
+			}
+		}
+	}
+
+	out, err := json.MarshalIndent(spec, "", "  ")
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return out, servers, nil
+}
+
+type falsimArgPaths struct {
+	reportOut       string
+	reportHTML      string
+	reproOut        string
+	coverageOut     string
+	knownProbesFile string
+	wantReportHTML  bool
+	wantRepro       bool
+	shardIdx        int32
+	shardCount      int32
+	cpus            int32
+}
+
+type falsimDiskFaults struct {
+	ReadLatencyUs          uint64 `json:"read_latency_us"`
+	WriteLatencyUs         uint64 `json:"write_latency_us"`
+	FlushLatencyUs         uint64 `json:"flush_latency_us"`
+	JitterUs               uint64 `json:"jitter_us"`
+	PartialFlushOnCrashPPM uint32 `json:"partial_flush_on_crash_ppm"`
+	TornWriteOnCrashPPM    uint32 `json:"torn_write_on_crash_ppm"`
+	IOErrorPPM             uint32 `json:"io_error_ppm"`
+}
+
+type falsimExploreOptions struct {
+	Mode                     string            `json:"mode"`
+	Branches                 *int              `json:"branches"`
+	TimeBudgetMs             *int64            `json:"time_budget_ms"`
+	SampleMs                 *int64            `json:"sample_ms"`
+	EdgeBuckets              string            `json:"edge_buckets"`
+	Sancov                   string            `json:"sancov"`
+	SancovNodes              []string          `json:"sancov_nodes"`
+	WarmMs                   *int64            `json:"warm_ms"`
+	WarmUntilSignal          string            `json:"warm_until_signal"`
+	QuiesceMs                *int64            `json:"quiesce_ms"`
+	WarmCache                *bool             `json:"warm_cache"`
+	Seed                     *uint64           `json:"seed"`
+	Jobs                     *int              `json:"jobs"`
+	Epoch                    *uint64           `json:"epoch"`
+	MemMiB                   *int              `json:"mem_mib"`
+	Cores                    *int              `json:"cores"`
+	MaxVirtualMs             *int64            `json:"max_virtual_ms"`
+	NemesisEnabled           bool              `json:"nemesis_enabled"`
+	Nemesis                  bool              `json:"nemesis"`
+	Buggify                  bool              `json:"buggify"`
+	JitterMs                 *int64            `json:"jitter_ms"`
+	JitterUs                 *int64            `json:"jitter_us"`
+	DiskFaults               *falsimDiskFaults `json:"disk_faults"`
+	All                      bool              `json:"all"`
+	MaxFailureGroups         *int              `json:"max_failure_groups"`
+	AbortOnSystematicFailure *bool             `json:"abort_on_systematic_failure"`
+	StrictProperties         bool              `json:"strict_properties"`
+	EdgePausePPM             *int              `json:"edge_pause_ppm"`
+	EdgePauseMode            string            `json:"edge_pause_mode"`
+	RecordFailure            bool              `json:"record_failure"`
+	RecordMaxGroups          *int              `json:"record_max_groups"`
+	Minimize                 bool              `json:"minimize"`
+	MinimizeMaxTrials        *int              `json:"minimize_max_trials"`
+	MinimizeBudgetMs         *int64            `json:"minimize_budget_ms"`
+	WallTimeoutMs            *int64            `json:"wall_timeout_ms"`
+	Schedule                 *uint64           `json:"schedule"`
+}
+
+func buildFalsimArgv(kind, specPath, optionsJSON string, p falsimArgPaths) ([]string, error) {
+	var opt falsimExploreOptions
+	if strings.TrimSpace(optionsJSON) != "" {
+		if err := json.Unmarshal([]byte(optionsJSON), &opt); err != nil {
+			return nil, api.Errorf(api.CodeInvalidArgs, "invalid options_json: %v", err)
+		}
+	}
+	nemesis := opt.NemesisEnabled || opt.Nemesis
+	if kind == "run" {
+		argv := []string{"cluster", "run", specPath, "--json"}
+		if opt.Seed != nil {
+			argv = append(argv, "--seed", strconv.FormatUint(*opt.Seed, 10))
+		}
+		if opt.Schedule != nil {
+			argv = append(argv, "--schedule", strconv.FormatUint(*opt.Schedule, 10))
+		}
+		if opt.Epoch != nil {
+			argv = append(argv, "--epoch", strconv.FormatUint(*opt.Epoch, 10))
+		}
+		if opt.MemMiB != nil && *opt.MemMiB > 0 {
+			argv = append(argv, "--mem", strconv.Itoa(*opt.MemMiB))
+		}
+		if opt.Cores != nil && *opt.Cores > 0 {
+			argv = append(argv, "--cores", strconv.Itoa(*opt.Cores))
+		}
+		if opt.MaxVirtualMs != nil {
+			argv = append(argv, "--max-virtual-ms", strconv.FormatInt(*opt.MaxVirtualMs, 10))
+		}
+		if opt.WallTimeoutMs != nil && *opt.WallTimeoutMs > 0 {
+			secs := max((*opt.WallTimeoutMs+999)/1000, 1)
+			argv = append(argv, "--timeout", strconv.FormatInt(secs, 10))
+		}
+		if nemesis {
+			argv = append(argv, "--nemesis")
+		}
+		if opt.Buggify {
+			argv = append(argv, "--buggify")
+		}
+		return argv, nil
+	}
+
+	argv := []string{"--progress", "json", "cluster", "explore", specPath, "--report-out", p.reportOut}
+	if opt.Mode != "" {
+		argv = append(argv, "--mode", opt.Mode)
+	}
+	if opt.Branches != nil {
+		argv = append(argv, "--branches", strconv.Itoa(*opt.Branches))
+	}
+	if opt.TimeBudgetMs != nil && *opt.TimeBudgetMs > 0 {
+		secs := max((*opt.TimeBudgetMs+999)/1000, 1)
+		argv = append(argv, "--time-budget", strconv.FormatInt(secs, 10))
+	}
+	if opt.SampleMs != nil {
+		argv = append(argv, "--sample-ms", strconv.FormatInt(*opt.SampleMs, 10))
+	}
+	if opt.EdgeBuckets != "" {
+		argv = append(argv, "--edge-buckets", opt.EdgeBuckets)
+	}
+	if len(opt.SancovNodes) > 0 {
+		for _, n := range opt.SancovNodes {
+			argv = append(argv, "--sancov-node", n)
+		}
+	} else if opt.Sancov != "" {
+		argv = append(argv, "--sancov", opt.Sancov)
+	}
+	if opt.WarmUntilSignal != "" {
+		argv = append(argv, "--warm-until-signal", opt.WarmUntilSignal)
+	} else if opt.WarmMs != nil {
+		argv = append(argv, "--warm-ms", strconv.FormatInt(*opt.WarmMs, 10))
+	}
+	if opt.QuiesceMs != nil && *opt.QuiesceMs > 0 {
+		argv = append(argv, "--quiesce-ms", strconv.FormatInt(*opt.QuiesceMs, 10))
+	}
+	if opt.WarmCache != nil && !*opt.WarmCache {
+		argv = append(argv, "--no-warm-cache")
+	}
+	if opt.Seed != nil {
+		argv = append(argv, "--seed", strconv.FormatUint(*opt.Seed, 10))
+	}
+	if opt.Epoch != nil {
+		argv = append(argv, "--epoch", strconv.FormatUint(*opt.Epoch, 10))
+	}
+	if opt.MemMiB != nil && *opt.MemMiB > 0 {
+		argv = append(argv, "--mem", strconv.Itoa(*opt.MemMiB))
+	}
+	if opt.Cores != nil && *opt.Cores > 0 {
+		argv = append(argv, "--cores", strconv.Itoa(*opt.Cores))
+	}
+	if opt.MaxVirtualMs != nil && *opt.MaxVirtualMs > 0 {
+		argv = append(argv, "--max-virtual-ms", strconv.FormatInt(*opt.MaxVirtualMs, 10))
+	}
+	if opt.JitterMs != nil {
+		argv = append(argv, "--jitter-ms", strconv.FormatInt(*opt.JitterMs, 10))
+	}
+	if opt.JitterUs != nil {
+		argv = append(argv, "--jitter-us", strconv.FormatInt(*opt.JitterUs, 10))
+	}
+	if df := opt.DiskFaults; df != nil {
+		if df.ReadLatencyUs > 0 {
+			argv = append(argv, "--disk-read-latency-us", strconv.FormatUint(df.ReadLatencyUs, 10))
+		}
+		if df.WriteLatencyUs > 0 {
+			argv = append(argv, "--disk-write-latency-us", strconv.FormatUint(df.WriteLatencyUs, 10))
+		}
+		if df.FlushLatencyUs > 0 {
+			argv = append(argv, "--disk-flush-latency-us", strconv.FormatUint(df.FlushLatencyUs, 10))
+		}
+		if df.JitterUs > 0 {
+			argv = append(argv, "--disk-jitter-us", strconv.FormatUint(df.JitterUs, 10))
+		}
+		if df.PartialFlushOnCrashPPM > 0 {
+			argv = append(argv, "--disk-partial-flush-ppm", strconv.FormatUint(uint64(df.PartialFlushOnCrashPPM), 10))
+		}
+		if df.TornWriteOnCrashPPM > 0 {
+			argv = append(argv, "--disk-torn-write-ppm", strconv.FormatUint(uint64(df.TornWriteOnCrashPPM), 10))
+		}
+		if df.IOErrorPPM > 0 {
+			argv = append(argv, "--disk-io-error-ppm", strconv.FormatUint(uint64(df.IOErrorPPM), 10))
+		}
+	}
+	jobs := 0
+	if opt.Jobs != nil && *opt.Jobs > 0 {
+		jobs = *opt.Jobs
+	} else if p.cpus > 0 {
+		jobs = int(p.cpus)
+	}
+	if jobs > 0 {
+		argv = append(argv, "--jobs", strconv.Itoa(jobs))
+	}
+	if nemesis {
+		argv = append(argv, "--nemesis")
+	}
+	if opt.Buggify {
+		argv = append(argv, "--buggify")
+	}
+	if opt.All {
+		argv = append(argv, "--all")
+	}
+	if opt.MaxFailureGroups != nil && *opt.MaxFailureGroups > 0 {
+		argv = append(argv, "--max-failure-groups", strconv.Itoa(*opt.MaxFailureGroups))
+	}
+	if opt.AbortOnSystematicFailure != nil && !*opt.AbortOnSystematicFailure {
+		argv = append(argv, "--no-abort-systematic")
+	}
+	if opt.StrictProperties {
+		argv = append(argv, "--strict-properties")
+	}
+	if opt.EdgePausePPM != nil && *opt.EdgePausePPM > 0 {
+		argv = append(argv, "--edge-pause-ppm", strconv.Itoa(*opt.EdgePausePPM))
+		if opt.EdgePauseMode != "" {
+			argv = append(argv, "--edge-pause-mode", opt.EdgePauseMode)
+		}
+	}
+	if opt.RecordFailure {
+		argv = append(argv, "--record-failure")
+		if opt.RecordMaxGroups != nil && *opt.RecordMaxGroups > 0 {
+			argv = append(argv, "--record-max-groups", strconv.Itoa(*opt.RecordMaxGroups))
+		}
+	}
+	if opt.Minimize {
+		argv = append(argv, "--minimize")
+		if opt.MinimizeMaxTrials != nil && *opt.MinimizeMaxTrials > 0 {
+			argv = append(argv, "--minimize-max-trials", strconv.Itoa(*opt.MinimizeMaxTrials))
+		}
+		if opt.MinimizeBudgetMs != nil && *opt.MinimizeBudgetMs > 0 {
+			secs := max((*opt.MinimizeBudgetMs+999)/1000, 1)
+			argv = append(argv, "--minimize-budget", strconv.FormatInt(secs, 10))
+		}
+	}
+	if opt.WallTimeoutMs != nil && *opt.WallTimeoutMs > 0 {
+		secs := max((*opt.WallTimeoutMs+999)/1000, 1)
+		argv = append(argv, "--timeout", strconv.FormatInt(secs, 10))
+	}
+	if p.knownProbesFile != "" {
+		argv = append(argv, "--known-probes-file", p.knownProbesFile)
+	}
+	if p.wantReportHTML {
+		argv = append(argv, "--report-html", p.reportHTML)
+	}
+	if p.wantRepro {
+		argv = append(argv, "--repro-out", p.reproOut)
+	}
+	if p.shardCount > 1 {
+		argv = append(argv, "--shard", fmt.Sprintf("%d/%d", p.shardIdx, p.shardCount), "--coverage-out", p.coverageOut)
+	}
+	return argv, nil
+}
+
+// systemdFalsimRunner launches a verified falsim binary inside a locked-down
+// systemd transient service unit on Linux (direct L0 /dev/kvm access, private
+// cgroup memory & CPU accounting, no host FUSE, no host shell).
+type systemdFalsimRunner struct{}
+
+func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
+	args := []string{
+		"--wait",
+		"--pipe",
+		"--collect",
+		"--quiet",
+		"--unit=" + spec.UnitName,
+		"--slice=" + cmp.Or(spec.Slice, unit.DefaultSlice),
+		"--property=NoNewPrivileges=yes",
+		"--property=ProtectSystem=strict",
+		"--property=ProtectHome=yes",
+		"--property=PrivateTmp=yes",
+		"--property=DevicePolicy=closed",
+		"--property=DeviceAllow=/dev/kvm rw",
+		"--property=DeviceAllow=/dev/null rw",
+		"--property=DeviceAllow=/dev/zero rw",
+		"--property=DeviceAllow=/dev/urandom r",
+		"--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+		"--property=OOMScoreAdjust=1000",
+		"--property=ReadWritePaths=" + spec.RunDir,
+	}
+	if spec.ArtifactsDir != "" {
+		args = append(args, "--property=ReadOnlyPaths="+spec.ArtifactsDir)
+	}
+	if spec.User != "" {
+		args = append(args, "--uid="+spec.User)
+	}
+	if spec.MemHighBytes > 0 {
+		args = append(args, fmt.Sprintf("--property=MemoryHigh=%d", spec.MemHighBytes))
+	}
+	if spec.MemMaxBytes > 0 {
+		args = append(args, fmt.Sprintf("--property=MemoryMax=%d", spec.MemMaxBytes))
+	}
+	if spec.CPUWeight > 0 {
+		args = append(args, fmt.Sprintf("--property=CPUWeight=%d", spec.CPUWeight))
+	}
+	for _, kv := range spec.Env {
+		args = append(args, "--setenv="+kv)
+	}
+	args = append(args, "--", spec.Binary)
+	args = append(args, spec.Argv...)
+
+	cmd := exec.CommandContext(ctx, "systemd-run", args...)
+	cmd.Dir = spec.RunDir
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start L0 falsim unit %s: %w", spec.UnitName, err)
+	}
+
+	var tailLines []string
+	sc := bufio.NewScanner(stderr)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if p := parseFalsimProgressLine(line); p != nil {
+			if spec.OnProgress != nil {
+				spec.OnProgress(p)
+			}
+			continue
+		}
+		tailLines = append(tailLines, line)
+		if len(tailLines) > 40 {
+			tailLines = tailLines[1:]
+		}
+	}
+
+	waitErr := cmd.Wait()
+	if spec.StdoutPath != "" && outBuf.Len() > 0 {
+		_ = os.WriteFile(spec.StdoutPath, outBuf.Bytes(), 0o600)
+	}
+	if ctx.Err() != nil {
+		// Ensure systemd stops the transient unit cleanly on cancellation.
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = exec.CommandContext(stopCtx, "systemctl", "stop", spec.UnitName+".service").Run()
+		cancel()
+		return ctx.Err()
+	}
+	if waitErr != nil {
+		if len(tailLines) > 0 {
+			return fmt.Errorf("%w: %s", waitErr, strings.Join(tailLines, "\n"))
+		}
+		return waitErr
+	}
+	return nil
+}
+
+func parseFalsimProgressLine(line string) *pb.FalsimProgress {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil
+	}
+	var msg struct {
+		Type           string  `json:"type"`
+		Branches       int64   `json:"branches"`
+		Passed         int64   `json:"passed"`
+		Failed         int64   `json:"failed"`
+		BranchesPerSec float64 `json:"branches_per_sec"`
+		Features       int64   `json:"features"`
+		ElapsedMs      int64   `json:"elapsed_ms"`
+		Status         string  `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &msg); err != nil {
+		return nil
+	}
+	if msg.Type != "progress" {
+		return nil
+	}
+	status := msg.Status
+	if status == "" {
+		status = fmt.Sprintf("%d branches (%.1f/s), %d features, %d failed", msg.Branches, msg.BranchesPerSec, msg.Features, msg.Failed)
+	}
+	return &pb.FalsimProgress{
+		Branches:       msg.Branches,
+		Passed:         msg.Passed,
+		Failed:         msg.Failed,
+		BranchesPerSec: msg.BranchesPerSec,
+		Features:       msg.Features,
+		ElapsedMs:      msg.ElapsedMs,
+		Status:         status,
+	}
+}
+
+func extractFalsimReportSummary(raw []byte) string {
+	var full map[string]any
+	if err := json.Unmarshal(raw, &full); err != nil {
+		return ""
+	}
+	keys := []string{
+		"name", "mode", "workers", "total_branches", "passed", "failed",
+		"elapsed_ms", "branches_per_sec", "avg_rewind_ms", "features",
+		"points", "syscall_features", "buggify_sites", "aborted_reason",
+		"failure_groups", "recorded_run_id",
+		"verdict", "seed", "schedule", "virtual_ms", "wall_ms", "properties", "unmet_properties", "error",
+	}
+	summary := make(map[string]any, len(keys))
+	for _, k := range keys {
+		if v, ok := full[k]; ok {
+			summary[k] = v
+		}
+	}
+	b, err := json.Marshal(summary)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func (e *Engine) falsimHTTPClient() *http.Client {
+	if e.cfg.FalsimHTTPClient != nil {
+		return e.cfg.FalsimHTTPClient
+	}
+	if e.cfg.Artifacts != nil && e.cfg.Artifacts.AuthClient != nil {
+		return e.cfg.Artifacts.AuthClient
+	}
+	return &http.Client{Timeout: 5 * time.Minute}
+}
+
+func (e *Engine) uploadFalsimArtifact(baseURL, token, name, contentType string, data []byte) (*pb.FalsimArtifact, error) {
+	sum := sha256.Sum256(data)
+	art := &pb.FalsimArtifact{
+		Name:        name,
+		ContentType: contentType,
+		SizeBytes:   int64(len(data)),
+		Sha256:      hex.EncodeToString(sum[:]),
+	}
+	if strings.TrimSpace(baseURL) == "" {
+		return art, nil
+	}
+	url := strings.TrimRight(baseURL, "/") + "/" + name
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := e.falsimHTTPClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("PUT %s: %s (%s)", url, resp.Status, strings.TrimSpace(string(body)))
+	}
+	if parsed, perr := neturl.Parse(url); perr == nil && parsed.Path != "" {
+		art.Path = parsed.Path
+	} else {
+		art.Path = "/falsim-artifacts/" + name
+	}
+	return art, nil
+}
+
+func (e *Engine) downloadFalsimArtifact(ctx context.Context, baseURL, token, name string) ([]byte, error) {
+	url := strings.TrimRight(baseURL, "/") + "/" + name
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := e.falsimHTTPClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func archiveFailureRecordings(clustersDir string) ([]byte, error) {
+	ents, err := os.ReadDir(clustersDir)
+	if err != nil || len(ents) == 0 {
+		return nil, nil
+	}
+	var out bytes.Buffer
+	zw, err := zstd.NewWriter(&out)
+	if err != nil {
+		return nil, err
+	}
+	tw := tar.NewWriter(zw)
+	err = filepath.Walk(clustersDir, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(clustersDir, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		hdr, err := tar.FileInfoHeader(info, "")
+		if err != nil {
+			return err
+		}
+		hdr.Name = filepath.ToSlash(rel)
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			_, cerr := io.Copy(tw, f)
+			_ = f.Close()
+			return cerr
+		}
+		return nil
+	})
+	if err != nil {
+		_ = tw.Close()
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := tw.Close(); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// Ensure compile-time check for syscall usage on Unix.
+var _ = syscall.SIGTERM
+var _ cladefs.CellRef

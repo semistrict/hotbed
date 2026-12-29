@@ -38,10 +38,13 @@ type artifactKind struct {
 }
 
 var (
-	artifactGuestd      = artifactKind{dir: "guestd", filename: "hotbed-guestd", mode: 0o755}
-	artifactKernel      = artifactKind{dir: "kernels", filename: "vmlinux", mode: 0o644}
-	artifactCladefsd    = artifactKind{dir: "cladefsd", filename: "cladefsd", mode: 0o755}
-	artifactFirecracker = artifactKind{dir: "firecracker", filename: "firecracker", mode: 0o755}
+	artifactGuestd       = artifactKind{dir: "guestd", filename: "hotbed-guestd", mode: 0o755}
+	artifactKernel       = artifactKind{dir: "kernels", filename: "vmlinux", mode: 0o644}
+	artifactCladefsd     = artifactKind{dir: "cladefsd", filename: "cladefsd", mode: 0o755}
+	artifactFirecracker  = artifactKind{dir: "firecracker", filename: "firecracker", mode: 0o755}
+	artifactFalsim       = artifactKind{dir: "falsim", filename: "falsim", mode: 0o755}
+	artifactFalsimKernel = artifactKind{dir: "falsim-kernels", filename: "vmlinux", mode: 0o644}
+	artifactFalsimInitrd = artifactKind{dir: "falsim-initrds", filename: "initrd", mode: 0o644}
 )
 
 // CachedPath returns the on-disk path if art is already present and valid in
@@ -79,6 +82,21 @@ func (s *ArtifactStore) EnsureKernel(ctx context.Context, arch string, art *pb.M
 // EnsureGuestd stages and SHA-256-verifies a hotbed-guestd binary in the cache.
 func (s *ArtifactStore) EnsureGuestd(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
 	return s.Ensure(ctx, artifactGuestd, arch, art)
+}
+
+// EnsureFalsim stages and SHA-256-verifies a managed L0 falsim binary in the cache.
+func (s *ArtifactStore) EnsureFalsim(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactFalsim, arch, art)
+}
+
+// EnsureFalsimKernel stages and SHA-256-verifies a managed L0 falsim guest kernel.
+func (s *ArtifactStore) EnsureFalsimKernel(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactFalsimKernel, arch, art)
+}
+
+// EnsureFalsimInitrd stages and SHA-256-verifies a managed L0 falsim guest initrd.
+func (s *ArtifactStore) EnsureFalsimInitrd(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactFalsimInitrd, arch, art)
 }
 
 // Ensure downloads, verifies, and atomically installs art into the content-
@@ -212,10 +230,45 @@ func (s *ArtifactStore) ActiveKernel(arch string) string {
 
 // SaveActiveKernel persists path as the currently active managed kernel for arch.
 func (s *ArtifactStore) SaveActiveKernel(arch, path string) error {
+	return s.saveActiveMarker(s.activeKernelMarker(arch), path)
+}
+
+func (s *ArtifactStore) activeKindMarker(kind artifactKind, arch string) string {
+	return filepath.Join(s.WorkerDir, "artifacts", kind.dir, arch, "active-path")
+}
+
+// ActivePath returns the last activated managed artifact path for kind/arch if
+// it still exists on disk, or "".
+func (s *ArtifactStore) ActivePath(kind artifactKind, arch string) string {
+	if s == nil || s.WorkerDir == "" || arch == "" {
+		return ""
+	}
+	b, err := os.ReadFile(s.activeKindMarker(kind, arch))
+	if err != nil {
+		return ""
+	}
+	p := strings.TrimSpace(string(b))
+	if p == "" {
+		return ""
+	}
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	return p
+}
+
+// SaveActivePath persists path as the currently active managed artifact for kind/arch.
+func (s *ArtifactStore) SaveActivePath(kind artifactKind, arch, path string) error {
 	if s == nil || s.WorkerDir == "" || arch == "" || path == "" {
 		return nil
 	}
-	dst := s.activeKernelMarker(arch)
+	return s.saveActiveMarker(s.activeKindMarker(kind, arch), path)
+}
+
+func (s *ArtifactStore) saveActiveMarker(dst, path string) error {
+	if s == nil || s.WorkerDir == "" || dst == "" || path == "" {
+		return nil
+	}
 	if raw, err := os.ReadFile(dst); err == nil && strings.TrimSpace(string(raw)) == path {
 		return nil
 	}

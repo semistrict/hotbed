@@ -63,8 +63,9 @@ type ServerConfig struct {
 	AllowPowerOff  bool
 	PowerOff       func() error                                          // optional override for powerOffGuest (tests)
 	QuiesceFS      func() func()                                         // optional override for quiesceRootFS (tests)
-	CopyDisk       CopyDiskFunc                                          // optional override for copyAttachedDisk (tests)
-	BeforeSync     func(context.Context)                                 // optional hook run during Shutdown before syncFilesystems (e.g. stop dockerd)
+	CopyDisk         CopyDiskFunc                                          // optional override for copyAttachedDisk (tests)
+	ApplyRootfsDelta ApplyRootfsDeltaFunc                                  // optional override for applyAttachedRootfsDelta (tests)
+	BeforeSync       func(context.Context)                                 // optional hook run during Shutdown before syncFilesystems (e.g. stop dockerd)
 	ReconfigureNet func(ctx context.Context, cidr, gateway string) error // optional override for eth0 IP reconfiguration (tests)
 
 	// Optional tuning for WatchFileCache (zero values use production defaults).
@@ -96,8 +97,9 @@ type Server struct {
 	powerOff      func() error
 	customPower   bool
 	quiesceFS     func() func()
-	copyDisk      CopyDiskFunc
-	beforeSync    func(context.Context)
+	copyDisk         CopyDiskFunc
+	applyRootfsDelta ApplyRootfsDeltaFunc
+	beforeSync       func(context.Context)
 
 	fileCacheThreshold     int64
 	fileCacheCheckInterval time.Duration
@@ -217,6 +219,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if copyDiskFn == nil {
 		copyDiskFn = copyAttachedDisk
 	}
+	applyRootfsDeltaFn := cfg.ApplyRootfsDelta
+	if applyRootfsDeltaFn == nil {
+		applyRootfsDeltaFn = applyAttachedRootfsDelta
+	}
 	return &Server{
 		workDir:                cfg.WorkDir,
 		stateDir:               cfg.StateDir,
@@ -231,6 +237,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		customPower:            customPower,
 		quiesceFS:              quiesceFn,
 		copyDisk:               copyDiskFn,
+		applyRootfsDelta:       applyRootfsDeltaFn,
 		beforeSync:             cfg.BeforeSync,
 		reconfigureNet:         cfg.ReconfigureNet,
 		fileCacheThreshold:     cfg.FileCacheThreshold,

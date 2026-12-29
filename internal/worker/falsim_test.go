@@ -1,0 +1,410 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"github.com/semistrict/hotbed/internal/nbd"
+)
+
+type fakeFalsimRunner struct {
+	mu      sync.Mutex
+	specs   []FalsimRunSpec
+	runFunc func(ctx context.Context, spec FalsimRunSpec) error
+}
+
+func (f *fakeFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
+	f.mu.Lock()
+	f.specs = append(f.specs, spec)
+	fn := f.runFunc
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, spec)
+	}
+	return nil
+}
+
+type fakeFalsimVersionReader struct {
+	data []byte
+}
+
+func (f *fakeFalsimVersionReader) ReadVersion(_ context.Context, _, _, _, offset uint64, length uint32) ([]byte, uint64, error) {
+	capBytes := uint64(len(f.data))
+	if length == 0 {
+		return nil, capBytes, nil
+	}
+	if offset >= capBytes {
+		return nil, capBytes, nil
+	}
+	end := min(offset+uint64(length), capBytes)
+	out := make([]byte, end-offset)
+	copy(out, f.data[offset:end])
+	return out, capBytes, nil
+}
+
+type fakeFalsimControllerClient struct {
+	hotbedv1connect.UnimplementedFalsimServiceHandler
+	mu       sync.Mutex
+	reported []*pb.WorkerFalsimShardStatus
+	runs     map[string]*pb.FalsimRun
+	snaps    map[string]*pb.FalsimRootfsSnapshot
+}
+
+func (f *fakeFalsimControllerClient) ReportFalsimShardStatus(_ context.Context, req *pb.ReportFalsimShardStatusRequest) (*pb.ReportFalsimShardStatusResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reported = append(f.reported, clone(req.GetStatus()))
+	return &pb.ReportFalsimShardStatusResponse{}, nil
+}
+
+func (f *fakeFalsimControllerClient) PlanFalsimRootfs(_ context.Context, req *pb.PlanFalsimRootfsRequest) (*pb.PlanFalsimRootfsResponse, error) {
+	paths := make([]string, 0, len(req.GetFiles()))
+	for _, ent := range req.GetFiles() {
+		paths = append(paths, ent.GetPath())
+	}
+	return &pb.PlanFalsimRootfsResponse{
+		UpToDate:       false,
+		UploadPaths:    paths,
+		ManifestSha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}, nil
+}
+
+func (f *fakeFalsimControllerClient) CommitFalsimRootfs(_ context.Context, req *pb.CommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
+	snap := &pb.FalsimRootfsSnapshot{
+		Id:        "fsnap-test01",
+		Project:   req.GetProject(),
+		Name:      req.GetName(),
+		RootRef:   "cladefs-snap://fsnap-test01",
+		RootHash:  "sha256:" + req.GetManifestSha256(),
+		Cell:      req.GetCell(),
+		SizeBytes: req.GetSizeBytes(),
+	}
+	f.mu.Lock()
+	if f.snaps == nil {
+		f.snaps = map[string]*pb.FalsimRootfsSnapshot{}
+	}
+	f.snaps[snap.Id] = snap
+	f.mu.Unlock()
+	return snap, nil
+}
+
+func (f *fakeFalsimControllerClient) GetFalsimRootfs(_ context.Context, req *pb.GetFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.snaps[req.GetId()], nil
+}
+
+func (f *fakeFalsimControllerClient) StartFalsimRun(_ context.Context, req *pb.StartFalsimRunRequest) (*pb.FalsimRun, error) {
+	run := &pb.FalsimRun{
+		Id:              "fsim-test01",
+		Project:         req.GetProject(),
+		SessionId:       req.GetSessionId(),
+		Kind:            req.GetKind(),
+		State:           "completed",
+		ShardsRequested: max(req.GetShards(), int32(1)),
+		Progress:        &pb.FalsimProgress{Branches: 10, Passed: 10, Features: 42, Status: "done"},
+		SummaryJson:     `{"total_branches":10,"passed":10,"failed":0}`,
+		Shards: []*pb.FalsimShard{
+			{ShardIndex: 0, ShardCount: 1, Hostname: "worker-1", State: "completed"},
+		},
+	}
+	f.mu.Lock()
+	if f.runs == nil {
+		f.runs = map[string]*pb.FalsimRun{}
+	}
+	f.runs[run.Id] = run
+	f.mu.Unlock()
+	return run, nil
+}
+
+func (f *fakeFalsimControllerClient) GetFalsimRun(_ context.Context, req *pb.GetFalsimRunRequest) (*pb.FalsimRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.runs[req.GetId()], nil
+}
+
+func (f *fakeFalsimControllerClient) ListFalsimRuns(context.Context, *pb.ListFalsimRunsRequest) (*pb.ListFalsimRunsResponse, error) {
+	return &pb.ListFalsimRunsResponse{}, nil
+}
+
+func (f *fakeFalsimControllerClient) CancelFalsimRun(_ context.Context, req *pb.CancelFalsimRunRequest) (*pb.FalsimRun, error) {
+	return &pb.FalsimRun{Id: req.GetId(), State: "cancelled"}, nil
+}
+
+func (f *fakeFalsimControllerClient) ListFalsimRootfs(context.Context, *pb.ListFalsimRootfsRequest) (*pb.ListFalsimRootfsResponse, error) {
+	return &pb.ListFalsimRootfsResponse{}, nil
+}
+
+func (f *fakeFalsimControllerClient) DeleteFalsimRootfs(_ context.Context, req *pb.DeleteFalsimRootfsRequest) (*pb.DeleteFalsimRootfsResponse, error) {
+	return &pb.DeleteFalsimRootfsResponse{Id: req.GetId(), Deleted: true}, nil
+}
+
+func TestWorkerFalsimShardNBDAndArtifacts(t *testing.T) {
+	t.Parallel()
+
+	// Mock R2 artifact upload server.
+	var mu sync.Mutex
+	uploaded := map[string][]byte{}
+	artSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		name := filepath.Base(r.URL.Path)
+		switch r.Method {
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			uploaded[name] = b
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			mu.Lock()
+			b, ok := uploaded[name]
+			mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(b)
+		}
+	}))
+	t.Cleanup(artSrv.Close)
+
+	rootfsImage := bytes.Repeat([]byte("EXT4-SNAPSHOT-BYTES-"), 4096)
+	ctrlClient := &fakeFalsimControllerClient{}
+	var nbdVerified bool
+	runner := &fakeFalsimRunner{
+		runFunc: func(ctx context.Context, spec FalsimRunSpec) error {
+			// Verify spec.json rewrote cladefs-snap:// -> nbd+unix:// and can be read via NBD!
+			specPath := filepath.Join(spec.RunDir, "spec.json")
+			raw, err := os.ReadFile(specPath)
+			if err != nil {
+				return err
+			}
+			var parsed struct {
+				Nodes []struct {
+					Root     string `json:"root"`
+					RootHash string `json:"root_hash"`
+				} `json:"nodes"`
+			}
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				return err
+			}
+			if len(parsed.Nodes) != 1 || !strings.HasPrefix(parsed.Nodes[0].Root, "nbd+unix://") {
+				t.Errorf("expected rewritten nbd+unix:// root, got %+v", parsed.Nodes)
+			}
+			if parsed.Nodes[0].RootHash != "sha256:deadbeef" {
+				t.Errorf("expected root_hash=sha256:deadbeef, got %q", parsed.Nodes[0].RootHash)
+			}
+			sock := strings.TrimPrefix(parsed.Nodes[0].Root, "nbd+unix://")
+			c, err := nbd.DialUnix(ctx, sock, "")
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			buf := make([]byte, 256)
+			if _, err := c.ReadAt(buf, 4096); err != nil {
+				return err
+			}
+			if !bytes.Equal(buf, rootfsImage[4096:4096+256]) {
+				t.Errorf("NBD read bytes mismatch")
+			}
+			nbdVerified = true
+
+			if spec.OnProgress != nil {
+				spec.OnProgress(&pb.FalsimProgress{
+					Branches:       50,
+					Passed:         50,
+					BranchesPerSec: 25.0,
+					Features:       120,
+					Status:         "50 branches",
+				})
+			}
+
+			// Write expected report/repro/html files.
+			outDir := filepath.Join(spec.RunDir, "out")
+			_ = os.WriteFile(filepath.Join(outDir, "report.json"), []byte(`{"name":"test","total_branches":50,"passed":50,"failed":0,"features":120}`), 0o644)
+			_ = os.WriteFile(filepath.Join(outDir, "report.html"), []byte(`<html>report</html>`), 0o644)
+			_ = os.WriteFile(filepath.Join(outDir, "repro.json"), []byte(`{"seed":1}`), 0o644)
+			return nil
+		},
+	}
+
+	eng := &Engine{
+		cfg: EngineConfig{
+			Dir:                 t.TempDir(),
+			Host:                "baremetal-1",
+			ControllerURL:       artSrv.URL,
+			FalsimClient:        ctrlClient,
+			FalsimHTTPClient:    artSrv.Client(),
+			FalsimRunner:        runner,
+			FalsimVersionReader: &fakeFalsimVersionReader{data: rootfsImage},
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 16 << 30},
+	}
+
+	// Heartbeat must advertise falsim-l0 capability.
+	hb := eng.Heartbeat("cl-1")
+	if !hasCap(hb.GetResources().GetCapabilities(), CapFalsimL0) {
+		t.Fatalf("expected %s capability in heartbeat, got %v", CapFalsimL0, hb.GetResources().GetCapabilities())
+	}
+
+	st, err := eng.StartWorkerFalsimShard(t.Context(), &pb.WorkerStartFalsimShardRequest{
+		RunId:                 "fsim-abc123",
+		ShardIndex:            0,
+		ShardCount:            1,
+		Kind:                  "explore",
+		SpecJson:              `{"name":"test","nodes":[{"name":"n1","root":"cladefs-snap://fsnap-1"}]}`,
+		OptionsJson:           `{"mode":"guided","branches":50,"nemesis_enabled":true,"buggify":true}`,
+		KnownProbes:           []string{"p1", "p2"},
+		WantReportHtml:        true,
+		WantRepro:             true,
+		ArtifactUploadBaseUrl: artSrv.URL + "/falsim-artifacts/fsim-abc123",
+		ArtifactToken:         "test-tok",
+		ResolvedRootfs: []*pb.ResolvedFalsimRootfs{
+			{
+				RootRef:   "cladefs-snap://fsnap-1",
+				RootHash:  "sha256:deadbeef",
+				Cell:      &pb.CladefsCell{Tenant: 0, Cell: 99, Version: 3},
+				SizeBytes: int64(len(rootfsImage)),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartWorkerFalsimShard: %v", err)
+	}
+	if st.GetState() != "running" {
+		t.Fatalf("initial state = %q, want running", st.GetState())
+	}
+
+	// Wait for shard goroutine to complete.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, err := eng.GetWorkerFalsimShard(t.Context(), &pb.WorkerGetFalsimShardRequest{RunId: "fsim-abc123", ShardIndex: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.GetState() == "completed" {
+			if !nbdVerified {
+				t.Fatal("expected NBD read verification inside runner")
+			}
+			mu.Lock()
+			_, hasRep := uploaded["report.json"]
+			_, hasHTML := uploaded["report.html"]
+			_, hasRepro := uploaded["repro.json"]
+			mu.Unlock()
+			if !hasRep || !hasHTML || !hasRepro {
+				t.Fatalf("missing uploaded artifacts: report=%v html=%v repro=%v", hasRep, hasHTML, hasRepro)
+			}
+			// Verify private scratch directory was wiped after completion.
+			runDir := filepath.Join(eng.cfg.Dir, "falsim-runs", "fsim-abc123-s0")
+			if _, err := os.Stat(runDir); !os.IsNotExist(err) {
+				t.Fatalf("expected runDir %s wiped after completion", runDir)
+			}
+			return
+		}
+		if cur.GetState() == "failed" {
+			t.Fatalf("shard failed unexpectedly: %s", cur.GetError())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for falsim shard to complete")
+}
+
+func TestFalsimBridgePlanCommitAndExplore(t *testing.T) {
+	t.Parallel()
+	ctrlClient := &fakeFalsimControllerClient{}
+	eng := &Engine{
+		cfg: EngineConfig{
+			Dir:          t.TempDir(),
+			Host:         "baremetal-1",
+			FalsimClient: ctrlClient,
+			FalsimRootfsBuilder: func(_ context.Context, req *pb.WorkerCommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error) {
+				return &pb.FalsimRootfsSnapshot{
+					Project:   req.GetProject(),
+					Name:      req.GetName(),
+					SizeBytes: int64(req.GetSizeMib()) << 20,
+					Cell:      &pb.CladefsCell{Tenant: 0, Cell: 777, Version: 1},
+				}, nil
+			},
+		},
+	}
+
+	srv := httptest.NewServer(eng.falsimBridgeHandler("cladefs", "sess-1"))
+	t.Cleanup(srv.Close)
+
+	// 1. POST /rootfs/plan
+	planResp, err := srv.Client().Post(srv.URL+"/rootfs/plan", "application/json", strings.NewReader(`{"name":"falsim-x86_64","size_mib":512,"files":[{"path":"bin/cladefsd","sha256":"abc","mode":493}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer planResp.Body.Close()
+	if planResp.StatusCode != http.StatusOK {
+		t.Fatalf("plan status = %d", planResp.StatusCode)
+	}
+	var planBody map[string]any
+	if err := json.NewDecoder(planResp.Body).Decode(&planBody); err != nil {
+		t.Fatal(err)
+	}
+	if planBody["up_to_date"] != false {
+		t.Fatalf("expected up_to_date=false, got %v", planBody)
+	}
+
+	// 2. POST /rootfs/commit (multipart meta + tar)
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("meta", `{"name":"falsim-x86_64","size_mib":512,"manifest_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","files":[{"path":"bin/cladefsd","sha256":"abc","mode":493}]}`)
+	fw, _ := mw.CreateFormFile("tar", "delta.tar")
+	_, _ = fw.Write([]byte("tar-bytes"))
+	_ = mw.Close()
+
+	commitResp, err := srv.Client().Post(srv.URL+"/rootfs/commit", mw.FormDataContentType(), &mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer commitResp.Body.Close()
+	if commitResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(commitResp.Body)
+		t.Fatalf("commit status = %d: %s", commitResp.StatusCode, b)
+	}
+	var commitBody map[string]any
+	if err := json.NewDecoder(commitResp.Body).Decode(&commitBody); err != nil {
+		t.Fatal(err)
+	}
+	if commitBody["root_ref"] != "cladefs-snap://fsnap-test01" {
+		t.Fatalf("commit root_ref = %v", commitBody)
+	}
+
+	// 3. POST /explore (NDJSON stream)
+	expResp, err := srv.Client().Post(srv.URL+"/explore", "application/json", strings.NewReader(`{"spec":{"name":"s","nodes":[{"name":"n1","root":"cladefs-snap://fsnap-test01"}]},"options":{"mode":"guided","branches":10}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer expResp.Body.Close()
+	if expResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(expResp.Body)
+		t.Fatalf("explore status = %d: %s", expResp.StatusCode, b)
+	}
+	rawNDJSON, _ := io.ReadAll(expResp.Body)
+	lines := strings.Split(strings.TrimSpace(string(rawNDJSON)), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected >= 2 NDJSON lines (started + result), got %q", rawNDJSON)
+	}
+	if !strings.Contains(lines[0], `"type":"started"`) || !strings.Contains(lines[len(lines)-1], `"type":"result"`) {
+		t.Fatalf("unexpected NDJSON stream:\n%s", rawNDJSON)
+	}
+}

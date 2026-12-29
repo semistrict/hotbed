@@ -34,6 +34,7 @@ const EXCLUDED_COMPONENTS = [
 	{ "/": "/builds/*", exclude: true, comment: "Release binary downloads" },
 	{ "/": "/artifacts/*", exclude: true, comment: "Managed artifact downloads" },
 	{ "/": "/ci-artifacts/*", exclude: true, comment: "CI artifact downloads" },
+	{ "/": "/falsim-artifacts/*", exclude: true, comment: "Falsim artifact downloads" },
 	{ "/": "/webhooks/*", exclude: true, comment: "Webhook receivers" },
 	{ "/": "/board/attachments/*", exclude: true, comment: "Board file attachments" },
 	{ "/": "/assets/*", exclude: true, comment: "Static JS/CSS bundle assets" },

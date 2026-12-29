@@ -28,6 +28,7 @@ const (
 	defaultCladefsdBin     = "/usr/local/bin/machined"
 	defaultCladefsdService = "machined.service"
 	defaultFirecrackerBin  = "/usr/local/bin/firecracker"
+	defaultFalsimBin       = "/usr/local/bin/falsim"
 )
 
 // SystemUpgradeOps overrides host OS actions during Engine.UpgradeSystem (used
@@ -500,6 +501,7 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 	cladefsdBin := cmp.Or(strings.TrimSpace(req.GetCladefsdBin()), defaultCladefsdBin)
 	cladefsdService := cmp.Or(strings.TrimSpace(req.GetCladefsdService()), defaultCladefsdService)
 	firecrackerBin := cmp.Or(strings.TrimSpace(req.GetFirecrackerBin()), defaultFirecrackerBin)
+	falsimBin := cmp.Or(strings.TrimSpace(req.GetFalsimBin()), defaultFalsimBin)
 
 	artifacts := e.cfg.Artifacts
 	if artifacts == nil && e.cfg.Dir != "" {
@@ -508,12 +510,18 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 
 	// Phase 1: Stage and SHA-256-verify all artifacts before disrupting work.
 	var (
-		stagedCladefsd    string
-		cladefsdChanged   bool
-		stagedFirecracker string
-		fcChanged         bool
-		stagedKernel      string
-		kernelChanged     bool
+		stagedCladefsd      string
+		cladefsdChanged     bool
+		stagedFirecracker   string
+		fcChanged           bool
+		stagedKernel        string
+		kernelChanged       bool
+		stagedFalsim        string
+		falsimChanged       bool
+		stagedFalsimKernel  string
+		falsimKernelChanged bool
+		stagedFalsimInitrd  string
+		falsimInitrdChanged bool
 	)
 
 	if art := req.GetCladefsd(); art != nil && strings.TrimSpace(art.GetSha256()) != "" {
@@ -568,6 +576,54 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		kernelChanged = !ok || curKernel != stagedKernel
 	}
 
+	if art := req.GetFalsim(); art != nil && strings.TrimSpace(art.GetSha256()) != "" {
+		if artifacts == nil {
+			return nil, api.Errorf(api.CodeInternal, "worker has no artifact store configured")
+		}
+		p, err := artifacts.EnsureFalsim(ctx, arch, art)
+		if err != nil {
+			return nil, fmt.Errorf("stage falsim (%s): %w", arch, err)
+		}
+		stagedFalsim = p
+		res.FalsimVersion = art.GetVersion()
+		res.FalsimSha256 = strings.ToLower(strings.TrimSpace(art.GetSha256()))
+		ok, _ := fileMatchesSHA256(falsimBin, res.FalsimSha256)
+		curFalsim := artifacts.ActivePath(artifactFalsim, arch)
+		falsimChanged = !ok || curFalsim != stagedFalsim
+	}
+
+	if art := req.GetFalsimKernel(); art != nil && strings.TrimSpace(art.GetSha256()) != "" {
+		if artifacts == nil {
+			return nil, api.Errorf(api.CodeInternal, "worker has no artifact store configured")
+		}
+		p, err := artifacts.EnsureFalsimKernel(ctx, arch, art)
+		if err != nil {
+			return nil, fmt.Errorf("stage falsim kernel (%s): %w", arch, err)
+		}
+		stagedFalsimKernel = p
+		res.FalsimKernelVersion = art.GetVersion()
+		res.FalsimKernelSha256 = strings.ToLower(strings.TrimSpace(art.GetSha256()))
+		curFK := artifacts.ActivePath(artifactFalsimKernel, arch)
+		ok, _ := fileMatchesSHA256(curFK, res.FalsimKernelSha256)
+		falsimKernelChanged = !ok || curFK != stagedFalsimKernel
+	}
+
+	if art := req.GetFalsimInitrd(); art != nil && strings.TrimSpace(art.GetSha256()) != "" {
+		if artifacts == nil {
+			return nil, api.Errorf(api.CodeInternal, "worker has no artifact store configured")
+		}
+		p, err := artifacts.EnsureFalsimInitrd(ctx, arch, art)
+		if err != nil {
+			return nil, fmt.Errorf("stage falsim initrd (%s): %w", arch, err)
+		}
+		stagedFalsimInitrd = p
+		res.FalsimInitrdVersion = art.GetVersion()
+		res.FalsimInitrdSha256 = strings.ToLower(strings.TrimSpace(art.GetSha256()))
+		curFI := artifacts.ActivePath(artifactFalsimInitrd, arch)
+		ok, _ := fileMatchesSHA256(curFI, res.FalsimInitrdSha256)
+		falsimInitrdChanged = !ok || curFI != stagedFalsimInitrd
+	}
+
 	cladefsdStale := !cladefsdChanged && stagedCladefsd != "" && e.cladefsdBinaryNewerThanService(ctx, cladefsdBin, cladefsdService)
 	backend := e.cladefs()
 	cladefsTOML := linuxCladefsTOMLPath
@@ -584,7 +640,7 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 	hasService := backend != nil || (e.cfg.SystemUpgradeOps != nil && (e.cfg.SystemUpgradeOps.RestartService != nil || e.cfg.SystemUpgradeOps.StopService != nil))
 	needRestart := !stopOnly && (cladefsdChanged || cladefsdStale || tomlChanged || wipeLocal || req.GetForce() || wasHeld) && hasService
 	needDrain := needRestart || cladefsdChanged || cladefsdStale || tomlChanged || wipeLocal || stopOnly || req.GetForce()
-	needAnyChange := cladefsdChanged || fcChanged || kernelChanged || tomlChanged || wipeLocal || stopOnly || needRestart
+	needAnyChange := cladefsdChanged || fcChanged || kernelChanged || falsimChanged || falsimKernelChanged || falsimInitrdChanged || tomlChanged || wipeLocal || stopOnly || needRestart
 
 	if !needAnyChange {
 		res.Status = "up-to-date"
@@ -602,6 +658,9 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		res.CladefsdUpdated = cladefsdChanged
 		res.FirecrackerUpdated = fcChanged
 		res.KernelUpdated = kernelChanged
+		res.FalsimUpdated = falsimChanged
+		res.FalsimKernelUpdated = falsimKernelChanged
+		res.FalsimInitrdUpdated = falsimInitrdChanged
 		res.RestartedCladefsd = needRestart
 		return res, nil
 	}
@@ -633,6 +692,24 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 			e.cfg.VM.SetKernelPath(stagedKernel)
 			_ = artifacts.SaveActiveKernel(arch, stagedKernel)
 			res.KernelUpdated = true
+		}
+		if falsimChanged {
+			if err := installFn(stagedFalsim, falsimBin, res.FalsimSha256, 0o755); err != nil {
+				return fmt.Errorf("install falsim to %s: %w", falsimBin, err)
+			}
+			_ = artifacts.SaveActivePath(artifactFalsim, arch, stagedFalsim)
+			res.FalsimUpdated = true
+		}
+		if falsimKernelChanged {
+			_ = artifacts.SaveActivePath(artifactFalsimKernel, arch, stagedFalsimKernel)
+			res.FalsimKernelUpdated = true
+		}
+		if falsimInitrdChanged {
+			_ = artifacts.SaveActivePath(artifactFalsimInitrd, arch, stagedFalsimInitrd)
+			res.FalsimInitrdUpdated = true
+		}
+		if falsimChanged || falsimKernelChanged || falsimInitrdChanged {
+			e.setManagedFalsimArtifacts(stagedFalsim, stagedFalsimKernel, stagedFalsimInitrd, res.FalsimVersion)
 		}
 		if tomlChanged {
 			if _, err := syncCladefsTOML(cladefsTOML, true); err != nil {

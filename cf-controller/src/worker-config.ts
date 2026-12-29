@@ -122,6 +122,15 @@ export function validateWorkerConfig(cfg: WorkerConfig, scope = ""): void {
 		for (const [arch, art] of Object.entries(sys.firecracker)) {
 			validateArtifact("system.firecracker", arch, art);
 		}
+		for (const [arch, art] of Object.entries(sys.falsim)) {
+			validateArtifact("system.falsim", arch, art);
+		}
+		for (const [arch, art] of Object.entries(sys.falsimKernel)) {
+			validateArtifact("system.falsim_kernel", arch, art);
+		}
+		for (const [arch, art] of Object.entries(sys.falsimInitrd)) {
+			validateArtifact("system.falsim_initrd", arch, art);
+		}
 		if (sys.cladefsdBin && !sys.cladefsdBin.startsWith("/")) {
 			throw hotbedError(
 				ErrorCode.InvalidArgs,
@@ -132,6 +141,12 @@ export function validateWorkerConfig(cfg: WorkerConfig, scope = ""): void {
 			throw hotbedError(
 				ErrorCode.InvalidArgs,
 				`system.firecracker_bin "${sys.firecrackerBin}" must start with /`,
+			);
+		}
+		if (sys.falsimBin && !sys.falsimBin.startsWith("/")) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				`system.falsim_bin "${sys.falsimBin}" must start with /`,
 			);
 		}
 		if (sys.cladefsdService && !/^[a-zA-Z0-9._@-]+$/.test(sys.cladefsdService)) {
@@ -261,8 +276,12 @@ export function mergeWorkerSystemConfig(
 	if (patch.cladefsdBin !== undefined) out.cladefsdBin = patch.cladefsdBin;
 	if (patch.cladefsdService !== undefined) out.cladefsdService = patch.cladefsdService;
 	if (patch.firecrackerBin !== undefined) out.firecrackerBin = patch.firecrackerBin;
+	if (patch.falsimBin !== undefined) out.falsimBin = patch.falsimBin;
 	out.cladefsd = normalizeArtifactMap(out.cladefsd, patch.cladefsd);
 	out.firecracker = normalizeArtifactMap(out.firecracker, patch.firecracker);
+	out.falsim = normalizeArtifactMap(out.falsim, patch.falsim);
+	out.falsimKernel = normalizeArtifactMap(out.falsimKernel, patch.falsimKernel);
+	out.falsimInitrd = normalizeArtifactMap(out.falsimInitrd, patch.falsimInitrd);
 	return out;
 }
 

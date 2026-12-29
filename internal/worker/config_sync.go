@@ -421,6 +421,42 @@ func (c *ConfigSyncer) Reconcile(ctx context.Context, eng *Engine, reply *pb.Hea
 		}
 	}
 
+	// Sync managed L0 falsim artifacts (non-disruptive: staged & activated live
+	// without restarting cladefsd or draining running VMs).
+	if sys := remote.GetSystem(); sys != nil && c.Artifacts != nil {
+		var fBin, fKernel, fInitrd, fVer string
+		if art := sys.GetFalsim()[arch]; art != nil && len(strings.TrimSpace(art.GetSha256())) == 64 {
+			if p, err := c.Artifacts.EnsureFalsim(ctx, arch, art); err != nil {
+				slog.Warn("sync managed falsim binary failed", "arch", arch, "version", art.GetVersion(), "err", err)
+			} else {
+				fBin = p
+				fVer = art.GetVersion()
+				_ = c.Artifacts.SaveActivePath(artifactFalsim, arch, p)
+				dstBin := cmp.Or(strings.TrimSpace(sys.GetFalsimBin()), defaultFalsimBin)
+				_ = syncFileAtomically(p, dstBin, art.GetSha256(), 0o755)
+			}
+		}
+		if art := sys.GetFalsimKernel()[arch]; art != nil && len(strings.TrimSpace(art.GetSha256())) == 64 {
+			if p, err := c.Artifacts.EnsureFalsimKernel(ctx, arch, art); err != nil {
+				slog.Warn("sync managed falsim kernel failed", "arch", arch, "version", art.GetVersion(), "err", err)
+			} else {
+				fKernel = p
+				_ = c.Artifacts.SaveActivePath(artifactFalsimKernel, arch, p)
+			}
+		}
+		if art := sys.GetFalsimInitrd()[arch]; art != nil && len(strings.TrimSpace(art.GetSha256())) == 64 {
+			if p, err := c.Artifacts.EnsureFalsimInitrd(ctx, arch, art); err != nil {
+				slog.Warn("sync managed falsim initrd failed", "arch", arch, "version", art.GetVersion(), "err", err)
+			} else {
+				fInitrd = p
+				_ = c.Artifacts.SaveActivePath(artifactFalsimInitrd, arch, p)
+			}
+		}
+		if eng != nil && (fBin != "" || fKernel != "" || fInitrd != "") {
+			eng.setManagedFalsimArtifacts(fBin, fKernel, fInitrd, fVer)
+		}
+	}
+
 	if RequiresConfigRestart(curApplied, desired) {
 		slog.Info("controller worker config requires restart to apply structural changes")
 		return true

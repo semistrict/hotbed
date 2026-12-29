@@ -1590,3 +1590,85 @@ export const d7Events = sqliteTable(
 		index("d7_event_state").on(t.link, t.status, t.id),
 	],
 );
+
+export const falsimRootfsSnapshots = sqliteTable(
+	"falsim_rootfs_snapshots",
+	{
+		id: text("id").primaryKey(),
+		project: text("project").notNull(),
+		name: text("name").notNull(),
+		tenant: integer("tenant").notNull().default(0),
+		cell: integer("cell").notNull(),
+		version: integer("version").notNull(),
+		sizeBytes: integer("size_bytes").notNull().default(0),
+		rootHash: text("root_hash").notNull().default(""),
+		manifestSha256: text("manifest_sha256").notNull().default(""),
+		manifestJson: text("manifest_json").notNull().default("[]"),
+		baseSnapshotId: text("base_snapshot_id").notNull().default(""),
+		fileCount: integer("file_count").notNull().default(0),
+		createdAt: integer("created_at").notNull(),
+		createdBy: text("created_by").notNull().default(""),
+		deletedAt: integer("deleted_at"),
+	},
+	(t) => [
+		index("falsim_rootfs_proj_name").on(t.project, t.name, t.createdAt),
+		index("falsim_rootfs_created").on(t.createdAt),
+	],
+);
+
+export const falsimRuns = sqliteTable(
+	"falsim_runs",
+	{
+		id: text("id").primaryKey(),
+		project: text("project").notNull().default(""),
+		sessionId: text("session_id").notNull().default(""),
+		kind: text("kind").notNull().default("explore"),
+		state: text("state").notNull().default("queued"),
+		specJson: text("spec_json").notNull(),
+		optionsJson: text("options_json").notNull().default("{}"),
+		knownProbesJson: text("known_probes_json").notNull().default("[]"),
+		overrideJson: text("override_json").notNull().default(""),
+		shardsRequested: integer("shards_requested").notNull().default(1),
+		arch: text("arch").notNull().default("amd64"),
+		requestedNode: text("requested_node").notNull().default(""),
+		memBytes: integer("mem_bytes").notNull().default(0),
+		wantReportHtml: integer("want_report_html").notNull().default(0),
+		wantRepro: integer("want_repro").notNull().default(0),
+		progressJson: text("progress_json").notNull().default(""),
+		summaryJson: text("summary_json").notNull().default(""),
+		artifactsJson: text("artifacts_json").notNull().default("[]"),
+		error: text("error").notNull().default(""),
+		createdAt: integer("created_at").notNull(),
+		startedAt: integer("started_at"),
+		finishedAt: integer("finished_at"),
+		createdBy: text("created_by").notNull().default(""),
+	},
+	(t) => [
+		index("falsim_runs_project").on(t.project, t.createdAt),
+		index("falsim_runs_state").on(t.state, t.createdAt),
+	],
+);
+
+export const falsimRunShards = sqliteTable(
+	"falsim_run_shards",
+	{
+		runId: text("run_id")
+			.notNull()
+			.references(() => falsimRuns.id, { onDelete: "cascade" }),
+		shardIndex: integer("shard_index").notNull(),
+		shardCount: integer("shard_count").notNull(),
+		nodeId: text("node_id").notNull(),
+		hostname: text("hostname").notNull(),
+		state: text("state").notNull().default("queued"),
+		progressJson: text("progress_json").notNull().default(""),
+		summaryJson: text("summary_json").notNull().default(""),
+		artifactsJson: text("artifacts_json").notNull().default("[]"),
+		error: text("error").notNull().default(""),
+		startedAt: integer("started_at"),
+		finishedAt: integer("finished_at"),
+	},
+	(t) => [
+		primaryKey({ columns: [t.runId, t.shardIndex] }),
+		index("falsim_shards_node").on(t.nodeId, t.state),
+	],
+);

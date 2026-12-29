@@ -45,6 +45,7 @@ import {
 	ClusterService,
 	DaemonLogLevel,
 	FailureWatchService,
+	FalsimService,
 	GitAuthService,
 	IssueService,
 	MemoryService,
@@ -86,6 +87,7 @@ import {
 	type GitHubWebhookDeliveryResult,
 } from "./services/ci.ts";
 import { createFailureWatchService } from "./services/failure-watches.ts";
+import { createFalsimService } from "./services/falsim.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
 import { createMemoryService } from "./services/memories.ts";
@@ -249,6 +251,8 @@ const SLOW_RPC_EXEMPT_PATHS = new Set<string>([
 	"/hotbed.v1.CloudService/DestroyCloudNode",
 	"/hotbed.v1.GitAuthService/CompleteGitHubLogin",
 	"/hotbed.v1.CloudflareAuthService/CompleteCloudflareLogin",
+	"/hotbed.v1.FalsimService/StartFalsimRun",
+	"/hotbed.v1.FalsimService/CommitFalsimRootfs",
 ]);
 const CLUSTER_ID_META_KEY = "cluster_id";
 const ORG_ID_META_KEY = "org_id";
@@ -533,6 +537,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			review: createReviewService(this.ctrl, this.boardSvc),
 			issue: createIssueService(this.ctrl, this.boardSvc),
 			gitAuth: createGitAuthService(this.ctrl),
+			falsim: createFalsimService(this.ctrl, ciArtifactSigningSecret(this.env)),
 		};
 		this.dispatcher = createConnectFetchDispatcher((router) => {
 			router.service(ClusterService, services.cluster);
@@ -552,6 +557,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			router.service(CloudflareAuthService, this.cfAuthSvc.impl);
 			router.service(BoardService, this.boardSvc.impl);
 			router.service(CIService, ciSvc.impl);
+			router.service(FalsimService, services.falsim);
 		});
 	}
 
