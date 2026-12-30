@@ -764,3 +764,53 @@ func TestCreateQueuedDetachRidesOutController503AndStillFailsFastOnBusy(t *testi
 		t.Fatalf("detach past rideOut = (%v, calls=%d), want CONTROLLER_UNREACHABLE after >= 2 calls", err, downClient.calls)
 	}
 }
+
+func TestCreateQueuedPrintsMovingProgressStagesAndPeriodicUpdates(t *testing.T) {
+	prevDelay := createRetryDelay
+	prevMax := maxCreateRetryDelay
+	prevRepeat := movingProgressRepeatInterval
+	createRetryDelay = 5 * time.Millisecond
+	maxCreateRetryDelay = 10 * time.Millisecond
+	movingProgressRepeatInterval = 15 * time.Millisecond
+	t.Cleanup(func() {
+		createRetryDelay = prevDelay
+		maxCreateRetryDelay = prevMax
+		movingProgressRepeatInterval = prevRepeat
+	})
+
+	var stderr bytes.Buffer
+	client := &scriptedWorkspaceClient{
+		errs: []error{
+			api.ToConnect(&api.Error{
+				Code:      api.CodeNodesBusy,
+				Message:   "moving workspace xnhu5ncu from vultr-ord-b92f to ubu1 (pre-copy pass 1, 2.0 GiB, 15s elapsed); waiting for transfer to finish",
+				Retryable: true,
+			}),
+			api.ToConnect(&api.Error{
+				Code:      api.CodeNodesBusy,
+				Message:   "moving workspace xnhu5ncu from vultr-ord-b92f to ubu1 (transferring cells, pre-copied 1.5 GiB / 2.0 GiB, 30s elapsed); waiting for transfer to finish",
+				Retryable: true,
+			}),
+		},
+	}
+	ws, err := createQueued(t.Context(), deps{stderr: &stderr}, client, &pb.CreateWorkspaceRequest{
+		SessionId:       "modern-lizard",
+		Id:              "xnhu5ncu",
+		WaitForCapacity: true,
+	})
+	if err != nil {
+		t.Fatalf("createQueued failed: %v", err)
+	}
+	if ws.GetId() != "ws-recovered" {
+		t.Fatalf("ws = %v, want ws-recovered", ws)
+	}
+	out := stderr.String()
+	for _, want := range []string{
+		"pre-copy pass 1, 2.0 GiB, 15s elapsed",
+		"transferring cells, pre-copied 1.5 GiB / 2.0 GiB, 30s elapsed",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stderr = %q, missing progress update %q", out, want)
+		}
+	}
+}

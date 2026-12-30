@@ -133,6 +133,18 @@ export class WorkspaceMove {
 		savePendingMigration(this.ctrl.store.meta, this.rec);
 	}
 
+	private setStage(stage: string, extra?: { diskBytes?: number; copiedBytes?: number }): void {
+		this.rec.stage = stage;
+		this.rec.stageAt = this.ctrl.now();
+		if (extra?.diskBytes !== undefined && extra.diskBytes > 0) {
+			this.rec.diskBytes = extra.diskBytes;
+		}
+		if (extra?.copiedBytes !== undefined && extra.copiedBytes > 0) {
+			this.rec.copiedBytes = extra.copiedBytes;
+		}
+		this.save();
+	}
+
 	/** Forgets the move. */
 	over(): void {
 		clearPendingMigration(this.ctrl.store.meta, this.rec.workspaceId);
@@ -140,14 +152,25 @@ export class WorkspaceMove {
 
 	/** Has the source start nothing more in the workspace. If this throws, it goes on there. */
 	async prepare(coldOnly: boolean): Promise<PrepareWorkspaceMigrationResponse> {
-		this.save();
+		const srcHbWs = this.ctrl.store.fleet
+			.tryGetActive(this.rec.sourceId)
+			?.hb?.workspaces.find((u) => u.id === this.rec.workspaceId);
+		this.setStage("preparing", {
+			diskBytes:
+				srcHbWs && srcHbWs.exclusiveBytes > 0n ? Number(srcHbWs.exclusiveBytes) : undefined,
+		});
 		try {
-			return await this.call(
+			const prep = await this.call(
 				this.source,
 				steps.prepareWorkspaceMigration,
 				{ workspaceId: this.rec.workspaceId, coldOnly },
 				PREPARE_TIMEOUT_MS,
 			);
+			if (prep.diskBytes > 0n) {
+				this.rec.diskBytes = Number(prep.diskBytes);
+				this.save();
+			}
+			return prep;
 		} catch (err) {
 			await this.settle();
 			throw err;
@@ -224,12 +247,17 @@ export class WorkspaceMove {
 					{ retryable: true },
 				);
 			}
+			this.setStage(`pre-copy pass ${pass}`);
 			const { copiedBytes } = await this.call(
 				this.target,
 				steps.preCopyWorkspace,
 				{ cells, sourcePeerAddr: this.sourcePeerAddr() },
 				copyRemaining,
 			);
+			if (copiedBytes > 0n) {
+				this.rec.copiedBytes = (this.rec.copiedBytes ?? 0) + Number(copiedBytes);
+				this.save();
+			}
 			if (!live || pass === PRECOPY_PASSES || copiedBytes <= PRECOPY_ENOUGH_BYTES) return;
 		}
 	}
@@ -244,6 +272,7 @@ export class WorkspaceMove {
 		check?: FrozenCheck,
 	): Promise<ImportWorkspaceMigrationResponse> {
 		this.frozenAt ||= Date.now();
+		this.setStage("freezing");
 		const { payload } = await this.call(
 			this.source,
 			steps.freezeWorkspaceMigration,
@@ -262,6 +291,7 @@ export class WorkspaceMove {
 				await logs.finish(mc.command.id, mc.keptLogSize);
 			}
 		}
+		this.setStage("transferring cells");
 		const imported = await this.call(
 			this.target,
 			steps.importWorkspaceMigration,
@@ -360,6 +390,8 @@ export class WorkspaceMove {
 			nowMs,
 		);
 		this.rec.phase = "finalizing";
+		this.rec.stage = "finalizing";
+		this.rec.stageAt = nowMs;
 		this.save();
 		this.ctrl.noteWorkspaceMigrated?.(workspaceId, nowMs);
 		if (sessionId) this.ctrl.store.sessions.touch(sessionId, nowMs);

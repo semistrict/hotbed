@@ -3419,4 +3419,295 @@ describe("session and command listing skip tunnel polls for released workspaces 
 		expect(afterFail.nodeId).toBe("n-ubu1");
 		expect(preCopyCalls).toBe(1);
 	});
+
+	it("enforces auto-migration size cap from live heartbeat exclusiveBytes even when cached Workspace proto is 0, and surfaces live transfer stage/size/elapsed progress", async () => {
+		const GiB = 1024n * 1024n * 1024n;
+		const vultrNode = create(NodeSchema, {
+			id: "n-vultr",
+			hostname: "vultr-ord-b92f",
+			resources: create(ResourcesSchema, {
+				arch: "amd64",
+				os: "linux",
+				cpus: 48,
+				memoryBytes: 180n * GiB,
+				runtimes: ["vm"],
+				capabilities: ["move", "vm-kvm"],
+			}),
+		});
+		const ubu1Node = create(NodeSchema, {
+			id: "n-ubu1",
+			hostname: "ubu1",
+			resources: create(ResourcesSchema, {
+				arch: "amd64",
+				os: "linux",
+				cpus: 16,
+				memoryBytes: 18n * GiB,
+				runtimes: ["vm"],
+				capabilities: ["move", "vm-kvm"],
+			}),
+		});
+		const wsRow = {
+			id: "xnhu5ncu",
+			session: "modern-lizard",
+			project: "falsim",
+			node: "n-vultr",
+			released: false,
+			throwaway: false,
+		};
+		// Mirror real production state: cached Workspace proto has exclusiveBytes=0n
+		// while live HeartbeatRequest.workspaces reports the actual 15 GiB size.
+		const wsProto = create(WorkspaceSchema, {
+			id: "xnhu5ncu",
+			sessionId: "modern-lizard",
+			project: "falsim",
+			nodeId: "n-vultr",
+			runtime: "vm",
+			state: WorkspaceState.IDLE,
+			exclusiveBytes: 0n,
+		});
+		let liveExclusiveBytes = 15n * GiB;
+		const metaStore = new Map<string, string>();
+		const waitUntilPromises: Promise<unknown>[] = [];
+		let nowMs = 1_798_611_000_000;
+		let preCopyCalls = 0;
+		let releasePreCopy!: () => void;
+		const preCopyBlocked = new Promise<void>((r) => {
+			releasePreCopy = r;
+		});
+
+		const mkView = (
+			node: ReturnType<typeof create<typeof NodeSchema>>,
+			cpus: number,
+			memGiB: bigint,
+			cpuBusy: number,
+			incarnation: bigint,
+			peerAddr: string,
+			peerSite: string,
+			holding = false,
+		) => ({
+			node,
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				cladefsIncarnation: incarnation,
+				cladefsPeerAddr: peerAddr,
+				cladefsPeerSite: peerSite,
+				admission: holding
+					? create(AdmissionSchema, {
+							holding: true,
+							reason: "memory pressure 25%; new work starts again under 12%",
+							signals: [
+								create(AdmissionSignalSchema, {
+									name: "memory-pressure",
+									holding: true,
+								}),
+							],
+						})
+					: undefined,
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					os: "linux",
+					cpus,
+					memoryBytes: memGiB * GiB,
+					runtimes: ["vm"],
+					capabilities: ["move", "vm-kvm"],
+				}),
+				usage: create(NodeUsageSchema, {
+					cpuBusy,
+					memoryUsedBytes: holding ? 120n * GiB : 2n * GiB,
+				}),
+				workspaces:
+					wsRow.node === node.id
+						? [{ id: wsRow.id, exclusiveBytes: liveExclusiveBytes, sharedBytes: 0n }]
+						: [],
+			}),
+			workspaces: wsRow.node === node.id ? [wsProto] : [],
+			commands: [],
+			bases: [],
+		});
+
+		const activeMigrations = new Set<string>();
+		const activeMigrationPromises = new Map<string, Promise<void>>();
+		const ctrl = {
+			now: () => nowMs,
+			placementWaitCapMs: 500,
+			maxQueueWaitMs: 60_000,
+			migrationProgressWaitMs: 25,
+			autoMigrationPreCopyTimeoutMs: 5_000,
+			cladefsTenantId: 1n,
+			creatingWS: new Map(),
+			sessionRaces: new Map(),
+			activeMigrations,
+			activeMigrationPromises,
+			capacityWaiters: newWaiters(),
+			nodeChanges: new Wakeups(),
+			capacityChanges: new Wakeups(),
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({ ...n, online: true }),
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			isWorkspaceBusyInController: () => false,
+			wasWorkspaceMigratedRecently: () => false,
+			noteWorkspaceMigrated: () => {},
+			noteWorkspaceMigrationFailed: () => {},
+			failedMigrationTargets: () => new Set<string>(),
+			beginMigrationCutover: () => () => {},
+			reserveNodeClaim: () => {},
+			releaseNodeClaim: () => {},
+			pendingNodeClaimBytes: () => ({ memoryBytes: 0n, diskBytes: 0n }),
+			workers: { appendEvents: async () => {} },
+			waitUntil: (p: Promise<unknown>) => {
+				waitUntilPromises.push(p.catch(() => {}));
+			},
+			readonlyViews: () => [
+				mkView(vultrNode, 48, 180n, 0.96, 100n, "100.72.1.124:9185", "vultr-ord", true),
+				mkView(ubu1Node, 16, 18n, 0.05, 200n, "100.73.156.10:9185", "home-lan", false),
+			],
+			tunnel: {
+				isConnected: () => true,
+				callUnary: async (_nodeId: string, _host: string, proc: string) => {
+					if (proc === "/hotbed.v1.WorkspaceService/CreateWorkspace") {
+						return create(WorkspaceSchema, { ...wsProto, nodeId: _nodeId });
+					}
+					if (proc === "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration") {
+						return create(PrepareWorkspaceMigrationResponseSchema, {
+							workspaceId: "xnhu5ncu",
+							hasLiveVm: false,
+							liveCommands: 0,
+							diskBytes: liveExclusiveBytes,
+						});
+					}
+					if (proc === "/hotbed.v1.WorkspaceService/AllowWorkspacePreCopy") {
+						return create(AllowWorkspacePreCopyResponseSchema);
+					}
+					if (proc === "/hotbed.v1.WorkspaceService/PreCopyWorkspace") {
+						preCopyCalls++;
+						nowMs += 45_000;
+						await preCopyBlocked;
+						return create(PreCopyWorkspaceResponseSchema, { copiedBytes: 1n * GiB });
+					}
+					if (proc === "/hotbed.v1.WorkspaceService/AbortWorkspaceMigration") {
+						return create(AbortWorkspaceMigrationResponseSchema, { moved: false });
+					}
+					if (proc === "/hotbed.v1.WorkspaceService/GetWorkspace") {
+						return create(WorkspaceSchema, { ...wsProto });
+					}
+					throw new Error(`unexpected worker RPC ${proc}`);
+				},
+			},
+			store: {
+				meta: {
+					get: (k: string) => metaStore.get(k) ?? null,
+					set: (k: string, v: string) => metaStore.set(k, v),
+					delete: (k: string) => metaStore.delete(k),
+				},
+				sessions: {
+					live: (id: string) =>
+						create(SessionSchema, {
+							id,
+							project: "falsim",
+							agent: "agent",
+							workspaceIds: [wsRow.id],
+						}),
+					tryGet: (id: string) =>
+						create(SessionSchema, {
+							id,
+							project: "falsim",
+							agent: "agent",
+							workspaceIds: [wsRow.id],
+						}),
+					projectsFor: () => new Map([["modern-lizard", "falsim"]]),
+					touch: () => {},
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/falsim"] }),
+					listRepos: () => [
+						create(RepoSchema, {
+							id: "falsim",
+							url: "https://github.com/semistrict/falsim.git",
+						}),
+					],
+				},
+				workspaces: {
+					get: (id: string) => {
+						if (id !== wsRow.id) throw hotbedError(ErrorCode.NotFound, `no workspace ${id}`);
+						return { ...wsRow };
+					},
+					ofSession: () => [{ ...wsRow }],
+					released: () => new Set<string>(),
+					diskEstimate: () => 0n,
+				},
+				nodeState: {
+					migrateWorkspaceState: (_wsId: string, _from: string, to: string) => {
+						wsRow.node = to;
+						wsProto.nodeId = to;
+					},
+				},
+				fleet: {
+					get: (id: string) => ({ node: id === "n-vultr" ? vultrNode : ubu1Node }),
+					tryGetActive: (id: string) => ctrl.readonlyViews().find((v) => v.node.id === id),
+					addPlacement: () => {},
+				},
+				cladefs: {
+					hasSharedBase: () => false,
+					latestSharedBaseWithMeta: () => undefined,
+					nextFencingToken: () => 401n,
+				},
+				workerConfigs: { get: () => null },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const { impl, helpers } = createWorkspaceService(ctrl);
+
+		// 1. Even with wsProto.exclusiveBytes === 0n, live heartbeat exclusiveBytes
+		//    (15 GiB > 4 GiB cross-site cap) prevents auto-migrating vultr-ord -> home-lan.
+		const req = create(CreateWorkspaceRequestSchema, {
+			id: "xnhu5ncu",
+			sessionId: "modern-lizard",
+			repo: "falsim",
+			syncDir: "/repo",
+			placement: create(PlacementSchema, {
+				runtime: "vm",
+				kvm: true,
+				memoryEstimateBytes: 4n * GiB,
+			}),
+			waitForCapacity: true,
+		});
+		const kept = await helpers.createWorkspaceInternal(req, "mac");
+		expect(kept.id).toBe("xnhu5ncu");
+		expect(kept.nodeId).toBe("n-vultr");
+		expect(preCopyCalls).toBe(0);
+
+		// 2. When the workspace is small enough to auto-migrate (2 GiB <= 4 GiB),
+		//    both the retryable NodesBusy message and listWorkspaces report the
+		//    live transfer stage, disk size, and elapsed time.
+		liveExclusiveBytes = 2n * GiB;
+		let movingErr: unknown;
+		try {
+			await helpers.createWorkspaceInternal(req, "mac");
+		} catch (err) {
+			movingErr = err;
+		}
+		expect(movingErr).toMatchObject({
+			code: ErrorCode.NodesBusy,
+			retryable: true,
+			message: expect.stringMatching(
+				/moving workspace xnhu5ncu from vultr-ord-b92f to ubu1 \(pre-copy pass 1, 2\.0 GiB, 45s elapsed\); waiting for transfer to finish/,
+			),
+		});
+
+		const listed = await impl.listWorkspaces(
+			create(ListWorkspacesRequestSchema, { sessionId: "modern-lizard" }),
+			{} as never,
+		);
+		expect(listed.workspaces?.[0]?.reason).toMatch(
+			/migrating from vultr-ord-b92f to ubu1 \(pre-copy pass 1, 2\.0 GiB, 45s elapsed\)/,
+		);
+
+		releasePreCopy();
+		await Promise.all(waitUntilPromises);
+	});
 });

@@ -167,24 +167,70 @@ const BASE_CAPTURE_MAX_AGE_MS = 6 * 3600_000;
 const OFFLINE_RETRYABLE_WINDOW_MS = 5 * 60_000;
 const MIGRATE_PROGRESS_WAIT_MS = 15_000;
 
+function formatTransferBytes(bytes: number): string {
+	const gib = 1024 ** 3;
+	const mib = 1024 ** 2;
+	if (bytes >= gib) return `${(bytes / gib).toFixed(1)} GiB`;
+	if (bytes >= mib) return `${Math.round(bytes / mib)} MiB`;
+	return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+}
+
+function formatElapsedDuration(ms: number): string {
+	const secs = Math.floor(ms / 1000);
+	if (secs < 60) return `${secs}s`;
+	const mins = Math.floor(secs / 60);
+	const rem = secs % 60;
+	return rem > 0 ? `${mins}m${rem}s` : `${mins}m`;
+}
+
+function formatMigrationProgress(rec: PendingMigrationRecord | undefined, nowMs: number): string {
+	if (!rec) return "";
+	const parts: string[] = [];
+	if (rec.stage) parts.push(rec.stage);
+	const copied = rec.copiedBytes ?? 0;
+	const disk = rec.diskBytes ?? 0;
+	if (copied > 0 && disk > 0) {
+		parts.push(`pre-copied ${formatTransferBytes(copied)} / ${formatTransferBytes(disk)}`);
+	} else if (copied > 0) {
+		parts.push(`pre-copied ${formatTransferBytes(copied)}`);
+	} else if (disk > 0) {
+		parts.push(formatTransferBytes(disk));
+	}
+	const elapsedMs = rec.startedAt > 0 ? nowMs - rec.startedAt : 0;
+	if (elapsedMs >= 1000) {
+		parts.push(`${formatElapsedDuration(elapsedMs)} elapsed`);
+	}
+	return parts.join(", ");
+}
+
 function annotateMigrationReason(
 	ws: Workspace,
 	pending: Record<string, PendingMigrationRecord>,
+	nowMs: number,
 ): Workspace {
 	const rec = pending[ws.id];
 	if (!rec || rec.phase !== "moving") return ws;
-	const note = rec.targetHost
+	const base = rec.targetHost
 		? `migrating from ${rec.sourceHost} to ${rec.targetHost}`
 		: `migrating from ${rec.sourceHost}`;
-	if (ws.reason.includes(note)) return ws;
+	const progress = formatMigrationProgress(rec, nowMs);
+	const note = progress ? `${base} (${progress})` : base;
+	if (ws.reason.includes(base)) return ws;
 	ws.reason = ws.reason ? `${ws.reason} (${note})` : note;
 	return ws;
 }
 
-function movingWorkspaceBusyError(wsId: string, sourceHost: string, targetHost: string) {
-	const msg = targetHost
-		? `moving workspace ${wsId} from ${sourceHost} to ${targetHost}; waiting for transfer to finish`
-		: `moving workspace ${wsId} from ${sourceHost}; waiting for transfer to finish`;
+function movingWorkspaceBusyError(
+	wsId: string,
+	sourceHost: string,
+	targetHost: string,
+	rec?: PendingMigrationRecord,
+	nowMs = 0,
+) {
+	const where = targetHost ? `from ${sourceHost} to ${targetHost}` : `from ${sourceHost}`;
+	const progress = formatMigrationProgress(rec, nowMs);
+	const detail = progress ? ` (${progress})` : "";
+	const msg = `moving workspace ${wsId} ${where}${detail}; waiting for transfer to finish`;
 	return hotbedError(ErrorCode.NodesBusy, msg, {
 		retryable: true,
 		suggestion: "hotbed run waits automatically until the workspace finishes moving",
@@ -779,17 +825,25 @@ export function createWorkspaceService(
 					const arch = nodeRow.hb?.resources?.arch ?? nodeRow.node.resources?.arch ?? "";
 					ctrl.store.captures.syncFromWorkspace(ws, row.node, arch, ctrl.now());
 				}
-				return annotateMigrationReason(ws, pendingMigrations(ctrl.store.meta));
+				return annotateMigrationReason(ws, pendingMigrations(ctrl.store.meta), ctrl.now());
 			} catch (err) {
 				const werr = fromWorkerError(host, err);
 				if (isUnreachable(werr)) {
-					return annotateMigrationReason(viewWorkspace(id), pendingMigrations(ctrl.store.meta));
+					return annotateMigrationReason(
+						viewWorkspace(id),
+						pendingMigrations(ctrl.store.meta),
+						ctrl.now(),
+					);
 				}
 				throw werr;
 			}
 		} catch (err) {
 			if (isUnreachable(err)) {
-				return annotateMigrationReason(viewWorkspace(id), pendingMigrations(ctrl.store.meta));
+				return annotateMigrationReason(
+					viewWorkspace(id),
+					pendingMigrations(ctrl.store.meta),
+					ctrl.now(),
+				);
 			}
 			throw err;
 		}
@@ -1644,6 +1698,8 @@ export function createWorkspaceService(
 						wsId,
 						rec?.sourceHost || "source node",
 						rec?.targetHost || "",
+						rec,
+						ctrl.now(),
 					);
 				}
 				return true;
@@ -1857,7 +1913,13 @@ export function createWorkspaceService(
 								}
 							}),
 						);
-						throw movingWorkspaceBusyError(mig.wsId, mig.sourceHost, node.host);
+						throw movingWorkspaceBusyError(
+							mig.wsId,
+							mig.sourceHost,
+							node.host,
+							pendingMigrations(ctrl.store.meta)[mig.wsId],
+							ctrl.now(),
+						);
 					}
 					if (migErr !== undefined) {
 						throw migErr;
@@ -2063,6 +2125,13 @@ export function createWorkspaceService(
 		if (sourceView.hb && !sourceView.hb.cladefsPeerAddr) return { kind: "unmovable" };
 		const arch = found?.cladefsCell?.arch || res?.arch || "";
 		if (!arch) return { kind: "unmovable" };
+		// Read live exclusiveBytes from the node's latest heartbeat (matching
+		// hydrateWorkspaceView/viewWorkspace): cached nodeState Workspace protos
+		// only carry PushEvents snapshots (often 0n), which otherwise bypassed
+		// AUTO_CROSS_SITE_MOVE_MAX_BYTES / AUTO_SAME_SITE_MOVE_MAX_BYTES.
+		const hbWs = sourceView.hb?.workspaces.find((u) => u.id === w.id);
+		const exclusiveBytes =
+			hbWs && hbWs.exclusiveBytes > 0n ? hbWs.exclusiveBytes : (found?.exclusiveBytes ?? 0n);
 		const target: MovableWorkspace = {
 			wsId: w.id,
 			sourceNodeId: sourceView.node.id,
@@ -2071,7 +2140,7 @@ export function createWorkspaceService(
 			os: res?.os ?? "",
 			runtime: "vm",
 			sourceSite: sourceView.hb?.cladefsPeerSite ?? "",
-			exclusiveBytes: found?.exclusiveBytes ?? 0n,
+			exclusiveBytes,
 			explicit,
 			recentlyMoved:
 				ctrl.wasWorkspaceMigratedRecently?.(w.id, ctrl.now(), MIGRATION_COOLDOWN_MS) ?? false,
@@ -2989,7 +3058,11 @@ export function createWorkspaceService(
 					const proj = sessProj.get(ws.sessionId) || ws.project;
 					if (filterProject && proj !== filterProject) continue;
 					out.push(
-						annotateMigrationReason(hydrateWorkspaceView(ws, nv, proj, wsUsage), pendingMigs),
+						annotateMigrationReason(
+							hydrateWorkspaceView(ws, nv, proj, wsUsage),
+							pendingMigs,
+							ctrl.now(),
+						),
 					);
 					seen.add(ws.id);
 				}

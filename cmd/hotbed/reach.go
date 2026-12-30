@@ -202,8 +202,9 @@ var maxQueueWait = 15 * time.Minute
 // (retryable WORKER_UNREACHABLE) or the controller restarts mid-queue
 // (retryable CONTROLLER_UNREACHABLE).
 var (
-	createRetryDelay    = time.Second
-	maxCreateRetryDelay = 5 * time.Second
+	createRetryDelay             = time.Second
+	maxCreateRetryDelay          = 5 * time.Second
+	movingProgressRepeatInterval = 30 * time.Second
 )
 
 // createQueued creates the workspace, calling again while all eligible
@@ -218,6 +219,7 @@ func createQueued(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServi
 func createQueuedWithWait(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServiceClient, req *pb.CreateWorkspaceRequest, queueWait time.Duration) (*pb.Workspace, error) {
 	saidBusy := false
 	lastBusyMsg := ""
+	var lastBusyAt time.Time
 	var lastOfflineErr error
 	var ctrlUnreachableSince time.Time
 	retryDelay := createRetryDelay
@@ -277,11 +279,13 @@ func createQueuedWithWait(ctx context.Context, d deps, ws hotbedv1connect.Worksp
 			if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
 				return nil, expired()
 			}
-			if d.stderr != nil && busyMsgKey(ae.Message) != lastBusyMsg {
+			isMoving := strings.HasPrefix(ae.Message, "moving workspace ")
+			if d.stderr != nil && (busyMsgKey(ae.Message) != lastBusyMsg || (isMoving && movingProgressRepeatInterval > 0 && time.Since(lastBusyAt) >= movingProgressRepeatInterval)) {
 				fmt.Fprintf(d.stderr, "hotbed: %s\n", ae.Message)
 				lastBusyMsg = busyMsgKey(ae.Message)
+				lastBusyAt = time.Now()
 			}
-			if strings.HasPrefix(ae.Message, "moving workspace ") {
+			if isMoving {
 				phase, _, _ := strings.Cut(ae.Message, ";")
 				startupPhase(d.stderr, "%s", phase)
 			}

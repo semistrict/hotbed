@@ -21,6 +21,14 @@ export interface PendingMigrationRecord {
 	phase: "moving" | "finalizing";
 	sessionId: string;
 	startedAt: number;
+	/** Current transfer stage for live diagnostics (e.g. "preparing", "pre-copy pass 1", "freezing", "transferring cells", "finalizing"). */
+	stage?: string;
+	/** Timestamp (ms) when stage last changed. */
+	stageAt?: number;
+	/** Total workspace disk size in bytes, when known. */
+	diskBytes?: number;
+	/** Cumulative bytes transferred across completed pre-copy passes. */
+	copiedBytes?: number;
 }
 
 export function pendingMigrations(meta: MetaStore): Record<string, PendingMigrationRecord> {
