@@ -127,7 +127,11 @@ func execute(ctx context.Context, inv invocation, d deps) (int, error) {
 			if printed {
 				// The command's output is already on stdout; say what went
 				// wrong where it cannot be mistaken for that output.
-				fmt.Fprintf(d.stderr, "hotbed: %v\n", toAPIError(err))
+				ae := toAPIError(err)
+				fmt.Fprintf(d.stderr, "hotbed: %v\n", ae)
+				if ae.Suggestion != "" && !strings.Contains(ae.Message, ae.Suggestion) {
+					fmt.Fprintf(d.stderr, "  %s\n", ae.Suggestion)
+				}
 				return exitError, err
 			}
 			return fail(exitError, err)

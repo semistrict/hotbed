@@ -93,7 +93,7 @@ func TestByHandStopWithDiagnoseTellsWaitingAgentAndPersists(t *testing.T) {
 	}
 
 	r := <-done
-	if want := "hotbed: COMMAND_STOPPED: " + id + " was " + note + "\n"; r.code != exitError || r.stdout != "start\n" || r.stderr[strings.Index(r.stderr, "\n")+1:] != want {
+	if want := "hotbed: COMMAND_STOPPED: " + id + " was " + note + "\n  read the diagnostics: hotbed diagnostics " + id + "\n"; r.code != exitError || r.stdout != "start\n" || r.stderr[strings.Index(r.stderr, "\n")+1:] != want {
 		t.Errorf("the run: exit %d, stdout %q, stderr %q; want exit 1, start, and stderr ending %q", r.code, r.stdout, r.stderr, want)
 	}
 
@@ -193,7 +193,7 @@ func TestByHandStopFromCockpitTellsWaitingAgent(t *testing.T) {
 		t.Errorf("reason = %q, want %q", stopped.Reason, note)
 	}
 	r := <-done
-	if want := "hotbed: COMMAND_STOPPED: " + id + " was " + note + "\n"; r.code != exitError || r.stdout != "start\n" || r.stderr[strings.Index(r.stderr, "\n")+1:] != want {
+	if want := "hotbed: COMMAND_STOPPED: " + id + " was " + note + "\n  read the diagnostics: hotbed diagnostics " + id + "\n"; r.code != exitError || r.stdout != "start\n" || r.stderr[strings.Index(r.stderr, "\n")+1:] != want {
 		t.Errorf("the run: exit %d, stdout %q, stderr %q; want exit 1, start, and stderr ending %q", r.code, r.stdout, r.stderr, want)
 	}
 	c.eventually("its end in the session", func() bool { return len(ends(c.events("keen-fox"), id)) > 0 })

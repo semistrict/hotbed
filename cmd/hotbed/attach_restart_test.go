@@ -386,3 +386,43 @@ func TestQueueExpiredRunIsBusyNotInternal(t *testing.T) {
 		t.Fatalf("followStatus of a custom queue-expired run = %+v, want retryable NODES_BUSY", e)
 	}
 }
+
+// A command that could not start because its executable is missing in the
+// workspace (e.g. pnpm on a forked workspace lacking JS setup steps) must be
+// classified as NOT_FOUND with actionable .hotbed/steps instructions rather
+// than a generic INTERNAL placement/runtime failure.
+func TestFollowStatusClassifiesMissingExecutableAndUserStartErrors(t *testing.T) {
+	t.Parallel()
+	var stderr bytes.Buffer
+
+	for _, reason := range []string{
+		`could not start: exec: "pnpm": executable file not found in $PATH`,
+		`could not start: failed_precondition: start command: exec: "pnpm": executable file not found in $PATH`,
+	} {
+		code, err := followStatus("typecheck-the-zjod", &pb.Command{
+			Id:     "typecheck-the-zjod",
+			State:  pb.CommandState_COMMAND_STATE_FAILED,
+			Reason: reason,
+		}, &stderr)
+		e := api.FromConnect(err)
+		if code != 0 || e.Code != api.CodeNotFound || e.Retryable {
+			t.Fatalf("followStatus(%q) = (%d, %+v), want (0, non-retryable NOT_FOUND)", reason, code, e)
+		}
+		if !strings.Contains(e.Message, `executable "pnpm" not found`) {
+			t.Errorf("Message = %q, want missing pnpm executable detail", e.Message)
+		}
+		if !strings.Contains(e.Suggestion, ".hotbed/steps") || !strings.Contains(e.Suggestion, "hotbed step add") {
+			t.Errorf("Suggestion = %q, want .hotbed/steps + hotbed step add guidance", e.Suggestion)
+		}
+	}
+
+	// Genuine internal start errors remain INTERNAL.
+	_, err := followStatus("c-int", &pb.Command{
+		Id:     "c-int",
+		State:  pb.CommandState_COMMAND_STATE_FAILED,
+		Reason: "could not start: unexpected cgroup failure",
+	}, &stderr)
+	if e := api.FromConnect(err); e.Code != api.CodeInternal {
+		t.Fatalf("followStatus(internal start error) = %+v, want INTERNAL", e)
+	}
+}

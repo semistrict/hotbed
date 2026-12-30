@@ -1,9 +1,12 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"connectrpc.com/connect/v2"
 
 	hotbedv1 "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
@@ -196,4 +199,116 @@ func QueueExpired(what, reason string) *Error {
 		WithSuggestion("no node had room for it in time: run it again with a longer --wait (e.g. --wait 60m), or with --detach once a node has room to fork (hotbed node show says what holds a node)")
 	err.Retryable = true
 	return err
+}
+
+// CouldNotStartPrefix begins the reason of a command that failed before its
+// process began executing (exec error, missing working directory, VM start
+// failure, etc.).
+const CouldNotStartPrefix = "could not start: "
+
+// FormatStartErrorReason turns a command-start error (including Connect errors
+// from hotbed-guestd) into a clean Command.Reason without leaking wire-level
+// Connect code prefixes like "failed_precondition: ".
+func FormatStartErrorReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	var ce *connect.Error
+	if errors.As(err, &ce) && ce.Message() != "" {
+		msg = ce.Message()
+	}
+	msg = stripStartErrorWrappers(msg)
+	return CouldNotStartPrefix + msg
+}
+
+func stripStartErrorWrappers(msg string) string {
+	msg = strings.TrimSpace(msg)
+	for _, prefix := range []string{
+		"failed_precondition: ",
+		"invalid_argument: ",
+		"not_found: ",
+		"permission_denied: ",
+	} {
+		msg = strings.TrimPrefix(msg, prefix)
+	}
+	for _, prefix := range []string{
+		"start command: ",
+		"start native host command: ",
+	} {
+		msg = strings.TrimPrefix(msg, prefix)
+	}
+	return msg
+}
+
+// StartError classifies a command-start failure reason into an actionable
+// client/environment Error (such as a missing executable in workspace $PATH,
+// shell syntax passed as argv[0], missing working directory, or permission
+// error) rather than a generic INTERNAL placement/runtime failure. It returns
+// nil for infrastructure or unknown start failures so callers still report
+// those as INTERNAL.
+func StartError(cmdID, reason string) *Error {
+	raw, ok := strings.CutPrefix(reason, CouldNotStartPrefix)
+	if !ok {
+		return nil
+	}
+	detail := stripStartErrorWrappers(raw)
+	if detail == "" {
+		return nil
+	}
+	if strings.Contains(detail, "argv[0] is executed directly without a shell") {
+		return Errorf(CodeInvalidArgs, "%s could not start: %s", cmdID, detail).
+			WithSuggestion(`pass separate arguments after -- (e.g. hotbed run -- cmd arg), or run through a shell with -c '...' (or -- sh -c '...')`)
+	}
+	if strings.Contains(detail, "executable file not found in $PATH") ||
+		strings.Contains(detail, "executable file not found in %PATH%") {
+		msg := fmt.Sprintf("%s could not start: %s", cmdID, detail)
+		if bin, ok := parseMissingExecName(detail); ok {
+			msg = fmt.Sprintf("%s could not start: executable %q not found in workspace $PATH", cmdID, bin)
+		}
+		return Errorf(CodeNotFound, "%s", msg).
+			WithSuggestion("install it in the repo's .hotbed/steps with `hotbed step add NAME -- ...` (see `hotbed skills get hotbed-setup-steps`; workspace-wide PATH/env updates go in $HOTBED_ENV_DIR/NAME.env), or check `hotbed step ls`")
+	}
+	if strings.HasPrefix(detail, "working directory ") && strings.HasSuffix(detail, " does not exist") {
+		return Errorf(CodeNotFound, "%s could not start: %s", cmdID, detail).
+			WithSuggestion("check that the repo or working directory exists in the workspace (drop --no-sync on a --fresh workspace, or inspect with `hotbed workspace ls`)")
+	}
+	if strings.HasPrefix(detail, "working directory ") && strings.HasSuffix(detail, " is not a directory") {
+		return Errorf(CodeInvalidArgs, "%s could not start: %s", cmdID, detail).
+			WithSuggestion("check that the working directory path in the workspace is a directory")
+	}
+	if strings.HasPrefix(detail, "fork/exec ") || strings.HasPrefix(detail, "exec: ") {
+		switch {
+		case strings.Contains(detail, "no such file or directory"):
+			return Errorf(CodeNotFound, "%s could not start: %s", cmdID, detail).
+				WithSuggestion("check that the executable path exists in the workspace, or install the tool via .hotbed/steps (`hotbed step add NAME -- ...`; see `hotbed skills get hotbed-setup-steps`)")
+		case strings.Contains(detail, "permission denied"):
+			return Errorf(CodeInvalidArgs, "%s could not start: %s", cmdID, detail).
+				WithSuggestion("ensure the executable has execute permission (`chmod +x`) in the workspace")
+		case strings.Contains(detail, "exec format error"):
+			return Errorf(CodeInvalidArgs, "%s could not start: %s", cmdID, detail).
+				WithSuggestion("check that the binary matches the workspace architecture or starts with a valid #! shebang")
+		case strings.Contains(detail, "is a directory"), strings.Contains(detail, "not a directory"):
+			return Errorf(CodeInvalidArgs, "%s could not start: %s", cmdID, detail).
+				WithSuggestion("pass an executable file path rather than a directory")
+		case strings.Contains(detail, "argument list too long"):
+			return Errorf(CodeInvalidArgs, "%s could not start: %s", cmdID, detail).
+				WithSuggestion("shorten the command arguments or pass large inputs via a file or stdin")
+		}
+	}
+	return nil
+}
+
+// parseMissingExecName extracts the binary name from Go's exec.Error format:
+// `exec: "pnpm": executable file not found in $PATH`.
+func parseMissingExecName(detail string) (string, bool) {
+	rest, ok := strings.CutPrefix(detail, `exec: "`)
+	if !ok {
+		return "", false
+	}
+	end := strings.Index(rest, `": `)
+	if end <= 0 {
+		return "", false
+	}
+	return rest[:end], true
 }

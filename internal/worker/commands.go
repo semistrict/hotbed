@@ -1807,7 +1807,7 @@ func (e *Engine) admit(ctx context.Context) {
 						}
 					}
 				}
-				e.end(c, failed, nil, "could not start: "+err.Error())
+				e.end(c, failed, nil, api.FormatStartErrorReason(err))
 				finishAdmit()
 				e.mu.Unlock()
 				continue

@@ -119,3 +119,111 @@ func TestCommandInterventionHelpers(t *testing.T) {
 		t.Errorf("CodeOf = %q, want %q", CodeOf(err), CodeCommandStopped)
 	}
 }
+
+func TestFormatStartErrorReasonAndStartError(t *testing.T) {
+	t.Parallel()
+
+	// FormatStartErrorReason strips Connect wire code prefixes and redundant
+	// "start command: " wrappers from guestd/native-host errors.
+	guestErr := connect.NewError(connect.CodeFailedPrecondition, `start command: exec: "pnpm": executable file not found in $PATH`)
+	gotReason := FormatStartErrorReason(guestErr)
+	wantReason := `could not start: exec: "pnpm": executable file not found in $PATH`
+	if gotReason != wantReason {
+		t.Fatalf("FormatStartErrorReason = %q, want %q", gotReason, wantReason)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		reason         string
+		wantCode       Code
+		wantMsgSubstr  string
+		wantSuggSubstr string
+	}{
+		{
+			name:           "missing_bin_new_worker",
+			reason:         wantReason,
+			wantCode:       CodeNotFound,
+			wantMsgSubstr:  `executable "pnpm" not found in workspace $PATH`,
+			wantSuggSubstr: ".hotbed/steps",
+		},
+		{
+			name:           "missing_bin_legacy_worker",
+			reason:         `could not start: failed_precondition: start command: exec: "pnpm": executable file not found in $PATH`,
+			wantCode:       CodeNotFound,
+			wantMsgSubstr:  `executable "pnpm" not found in workspace $PATH`,
+			wantSuggSubstr: "hotbed-setup-steps",
+		},
+		{
+			name:           "shell_syntax_argv0",
+			reason:         `could not start: failed_precondition: start command: exec: "pnpm test && echo ok": executable file not found in $PATH; argv[0] is executed directly without a shell — pass e.g. sh -c '...' to run shell syntax`,
+			wantCode:       CodeInvalidArgs,
+			wantMsgSubstr:  "argv[0] is executed directly without a shell",
+			wantSuggSubstr: "-c",
+		},
+		{
+			name:           "missing_workdir",
+			reason:         `could not start: working directory /work/missing does not exist`,
+			wantCode:       CodeNotFound,
+			wantMsgSubstr:  "working directory /work/missing does not exist",
+			wantSuggSubstr: "workspace",
+		},
+		{
+			name:           "missing_explicit_path",
+			reason:         `could not start: fork/exec ./scripts/run.sh: no such file or directory`,
+			wantCode:       CodeNotFound,
+			wantMsgSubstr:  "no such file or directory",
+			wantSuggSubstr: ".hotbed/steps",
+		},
+		{
+			name:           "permission_denied",
+			reason:         `could not start: fork/exec ./scripts/run.sh: permission denied`,
+			wantCode:       CodeInvalidArgs,
+			wantMsgSubstr:  "permission denied",
+			wantSuggSubstr: "chmod +x",
+		},
+		{
+			name:           "exec_format_error",
+			reason:         `could not start: fork/exec ./tool: exec format error`,
+			wantCode:       CodeInvalidArgs,
+			wantMsgSubstr:  "exec format error",
+			wantSuggSubstr: "shebang",
+		},
+		{
+			name:           "arg_list_too_long",
+			reason:         `could not start: fork/exec /usr/bin/bash: argument list too long`,
+			wantCode:       CodeInvalidArgs,
+			wantMsgSubstr:  "argument list too long",
+			wantSuggSubstr: "stdin",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ae := StartError("typecheck-the-zjod", tc.reason)
+			if ae == nil {
+				t.Fatalf("StartError(%q) = nil, want %s", tc.reason, tc.wantCode)
+			}
+			if ae.Code != tc.wantCode {
+				t.Errorf("Code = %s, want %s (err=%+v)", ae.Code, tc.wantCode, ae)
+			}
+			if ae.Retryable {
+				t.Errorf("Retryable = true, want false")
+			}
+			if !strings.Contains(ae.Message, tc.wantMsgSubstr) {
+				t.Errorf("Message = %q, want substring %q", ae.Message, tc.wantMsgSubstr)
+			}
+			if !strings.Contains(ae.Suggestion, tc.wantSuggSubstr) {
+				t.Errorf("Suggestion = %q, want substring %q", ae.Suggestion, tc.wantSuggSubstr)
+			}
+		})
+	}
+
+	// Genuine infrastructure / internal start failures stay nil so callers keep INTERNAL.
+	for _, internalReason := range []string{
+		"could not start: unexpected cgroup failure",
+		"could not start: context canceled",
+		"lost isolation",
+	} {
+		if ae := StartError("c1", internalReason); ae != nil {
+			t.Errorf("StartError(%q) = %+v, want nil (keep INTERNAL)", internalReason, ae)
+		}
+	}
+}

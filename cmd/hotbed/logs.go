@@ -185,6 +185,9 @@ func followStatus(id string, c *pb.Command, stderr io.Writer) (int, error) {
 	case c.State == pb.CommandState_COMMAND_STATE_CANCELLED:
 		return 0, api.Errorf(api.CodeInternal, "%s was cancelled: %s", id, c.Reason)
 	default:
+		if startErr := api.StartError(cmdID, c.Reason); startErr != nil {
+			return 0, startErr
+		}
 		return 0, api.Errorf(api.CodeInternal, "%s failed: %s", id, c.Reason)
 	}
 }

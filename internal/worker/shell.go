@@ -606,7 +606,7 @@ func (e *Engine) endShell(sh *activeShell, code int, startErr error, clientLeft 
 	case stopped:
 		e.recordShellEnd(c, cancelled, nil, why, by)
 	case startErr != nil:
-		e.recordShellEnd(c, failed, nil, "could not start: "+startErr.Error(), nil)
+		e.recordShellEnd(c, failed, nil, api.FormatStartErrorReason(startErr), nil)
 	case code == 0:
 		e.recordShellEnd(c, succeeded, &exit, "", nil)
 	case clientLeft:
