@@ -554,6 +554,26 @@ export class FalsimStore {
 	}
 
 	/**
+	 * Reassigns a non-terminal shard to another worker node during dispatch
+	 * failover (e.g. when the initially selected node rejects due to stale
+	 * heartbeat memory budget). Must be called before dispatching to the new node
+	 * so worker status callbacks authorize cleanly.
+	 */
+	reassignShard(runId: string, shardIndex: number, nodeId: string, hostname: string): void {
+		this.sql.db
+			.update(falsimRunShards)
+			.set({ nodeId, hostname })
+			.where(
+				and(
+					eq(falsimRunShards.runId, runId),
+					eq(falsimRunShards.shardIndex, shardIndex),
+					notInArray(falsimRunShards.state, ["completed", "failed", "cancelled"]),
+				),
+			)
+			.run();
+	}
+
+	/**
 	 * Monotonically updates one shard. Once a shard reaches a terminal state
 	 * (completed, failed, cancelled), non-terminal updates or conflicting terminal
 	 * transitions are ignored so late progress or out-of-order RPC replies never

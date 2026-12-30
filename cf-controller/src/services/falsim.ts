@@ -48,6 +48,11 @@ const SHARD_DISPATCH_GRACE_MS = 90_000;
 const SHARD_OFFLINE_FAIL_MS = 60_000;
 const SHARD_MAX_RPC_FAILURES = 3;
 const MERGE_STALE_RESUME_MS = 6 * 60_000;
+// Mirror internal/worker/falsim.go defaultFalsimShardMemBytes (4 GiB) and
+// falsimMergeMemReserveBytes (2 GiB), plus internal/worker/engine.go fullAt (95%).
+const DEFAULT_FALSIM_SHARD_MEM_BYTES = 4n << 30n;
+const FALSIM_MERGE_MEM_BYTES = 2n << 30n;
+const FALSIM_FULL_RAM_PCT = 95n;
 
 function randomId(prefix: string): string {
 	const bytes = new Uint8Array(8);
@@ -233,13 +238,40 @@ export function createFalsimService(
 		return (await obj.json()) as StoredRootfsEntry[];
 	};
 
+	type FleetRow = ReturnType<typeof ctrl.store.fleet.list>[number];
+
+	/**
+	 * Returns available memory budget on node n for L0 falsim admission,
+	 * mirroring internal/worker/falsim.go checkFalsimAdmissionLocked:
+	 *   - reservation headroom: resources.memoryBytes - reservedMemoryBytes
+	 *   - physical headroom:    resources.memoryBytes - usage.memoryUsedBytes
+	 *     (0 if memoryUsedBytes >= 95% of total, matching worker fullAt)
+	 * Returns null when the node reports no memory capacity (0), e.g. synthetic
+	 * test fixtures without resources.memoryBytes populated.
+	 */
+	const nodeFalsimAvailMemBytes = (n: FleetRow): bigint | null => {
+		const total = n.hb?.resources?.memoryBytes ?? 0n;
+		if (total <= 0n) return null;
+		const byReserved = total - (n.hb?.reservedMemoryBytes ?? 0n);
+		const used = n.hb?.usage?.memoryUsedBytes ?? 0n;
+		if (used > 0n && used * 100n >= total * FALSIM_FULL_RAM_PCT) {
+			return 0n;
+		}
+		const byUsed = used > 0n ? total - used : byReserved;
+		const avail = byReserved < byUsed ? byReserved : byUsed;
+		return avail > 0n ? avail : 0n;
+	};
+
 	const selectL0Nodes = (
 		arch: string,
 		requestedNode: string,
 		count: number,
 		requireSnapRead: boolean,
+		memBytes: bigint = DEFAULT_FALSIM_SHARD_MEM_BYTES,
+		allowShrink = false,
 	) => {
 		const targetArch = arch.trim() || "amd64";
+		const effectiveMem = memBytes > 0n ? memBytes : DEFAULT_FALSIM_SHARD_MEM_BYTES;
 		const all = ctrl.store.fleet
 			.list()
 			.filter(
@@ -280,20 +312,61 @@ export function createFalsimService(
 				.map((n) => `${n.node.hostname}: ${n.hb?.admission?.reason || "admission hold"}`)
 				.join("; ");
 			throw hotbedError(
-				ErrorCode.Conflict,
+				ErrorCode.NodesBusy,
 				`all eligible ${targetArch} ${FALSIM_L0_CAPABILITY} nodes are currently holding new work (${reasons})`,
+				{ retryable: true },
 			);
 		}
-		eligible.sort((a, b) => {
-			const aAvail = (a.hb?.resources?.memoryBytes ?? 0n) - (a.hb?.reservedMemoryBytes ?? 0n);
-			const bAvail = (b.hb?.resources?.memoryBytes ?? 0n) - (b.hb?.reservedMemoryBytes ?? 0n);
-			return aAvail > bAvail ? -1 : aAvail < bAvail ? 1 : 0;
-		});
-		const picked: typeof eligible = [];
+		const pool = eligible.map((node) => ({
+			node,
+			remaining: nodeFalsimAvailMemBytes(node),
+			assigned: 0,
+		}));
+		const picked: FleetRow[] = [];
 		for (let i = 0; i < count; i++) {
-			picked.push(eligible[i % eligible.length]);
+			let best: (typeof pool)[number] | null = null;
+			for (const entry of pool) {
+				if (entry.remaining !== null && entry.remaining < effectiveMem) continue;
+				if (!best) {
+					best = entry;
+					continue;
+				}
+				// Spread across distinct nodes that have room first, then pick the
+				// node with the most remaining memory headroom.
+				if (entry.assigned !== best.assigned) {
+					if (entry.assigned < best.assigned) best = entry;
+					continue;
+				}
+				const eRem = entry.remaining ?? BigInt(Number.MAX_SAFE_INTEGER);
+				const bRem = best.remaining ?? BigInt(Number.MAX_SAFE_INTEGER);
+				if (eRem > bRem) best = entry;
+			}
+			if (!best) break;
+			picked.push(best.node);
+			best.assigned++;
+			if (best.remaining !== null) {
+				best.remaining -= effectiveMem;
+			}
 		}
-		return picked;
+		if (picked.length === 0 || (!allowShrink && picked.length < count)) {
+			const reqMiB = Number(effectiveMem >> 20n);
+			const summary = eligible
+				.map((n) => {
+					const avail = nodeFalsimAvailMemBytes(n);
+					return `${n.node.hostname}: ${avail === null ? "unknown" : `${Number(avail >> 20n)} MiB available`}`;
+				})
+				.join("; ");
+			throw hotbedError(
+				ErrorCode.NodesBusy,
+				`insufficient memory budget across eligible ${targetArch} ${FALSIM_L0_CAPABILITY} nodes for ${reqMiB} MiB L0 falsim shard (${summary})`,
+				{
+					retryable: true,
+					suggestion:
+						"retry once running workloads free memory, pass a smaller --mem, or omit --node to place on a larger host",
+				},
+			);
+		}
+		return { targets: picked, pool, effectiveMem };
 	};
 
 	const selectCladefsWorkers = (arch: string, requestedNode: string, needsHelperVM: boolean) => {
@@ -493,26 +566,51 @@ export function createFalsimService(
 		const artifactBase = `${publicOrigin()}/falsim-artifacts/${runId}`;
 
 		try {
-			const [merger] = selectL0Nodes(run.arch, "", 1, false);
-			const merged = await ctrl.tunnel.callUnary(
-				merger.node.id,
-				merger.node.hostname,
-				"/hotbed.v1.WorkspaceService/MergeWorkerFalsimReports",
-				WorkerMergeFalsimReportsRequestSchema,
-				create(WorkerMergeFalsimReportsRequestSchema, {
-					runId,
-					artifactBaseUrl: artifactBase,
-					artifactToken: token,
-					shardReportNames: reportNames,
-					shardCoverageNames: coverageNames,
-					shardReproNames: reproNames,
-					wantReportHtml: meta.wantReportHtml,
-					wantRepro: meta.wantRepro,
-					override: meta.override,
-				}),
-				WorkerMergeFalsimReportsResponseSchema,
-				5 * 60_000,
-			);
+			const { pool: mergePool } = selectL0Nodes(run.arch, "", 1, false, FALSIM_MERGE_MEM_BYTES);
+			const mergeCandidates = mergePool
+				.filter(
+					(e) => e.assigned > 0 || e.remaining === null || e.remaining >= FALSIM_MERGE_MEM_BYTES,
+				)
+				.sort((a, b) => {
+					if (a.assigned !== b.assigned) return b.assigned - a.assigned;
+					const aRem = a.remaining ?? BigInt(Number.MAX_SAFE_INTEGER);
+					const bRem = b.remaining ?? BigInt(Number.MAX_SAFE_INTEGER);
+					return aRem > bRem ? -1 : aRem < bRem ? 1 : 0;
+				});
+			let merged:
+				| ReturnType<typeof create<typeof WorkerMergeFalsimReportsResponseSchema>>
+				| undefined;
+			let mergeErr: unknown;
+			for (const entry of mergeCandidates) {
+				try {
+					merged = await ctrl.tunnel.callUnary(
+						entry.node.node.id,
+						entry.node.node.hostname,
+						"/hotbed.v1.WorkspaceService/MergeWorkerFalsimReports",
+						WorkerMergeFalsimReportsRequestSchema,
+						create(WorkerMergeFalsimReportsRequestSchema, {
+							runId,
+							artifactBaseUrl: artifactBase,
+							artifactToken: token,
+							shardReportNames: reportNames,
+							shardCoverageNames: coverageNames,
+							shardReproNames: reproNames,
+							wantReportHtml: meta.wantReportHtml,
+							wantRepro: meta.wantRepro,
+							override: meta.override,
+						}),
+						WorkerMergeFalsimReportsResponseSchema,
+						5 * 60_000,
+					);
+					break;
+				} catch (err) {
+					mergeErr = err;
+					if (!isCapacityStartRejection(err)) throw err;
+				}
+			}
+			if (!merged) {
+				throw mergeErr;
+			}
 			ctrl.store.falsim.updateRun(runId, {
 				state: missingReports || merged.error ? "failed" : "completed",
 				progress,
@@ -637,12 +735,28 @@ export function createFalsimService(
 		}
 	};
 
+	const isCapacityStartRejection = (err: unknown): boolean => {
+		if (!(err instanceof HotbedError)) return false;
+		if (err.code === ErrorCode.NodesBusy) return true;
+		if (err.code === ErrorCode.WorkerUnreachable) {
+			return /draining or upgrading/i.test(err.message);
+		}
+		// Legacy workers (pre-NodesBusy) return Conflict for memory budget/headroom and node holds.
+		if (err.code === ErrorCode.Conflict) {
+			return /insufficient (?:memory budget|physical memory headroom)|holding new work/i.test(
+				err.message,
+			);
+		}
+		return false;
+	};
+
 	const isDefinitiveStartRejection = (err: unknown): boolean => {
 		if (err instanceof HotbedError) {
 			return (
 				err.code === ErrorCode.InvalidArgs ||
 				err.code === ErrorCode.NotFound ||
 				err.code === ErrorCode.Conflict ||
+				err.code === ErrorCode.NodesBusy ||
 				err.code === ErrorCode.PlatformNotSupported ||
 				err.code === ErrorCode.NotAuthorized
 			);
@@ -813,7 +927,9 @@ export function createFalsimService(
 							lastErr = err;
 							const retryNext =
 								err instanceof HotbedError &&
-								(err.code === ErrorCode.Conflict || err.code === ErrorCode.WorkerUnreachable);
+								(err.code === ErrorCode.NodesBusy ||
+									err.code === ErrorCode.Conflict ||
+									err.code === ErrorCode.WorkerUnreachable);
 							if (!retryNext) {
 								throw err;
 							}
@@ -930,7 +1046,7 @@ export function createFalsimService(
 			if (!req.specJson.trim()) {
 				throw hotbedError(ErrorCode.InvalidArgs, "spec_json is required");
 			}
-			const shards =
+			const requestedShards =
 				kind === "run" || kind === "replay-repro" ? 1 : Math.max(1, Math.min(req.shards || 1, 32));
 			const arch = req.arch.trim() || "amd64";
 
@@ -951,7 +1067,19 @@ export function createFalsimService(
 				);
 			}
 
-			const targets = selectL0Nodes(arch, req.node.trim(), shards, resolvedRootfs.length > 0);
+			const {
+				targets,
+				pool: placementPool,
+				effectiveMem,
+			} = selectL0Nodes(
+				arch,
+				req.node.trim(),
+				requestedShards,
+				resolvedRootfs.length > 0,
+				req.memBytes,
+				kind === "explore" && requestedShards > 1,
+			);
+			const shards = targets.length;
 			const runId = randomId("fsim");
 			const now = ctrl.now();
 			const artifactToken = artifactSecret
@@ -984,73 +1112,123 @@ export function createFalsimService(
 				})),
 			});
 
+			const pickFailoverTarget = (tried: ReadonlySet<string>): FleetRow | null => {
+				let best: (typeof placementPool)[number] | null = null;
+				for (const entry of placementPool) {
+					if (tried.has(entry.node.node.id)) continue;
+					if (entry.remaining !== null && entry.remaining < effectiveMem) continue;
+					if (!best) {
+						best = entry;
+						continue;
+					}
+					if (entry.assigned !== best.assigned) {
+						if (entry.assigned < best.assigned) best = entry;
+						continue;
+					}
+					const eRem = entry.remaining ?? BigInt(Number.MAX_SAFE_INTEGER);
+					const bRem = best.remaining ?? BigInt(Number.MAX_SAFE_INTEGER);
+					if (eRem > bRem) best = entry;
+				}
+				if (!best) return null;
+				best.assigned++;
+				if (best.remaining !== null) best.remaining -= effectiveMem;
+				return best.node;
+			};
+
 			await Promise.all(
-				targets.map(async (target, idx) => {
-					shardLastContact.set(sKey(runId, idx), now);
-					try {
-						const st = await ctrl.tunnel.callUnary(
-							target.node.id,
-							target.node.hostname,
-							"/hotbed.v1.WorkspaceService/StartWorkerFalsimShard",
-							WorkerStartFalsimShardRequestSchema,
-							create(WorkerStartFalsimShardRequestSchema, {
-								runId,
-								shardIndex: idx,
-								shardCount: shards,
-								kind,
-								specJson: req.specJson,
-								optionsJson: req.optionsJson,
-								knownProbes: [...req.knownProbes],
-								memBytes: req.memBytes,
-								cpus: req.cpus,
-								timeoutSeconds: req.timeoutSeconds,
-								override: req.override,
-								wantReportHtml: req.wantReportHtml,
-								wantRepro: req.wantRepro,
-								resolvedRootfs,
-								artifactUploadBaseUrl: uploadBase,
-								artifactToken,
-							}),
-							WorkerFalsimShardStatusSchema,
-							60_000,
-							ctx.signal,
-						);
-						// If the run was cancelled while dispatch was in flight, immediately cancel on the worker!
-						const curRun = ctrl.store.falsim.getRun(runId)?.run;
-						if (curRun?.state === "cancelled") {
-							ctrl.waitUntil(
-								ctrl.tunnel
-									.callUnary(
-										target.node.id,
-										target.node.hostname,
-										"/hotbed.v1.WorkspaceService/CancelWorkerFalsimShard",
-										WorkerCancelFalsimShardRequestSchema,
-										create(WorkerCancelFalsimShardRequestSchema, {
-											runId,
-											shardIndex: idx,
-											reason: "cancelled during dispatch",
-										}),
-										WorkerFalsimShardStatusSchema,
-										15_000,
-									)
-									.catch(() => {}),
+				targets.map(async (initialTarget, idx) => {
+					const tried = new Set<string>();
+					let target: FleetRow | null = initialTarget;
+					while (target) {
+						tried.add(target.node.id);
+						shardLastContact.set(sKey(runId, idx), now);
+						try {
+							const st = await ctrl.tunnel.callUnary(
+								target.node.id,
+								target.node.hostname,
+								"/hotbed.v1.WorkspaceService/StartWorkerFalsimShard",
+								WorkerStartFalsimShardRequestSchema,
+								create(WorkerStartFalsimShardRequestSchema, {
+									runId,
+									shardIndex: idx,
+									shardCount: shards,
+									kind,
+									specJson: req.specJson,
+									optionsJson: req.optionsJson,
+									knownProbes: [...req.knownProbes],
+									memBytes: req.memBytes,
+									cpus: req.cpus,
+									timeoutSeconds: req.timeoutSeconds,
+									override: req.override,
+									wantReportHtml: req.wantReportHtml,
+									wantRepro: req.wantRepro,
+									resolvedRootfs,
+									artifactUploadBaseUrl: uploadBase,
+									artifactToken,
+								}),
+								WorkerFalsimShardStatusSchema,
+								60_000,
+								ctx.signal,
 							);
+							// If the run was cancelled while dispatch was in flight, immediately cancel on the worker!
+							const curRun = ctrl.store.falsim.getRun(runId)?.run;
+							if (curRun?.state === "cancelled") {
+								ctrl.waitUntil(
+									ctrl.tunnel
+										.callUnary(
+											target.node.id,
+											target.node.hostname,
+											"/hotbed.v1.WorkspaceService/CancelWorkerFalsimShard",
+											WorkerCancelFalsimShardRequestSchema,
+											create(WorkerCancelFalsimShardRequestSchema, {
+												runId,
+												shardIndex: idx,
+												reason: "cancelled during dispatch",
+											}),
+											WorkerFalsimShardStatusSchema,
+											15_000,
+										)
+										.catch(() => {}),
+								);
+								return;
+							}
+							applyShardStatus(st, now);
 							return;
-						}
-						applyShardStatus(st, now);
-					} catch (err) {
-						// Only mark terminal failed on definitive worker rejections; uncertain
-						// transport/timeout/abort errors stay in "dispatching" so reconciliation
-						// and CancelFalsimRun can resolve or cancel a shard that started (#8091).
-						if (isDefinitiveStartRejection(err)) {
-							ctrl.store.falsim.updateShard({
-								runId,
-								shardIndex: idx,
-								state: "failed",
-								error: err instanceof Error ? err.message : String(err),
-								finishedAt: ctrl.now(),
-							});
-							clearShardTracking(runId, idx);
+						} catch (err) {
+							// If the worker rejected due to stale-heartbeat memory budget or hold,
+							// zero its remaining budget and fail over to another eligible node
+							// with room before giving up on the shard.
+							if (isCapacityStartRejection(err)) {
+								const rejectedEntry = placementPool.find((e) => e.node.node.id === target!.node.id);
+								if (rejectedEntry) {
+									rejectedEntry.remaining = 0n;
+								}
+								const fallback = pickFailoverTarget(tried);
+								if (fallback) {
+									ctrl.store.falsim.reassignShard(
+										runId,
+										idx,
+										fallback.node.id,
+										fallback.node.hostname,
+									);
+									target = fallback;
+									continue;
+								}
+							}
+							// Only mark terminal failed on definitive worker rejections; uncertain
+							// transport/timeout/abort errors stay in "dispatching" so reconciliation
+							// and CancelFalsimRun can resolve or cancel a shard that started (#8091).
+							if (isDefinitiveStartRejection(err)) {
+								ctrl.store.falsim.updateShard({
+									runId,
+									shardIndex: idx,
+									state: "failed",
+									error: err instanceof Error ? err.message : String(err),
+									finishedAt: ctrl.now(),
+								});
+								clearShardTracking(runId, idx);
+							}
+							return;
 						}
 					}
 				}),

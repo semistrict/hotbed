@@ -383,11 +383,15 @@ func (e *Engine) checkFalsimAdmissionLocked(memBytes int64) error {
 		return api.Errorf(api.CodeWorkerUnreachable, "worker is draining or upgrading")
 	}
 	if kind, reason := e.nodeHold(); kind != "" {
-		return api.Errorf(api.CodeConflict, "node %s is holding new work (%s: %s)", e.cfg.Host, kind, reason)
+		err := api.Errorf(api.CodeNodesBusy, "node %s is holding new work (%s: %s)", e.cfg.Host, kind, reason)
+		err.Retryable = true
+		return err
 	}
 	if limit := e.admitLimit(); limit > 0 {
 		if e.reserved()+memBytes > limit {
-			return api.Errorf(api.CodeConflict, "insufficient memory budget on node %s for L0 falsim (%d MiB requested)", e.cfg.Host, memBytes>>20)
+			err := api.Errorf(api.CodeNodesBusy, "insufficient memory budget on node %s for L0 falsim (%d MiB requested)", e.cfg.Host, memBytes>>20)
+			err.Retryable = true
+			return err
 		}
 	}
 	if e.cfg.System != nil {
@@ -395,7 +399,9 @@ func (e *Engine) checkFalsimAdmissionLocked(memBytes int64) error {
 			memUsed := e.effectiveMemUsedLocked(mem)
 			physRoom := mem.Total - memUsed
 			if memUsed >= int64(float64(mem.Total)*fullAt) || memBytes > physRoom {
-				return api.Errorf(api.CodeConflict, "insufficient physical memory headroom on node %s for L0 falsim (%d MiB requested, %d MiB available)", e.cfg.Host, memBytes>>20, max(int64(0), physRoom)>>20)
+				busy := api.Errorf(api.CodeNodesBusy, "insufficient physical memory headroom on node %s for L0 falsim (%d MiB requested, %d MiB available)", e.cfg.Host, memBytes>>20, max(int64(0), physRoom)>>20)
+				busy.Retryable = true
+				return busy
 			}
 		}
 	}

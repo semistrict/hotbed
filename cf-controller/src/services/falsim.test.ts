@@ -10,13 +10,16 @@ import {
 	CommitFalsimRootfsRequestSchema,
 	FalsimProgressSchema,
 	FalsimRootfsSnapshotSchema,
+	FalsimRunSchema,
 	FalsimShardSchema,
 	HeartbeatRequestSchema,
 	ManagedArtifactSchema,
 	NodeSchema,
 	NodeUsageSchema,
 	ResourcesSchema,
+	StartFalsimRunRequestSchema,
 	WorkerConfigSchema,
+	WorkerFalsimShardStatusSchema,
 	WorkerSystemConfigSchema,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { placementFromRunsOn } from "./ci.ts";
@@ -366,5 +369,323 @@ describe("falsim controller helpers", () => {
 			),
 		).rejects.toThrow(/corrupt tar payload/);
 		expect(calls.map((c) => c.nodeId)).toEqual(["n-vultr"]);
+	});
+
+	it("places multi-shard L0 falsim runs by available memory budget, shrinks when needed, fails fast when none fit, and fails over on stale-heartbeat rejection", async () => {
+		const MiB = 1024n * 1024n;
+		const GiB = 1024n * MiB;
+		const makeNode = (opts: {
+			id: string;
+			hostname: string;
+			memMiB: bigint;
+			reservedMiB?: bigint;
+			usedMiB?: bigint;
+		}) => ({
+			node: create(NodeSchema, {
+				id: opts.id,
+				hostname: opts.hostname,
+				online: true,
+				draining: false,
+				reserved: false,
+			}),
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					os: "linux",
+					arch: "amd64",
+					memoryBytes: opts.memMiB * MiB,
+					capabilities: ["falsim-l0", "falsim-snap-read"],
+				}),
+				usage: create(NodeUsageSchema, {
+					memoryUsedBytes: (opts.usedMiB ?? 0n) * MiB,
+				}),
+				reservedMemoryBytes: (opts.reservedMiB ?? 0n) * MiB,
+				admission: create(AdmissionSchema, { holding: false }),
+			}),
+		});
+
+		const makeHarness = (
+			fleetNodes: ReturnType<typeof makeNode>[],
+			onStart?: (nodeId: string, shardIndex: number, shardCount: number) => void,
+		) => {
+			const dispatches: Array<{ nodeId: string; shardIndex: number; shardCount: number }> = [];
+			const reassignments: Array<{ shardIndex: number; nodeId: string; hostname: string }> = [];
+			let createdRun: ReturnType<typeof create<typeof FalsimRunSchema>> | null = null;
+			const ctrl = {
+				now: () => 1_800_000_000_000,
+				waitUntil: () => {},
+				withOnline: (n: unknown) => n,
+				tunnel: {
+					isConnected: () => true,
+					callUnary: async (
+						nodeId: string,
+						_host: string,
+						_proc: string,
+						_reqSchema: unknown,
+						req: { runId: string; shardIndex: number; shardCount: number },
+					) => {
+						dispatches.push({ nodeId, shardIndex: req.shardIndex, shardCount: req.shardCount });
+						onStart?.(nodeId, req.shardIndex, req.shardCount);
+						return create(WorkerFalsimShardStatusSchema, {
+							runId: req.runId,
+							shardIndex: req.shardIndex,
+							state: "running",
+							startedAt: 1_800_000_000_000n,
+						});
+					},
+				},
+				store: {
+					meta: { get: () => null },
+					fleet: { list: () => fleetNodes },
+					falsim: {
+						createRun: (input: {
+							id: string;
+							shardsRequested: number;
+							shards: Array<{
+								shardIndex: number;
+								shardCount: number;
+								nodeId: string;
+								hostname: string;
+							}>;
+						}) => {
+							createdRun = create(FalsimRunSchema, {
+								id: input.id,
+								state: "running",
+								shardsRequested: input.shardsRequested,
+								shards: input.shards.map((s) =>
+									create(FalsimShardSchema, {
+										shardIndex: s.shardIndex,
+										shardCount: s.shardCount,
+										nodeId: s.nodeId,
+										hostname: s.hostname,
+										state: "dispatching",
+									}),
+								),
+							});
+							return createdRun;
+						},
+						getRun: () => (createdRun ? { run: createdRun } : null),
+						reassignShard: (
+							_runId: string,
+							shardIndex: number,
+							nodeId: string,
+							hostname: string,
+						) => {
+							reassignments.push({ shardIndex, nodeId, hostname });
+							const s = createdRun?.shards.find((x) => x.shardIndex === shardIndex);
+							if (s) {
+								s.nodeId = nodeId;
+								s.hostname = hostname;
+							}
+						},
+						updateShard: (input: { shardIndex: number; state: string; error?: string }) => {
+							const s = createdRun?.shards.find((x) => x.shardIndex === input.shardIndex);
+							if (s) {
+								s.state = input.state;
+								if (input.error) s.error = input.error;
+							}
+						},
+						updateRun: (_id: string, patch: { state?: string; error?: string }) => {
+							if (createdRun) {
+								if (patch.state) createdRun.state = patch.state;
+								if (patch.error) createdRun.error = patch.error;
+							}
+							return true;
+						},
+					},
+				},
+			} as unknown as ControllerContext;
+
+			const svc = createFalsimService(ctrl);
+			const values = createContextValues().set(CALLER_KEY, {
+				login: "test@example.com",
+				role: "admin",
+			} as never);
+			const ctx = {
+				signal: new AbortController().signal,
+				values,
+			} as unknown as HandlerContext;
+			return { svc, ctx, dispatches, reassignments, getRun: () => createdRun };
+		};
+
+		// 1. Exact reproduction: 2 shards @ 9856 MiB with ubu1 (18.5 GiB total, 10.2 GiB reserved -> 8.3 GiB free)
+		//    and vultr-ord-b92f (167 GiB total, 40 GiB reserved -> 127 GiB free).
+		//    Both shards must land on vultr-ord-b92f; ubu1 must NOT be assigned a shard.
+		{
+			const h = makeHarness([
+				makeNode({ id: "n-ubu1", hostname: "ubu1", memMiB: 18921n, reservedMiB: 10406n }),
+				makeNode({
+					id: "n-vultr",
+					hostname: "vultr-ord-b92f",
+					memMiB: 171557n,
+					reservedMiB: 40642n,
+				}),
+			]);
+			const run = await h.svc.startFalsimRun(
+				create(StartFalsimRunRequestSchema, {
+					project: "cladefs",
+					kind: "explore",
+					specJson: '{"nodes":[]}',
+					shards: 2,
+					memBytes: 9856n * MiB,
+				}),
+				h.ctx,
+			);
+			expect(run.shards).toHaveLength(2);
+			expect(h.dispatches.map((d) => d.nodeId)).toEqual(["n-vultr", "n-vultr"]);
+		}
+
+		// 2. When both nodes have sufficient memory headroom, spread across distinct nodes.
+		{
+			const h = makeHarness([
+				makeNode({ id: "n-ubu1", hostname: "ubu1", memMiB: 18921n, reservedMiB: 4096n }),
+				makeNode({
+					id: "n-vultr",
+					hostname: "vultr-ord-b92f",
+					memMiB: 171557n,
+					reservedMiB: 20480n,
+				}),
+			]);
+			await h.svc.startFalsimRun(
+				create(StartFalsimRunRequestSchema, {
+					project: "cladefs",
+					kind: "explore",
+					specJson: '{"nodes":[]}',
+					shards: 2,
+					memBytes: 4n * GiB,
+				}),
+				h.ctx,
+			);
+			expect(h.dispatches.map((d) => d.nodeId)).toEqual(["n-vultr", "n-ubu1"]);
+		}
+
+		// 3. Physical memory usage (usage.memoryUsedBytes) also disqualifies tight nodes.
+		{
+			const h = makeHarness([
+				makeNode({
+					id: "n-ubu1",
+					hostname: "ubu1",
+					memMiB: 18921n,
+					reservedMiB: 0n,
+					usedMiB: 14000n,
+				}),
+				makeNode({
+					id: "n-vultr",
+					hostname: "vultr-ord-b92f",
+					memMiB: 171557n,
+					reservedMiB: 0n,
+					usedMiB: 20480n,
+				}),
+			]);
+			await h.svc.startFalsimRun(
+				create(StartFalsimRunRequestSchema, {
+					project: "cladefs",
+					kind: "explore",
+					specJson: '{"nodes":[]}',
+					shards: 2,
+					memBytes: 9856n * MiB,
+				}),
+				h.ctx,
+			);
+			expect(h.dispatches.map((d) => d.nodeId)).toEqual(["n-vultr", "n-vultr"]);
+		}
+
+		// 4. Multi-shard explore gracefully shrinks shard count when total cluster capacity
+		//    only fits fewer shards than requested (instead of launching and failing extra shards).
+		{
+			const h = makeHarness([
+				makeNode({ id: "n-ubu1", hostname: "ubu1", memMiB: 18921n, reservedMiB: 12000n }),
+				makeNode({
+					id: "n-vultr",
+					hostname: "vultr-ord-b92f",
+					memMiB: 20480n,
+					reservedMiB: 6144n,
+				}),
+			]);
+			const run = await h.svc.startFalsimRun(
+				create(StartFalsimRunRequestSchema, {
+					project: "cladefs",
+					kind: "explore",
+					specJson: '{"nodes":[]}',
+					shards: 3,
+					memBytes: 9856n * MiB,
+				}),
+				h.ctx,
+			);
+			expect(run.shards).toHaveLength(1);
+			expect(h.dispatches).toEqual([{ nodeId: "n-vultr", shardIndex: 0, shardCount: 1 }]);
+		}
+
+		// 5. When NO node has memory budget for even 1 shard, reject upfront with NodesBusy
+		//    before creating a run or starting any shard.
+		{
+			const h = makeHarness([
+				makeNode({ id: "n-ubu1", hostname: "ubu1", memMiB: 18921n, reservedMiB: 12000n }),
+				makeNode({
+					id: "n-vultr",
+					hostname: "vultr-ord-b92f",
+					memMiB: 16384n,
+					reservedMiB: 10240n,
+				}),
+			]);
+			await expect(
+				h.svc.startFalsimRun(
+					create(StartFalsimRunRequestSchema, {
+						project: "cladefs",
+						kind: "explore",
+						specJson: '{"nodes":[]}',
+						shards: 2,
+						memBytes: 9856n * MiB,
+					}),
+					h.ctx,
+				),
+			).rejects.toThrow(/insufficient memory budget.*9856 MiB.*ubu1:.*vultr-ord-b92f:/);
+			expect(h.dispatches).toHaveLength(0);
+			expect(h.getRun()).toBeNull();
+		}
+
+		// 6. Stale-heartbeat race: ubu1 initially looks free, rejects with legacy Conflict
+		//    "insufficient memory budget", and controller fails over shard 1 to vultr-ord-b92f.
+		{
+			let rejectedUbu1 = false;
+			const h = makeHarness(
+				[
+					makeNode({ id: "n-ubu1", hostname: "ubu1", memMiB: 18921n, reservedMiB: 4096n }),
+					makeNode({
+						id: "n-vultr",
+						hostname: "vultr-ord-b92f",
+						memMiB: 171557n,
+						reservedMiB: 20480n,
+					}),
+				],
+				(nodeId) => {
+					if (nodeId === "n-ubu1" && !rejectedUbu1) {
+						rejectedUbu1 = true;
+						throw hotbedError(
+							ErrorCode.Conflict,
+							"insufficient memory budget on node ubu1 for L0 falsim (9856 MiB requested)",
+						);
+					}
+				},
+			);
+			const run = await h.svc.startFalsimRun(
+				create(StartFalsimRunRequestSchema, {
+					project: "cladefs",
+					kind: "explore",
+					specJson: '{"nodes":[]}',
+					shards: 2,
+					memBytes: 9856n * MiB,
+				}),
+				h.ctx,
+			);
+			expect(h.reassignments).toEqual([
+				{ shardIndex: 1, nodeId: "n-vultr", hostname: "vultr-ord-b92f" },
+			]);
+			expect(
+				(run.shards ?? []).map((s) => ({ idx: s.shardIndex, node: s.nodeId, state: s.state })),
+			).toEqual([
+				{ idx: 0, node: "n-vultr", state: "running" },
+				{ idx: 1, node: "n-vultr", state: "running" },
+			]);
+		}
 	});
 });
