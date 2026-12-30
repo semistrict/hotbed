@@ -52,6 +52,13 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 		if !slices.Contains(h.Resources.Capabilities, CapFalsimL0) {
 			h.Resources.Capabilities = append(h.Resources.Capabilities, CapFalsimL0)
 		}
+		cpuCap := CapFalsimL0V3Compat
+		if e.falsimL0FullV3Locked() {
+			cpuCap = CapFalsimL0V3
+		}
+		if !slices.Contains(h.Resources.Capabilities, cpuCap) {
+			h.Resources.Capabilities = append(h.Resources.Capabilities, cpuCap)
+		}
 		h.Resources.FalsimVersion = e.falsimVersionLocked()
 		if e.falsimSnapReadReadyLocked() && !slices.Contains(h.Resources.Capabilities, CapFalsimSnapRead) {
 			h.Resources.Capabilities = append(h.Resources.Capabilities, CapFalsimSnapRead)

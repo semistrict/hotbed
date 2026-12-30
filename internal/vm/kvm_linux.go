@@ -105,19 +105,31 @@ func physicalAddressBits() string {
 	return "address sizes unknown"
 }
 
+// CheckFalsimL0CPUModel reports whether this host's KVM exposes the CPU
+// features and physical address bits required by Falsim's fixed x86-64-v3 or
+// v3-compat CPU model (matching falsim-vmm/src/cpu.rs and extras_for).
+// fullV3 is true when the host supports the full x86-64-v3 model including
+// ERMS (leaf 7 EBX bit 9) and PREFETCHW (leaf 0x80000001 ECX bit 8), and false
+// when it only supports v3-compat. Non-amd64 Linux hosts use the host CPU model
+// and return (true, nil).
+func CheckFalsimL0CPUModel() (fullV3 bool, err error) {
+	if runtime.GOARCH != "amd64" {
+		return true, nil
+	}
+	entries, err := kvmSupportedCPUID(kvmDevicePath)
+	if err != nil {
+		return false, err
+	}
+	return checkFalsimL0CPUIDModel(entries)
+}
+
 // CheckFalsimL0CPU reports whether this host's KVM exposes the CPU features and
 // physical address bits required by Falsim's default fixed x86-64-v3 / v3-compat
 // CPU model (matching falsim-vmm/src/cpu.rs and extras_for). Non-amd64 Linux
 // hosts use the host CPU model and return nil (#20827).
 func CheckFalsimL0CPU() error {
-	if runtime.GOARCH != "amd64" {
-		return nil
-	}
-	entries, err := kvmSupportedCPUID(kvmDevicePath)
-	if err != nil {
-		return err
-	}
-	return checkFalsimL0CPUID(entries)
+	_, err := CheckFalsimL0CPUModel()
+	return err
 }
 
 func kvmSupportedCPUID(dev string) ([]KVMCPUIDEntry2, error) {
@@ -182,6 +194,11 @@ var (
 )
 
 func checkFalsimL0CPUID(entries []KVMCPUIDEntry2) error {
+	_, err := checkFalsimL0CPUIDModel(entries)
+	return err
+}
+
+func checkFalsimL0CPUIDModel(entries []KVMCPUIDEntry2) (fullV3 bool, err error) {
 	find := func(fn uint32) (KVMCPUIDEntry2, bool) {
 		for _, e := range entries {
 			if e.Function == fn && e.Index == 0 {
@@ -193,7 +210,7 @@ func checkFalsimL0CPUID(entries []KVMCPUIDEntry2) error {
 
 	leaf1, ok := find(0x1)
 	if !ok {
-		return fmt.Errorf("KVM supported CPUID has no leaf 1")
+		return false, fmt.Errorf("KVM supported CPUID has no leaf 1")
 	}
 	leaf7, _ := find(0x7)
 	ext1, _ := find(0x80000001)
@@ -225,16 +242,16 @@ func checkFalsimL0CPUID(entries []KVMCPUIDEntry2) error {
 				parts = append(parts, fmt.Sprintf("%s bits %#x", reg.name, reg.bits))
 			}
 		}
-		return fmt.Errorf("this CPU lacks the x86-64-v3 model's %s", strings.Join(parts, ", "))
+		return false, fmt.Errorf("this CPU lacks the x86-64-v3 model's %s", strings.Join(parts, ", "))
 	}
 
 	addrLeaf, ok := find(0x80000008)
 	if !ok {
-		return fmt.Errorf("KVM supported CPUID has no leaf 0x80000008")
+		return false, fmt.Errorf("KVM supported CPUID has no leaf 0x80000008")
 	}
 	physBits := addrLeaf.Eax & 0xff
 	if physBits < falsimExtrasAddressBits {
-		return fmt.Errorf("this CPU reaches %d physical address bits, where the x86-64-v3 model needs %d", physBits, falsimExtrasAddressBits)
+		return false, fmt.Errorf("this CPU reaches %d physical address bits, where the x86-64-v3 model needs %d", physBits, falsimExtrasAddressBits)
 	}
-	return nil
+	return lackLeaf7EBX == 0 && lackExt1ECX == 0, nil
 }

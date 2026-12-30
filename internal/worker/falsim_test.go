@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -836,6 +837,49 @@ func TestFalsimL0CPUCheckGatesCapabilityAndAdmission(t *testing.T) {
 	}
 	if permCalls != 2 {
 		t.Fatalf("permCalls = %d, want 2 (retried after transient EPERM, then cached)", permCalls)
+	}
+
+	// Host advertising full x86-64-v3 gets falsim-l0-v3; v3-compat-only host gets
+	// falsim-l0-v3-compat and rejects cpu="v3" replay-repro upfront on amd64.
+	engV3 := &Engine{
+		cfg: EngineConfig{
+			Dir:                   t.TempDir(),
+			Host:                  "ubu1",
+			Store:                 &fake.Store{Root: t.TempDir()},
+			FalsimRunner:          &fakeFalsimRunner{runFunc: func(context.Context, FalsimRunSpec) error { return nil }},
+			FalsimL0CPUModelCheck: func() (bool, error) { return true, nil },
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 16 << 30},
+	}
+	v3Caps := engV3.Heartbeat("cl-1").GetResources().GetCapabilities()
+	if !hasCap(v3Caps, CapFalsimL0) || !hasCap(v3Caps, CapFalsimL0V3) || hasCap(v3Caps, CapFalsimL0V3Compat) {
+		t.Fatalf("full v3 host caps = %v, want %s + %s without %s", v3Caps, CapFalsimL0, CapFalsimL0V3, CapFalsimL0V3Compat)
+	}
+
+	engCompat := &Engine{
+		cfg: EngineConfig{
+			Dir:                   t.TempDir(),
+			Host:                  "vultr-ord-b92f",
+			Store:                 &fake.Store{Root: t.TempDir()},
+			FalsimRunner:          &fakeFalsimRunner{runFunc: func(context.Context, FalsimRunSpec) error { return nil }},
+			FalsimL0CPUModelCheck: func() (bool, error) { return false, nil },
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 16 << 30},
+	}
+	compatCaps := engCompat.Heartbeat("cl-1").GetResources().GetCapabilities()
+	if !hasCap(compatCaps, CapFalsimL0) || !hasCap(compatCaps, CapFalsimL0V3Compat) || hasCap(compatCaps, CapFalsimL0V3) {
+		t.Fatalf("v3-compat host caps = %v, want %s + %s without %s", compatCaps, CapFalsimL0, CapFalsimL0V3Compat, CapFalsimL0V3)
+	}
+	if goruntime.GOARCH == "amd64" {
+		_, err := engCompat.StartWorkerFalsimShard(t.Context(), &pb.WorkerStartFalsimShardRequest{
+			RunId:    "fsim-v3-on-compat",
+			Kind:     "replay-repro",
+			SpecJson: `{"cpu":"v3","spec":{"nodes":[]}}`,
+		})
+		var apiErr *api.Error
+		if !errors.As(err, &apiErr) || apiErr.Code != api.CodePlatformNotSupported || !strings.Contains(apiErr.Message, "v3-compat") {
+			t.Fatalf("v3 replay on v3-compat host = %v, want PlatformNotSupported naming v3-compat", err)
+		}
 	}
 }
 

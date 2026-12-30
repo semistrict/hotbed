@@ -17,18 +17,29 @@ func fullFalsimV3CPUID() []KVMCPUIDEntry2 {
 }
 
 func TestCheckFalsimL0CPUID(t *testing.T) {
-	t.Run("full x86-64-v3 passes", func(t *testing.T) {
-		if err := checkFalsimL0CPUID(fullFalsimV3CPUID()); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+	t.Run("full x86-64-v3 passes with fullV3=true", func(t *testing.T) {
+		fullV3, err := checkFalsimL0CPUIDModel(fullFalsimV3CPUID())
+		if err != nil || !fullV3 {
+			t.Fatalf("checkFalsimL0CPUIDModel(full v3) = (%v, %v), want (true, nil)", fullV3, err)
 		}
 	})
 
-	t.Run("v3-compat missing only ERMS and PREFETCHW passes", func(t *testing.T) {
+	t.Run("v3-compat missing ERMS passes with fullV3=false", func(t *testing.T) {
+		entries := fullFalsimV3CPUID()
+		entries[1].Ebx &^= falsimCompatHiddenLeaf7EBX
+		fullV3, err := checkFalsimL0CPUIDModel(entries)
+		if err != nil || fullV3 {
+			t.Fatalf("v3-compat host missing ERMS = (%v, %v), want (false, nil)", fullV3, err)
+		}
+	})
+
+	t.Run("v3-compat missing only ERMS and PREFETCHW passes with fullV3=false", func(t *testing.T) {
 		entries := fullFalsimV3CPUID()
 		entries[1].Ebx &^= falsimCompatHiddenLeaf7EBX
 		entries[2].Ecx &^= falsimCompatHiddenExt1ECX
-		if err := checkFalsimL0CPUID(entries); err != nil {
-			t.Fatalf("v3-compat host should pass, got: %v", err)
+		fullV3, err := checkFalsimL0CPUIDModel(entries)
+		if err != nil || fullV3 {
+			t.Fatalf("v3-compat host should pass with fullV3=false, got (%v, %v)", fullV3, err)
 		}
 	})
 

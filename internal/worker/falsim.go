@@ -42,6 +42,17 @@ import (
 // direct L0 (L1-KVM) simulation runs.
 const CapFalsimL0 = "falsim-l0"
 
+// CapFalsimL0V3 is advertised alongside CapFalsimL0 when the host CPU supports
+// Falsim's full x86-64-v3 model including ERMS (leaf 7 EBX bit 9) and PREFETCHW
+// (required for replaying "cpu": "v3" repro artifacts).
+const CapFalsimL0V3 = "falsim-l0-v3"
+
+// CapFalsimL0V3Compat is advertised alongside CapFalsimL0 when the host CPU
+// passes v3-compat (x86-64-v3 minus ERMS/PREFETCHW) but lacks full x86-64-v3.
+// Advertising it lets the controller distinguish confirmed non-ERMS hosts from
+// older workers that have not yet rolled onto CapFalsimL0V3.
+const CapFalsimL0V3Compat = "falsim-l0-v3-compat"
+
 // CapFalsimSnapRead is advertised when this L0 worker can serve immutable
 // CladeFS snapshots over NBD via Cladefsd.ReadVersion.
 const CapFalsimSnapRead = "falsim-snap-read"
@@ -202,28 +213,113 @@ func hasKVMAccessFor(userName string) bool {
 	return true
 }
 
+// falsimL0CPUModelLocked verifies that the host CPU supports Falsim's fixed
+// x86-64-v3 / v3-compat model, reports whether full x86-64-v3 (ERMS + PREFETCHW)
+// is available, and caches the result on e. Call with e.mu held.
+func (e *Engine) falsimL0CPUModelLocked() (fullV3 bool, err error) {
+	if e.cfg.FalsimL0CPUModelCheck == nil && e.cfg.FalsimL0CPUCheck == nil && e.cfg.FalsimRunner != nil {
+		return true, nil
+	}
+	if !e.falsimCPUChecked {
+		var check func() (bool, error)
+		switch {
+		case e.cfg.FalsimL0CPUModelCheck != nil:
+			check = e.cfg.FalsimL0CPUModelCheck
+		case e.cfg.FalsimL0CPUCheck != nil:
+			legacy := e.cfg.FalsimL0CPUCheck
+			check = func() (bool, error) {
+				if err := legacy(); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+		default:
+			check = vm.CheckFalsimL0CPUModel
+		}
+		v3, cerr := check()
+		if cerr == nil || (!errors.Is(cerr, os.ErrNotExist) && !errors.Is(cerr, os.ErrPermission)) {
+			e.falsimCPUChecked = true
+			e.falsimCPUFullV3 = v3
+			e.falsimCPUErr = cerr
+		}
+		if cerr != nil {
+			slog.Warn("disabling falsim-l0 capability: host CPU incompatible with fixed x86-64-v3 model", "err", cerr)
+		}
+		return v3, cerr
+	}
+	return e.falsimCPUFullV3, e.falsimCPUErr
+}
+
 // falsimL0CPUReadyLocked verifies that the host CPU supports Falsim's default
 // fixed x86-64-v3 / v3-compat model and caches the result on e. Call with e.mu held.
 func (e *Engine) falsimL0CPUReadyLocked() error {
-	if e.cfg.FalsimL0CPUCheck == nil && e.cfg.FalsimRunner != nil {
-		return nil
+	_, err := e.falsimL0CPUModelLocked()
+	return err
+}
+
+// falsimL0FullV3Locked reports whether this L0 host supports full x86-64-v3
+// (including ERMS + PREFETCHW). Call with e.mu held.
+func (e *Engine) falsimL0FullV3Locked() bool {
+	fullV3, err := e.falsimL0CPUModelLocked()
+	return err == nil && fullV3
+}
+
+// falsimRequestRequiresFullV3 reports whether a Falsim shard request needs full
+// x86-64-v3 (ERMS + PREFETCHW), e.g. a "cpu": "v3" or legacy replay-repro on amd64.
+func falsimRequestRequiresFullV3(kind, specJSON, optionsJSON string) bool {
+	if goruntime.GOARCH != "amd64" {
+		return false
 	}
-	if !e.falsimCPUChecked {
-		check := e.cfg.FalsimL0CPUCheck
-		if check == nil {
-			check = vm.CheckFalsimL0CPU
+	var models []string
+	collect := func(v string) {
+		if s := strings.ToLower(strings.TrimSpace(v)); s != "" {
+			models = append(models, s)
 		}
-		err := check()
-		if err == nil || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrPermission)) {
-			e.falsimCPUChecked = true
-			e.falsimCPUErr = err
-		}
-		if err != nil {
-			slog.Warn("disabling falsim-l0 capability: host CPU incompatible with fixed x86-64-v3 model", "err", err)
-		}
-		return err
 	}
-	return e.falsimCPUErr
+	if strings.TrimSpace(optionsJSON) != "" {
+		var opt struct {
+			CPU string `json:"cpu"`
+		}
+		if json.Unmarshal([]byte(optionsJSON), &opt) == nil {
+			collect(opt.CPU)
+		}
+	}
+	if strings.TrimSpace(specJSON) != "" {
+		var spec struct {
+			CPU   string `json:"cpu"`
+			Nodes []struct {
+				CPU string `json:"cpu"`
+			} `json:"nodes"`
+			Spec *struct {
+				CPU   string `json:"cpu"`
+				Nodes []struct {
+					CPU string `json:"cpu"`
+				} `json:"nodes"`
+			} `json:"spec"`
+		}
+		if json.Unmarshal([]byte(specJSON), &spec) == nil {
+			collect(spec.CPU)
+			for _, n := range spec.Nodes {
+				collect(n.CPU)
+			}
+			if spec.Spec != nil {
+				collect(spec.Spec.CPU)
+				for _, n := range spec.Spec.Nodes {
+					collect(n.CPU)
+				}
+			}
+		}
+	}
+	for _, m := range models {
+		if m == "v3" || m == "x86-64-v3" {
+			return true
+		}
+	}
+	if len(models) > 0 {
+		return false
+	}
+	// Legacy replay-repro artifacts written before "cpu" was recorded default to v3 in falsim.
+	return kind == "replay-repro"
 }
 
 // falsimL0ReadyLocked reports whether this node can accept L0 Falsim runs.
@@ -531,12 +627,16 @@ func (e *Engine) StartWorkerFalsimShard(ctx context.Context, req *pb.WorkerStart
 
 	// Verify host CPU compatibility before registering a shard so incompatible
 	// hosts (e.g. non-x86-64-v3 CPUs) fail fast instead of spawning a doomed unit (#20827).
-	if e.cfg.FalsimRunner == nil || e.cfg.FalsimL0CPUCheck != nil {
+	if e.cfg.FalsimRunner == nil || e.cfg.FalsimL0CPUCheck != nil || e.cfg.FalsimL0CPUModelCheck != nil {
 		e.mu.Lock()
-		cpuErr := e.falsimL0CPUReadyLocked()
+		fullV3, cpuErr := e.falsimL0CPUModelLocked()
 		e.mu.Unlock()
 		if cpuErr != nil {
 			return nil, api.Errorf(api.CodePlatformNotSupported, "host CPU cannot run L0 Falsim: %v", cpuErr)
+		}
+		if !fullV3 && falsimRequestRequiresFullV3(kind, req.GetSpecJson(), req.GetOptionsJson()) {
+			return nil, api.Errorf(api.CodePlatformNotSupported, "node %s only supports v3-compat (lacks ERMS/PREFETCHW required by x86-64-v3 run)", e.cfg.Host).
+				WithSuggestion("run on a node advertising falsim-l0-v3 (with ERMS/PREFETCHW), or pass --cpu v3-compat")
 		}
 	}
 

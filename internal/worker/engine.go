@@ -265,6 +265,8 @@ type EngineConfig struct {
 	FalsimRootfsBuilder func(ctx context.Context, req *pb.WorkerCommitFalsimRootfsRequest) (*pb.FalsimRootfsSnapshot, error)
 	// FalsimL0CPUCheck overrides vm.CheckFalsimL0CPU for L0 capability gating (tests).
 	FalsimL0CPUCheck func() error
+	// FalsimL0CPUModelCheck overrides vm.CheckFalsimL0CPUModel (full x86-64-v3 vs v3-compat) for tests.
+	FalsimL0CPUModelCheck func() (fullV3 bool, err error)
 }
 
 func (e *Engine) streamKeepalive() time.Duration {
@@ -390,6 +392,7 @@ type Engine struct {
 	falsimReadVerOK      bool
 	falsimReadVerProbing bool
 	falsimCPUChecked     bool
+	falsimCPUFullV3      bool
 	falsimCPUErr         error
 	falsimNBDCache       *nbd.SharedCache
 	falsimWarmMu         sync.RWMutex

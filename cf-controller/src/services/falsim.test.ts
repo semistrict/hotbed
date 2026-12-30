@@ -28,6 +28,7 @@ import {
 	createFalsimService,
 	diffManifests,
 	extractSnapshotRefs,
+	requiresFullV3Cpu,
 } from "./falsim.ts";
 import { mergeWorkerConfig, validateWorkerConfig } from "../worker-config.ts";
 
@@ -687,5 +688,158 @@ describe("falsim controller helpers", () => {
 				{ idx: 1, node: "n-vultr", state: "running" },
 			]);
 		}
+	});
+
+	it("routes cpu=v3 and legacy replay-repro runs to falsim-l0-v3 (ERMS) hosts and excludes v3-compat-only hosts", async () => {
+		expect(requiresFullV3Cpu("replay-repro", "amd64", '{"cpu":"v3","spec":{"nodes":[]}}')).toBe(
+			true,
+		);
+		expect(
+			requiresFullV3Cpu("replay-repro", "amd64", '{"cpu":"x86-64-v3","spec":{"nodes":[]}}'),
+		).toBe(true);
+		// Legacy repro artifacts without an explicit cpu field default to full v3 in falsim.
+		expect(requiresFullV3Cpu("replay-repro", "amd64", '{"spec":{"nodes":[]}}')).toBe(true);
+		expect(
+			requiresFullV3Cpu("replay-repro", "amd64", '{"cpu":"v3-compat","spec":{"nodes":[]}}'),
+		).toBe(false);
+		expect(requiresFullV3Cpu("replay-repro", "amd64", '{"cpu":"host","spec":{"nodes":[]}}')).toBe(
+			false,
+		);
+		expect(requiresFullV3Cpu("replay-repro", "arm64", '{"cpu":"v3","spec":{"nodes":[]}}')).toBe(
+			false,
+		);
+		expect(requiresFullV3Cpu("explore", "amd64", '{"nodes":[]}')).toBe(false);
+		expect(requiresFullV3Cpu("explore", "amd64", '{"nodes":[]}', '{"cpu":"v3"}')).toBe(true);
+
+		const GiB = 1024n * 1024n * 1024n;
+		const makeNode = (id: string, hostname: string, memGiB: bigint, caps: string[]) => ({
+			node: create(NodeSchema, {
+				id,
+				hostname,
+				online: true,
+				draining: false,
+				reserved: false,
+			}),
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					os: "linux",
+					arch: "amd64",
+					memoryBytes: memGiB * GiB,
+					capabilities: caps,
+				}),
+				admission: create(AdmissionSchema, { holding: false }),
+			}),
+		});
+
+		const runOn = async (
+			fleetNodes: ReturnType<typeof makeNode>[],
+			kind: string,
+			specJson: string,
+		) => {
+			const dispatches: string[] = [];
+			let createdRun: ReturnType<typeof create<typeof FalsimRunSchema>> | null = null;
+			const ctrl = {
+				now: () => 1_800_000_000_000,
+				waitUntil: () => {},
+				withOnline: (n: unknown) => n,
+				tunnel: {
+					isConnected: () => true,
+					callUnary: async (
+						nodeId: string,
+						_host: string,
+						_proc: string,
+						_reqSchema: unknown,
+						req: { runId: string; shardIndex: number },
+					) => {
+						dispatches.push(nodeId);
+						return create(WorkerFalsimShardStatusSchema, {
+							runId: req.runId,
+							shardIndex: req.shardIndex,
+							state: "running",
+							startedAt: 1_800_000_000_000n,
+						});
+					},
+				},
+				store: {
+					meta: { get: () => null },
+					fleet: { list: () => fleetNodes },
+					falsim: {
+						createRun: (input: {
+							id: string;
+							shardsRequested: number;
+							shards: Array<{ shardIndex: number; nodeId: string; hostname: string }>;
+						}) => {
+							createdRun = create(FalsimRunSchema, {
+								id: input.id,
+								state: "running",
+								shardsRequested: input.shardsRequested,
+								shards: input.shards.map((s) =>
+									create(FalsimShardSchema, {
+										shardIndex: s.shardIndex,
+										nodeId: s.nodeId,
+										hostname: s.hostname,
+										state: "dispatching",
+									}),
+								),
+							});
+							return createdRun;
+						},
+						getRun: () => (createdRun ? { run: createdRun } : null),
+						updateShard: () => {},
+						updateRun: () => true,
+					},
+				},
+			} as unknown as ControllerContext;
+			const svc = createFalsimService(ctrl);
+			const values = createContextValues().set(CALLER_KEY, {
+				login: "test@example.com",
+				role: "admin",
+			} as never);
+			const ctx = { signal: new AbortController().signal, values } as unknown as HandlerContext;
+			await svc.startFalsimRun(
+				create(StartFalsimRunRequestSchema, {
+					project: "cladefs",
+					kind,
+					specJson,
+					shards: 1,
+				}),
+				ctx,
+			);
+			return dispatches;
+		};
+
+		const vultrCompat = makeNode("n-vultr", "vultr-ord-b92f", 167n, [
+			"falsim-l0",
+			"falsim-l0-v3-compat",
+			"falsim-snap-read",
+		]);
+		const ubu1V3 = makeNode("n-ubu1", "ubu1", 18n, [
+			"falsim-l0",
+			"falsim-l0-v3",
+			"falsim-snap-read",
+		]);
+
+		// 1. replay-repro with cpu="v3" routes to ubu1 (ERMS) despite vultr having 9x more RAM.
+		expect(
+			await runOn([vultrCompat, ubu1V3], "replay-repro", '{"cpu":"v3","spec":{"nodes":[]}}'),
+		).toEqual(["n-ubu1"]);
+
+		// 2. Legacy replay-repro without cpu field also routes to ubu1 (ERMS).
+		expect(await runOn([vultrCompat, ubu1V3], "replay-repro", '{"spec":{"nodes":[]}}')).toEqual([
+			"n-ubu1",
+		]);
+
+		// 3. replay-repro with cpu="v3-compat" can still pick larger vultr-ord-b92f.
+		expect(
+			await runOn([vultrCompat, ubu1V3], "replay-repro", '{"cpu":"v3-compat","spec":{"nodes":[]}}'),
+		).toEqual(["n-vultr"]);
+
+		// 4. explore (auto cpu) still picks larger vultr-ord-b92f.
+		expect(await runOn([vultrCompat, ubu1V3], "explore", '{"nodes":[]}')).toEqual(["n-vultr"]);
+
+		// 5. cpu="v3" fails cleanly upfront when only a v3-compat-only node is online.
+		await expect(
+			runOn([vultrCompat], "replay-repro", '{"cpu":"v3","spec":{"nodes":[]}}'),
+		).rejects.toThrow(/falsim-l0-v3.*ERMS/);
 	});
 });

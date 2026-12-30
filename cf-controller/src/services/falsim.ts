@@ -35,6 +35,8 @@ import {
 } from "../store/falsim.ts";
 
 const FALSIM_L0_CAPABILITY = "falsim-l0";
+const FALSIM_L0_V3_CAPABILITY = "falsim-l0-v3";
+const FALSIM_L0_V3_COMPAT_CAPABILITY = "falsim-l0-v3-compat";
 const FALSIM_SNAP_READ_CAPABILITY = "falsim-snap-read";
 const FALSIM_ROOTFS_CAPABILITY = "falsim-rootfs";
 const FALSIM_ROOTFS_INCR_CAPABILITY = "falsim-rootfs-incr";
@@ -143,6 +145,65 @@ export function extractSnapshotRefs(specJson: string): string[] {
 	addNodes(parsed.nodes);
 	addNodes(parsed.spec?.nodes);
 	return [...refs];
+}
+
+/**
+ * Reports whether an L0 Falsim run requires a host CPU supporting Falsim's
+ * full x86-64-v3 model (including ERMS leaf 7 EBX bit 9 and PREFETCHW).
+ *
+ * - Non-amd64 runs use the host CPU model and never require x86-64-v3.
+ * - Explicit `"cpu": "v3"` or `"x86-64-v3"` in options or spec/repro requires full v3.
+ * - Explicit `"v3-compat"`, `"host"`, or `"auto"` works on any falsim-l0 host.
+ * - Legacy `replay-repro` artifacts without a `"cpu"` field default to full v3 in falsim.
+ */
+export function requiresFullV3Cpu(
+	kind: string,
+	arch: string,
+	specJson: string,
+	optionsJson = "",
+): boolean {
+	if ((arch.trim() || "amd64") !== "amd64") {
+		return false;
+	}
+	const models: string[] = [];
+	const collect = (v: unknown) => {
+		if (typeof v === "string") {
+			const s = v.trim().toLowerCase();
+			if (s) models.push(s);
+		}
+	};
+	if (optionsJson.trim()) {
+		try {
+			const opt = JSON.parse(optionsJson) as { cpu?: unknown };
+			collect(opt?.cpu);
+		} catch {
+			// Ignore malformed options_json here; worker validates options_json on start.
+		}
+	}
+	if (specJson.trim()) {
+		try {
+			const parsed = JSON.parse(specJson) as {
+				cpu?: unknown;
+				nodes?: Array<{ cpu?: unknown }>;
+				spec?: { cpu?: unknown; nodes?: Array<{ cpu?: unknown }> };
+			};
+			collect(parsed?.cpu);
+			if (Array.isArray(parsed?.nodes)) {
+				for (const n of parsed.nodes) collect(n?.cpu);
+			}
+			collect(parsed?.spec?.cpu);
+			if (Array.isArray(parsed?.spec?.nodes)) {
+				for (const n of parsed.spec.nodes) collect(n?.cpu);
+			}
+		} catch {
+			// specJson was already validated by extractSnapshotRefs.
+		}
+	}
+	for (const m of models) {
+		if (m === "v3" || m === "x86-64-v3") return true;
+	}
+	if (models.length > 0) return false;
+	return kind === "replay-repro";
 }
 
 export function aggregateProgress(shards: FalsimRun["shards"], nowMs: number): FalsimProgress {
@@ -269,6 +330,7 @@ export function createFalsimService(
 		requireSnapRead: boolean,
 		memBytes: bigint = DEFAULT_FALSIM_SHARD_MEM_BYTES,
 		allowShrink = false,
+		requireFullV3 = false,
 	) => {
 		const targetArch = arch.trim() || "amd64";
 		const effectiveMem = memBytes > 0n ? memBytes : DEFAULT_FALSIM_SHARD_MEM_BYTES;
@@ -278,7 +340,7 @@ export function createFalsimService(
 				(n) =>
 					ctrl.withOnline(n.node).online && ctrl.tunnel.isConnected(n.node.id) && !n.node.draining,
 			);
-		const capable = all.filter((n) => {
+		let capable = all.filter((n) => {
 			if (requestedNode && n.node.hostname !== requestedNode && n.node.id !== requestedNode) {
 				return false;
 			}
@@ -289,21 +351,39 @@ export function createFalsimService(
 			const caps = res.capabilities ?? [];
 			if (!caps.includes(FALSIM_L0_CAPABILITY)) return false;
 			if (requireSnapRead && !caps.includes(FALSIM_SNAP_READ_CAPABILITY)) return false;
+			if (
+				requireFullV3 &&
+				caps.includes(FALSIM_L0_V3_COMPAT_CAPABILITY) &&
+				!caps.includes(FALSIM_L0_V3_CAPABILITY)
+			) {
+				return false;
+			}
 			return true;
 		});
+		if (requireFullV3) {
+			const confirmedV3 = capable.filter((n) =>
+				(n.hb?.resources?.capabilities ?? []).includes(FALSIM_L0_V3_CAPABILITY),
+			);
+			if (confirmedV3.length > 0) {
+				capable = confirmedV3;
+			}
+		}
 		if (capable.length === 0) {
-			const needed = requireSnapRead
-				? `${FALSIM_L0_CAPABILITY} + ${FALSIM_SNAP_READ_CAPABILITY}`
-				: FALSIM_L0_CAPABILITY;
+			const neededParts = [FALSIM_L0_CAPABILITY];
+			if (requireSnapRead) neededParts.push(FALSIM_SNAP_READ_CAPABILITY);
+			if (requireFullV3) neededParts.push(`${FALSIM_L0_V3_CAPABILITY} (full x86-64-v3 with ERMS)`);
+			const needed = neededParts.join(" + ");
 			throw hotbedError(
 				ErrorCode.NotFound,
 				requestedNode
 					? `node "${requestedNode}" is not online or lacks required capabilities (${needed})`
 					: `no online bare-metal ${targetArch} nodes with ${needed} capability`,
 			).withSuggestion(
-				requireSnapRead
-					? "ensure managed falsim artifacts are staged and cladefsd supports Cladefsd.ReadVersion (`hotbed system upgrade`)"
-					: "configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`",
+				requireFullV3
+					? "this x86-64-v3 run/repro needs a host CPU with ERMS + PREFETCHW (e.g. ubu1); replay on a falsim-l0-v3 node or re-record with --cpu v3-compat"
+					: requireSnapRead
+						? "ensure managed falsim artifacts are staged and cladefsd supports Cladefsd.ReadVersion (`hotbed system upgrade`)"
+						: "configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`",
 			);
 		}
 		const eligible = capable.filter((n) => !n.hb?.admission?.holding);
@@ -1067,6 +1147,7 @@ export function createFalsimService(
 				);
 			}
 
+			const requireFullV3 = requiresFullV3Cpu(kind, arch, req.specJson, req.optionsJson);
 			const {
 				targets,
 				pool: placementPool,
@@ -1078,6 +1159,7 @@ export function createFalsimService(
 				resolvedRootfs.length > 0,
 				req.memBytes,
 				kind === "explore" && requestedShards > 1,
+				requireFullV3,
 			);
 			const shards = targets.length;
 			const runId = randomId("fsim");
