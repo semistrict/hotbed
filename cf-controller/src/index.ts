@@ -302,7 +302,7 @@ async function handleGitHubWebhookRoute(
 }
 
 export default {
-	async fetch(rawRequest: Request, env: ControllerEnv): Promise<Response> {
+	async fetch(rawRequest: Request, env: ControllerEnv, ctx?: ExecutionContext): Promise<Response> {
 		// Strip any untrusted client-supplied X-Hotbed-Internal-* headers before routing.
 		const request = sanitizeIncomingRequest(rawRequest);
 		const url = new URL(request.url);
@@ -501,14 +501,41 @@ export default {
 
 			// WebSocket upgrades (status 101 with webSocket pair) must use stub.fetch()
 			// per Cloudflare Workers runtime; all other routes use typed Workers RPC.
+			// Because Workers RPC cannot transfer request.signal across DO boundaries
+			// (stripRequestSignal), forward client disconnect on ConnectRPC calls via
+			// cancelHttpRequest so long-running RPCs like Sync abort promptly.
 			const canonicalOrigin = canonicalBouncerOrigin(env);
 			const fwd = attachInternalAuth(request, routing, canonicalOrigin);
 			const isWsUpgrade = url.pathname === "/ws/questions";
+			const edgeSignal = rawRequest.signal;
+			const cancelId =
+				!isWsUpgrade && url.pathname.startsWith("/hotbed.v1.") && edgeSignal
+					? crypto.randomUUID()
+					: undefined;
+			const onEdgeAbort = cancelId
+				? () => {
+						const p = Promise.resolve()
+							.then(() => stub.cancelHttpRequest(cancelId))
+							.catch(() => {});
+						if (ctx) {
+							ctx.waitUntil(p);
+						}
+					}
+				: undefined;
+			if (cancelId && onEdgeAbort) {
+				if (edgeSignal.aborted) {
+					return withSetCookie(
+						connectErrorResponse(hotbedError(ErrorCode.Internal, "request canceled")),
+						routing.setCookie,
+					);
+				}
+				edgeSignal.addEventListener("abort", onEdgeAbort, { once: true });
+			}
 			let res: Response;
 			try {
 				res = isWsUpgrade
 					? await stub.fetch(fwd)
-					: await stub.handleHttpRequest(stripRequestSignal(fwd));
+					: await stub.handleHttpRequest(stripRequestSignal(fwd), cancelId);
 			} catch (err) {
 				if (url.pathname.startsWith("/hotbed.v1.") && isRetryableDurableObjectError(err)) {
 					const msg = err instanceof Error ? err.message : String(err);
@@ -524,6 +551,10 @@ export default {
 				}
 				console.error("ControllerDO unexpected RPC error:", url.pathname, err);
 				throw err;
+			} finally {
+				if (edgeSignal && onEdgeAbort) {
+					edgeSignal.removeEventListener("abort", onEdgeAbort);
+				}
 			}
 			if (canonicalOrigin && res.status !== 101 && !res.headers.has("Hotbed-Origin")) {
 				const headers = new Headers(res.headers);

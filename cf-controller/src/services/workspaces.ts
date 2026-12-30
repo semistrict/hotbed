@@ -3097,11 +3097,16 @@ export function createWorkspaceService(
 						}
 						const reader = stagedObj.body.getReader();
 						const chunkSize = 256 << 10;
+						const onAbort = () => {
+							void reader.cancel().catch(() => {});
+						};
+						ctx.signal?.addEventListener("abort", onAbort, { once: true });
 						try {
-							while (true) {
+							while (!ctx.signal?.aborted) {
 								const { done, value } = await reader.read();
-								if (done) break;
+								if (done || ctx.signal?.aborted) break;
 								for (let off = 0; off < value.byteLength; off += chunkSize) {
+									if (ctx.signal?.aborted) break;
 									const slice = value.subarray(off, Math.min(off + chunkSize, value.byteLength));
 									yield create(SyncRequestSchema, {
 										msg: { case: "chunk", value: slice },
@@ -3109,6 +3114,8 @@ export function createWorkspaceService(
 								}
 							}
 						} finally {
+							ctx.signal?.removeEventListener("abort", onAbort);
+							void reader.cancel().catch(() => {});
 							reader.releaseLock();
 						}
 						return;

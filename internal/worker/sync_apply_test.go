@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 
@@ -834,5 +836,176 @@ func TestSyncCanceledMidApplyInvalidatesCachedTree(t *testing.T) {
 	rt.mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("ApplySync calls = %d, want 1", calls)
+	}
+}
+
+type abortablePipeReader struct {
+	*io.PipeReader
+	onFirstRead func()
+	once        sync.Once
+}
+
+func (a *abortablePipeReader) Read(p []byte) (int, error) {
+	a.once.Do(func() {
+		if a.onFirstRead != nil {
+			a.onFirstRead()
+		}
+	})
+	return a.PipeReader.Read(p)
+}
+
+func (a *abortablePipeReader) Abort(err error) {
+	_ = a.PipeReader.CloseWithError(err)
+}
+
+type blockingApplyRuntime struct {
+	identitySpyRuntime
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	commits []string
+}
+
+func (r *blockingApplyRuntime) EnsureReady(_ context.Context, _ string) error       { return nil }
+func (r *blockingApplyRuntime) ShutdownWorkspace(_ context.Context, _ string) error { return nil }
+func (r *blockingApplyRuntime) Close() error                                        { return nil }
+
+func (r *blockingApplyRuntime) ApplySync(ctx context.Context, _ string, spec runtime.SyncSpec) (int, error) {
+	r.mu.Lock()
+	r.commits = append(r.commits, spec.Commit)
+	block := len(r.commits) == 1 && r.started != nil
+	r.mu.Unlock()
+	if block {
+		close(r.started)
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	return 1, nil
+}
+
+// Regression test for interrupted large sync uploads stalling subsequent syncs:
+//  1. A newer Sync for the same (workspace, repo) immediately supersedes an
+//     in-flight Sync that is still receiving its bundle, so an abandoned upload
+//     never holds w.sync hostage for minutes.
+//  2. A Sync waiting on w.sync behind an active ApplySync unblocks immediately
+//     when its context is canceled instead of lingering and applying a stale
+//     bundle later.
+func TestSyncSupersedesInFlightUploadAndRespectsCancelWhileWaiting(t *testing.T) {
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	rt := &blockingApplyRuntime{}
+	eng := startTestEngine(t, EngineConfig{Dir: dir, Store: store, Runtime: rt})
+
+	appOrigin, _ := testOriginWithSubmodule(t)
+	project := &pb.HostedProject{
+		Name:  "app",
+		Repos: []*pb.Repo{{Id: "app", Url: appOrigin}},
+	}
+	if _, err := eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{
+		Id: "ws1", Repo: "app", SessionId: "s1", Agent: "a", Project: project,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eventuallyTrue(t, "ws1 ready", func() bool {
+		ws, err := eng.Workspace("ws1")
+		return err == nil && ws.State == idle
+	})
+
+	// 1. Start a slow/stalled upload (Sync #1) that blocks inside receiveBundle.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	recvStarted := make(chan struct{})
+	sync1Err := make(chan error, 1)
+	go func() {
+		_, err := eng.Sync(t.Context(), &pb.SyncHeader{
+			WorkspaceId: "ws1",
+			Repo:        "app",
+			Commit:      strings.Repeat("1", 40),
+			Tree:        strings.Repeat("a", 40),
+		}, &abortablePipeReader{
+			PipeReader:  pr,
+			onFirstRead: func() { close(recvStarted) },
+		})
+		sync1Err <- err
+	}()
+	<-recvStarted
+
+	// 2. Start Sync #2 for the same workspace and repo: it must supersede Sync #1
+	// immediately and complete without waiting for pw to close.
+	hdr2 := &pb.SyncHeader{
+		WorkspaceId: "ws1",
+		Repo:        "app",
+		Commit:      strings.Repeat("2", 40),
+		Tree:        strings.Repeat("b", 40),
+	}
+	res2, err := eng.Sync(t.Context(), hdr2, bytes.NewReader([]byte("small-bundle")))
+	if err != nil {
+		t.Fatalf("sync #2 failed: %v", err)
+	}
+	if res2.Head != hdr2.Commit || res2.Tree != hdr2.Tree {
+		t.Fatalf("sync #2 response = %+v, want head=%s tree=%s", res2, hdr2.Commit, hdr2.Tree)
+	}
+	if err1 := <-sync1Err; api.CodeOf(err1) != api.CodeConflict || !strings.Contains(err1.Error(), "superseded") {
+		t.Fatalf("sync #1 err = %v, want CONFLICT superseded", err1)
+	}
+
+	// 3. Now block Sync #3 inside ApplySync (past receiveBundle) and verify a
+	// canceled Sync #4 waiting on w.sync returns promptly without applying.
+	rt.mu.Lock()
+	rt.commits = nil
+	rt.started = make(chan struct{})
+	rt.release = make(chan struct{})
+	rt.mu.Unlock()
+
+	hdr3 := &pb.SyncHeader{
+		WorkspaceId: "ws1",
+		Repo:        "app",
+		Commit:      strings.Repeat("3", 40),
+		Tree:        strings.Repeat("c", 40),
+	}
+	sync3Done := make(chan error, 1)
+	go func() {
+		_, err := eng.Sync(t.Context(), hdr3, bytes.NewReader([]byte("bundle-3")))
+		sync3Done <- err
+	}()
+	<-rt.started
+
+	ctx4, cancel4 := context.WithCancel(t.Context())
+	hdr4 := &pb.SyncHeader{
+		WorkspaceId: "ws1",
+		Repo:        "app",
+		Commit:      strings.Repeat("4", 40),
+		Tree:        strings.Repeat("d", 40),
+	}
+	sync4Done := make(chan error, 1)
+	go func() {
+		_, err := eng.Sync(ctx4, hdr4, bytes.NewReader([]byte("bundle-4")))
+		sync4Done <- err
+	}()
+
+	// Cancel Sync #4 while Sync #3 is still applying: Sync #4 must unblock immediately.
+	time.Sleep(20 * time.Millisecond)
+	cancel4()
+	select {
+	case err4 := <-sync4Done:
+		if !errors.Is(err4, context.Canceled) {
+			t.Fatalf("sync #4 err = %v, want context.Canceled", err4)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sync #4 stayed blocked on w.sync after context cancellation")
+	}
+
+	close(rt.release)
+	if err3 := <-sync3Done; err3 != nil {
+		t.Fatalf("sync #3 err = %v, want nil", err3)
+	}
+	rt.mu.Lock()
+	commits := append([]string(nil), rt.commits...)
+	rt.mu.Unlock()
+	if len(commits) != 1 || commits[0] != hdr3.Commit {
+		t.Fatalf("applied commits = %v, want only sync #3 (%s)", commits, hdr3.Commit)
 	}
 }

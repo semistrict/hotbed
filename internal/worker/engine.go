@@ -555,10 +555,64 @@ type forkOutcome struct {
 	err    error
 }
 
+// ctxMutex is a zero-value-usable mutex whose LockContext respects ctx.Done().
+type ctxMutex struct {
+	mu     sync.Mutex
+	locked bool
+	wait   chan struct{}
+}
+
+func (m *ctxMutex) Lock() {
+	_ = m.LockContext(context.Background())
+}
+
+func (m *ctxMutex) LockContext(ctx context.Context) error {
+	for {
+		m.mu.Lock()
+		if !m.locked {
+			m.locked = true
+			m.mu.Unlock()
+			return nil
+		}
+		ch := m.wait
+		if ch == nil {
+			ch = make(chan struct{})
+			m.wait = ch
+		}
+		m.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (m *ctxMutex) Unlock() {
+	m.mu.Lock()
+	if !m.locked {
+		m.mu.Unlock()
+		panic("ctxMutex: unlock of unlocked mutex")
+	}
+	m.locked = false
+	if m.wait != nil {
+		close(m.wait)
+		m.wait = nil
+	}
+	m.mu.Unlock()
+}
+
 // workspace is a workspace and what only the worker needs about it.
 type workspace struct {
 	rec  *pb.WorkspaceRecord
-	sync sync.Mutex // serializes Sync and ReleaseWorkspace volume access
+	sync ctxMutex // serializes Sync and ReleaseWorkspace volume access
+	// syncRecvRepo, syncRecvCancel, and syncRecvGen (guarded by e.mu) track an
+	// in-flight Sync that is still receiving its bundle over the network (before
+	// any disk mutation or apply begins), so a newer Sync for the same repo can
+	// supersede an interrupted/stalled upload without waiting for it to finish.
+	syncRecvRepo   string
+	syncRecvCancel context.CancelCauseFunc
+	syncRecvGen    uint64
 	// vm is held shared while something other than a command uses the
 	// workspace's VM (a sync, a file read, a shell): retireVMs stops the VM
 	// only while it holds it exclusively.

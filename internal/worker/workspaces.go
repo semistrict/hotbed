@@ -872,6 +872,15 @@ func syncConflictError(wsID, sessionID string, ids []string) *api.Error {
 // Sync checks out a snapshot of an agent's worktree, carried by git
 // bundles (the repo's, and its submodules' where they changed), in the
 // workspace's checkout of its repo. One sync per workspace
+// errSyncSuperseded aborts an in-flight Sync still in its receive phase when a
+// newer Sync for the same workspace and repo arrives (for example after the
+// previous client was interrupted mid-upload).
+var errSyncSuperseded = errors.New("superseded by a newer sync")
+
+type abortableReader interface {
+	Abort(error)
+}
+
 // runs at a time.
 func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (_ *pb.SyncResponse, syncErr error) {
 	syncStart := time.Now()
@@ -947,8 +956,26 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		e.mu.Unlock()
 		break
 	}
+	// If an earlier Sync for the same repo is still receiving its bundle over
+	// the network (before any disk mutation or apply has started), supersede it
+	// so a stalled or interrupted upload never blocks the next sync on w.sync.
+	e.mu.Lock()
+	var supersededCancel context.CancelCauseFunc
+	if w.syncRecvCancel != nil && w.syncRecvRepo == h.Repo {
+		supersededCancel = w.syncRecvCancel
+		w.syncRecvCancel = nil
+		w.syncRecvRepo = ""
+	}
+	e.mu.Unlock()
+	if supersededCancel != nil {
+		slog.Info("superseding in-flight workspace sync upload", "workspace", h.WorkspaceId, "repo", h.Repo)
+		supersededCancel(errSyncSuperseded)
+	}
 	lockStart := time.Now()
-	w.sync.Lock()
+	if err := w.sync.LockContext(ctx); err != nil {
+		syncLockWait = time.Since(lockStart)
+		return nil, err
+	}
 	syncLockWait = time.Since(lockStart)
 	defer w.sync.Unlock()
 	e.mu.Lock()
@@ -992,17 +1019,57 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		return nil, &api.Error{Code: api.CodeConflict, Message: fmt.Sprintf("workspace %s's checkout of %s is not at tree %s: it needs a full sync", ws.Id, r.Repo, short(h.Tree)), Retryable: true}
 	}
 	maxBytes := e.maxSyncBundleBytes()
+	recvCtx, recvCancel := context.WithCancelCause(ctx)
+	defer recvCancel(nil)
+	tunnelAbort := tunnelStreamAbortOf(ctx)
+	abReader, _ := bundle.(abortableReader)
+	var recvGen uint64
+	startSyncReceive := func() {
+		e.mu.Lock()
+		w.syncRecvGen++
+		recvGen = w.syncRecvGen
+		w.syncRecvRepo = h.Repo
+		w.syncRecvCancel = func(cause error) {
+			recvCancel(cause)
+			if tunnelAbort != nil {
+				tunnelAbort(cause)
+			}
+			if abReader != nil {
+				abReader.Abort(cause)
+			}
+		}
+		e.mu.Unlock()
+	}
+	clearSyncReceive := func() {
+		e.mu.Lock()
+		if recvGen != 0 && w.syncRecvGen == recvGen {
+			w.syncRecvCancel = nil
+			w.syncRecvRepo = ""
+			recvGen = 0
+		}
+		e.mu.Unlock()
+	}
+	defer clearSyncReceive()
+	supersededErr := func(err error) error {
+		if errors.Is(context.Cause(recvCtx), errSyncSuperseded) || errors.Is(err, errSyncSuperseded) {
+			return api.Errorf(api.CodeConflict, "sync of %s/%s superseded by a newer sync", ws.Id, h.Repo).
+				WithSuggestion("if you intentionally ran parallel commands in the same session, pass --fork")
+		}
+		return err
+	}
 	if h.Tree != "" && h.Tree == r.Tree {
+		startSyncReceive()
 		receiveStart := time.Now()
 		src := bundle
 		if maxBytes < math.MaxInt64 {
 			src = io.LimitReader(bundle, maxBytes+1)
 		}
 		n, err := io.Copy(io.Discard, src)
+		clearSyncReceive()
 		receiveDur = time.Since(receiveStart)
 		total = n
 		if err != nil {
-			return nil, err
+			return nil, supersededErr(err)
 		}
 		if n > maxBytes {
 			return nil, api.Errorf(api.CodeInvalidArgs, "sync bundle exceeds maximum size of %d bytes", maxBytes)
@@ -1059,13 +1126,16 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	// the worker's tunnel receive queue while capture uploads to R2.
 	// The stream holds each submodule's bundle, its size given, then the
 	// repo's own to the end. Enforce the total byte cap across all bundles.
+	startSyncReceive()
 	receiveStart := time.Now()
 	var subs []gitops.SubCheckout
 	for _, sm := range h.Submodules {
 		if sm.BundleBytes < 0 {
+			clearSyncReceive()
 			return nil, api.Errorf(api.CodeInvalidArgs, "submodule %s has negative bundle size %d", sm.Path, sm.BundleBytes)
 		}
 		if sm.BundleBytes > maxBytes-total {
+			clearSyncReceive()
 			return nil, api.Errorf(api.CodeInvalidArgs, "sync bundle exceeds maximum size of %d bytes", maxBytes)
 		}
 		f, n, err := e.receiveBundle(ws.Id, io.LimitReader(bundle, sm.BundleBytes), sm.BundleBytes)
@@ -1076,19 +1146,21 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 			err = fmt.Errorf("stream ended %d bytes into submodule %s's %d", n, sm.Path, sm.BundleBytes)
 		}
 		if err != nil {
+			clearSyncReceive()
 			receiveDur = time.Since(receiveStart)
-			return nil, err
+			return nil, supersededErr(err)
 		}
 		total += n
 		subs = append(subs, gitops.SubCheckout{Path: sm.Path, Commit: sm.Commit, Bundle: f})
 	}
 	f, n, err := e.receiveBundle(ws.Id, bundle, maxBytes-total)
+	clearSyncReceive()
 	receiveDur = time.Since(receiveStart)
 	if f != "" {
 		defer os.Remove(f)
 	}
 	if err != nil {
-		return nil, err
+		return nil, supersededErr(err)
 	}
 	total += n
 	if n > 0 {

@@ -949,6 +949,18 @@ func servePipe(ctx context.Context, pipes pipeOpener, r tunnelDownMessage, in *t
 	send(tunnelUpMessage{Type: "pipe_close", ID: r.ID, Message: closeReason})
 }
 
+type tunnelStreamAbortKey struct{}
+
+// tunnelStreamAbortOf returns a callback that aborts the incoming request
+// stream of a client-streaming tunnel RPC (e.g. WorkspaceService/Sync) without
+// canceling the outer RPC response context, allowing the handler to unblock
+// stream.Receive() and return a typed error (such as CodeConflict when
+// superseded by a newer sync).
+func tunnelStreamAbortOf(ctx context.Context) func(error) {
+	fn, _ := ctx.Value(tunnelStreamAbortKey{}).(func(error))
+	return fn
+}
+
 // dispatchTunnelClientStream serves a client-streaming call (Sync), its
 // request messages arriving on reqs until EOF, and sends its one response
 // message, or its error.
@@ -985,7 +997,13 @@ func dispatchTunnelClientStream(
 			}
 		}
 	}()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://tunnel.local"+procedure, body)
+	reqCtx := context.WithValue(ctx, tunnelStreamAbortKey{}, func(cause error) {
+		if cause == nil {
+			cause = context.Canceled
+		}
+		reqs.abort(cause)
+	})
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://tunnel.local"+procedure, body)
 	if err != nil {
 		_ = body.CloseWithError(err)
 		reqs.abort(err)

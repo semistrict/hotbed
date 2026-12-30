@@ -791,4 +791,97 @@ describe("TunnelFrameDecoder, ByteChunkQueue, and malformed base64 resilience", 
 		).not.toThrow();
 		expect(closedReason).toContain("invalid base64");
 	});
+
+	it("ControllerDO.cancelHttpRequest aborts an in-flight client-stream Sync and sends rpc_cancel to the worker", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const clients = ownerClients();
+		const project = `cancel-sync-${Date.now()}`;
+		await clients.cluster.addProject({ name: project, repos: [] });
+
+		let resolveSawReq!: () => void;
+		let resolveSawCancel!: () => void;
+		const sawReq = new Promise<void>((resolve) => {
+			resolveSawReq = resolve;
+		});
+		const sawCancel = new Promise<void>((resolve) => {
+			resolveSawCancel = resolve;
+		});
+		let cancelledId = "";
+		let syncRpcId = "";
+
+		const w1 = await joinAndConnectWorker(`cancel-sync-${Date.now()}`, (msg, send) => {
+			if (msg.type === "rpc_req") {
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/CreateWorkspace") {
+					const req = fromBinary(CreateWorkspaceRequestSchema, decodeBase64(msg.body));
+					const ws = create(WorkspaceSchema, {
+						id: req.id,
+						project,
+						nodeId: w1.nodeId,
+						sessionId: req.sessionId,
+						runtime: "vm",
+						state: WorkspaceState.IDLE,
+					});
+					send({
+						type: "rpc_msg",
+						id: msg.id,
+						body: encodeBase64(toBinary(WorkspaceSchema, ws)),
+					});
+					send({ type: "rpc_end", id: msg.id });
+				} else if (msg.procedure === "/hotbed.v1.WorkspaceService/Sync") {
+					// Hold the Sync RPC open on the worker until rpc_cancel arrives.
+					syncRpcId = msg.id;
+					resolveSawReq();
+				}
+			} else if (msg.type === "rpc_cancel") {
+				cancelledId = msg.id;
+				resolveSawCancel();
+			}
+		});
+		try {
+			const sess = await clients.sessions.startSession({ project, agent: "dockyard" });
+			const ws = await clients.workspaces.createWorkspace({
+				sessionId: sess.id,
+				placement: { runtime: "vm", arch: "amd64" },
+			});
+
+			const headerBytes = toBinary(
+				SyncRequestSchema,
+				create(SyncRequestSchema, {
+					msg: {
+						case: "header",
+						value: create(SyncHeaderSchema, { workspaceId: ws.id, repo: "app", tree: "t1" }),
+					},
+				}),
+			);
+			const framed = new Uint8Array(5 + headerBytes.byteLength);
+			new DataView(framed.buffer).setUint32(1, headerBytes.byteLength, false);
+			framed.set(headerBytes, 5);
+
+			const ctrlStub = testEnv.CONTROLLER.getByName("default");
+			const cancelId = `cancel-sync-${Date.now()}`;
+			const req = new Request("https://controller.test/hotbed.v1.WorkspaceService/Sync", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${OWNER_TOKEN}`,
+					"Content-Type": "application/connect+proto",
+					"Connect-Protocol-Version": "1",
+				},
+				body: framed,
+			});
+			const syncPromise = ctrlStub.handleHttpRequest(req, cancelId);
+			await sawReq;
+			expect(syncRpcId).not.toBe("");
+
+			await ctrlStub.cancelHttpRequest(cancelId);
+			await sawCancel;
+			expect(cancelledId).toBe(syncRpcId);
+
+			const res = await syncPromise;
+			// Connect client-stream returns HTTP 200 with an error JSON frame or non-2xx on cancel.
+			const bodyText = await res.text();
+			expect(bodyText.includes("canceled") || !res.ok).toBe(true);
+		} finally {
+			await closeSocket(w1.ws);
+		}
+	});
 });

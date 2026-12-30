@@ -207,6 +207,7 @@ export interface ConnectFetchDispatcher {
 		caller: CallerIdentity,
 		buildNumber: number,
 		canonicalOrigin?: string,
+		signal?: AbortSignal,
 	): Promise<Response>;
 }
 
@@ -235,6 +236,7 @@ export function createConnectFetchDispatcher(
 			caller: CallerIdentity,
 			buildNumber: number,
 			canonicalOrigin = "",
+			signal?: AbortSignal,
 		): Promise<Response> {
 			const url = new URL(req.url);
 			const handler = byPath.get(url.pathname);
@@ -242,6 +244,9 @@ export function createConnectFetchDispatcher(
 				return new Response("Not Found", { status: 404 });
 			}
 			const uReq = universalServerRequestFromFetch(req, { httpVersion: "2.0" });
+			if (signal) {
+				uReq.signal = signal;
+			}
 			uReq.contextValues = createContextValues()
 				.set(CALLER_KEY, caller)
 				.set(ORIGIN_KEY, canonicalOrigin || url.origin);

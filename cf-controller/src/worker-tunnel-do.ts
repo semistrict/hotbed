@@ -656,11 +656,26 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		const beforeConnId = this.presence.connIdOf?.(nodeId);
 		const iterator = reqs[Symbol.asyncIterator]();
 		let reqStreamErr: unknown = null;
+		const closeIterator = () => {
+			if (typeof iterator.return === "function") {
+				try {
+					void Promise.resolve(iterator.return()).catch(() => {});
+				} catch {
+					// ignore
+				}
+			}
+		};
 		const reqStream = new ReadableStream<Uint8Array>({
 			async pull(controller) {
+				if (signal?.aborted) {
+					closeIterator();
+					controller.close();
+					return;
+				}
 				try {
 					const next = await iterator.next();
-					if (next.done) {
+					if (next.done || signal?.aborted) {
+						if (signal?.aborted) closeIterator();
 						controller.close();
 						return;
 					}
@@ -671,13 +686,7 @@ export class WorkerTunnelClient implements WorkerTunnel {
 				}
 			},
 			async cancel() {
-				if (typeof iterator.return === "function") {
-					try {
-						await iterator.return();
-					} catch {
-						// ignore
-					}
-				}
+				closeIterator();
 			},
 		});
 
@@ -697,6 +706,7 @@ export class WorkerTunnelClient implements WorkerTunnel {
 				res = await new Promise<TunnelRpcUnaryResult>((resolve, reject) => {
 					const onAbort = () => {
 						this.fireCancel(nodeId, id);
+						closeIterator();
 						void reqStream.cancel().catch(() => {});
 						reject(abortError(host, procedure, signal));
 					};

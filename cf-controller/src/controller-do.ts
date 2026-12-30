@@ -309,6 +309,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private cachedPublicOrigin: string | null = null;
 	private scheduledAlarmAt: number | null = null;
 	private ensureAlarmInFlight: Promise<void> | null = null;
+	/** In-flight RPC AbortControllers keyed by edge cancelId (propagating client disconnect across Workers RPC). */
+	private readonly inflightRequests = new Map<string, AbortController>();
 	/** What /__test/* set: kept across initRuntime. */
 	private readonly test = new TestOverrides();
 
@@ -1564,7 +1566,15 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	}
 
-	async handleHttpRequest(request: Request): Promise<Response> {
+	/** Aborts an in-flight handleHttpRequest call whose edge HTTP client disconnected. */
+	cancelHttpRequest(cancelId: string): void {
+		const ac = this.inflightRequests.get(cancelId);
+		if (!ac) return;
+		this.inflightRequests.delete(cancelId);
+		ac.abort(new Error("client disconnected"));
+	}
+
+	async handleHttpRequest(request: Request, cancelId?: string): Promise<Response> {
 		const url = new URL(request.url);
 		const pathname = url.pathname;
 
@@ -1710,78 +1720,90 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 		// ConnectRPC endpoints (/hotbed.v1.<Service>/<Method>)
 		if (this.dispatcher.hasPath(pathname)) {
-			let caller: CallerIdentity;
+			let reqAC: AbortController | undefined;
+			if (cancelId) {
+				reqAC = new AbortController();
+				this.inflightRequests.set(cancelId, reqAC);
+			}
 			try {
-				caller = await this.authRequest(request, {
-					allowJoinToken: JOIN_TOKEN_PATHS.has(pathname),
-				});
-			} catch (err) {
-				return connectErrorResponse(err, {
-					"Hotbed-Build": String(this.builds.currentBuildNumber()),
-				});
-			}
-			const bouncerOrigin =
-				(request.headers.get(INTERNAL_ORIGIN_HEADER) ?? "").trim() ||
-				canonicalBouncerOrigin(this.env);
-			const origin = bouncerOrigin || url.origin;
-			if (!this.cachedPublicOrigin) {
-				this.cachedPublicOrigin = this.store.meta.get("public_origin") ?? "";
-			}
-			const curOrigin = this.cachedPublicOrigin;
-			const isWorkersDev = !bouncerOrigin && url.hostname.endsWith(".workers.dev");
-			if (
-				(bouncerOrigin ||
-					((url.protocol === "https:" || url.protocol === "http:") &&
-						!url.hostname.endsWith(".internal"))) &&
-				curOrigin !== origin &&
-				!(isWorkersDev && curOrigin !== "" && !curOrigin.endsWith(".workers.dev"))
-			) {
-				this.store.meta.set("public_origin", origin);
-				this.cachedPublicOrigin = origin;
-			}
-			const rpcStart = Date.now();
-			const tunnel = this.tunnel;
-			const rpcPromise = this.dispatcher.handle(
-				request,
-				caller,
-				this.builds.currentBuildNumber(),
-				bouncerOrigin,
-			);
-			let res: Response;
-			if (tunnel instanceof MortalTunnelClient) {
-				rpcPromise.catch(() => {});
-				const out = await Promise.race([rpcPromise, tunnel.killed.then(() => null)]);
-				if (out === null) {
-					// Match a real Cloudflare Durable Object deploy/eviction reset so
-					// index.ts maps it to retryable CONTROLLER_UNREACHABLE instead of
-					// workerd failing the hanging MortalTunnelClient promise with a bare 500.
-					throw Object.assign(
-						new Error("Durable Object reset because its runtime was restarted."),
-						{ retryable: true },
+				let caller: CallerIdentity;
+				try {
+					caller = await this.authRequest(request, {
+						allowJoinToken: JOIN_TOKEN_PATHS.has(pathname),
+					});
+				} catch (err) {
+					return connectErrorResponse(err, {
+						"Hotbed-Build": String(this.builds.currentBuildNumber()),
+					});
+				}
+				const bouncerOrigin =
+					(request.headers.get(INTERNAL_ORIGIN_HEADER) ?? "").trim() ||
+					canonicalBouncerOrigin(this.env);
+				const origin = bouncerOrigin || url.origin;
+				if (!this.cachedPublicOrigin) {
+					this.cachedPublicOrigin = this.store.meta.get("public_origin") ?? "";
+				}
+				const curOrigin = this.cachedPublicOrigin;
+				const isWorkersDev = !bouncerOrigin && url.hostname.endsWith(".workers.dev");
+				if (
+					(bouncerOrigin ||
+						((url.protocol === "https:" || url.protocol === "http:") &&
+							!url.hostname.endsWith(".internal"))) &&
+					curOrigin !== origin &&
+					!(isWorkersDev && curOrigin !== "" && !curOrigin.endsWith(".workers.dev"))
+				) {
+					this.store.meta.set("public_origin", origin);
+					this.cachedPublicOrigin = origin;
+				}
+				const rpcStart = Date.now();
+				const tunnel = this.tunnel;
+				const rpcPromise = this.dispatcher.handle(
+					request,
+					caller,
+					this.builds.currentBuildNumber(),
+					bouncerOrigin,
+					reqAC?.signal,
+				);
+				let res: Response;
+				if (tunnel instanceof MortalTunnelClient) {
+					rpcPromise.catch(() => {});
+					const out = await Promise.race([rpcPromise, tunnel.killed.then(() => null)]);
+					if (out === null) {
+						// Match a real Cloudflare Durable Object deploy/eviction reset so
+						// index.ts maps it to retryable CONTROLLER_UNREACHABLE instead of
+						// workerd failing the hanging MortalTunnelClient promise with a bare 500.
+						throw Object.assign(
+							new Error("Durable Object reset because its runtime was restarted."),
+							{ retryable: true },
+						);
+					}
+					res = out;
+				} else {
+					res = await rpcPromise;
+				}
+				const rpcMs = Date.now() - rpcStart;
+				if (rpcMs >= SLOW_CONTROLLER_RPC_MS && !SLOW_RPC_EXEMPT_PATHS.has(pathname)) {
+					this.store.daemonLogs.log(
+						DaemonLogLevel.WARN,
+						"slow controller RPC",
+						{
+							path: pathname,
+							durationMs: rpcMs,
+							status: res.status,
+							caller: caller.hostname || caller.userId || caller.role,
+						},
+						this.ctrl.now(),
 					);
 				}
-				res = out;
-			} else {
-				res = await rpcPromise;
+				if (request.method === "POST") {
+					this.ctx.waitUntil(this.ensureAlarm());
+				}
+				return res;
+			} finally {
+				if (cancelId) {
+					this.inflightRequests.delete(cancelId);
+				}
 			}
-			const rpcMs = Date.now() - rpcStart;
-			if (rpcMs >= SLOW_CONTROLLER_RPC_MS && !SLOW_RPC_EXEMPT_PATHS.has(pathname)) {
-				this.store.daemonLogs.log(
-					DaemonLogLevel.WARN,
-					"slow controller RPC",
-					{
-						path: pathname,
-						durationMs: rpcMs,
-						status: res.status,
-						caller: caller.hostname || caller.userId || caller.role,
-					},
-					this.ctrl.now(),
-				);
-			}
-			if (request.method === "POST") {
-				this.ctx.waitUntil(this.ensureAlarm());
-			}
-			return res;
 		}
 
 		return new Response("Not Found", { status: 404 });
