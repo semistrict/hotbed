@@ -3320,16 +3320,21 @@ export function createWorkspaceService(
 			// Transparently chunk payloads larger than 512 KiB so every tunnel
 			// WebSocket frame stays well below Cloudflare DO's 1 MiB limit.
 			let lastResp = create(PutFileResponseSchema, { path: req.path, sizeBytes: 0n });
+			const baseOffset = req.offset;
 			for (let offset = 0; offset < req.data.byteLength; offset += PUT_FILE_CHUNK_BYTES) {
 				const end = Math.min(offset + PUT_FILE_CHUNK_BYTES, req.data.byteLength);
+				const isFirst = offset === 0;
+				const isLast = end >= req.data.byteLength;
 				lastResp = await put(
 					create(PutFileRequestSchema, {
 						workspaceId: req.workspaceId,
 						path: req.path,
 						data: req.data.subarray(offset, end),
 						mode: req.mode,
-						mkdirParents: offset === 0 ? req.mkdirParents : false,
-						append: offset === 0 ? req.append : true,
+						mkdirParents: isFirst ? req.mkdirParents : false,
+						append: baseOffset === undefined ? (isFirst ? req.append : true) : false,
+						offset: baseOffset !== undefined ? baseOffset + BigInt(offset) : undefined,
+						renameTo: isLast ? req.renameTo : "",
 					}),
 				);
 			}

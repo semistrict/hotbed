@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"connectrpc.com/connect/v2"
+
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 )
@@ -95,5 +97,28 @@ func TestControllerAddr(t *testing.T) {
 	}
 	if _, err := ControllerAddr("ubu1/path"); err == nil {
 		t.Error("ControllerAddr accepted a host with a path")
+	}
+}
+
+func TestFromConnectClassifiesHTTP2StreamResetRetryable(t *testing.T) {
+	for _, msg := range []string{
+		"stream error: stream ID 3; PROTOCOL_ERROR; received from peer",
+		"stream error: stream ID 7; INTERNAL_ERROR; received from peer",
+		"http2: client connection lost",
+		"read tcp 1.2.3.4:1234->5.6.7.8:443: use of closed network connection",
+	} {
+		err := connect.NewError(connect.CodeInternal, msg)
+		got := FromConnect(err)
+		if got.Code != CodeControllerUnreachable || !got.Retryable {
+			t.Errorf("FromConnect(%q) = {Code:%s Retryable:%t}, want retryable %s", msg, got.Code, got.Retryable, CodeControllerUnreachable)
+		}
+	}
+
+	// Structured application ErrorInfo mentioning "stream error" must NOT be
+	// reclassified as a transport disconnect.
+	appErr := ToConnect(Errorf(CodeInternal, "application failed: stream error: bad input"))
+	got := FromConnect(appErr)
+	if got.Code != CodeInternal || got.Retryable {
+		t.Errorf("FromConnect(app ErrorInfo) = {Code:%s Retryable:%t}, want non-retryable %s", got.Code, got.Retryable, CodeInternal)
 	}
 }

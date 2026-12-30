@@ -1849,14 +1849,37 @@ func (e *Engine) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFi
 	if err != nil {
 		return nil, err
 	}
+	if req.GetAppend() && req.Offset != nil {
+		return nil, api.Errorf(api.CodeInvalidArgs, "cannot set both append and offset")
+	}
+	if req.Offset != nil && req.GetOffset() < 0 {
+		return nil, api.Errorf(api.CodeInvalidArgs, "offset must be non-negative")
+	}
+	if req.GetRenameTo() != "" && req.Offset == nil {
+		return nil, api.Errorf(api.CodeInvalidArgs, "rename_to requires offset")
+	}
+	var renameAbs string
+	if req.GetRenameTo() != "" {
+		renameAbs, err = resolveWorkspaceFilePath(req.GetRenameTo())
+		if err != nil {
+			return nil, err
+		}
+		if path.Dir(renameAbs) != path.Dir(absPath) {
+			return nil, api.Errorf(api.CodeInvalidArgs, "rename_to %q must share directory with %q", renameAbs, absPath)
+		}
+	}
 	volPath, err := e.liveWorkspaceForFileOp(req.GetWorkspaceId())
 	if err != nil {
 		return nil, err
 	}
 	if e.usesRuntime(req.GetWorkspaceId()) {
-		return e.putFileViaRuntime(ctx, req.GetWorkspaceId(), absPath, req)
+		return e.putFileViaRuntime(ctx, req.GetWorkspaceId(), absPath, renameAbs, req)
 	}
 	rootPath, rel := volPath, filearchive.RootRelative(absPath)
+	var renameRel string
+	if renameAbs != "" {
+		renameRel = filearchive.RootRelative(renameAbs)
+	}
 	if e.isNativeHostWorkspace(req.GetWorkspaceId()) {
 		rootPath = e.nativeHostWorkspaceDir(req.GetWorkspaceId())
 		rel, err = nativeHostRelPath(absPath)
@@ -1865,6 +1888,15 @@ func (e *Engine) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFi
 		}
 		if rel == "." {
 			return nil, api.Errorf(api.CodeInvalidArgs, "refusing to modify workspace root %s", WorkPath)
+		}
+		if renameAbs != "" {
+			renameRel, err = nativeHostRelPath(renameAbs)
+			if err != nil {
+				return nil, err
+			}
+			if renameRel == "." {
+				return nil, api.Errorf(api.CodeInvalidArgs, "refusing to modify workspace root %s", WorkPath)
+			}
 		}
 	}
 	root, err := os.OpenRoot(rootPath)
@@ -1881,6 +1913,92 @@ func (e *Engine) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFi
 		if err := root.MkdirAll(parent, 0o755); err != nil {
 			return nil, api.Errorf(api.CodeInvalidArgs, "mkdir %s: %v", path.Dir(absPath), err)
 		}
+	}
+	if req.Offset != nil {
+		off := req.GetOffset()
+		var finalSize int64
+		if off == 0 {
+			f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil, api.Errorf(api.CodeNotFound, "%s: %v", absPath, err)
+				}
+				return nil, api.Errorf(api.CodeInvalidArgs, "open %s: %v", absPath, err)
+			}
+			_, werr := f.Write(req.GetData())
+			cerr := f.Close()
+			if werr != nil {
+				return nil, fmt.Errorf("write %s: %w", absPath, werr)
+			}
+			if cerr != nil {
+				return nil, fmt.Errorf("close %s: %w", absPath, cerr)
+			}
+			if err := root.Chmod(rel, mode); err != nil {
+				return nil, fmt.Errorf("chmod %s: %w", absPath, err)
+			}
+			if e.cred != nil {
+				_ = root.Chown(rel, int(e.cred.Uid), int(e.cred.Gid))
+			}
+			finalSize = int64(len(req.GetData()))
+		} else {
+			f, err := root.OpenFile(rel, os.O_WRONLY, 0)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil, api.Errorf(api.CodeNotFound, "%s: %v", absPath, err)
+				}
+				return nil, api.Errorf(api.CodeInvalidArgs, "open %s: %v", absPath, err)
+			}
+			info, serr := f.Stat()
+			if serr != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("stat %s: %w", absPath, serr)
+			}
+			if len(req.GetData()) == 0 && renameRel != "" {
+				cerr := f.Close()
+				if cerr != nil {
+					return nil, fmt.Errorf("close %s: %w", absPath, cerr)
+				}
+				if info.Size() != off {
+					return nil, api.Errorf(api.CodeConflict, "staged file %s has %d bytes, expected %d before commit", absPath, info.Size(), off)
+				}
+				finalSize = info.Size()
+			} else {
+				if info.Size() < off {
+					_ = f.Close()
+					return nil, api.Errorf(api.CodeConflict, "file %s has %d bytes, cannot write at offset %d", absPath, info.Size(), off)
+				}
+				_, werr := f.WriteAt(req.GetData(), off)
+				wantSize := off + int64(len(req.GetData()))
+				var terr error
+				if werr == nil {
+					terr = f.Truncate(wantSize)
+				}
+				cerr := f.Close()
+				if werr != nil {
+					return nil, fmt.Errorf("write %s: %w", absPath, werr)
+				}
+				if terr != nil {
+					return nil, fmt.Errorf("truncate %s: %w", absPath, terr)
+				}
+				if cerr != nil {
+					return nil, fmt.Errorf("close %s: %w", absPath, cerr)
+				}
+				finalSize = wantSize
+			}
+		}
+		if renameRel != "" {
+			if err := root.Chmod(rel, mode); err != nil {
+				return nil, fmt.Errorf("chmod %s: %w", absPath, err)
+			}
+			if e.cred != nil {
+				_ = root.Chown(rel, int(e.cred.Uid), int(e.cred.Gid))
+			}
+			if err := root.Rename(rel, renameRel); err != nil {
+				return nil, api.Errorf(api.CodeInvalidArgs, "replace %s: %v", renameAbs, err)
+			}
+			return &pb.PutFileResponse{Path: renameAbs, SizeBytes: finalSize, SupportsStagedPut: true}, nil
+		}
+		return &pb.PutFileResponse{Path: absPath, SizeBytes: finalSize, SupportsStagedPut: true}, nil
 	}
 	if req.GetAppend() {
 		f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_APPEND, mode)
@@ -1905,7 +2023,7 @@ func (e *Engine) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFi
 		if err != nil {
 			return nil, fmt.Errorf("stat %s: %w", absPath, err)
 		}
-		return &pb.PutFileResponse{Path: absPath, SizeBytes: info.Size()}, nil
+		return &pb.PutFileResponse{Path: absPath, SizeBytes: info.Size(), SupportsStagedPut: true}, nil
 	}
 	tmpName := ".hotbed-put-" + randomHex(8) + ".tmp"
 	tmpRel := tmpName
@@ -1942,7 +2060,7 @@ func (e *Engine) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFi
 		return nil, api.Errorf(api.CodeInvalidArgs, "replace %s: %v", absPath, err)
 	}
 	cleanupTmp = false
-	return &pb.PutFileResponse{Path: absPath, SizeBytes: int64(len(req.GetData()))}, nil
+	return &pb.PutFileResponse{Path: absPath, SizeBytes: int64(len(req.GetData())), SupportsStagedPut: true}, nil
 }
 
 // DeleteFile removes a file or (when recursive is true) directory inside a

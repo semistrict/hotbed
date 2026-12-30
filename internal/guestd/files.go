@@ -418,8 +418,31 @@ func (s *Server) PutFile(_ context.Context, req *guestdv1.PutFileRequest) (*gues
 	if len(req.GetData()) > maxPutFileBytes {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("file exceeds maximum size of %d bytes", maxPutFileBytes))
 	}
+	if req.GetAppend() && req.Offset != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, "cannot set both append and offset")
+	}
+	if req.Offset != nil && req.GetOffset() < 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, "offset must be non-negative")
+	}
+	if req.GetRenameTo() != "" && req.Offset == nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, "rename_to requires offset")
+	}
 	target := s.resolveWorkDir(clean)
 	dir := filepath.Dir(target)
+	var cleanRename, renameTarget string
+	if rawRename := req.GetRenameTo(); rawRename != "" {
+		if !filepath.IsAbs(rawRename) {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("guest rename_to %q is not absolute", rawRename))
+		}
+		cleanRename = filepath.Clean(rawRename)
+		if cleanRename == "/" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, "cannot rename to /")
+		}
+		renameTarget = s.resolveWorkDir(cleanRename)
+		if filepath.Dir(renameTarget) != dir {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("rename_to %q must share directory with %q", cleanRename, clean))
+		}
+	}
 	uid, gid := s.resolveIdentity("", int(req.GetUid()), int(req.GetGid()))
 	chown := os.Geteuid() == 0 && (uid > 0 || gid > 0)
 
@@ -445,6 +468,78 @@ func (s *Server) PutFile(_ context.Context, req *guestdv1.PutFileRequest) (*gues
 		mode = 0o644
 	}
 
+	if req.Offset != nil {
+		off := req.GetOffset()
+		var finalSize int64
+		if off == 0 {
+			f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+			if err != nil {
+				return nil, mapFileErr("open", clean, err)
+			}
+			_, werr := f.Write(req.GetData())
+			if werr == nil {
+				_ = f.Chmod(mode)
+				if chown {
+					_ = f.Chown(uid, gid)
+				}
+			}
+			cerr := f.Close()
+			if err := errors.Join(werr, cerr); err != nil {
+				return nil, mapFileErr("write", clean, err)
+			}
+			finalSize = int64(len(req.GetData()))
+		} else {
+			f, err := os.OpenFile(target, os.O_WRONLY, 0)
+			if err != nil {
+				return nil, mapFileErr("open", clean, err)
+			}
+			fi, serr := f.Stat()
+			if serr != nil {
+				_ = f.Close()
+				return nil, mapFileErr("stat", clean, serr)
+			}
+			if len(req.GetData()) == 0 && cleanRename != "" {
+				cerr := f.Close()
+				if cerr != nil {
+					return nil, mapFileErr("close", clean, cerr)
+				}
+				if fi.Size() != off {
+					return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Sprintf("staged file %s has %d bytes, expected %d before commit", clean, fi.Size(), off))
+				}
+				finalSize = fi.Size()
+			} else {
+				if fi.Size() < off {
+					_ = f.Close()
+					return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Sprintf("file %s has %d bytes, cannot write at offset %d", clean, fi.Size(), off))
+				}
+				_, werr := f.WriteAt(req.GetData(), off)
+				wantSize := off + int64(len(req.GetData()))
+				var terr error
+				if werr == nil {
+					terr = f.Truncate(wantSize)
+				}
+				cerr := f.Close()
+				if err := errors.Join(werr, terr, cerr); err != nil {
+					return nil, mapFileErr("write", clean, err)
+				}
+				finalSize = wantSize
+			}
+		}
+		if cleanRename != "" {
+			if err := os.Chmod(target, mode); err != nil {
+				return nil, mapFileErr("chmod", clean, err)
+			}
+			if chown {
+				_ = os.Chown(target, uid, gid)
+			}
+			if err := os.Rename(target, renameTarget); err != nil {
+				return nil, mapFileErr("rename", cleanRename, err)
+			}
+			return &guestdv1.PutFileResponse{Path: cleanRename, SizeBytes: finalSize, SupportsStagedPut: true}, nil
+		}
+		return &guestdv1.PutFileResponse{Path: clean, SizeBytes: finalSize, SupportsStagedPut: true}, nil
+	}
+
 	if req.GetAppend() {
 		_, statErr := os.Lstat(target)
 		existed := statErr == nil
@@ -468,7 +563,7 @@ func (s *Server) PutFile(_ context.Context, req *guestdv1.PutFileRequest) (*gues
 		if serr == nil {
 			size = fi.Size()
 		}
-		return &guestdv1.PutFileResponse{Path: clean, SizeBytes: size}, nil
+		return &guestdv1.PutFileResponse{Path: clean, SizeBytes: size, SupportsStagedPut: true}, nil
 	}
 
 	tmp, err := os.CreateTemp(dir, ".hotbed-put-*")
@@ -500,7 +595,7 @@ func (s *Server) PutFile(_ context.Context, req *guestdv1.PutFileRequest) (*gues
 		return nil, mapFileErr("rename", clean, err)
 	}
 	cleanupTmp = false
-	return &guestdv1.PutFileResponse{Path: clean, SizeBytes: int64(len(req.GetData()))}, nil
+	return &guestdv1.PutFileResponse{Path: clean, SizeBytes: int64(len(req.GetData())), SupportsStagedPut: true}, nil
 }
 
 // DeleteFile removes a file or directory at an absolute guest path.

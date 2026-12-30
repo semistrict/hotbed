@@ -415,11 +415,17 @@ func (g *GuestRuntime) PutFile(ctx context.Context, wsID string, spec PutFileSpe
 		Append:       spec.Append,
 		Uid:          int32(spec.UID),
 		Gid:          int32(spec.GID),
+		Offset:       spec.Offset,
+		RenameTo:     spec.RenameTo,
 	})
 	if err != nil {
 		return nil, mapGuestError(ctx, wsID, "writing file", err)
 	}
-	return &pb.PutFileResponse{Path: resp.GetPath(), SizeBytes: resp.GetSizeBytes()}, nil
+	return &pb.PutFileResponse{
+		Path:              resp.GetPath(),
+		SizeBytes:         resp.GetSizeBytes(),
+		SupportsStagedPut: resp.GetSupportsStagedPut(),
+	}, nil
 }
 
 func (g *GuestRuntime) DeleteFile(ctx context.Context, wsID, path string, recursive, force bool) (*pb.DeleteFileResponse, error) {

@@ -1894,8 +1894,14 @@ type PutFileRequest struct {
 	// Append data to an existing file instead of atomically replacing it.
 	Append bool `protobuf:"varint,5,opt,name=append,proto3" json:"append,omitempty"`
 	// Owner UID/GID for newly created files and parent directories (0 leaves root/default).
-	Uid           int32 `protobuf:"varint,6,opt,name=uid,proto3" json:"uid,omitempty"`
-	Gid           int32 `protobuf:"varint,7,opt,name=gid,proto3" json:"gid,omitempty"`
+	Uid int32 `protobuf:"varint,6,opt,name=uid,proto3" json:"uid,omitempty"`
+	Gid int32 `protobuf:"varint,7,opt,name=gid,proto3" json:"gid,omitempty"`
+	// Write data at this exact byte offset and truncate to offset + len(data)
+	// (idempotent chunk write; mutually exclusive with append).
+	Offset *int64 `protobuf:"varint,8,opt,name=offset,proto3,oneof" json:"offset,omitempty"`
+	// Final absolute destination path (same directory as path) to atomically
+	// rename path to after writing this chunk and applying mode. Requires offset.
+	RenameTo      string `protobuf:"bytes,9,opt,name=rename_to,json=renameTo,proto3" json:"rename_to,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1979,12 +1985,28 @@ func (x *PutFileRequest) GetGid() int32 {
 	return 0
 }
 
+func (x *PutFileRequest) GetOffset() int64 {
+	if x != nil && x.Offset != nil {
+		return *x.Offset
+	}
+	return 0
+}
+
+func (x *PutFileRequest) GetRenameTo() string {
+	if x != nil {
+		return x.RenameTo
+	}
+	return ""
+}
+
 type PutFileResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
-	SizeBytes     int64                  `protobuf:"varint,2,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Path      string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	SizeBytes int64                  `protobuf:"varint,2,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	// True when guestd honors offset writes and rename_to commits.
+	SupportsStagedPut bool `protobuf:"varint,3,opt,name=supports_staged_put,json=supportsStagedPut,proto3" json:"supports_staged_put,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *PutFileResponse) Reset() {
@@ -2029,6 +2051,13 @@ func (x *PutFileResponse) GetSizeBytes() int64 {
 		return x.SizeBytes
 	}
 	return 0
+}
+
+func (x *PutFileResponse) GetSupportsStagedPut() bool {
+	if x != nil {
+		return x.SupportsStagedPut
+	}
+	return false
 }
 
 type DeleteFileRequest struct {
@@ -2933,7 +2962,7 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x05paths\x18\x01 \x03(\tR\x05paths\"B\n" +
 	"\x16PullRepoChangesRequest\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x14\n" +
-	"\x05paths\x18\x02 \x03(\tR\x05paths\"\xad\x01\n" +
+	"\x05paths\x18\x02 \x03(\tR\x05paths\"\xf2\x01\n" +
 	"\x0ePutFileRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04data\x18\x02 \x01(\fR\x04data\x12\x12\n" +
@@ -2941,11 +2970,15 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\rmkdir_parents\x18\x04 \x01(\bR\fmkdirParents\x12\x16\n" +
 	"\x06append\x18\x05 \x01(\bR\x06append\x12\x10\n" +
 	"\x03uid\x18\x06 \x01(\x05R\x03uid\x12\x10\n" +
-	"\x03gid\x18\a \x01(\x05R\x03gid\"D\n" +
+	"\x03gid\x18\a \x01(\x05R\x03gid\x12\x1b\n" +
+	"\x06offset\x18\b \x01(\x03H\x00R\x06offset\x88\x01\x01\x12\x1b\n" +
+	"\trename_to\x18\t \x01(\tR\brenameToB\t\n" +
+	"\a_offset\"t\n" +
 	"\x0fPutFileResponse\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1d\n" +
 	"\n" +
-	"size_bytes\x18\x02 \x01(\x03R\tsizeBytes\"[\n" +
+	"size_bytes\x18\x02 \x01(\x03R\tsizeBytes\x12.\n" +
+	"\x13supports_staged_put\x18\x03 \x01(\bR\x11supportsStagedPut\"[\n" +
 	"\x11DeleteFileRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1c\n" +
 	"\trecursive\x18\x02 \x01(\bR\trecursive\x12\x14\n" +
@@ -3178,6 +3211,7 @@ func file_guestd_v1_guestd_proto_init() {
 		(*SyncRequest_Header)(nil),
 		(*SyncRequest_Chunk)(nil),
 	}
+	file_guestd_v1_guestd_proto_msgTypes[27].OneofWrappers = []any{}
 	file_guestd_v1_guestd_proto_msgTypes[36].OneofWrappers = []any{
 		(*ApplyRootfsDeltaRequest_Header)(nil),
 		(*ApplyRootfsDeltaRequest_TarChunk)(nil),

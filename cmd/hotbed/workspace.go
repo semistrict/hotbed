@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -11,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"connectrpc.com/connect/v2"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/filearchive"
@@ -480,73 +486,413 @@ func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
 	})
 }
 
-// The controller splits files for the worker tunnel, but the entire client
-// request must first fit through the HTTP endpoint (#17952). Keep requests
-// below 4 MiB even after base64 encoding and bound memory for piped input.
-const putChunkBytes = 2 << 20
+// Match cf-controller's PUT_FILE_CHUNK_BYTES (512 KiB) on remote uploads so
+// each client HTTP/2 POST forwards as a single worker tunnel RPC instead of
+// stalling multi-MiB bodies over Cloudflare's 64 KiB HTTP/2 window and
+// sub-chunking inside ControllerDO. Local Unix-socket workers have no
+// Cloudflare proxy or DO WebSocket frame cap and keep 2 MiB chunks (#17952).
+const (
+	putChunkBytes       = 512 << 10
+	putDirectChunkBytes = 2 << 20
+	maxPutChunkRetries  = 6
+)
+
+var (
+	putRetryBaseDelay = 500 * time.Millisecond
+	putRetryMaxDelay  = 5 * time.Second
+)
+
+func putChunkSize(w workerClients) int {
+	if w.direct {
+		return putDirectChunkBytes
+	}
+	return putChunkBytes
+}
+
+func siblingStagePath(dest string) string {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	name := ".hotbed-put-" + hex.EncodeToString(raw[:]) + ".tmp"
+	dir := path.Dir(dest)
+	if dir == "." || dir == "" {
+		return name
+	}
+	if dir == "/" {
+		return "/" + name
+	}
+	return dir + "/" + name
+}
+
+func isRetryablePutErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	ae := api.FromConnect(err)
+	if ae != nil {
+		switch ae.Code {
+		case api.CodeNotFound, api.CodeInvalidArgs, api.CodeConflict, api.CodeNotAuthorized, api.CodePlatformNotSupported:
+			return false
+		case api.CodeWorkerUnreachable, api.CodeControllerUnreachable:
+			return true
+		}
+		if ae.Retryable {
+			return true
+		}
+	}
+	switch connect.CodeOf(err) {
+	case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
+		return true
+	case connect.CodeCanceled:
+		return ctx.Err() == nil
+	}
+	return false
+}
+
+func putChunkWithRetry(ctx context.Context, w workerClients, req *pb.PutFileRequest, labelPath string, confirmed int64) (*pb.PutFileResponse, error) {
+	delay := putRetryBaseDelay
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		fctx, cancel, client := w.fileClient(ctx)
+		res, err := client.PutFile(fctx, req)
+		cancel()
+		if err == nil {
+			return res, nil
+		}
+		if !isRetryablePutErr(ctx, err) || attempt >= maxPutChunkRetries {
+			return nil, err
+		}
+		if w.resetStream != nil {
+			w.resetStream()
+		}
+		if w.stderr != nil {
+			if confirmed > 0 {
+				fmt.Fprintf(w.stderr, "hotbed: upload of %s interrupted at %s (%s); retrying chunk...\n",
+					labelPath, formatBytes(confirmed), api.FromConnect(err).Message)
+			} else {
+				fmt.Fprintf(w.stderr, "hotbed: upload of %s interrupted (%s); retrying...\n",
+					labelPath, api.FromConnect(err).Message)
+			}
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		delay = min(delay*2, putRetryMaxDelay)
+	}
+}
+
+func deleteStageFile(ctx context.Context, w workerClients, wsID, stagePath string) {
+	cctx, cancel, client := w.fileClient(context.WithoutCancel(ctx))
+	defer cancel()
+	_, _ = client.DeleteFile(cctx, &pb.DeleteFileRequest{
+		WorkspaceId: wsID,
+		Path:        stagePath,
+		Force:       true,
+	})
+}
 
 func putWorkspaceReader(ctx context.Context, w workerClients, ws *pb.Workspace, input io.Reader, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
 	req.WorkspaceId = ws.Id
+	chunkSize := putChunkSize(w)
 	// A native worker reopens the destination as its owner on every append.
 	// Refuse a read-only multipart upload before truncating an existing file.
 	if ws.Runtime == "host" && req.Mode != 0 && req.Mode&0o200 == 0 {
-		limit := putChunkBytes
-		if !w.direct {
-			limit = 512 << 10 // PUT_FILE_CHUNK_BYTES in the controller
-		}
-		data, err := io.ReadAll(io.LimitReader(input, int64(limit)+1))
+		data, err := io.ReadAll(io.LimitReader(input, int64(chunkSize)+1))
 		if err != nil {
 			return nil, fmt.Errorf("read input for %s: %w", req.Path, err)
 		}
-		if len(data) > limit {
+		if len(data) > chunkSize {
 			return nil, api.Errorf(api.CodeInvalidArgs, "upload %s: large native-host uploads need an owner-writable mode; use --mode %04o and chmod after upload", req.Path, req.Mode|0o200)
 		}
 		req.Data = data
+		if !req.Append {
+			return putChunkWithRetry(ctx, w, req, req.Path, 0)
+		}
 		fctx, cancel, client := w.fileClient(ctx)
 		defer cancel()
 		return client.PutFile(fctx, req)
 	}
-	var last *pb.PutFileResponse
-	var sent int64
+
+	// Peek one byte past chunkSize so we know up front whether the upload fits
+	// in a single atomic PutFile RPC or requires multipart staging.
+	firstBuf, err := io.ReadAll(io.LimitReader(input, int64(chunkSize)+1))
+	if err != nil {
+		return nil, fmt.Errorf("read input for %s: %w", req.Path, err)
+	}
+	if len(firstBuf) <= chunkSize {
+		req.Data = firstBuf
+		if !req.Append {
+			res, err := putChunkWithRetry(ctx, w, req, req.Path, 0)
+			if err != nil {
+				return nil, err
+			}
+			if res.SizeBytes != int64(len(firstBuf)) {
+				return nil, fmt.Errorf("upload %s: unexpected size %d, expected %d", req.Path, res.SizeBytes, len(firstBuf))
+			}
+			return res, nil
+		}
+		fctx, cancel, client := w.fileClient(ctx)
+		res, err := client.PutFile(fctx, req)
+		cancel()
+		return res, err
+	}
+
+	chunk0 := firstBuf[:chunkSize]
+	rest := io.MultiReader(bytes.NewReader(firstBuf[chunkSize:]), input)
+
+	if !req.Append {
+		return putWorkspaceMultipartReplace(ctx, w, ws, chunkSize, chunk0, rest, req)
+	}
+	return putWorkspaceMultipartAppend(ctx, w, ws, chunkSize, chunk0, rest, req)
+}
+
+// putWorkspaceMultipartReplace uploads a multi-chunk file into a sibling
+// staging file using idempotent offset writes, then atomically renames it to
+// req.Path once all bytes are confirmed. Transient HTTP/2 stream resets or
+// controller/worker drops retry the failed chunk cleanly at its exact offset,
+// and unrecoverable errors remove the staging file without touching req.Path.
+// When talking to an older worker/guestd that does not advertise
+// supports_staged_put, it cleans up the staging file and falls back to legacy
+// sequential append writes.
+func putWorkspaceMultipartReplace(
+	ctx context.Context,
+	w workerClients,
+	ws *pb.Workspace,
+	chunkSize int,
+	chunk0 []byte,
+	rest io.Reader,
+	req *pb.PutFileRequest,
+) (*pb.PutFileResponse, error) {
+	stagePath := siblingStagePath(req.Path)
+	stageMode := req.Mode
+	if stageMode != 0 {
+		stageMode |= 0o200
+	}
+	zero := int64(0)
+	firstRes, err := putChunkWithRetry(ctx, w, &pb.PutFileRequest{
+		WorkspaceId:  ws.Id,
+		Path:         stagePath,
+		Data:         chunk0,
+		Mode:         stageMode,
+		MkdirParents: req.MkdirParents,
+		Offset:       &zero,
+	}, req.Path, 0)
+	if err != nil {
+		return nil, err
+	}
+	if !firstRes.GetSupportsStagedPut() {
+		// Older worker/controller/guestd ignored offset; clean up the staging
+		// file and fall back to the legacy append sequence on req.Path.
+		deleteStageFile(ctx, w, ws.Id, stagePath)
+		return putWorkspaceLegacyReplace(ctx, w, ws, chunkSize, chunk0, rest, req)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			deleteStageFile(ctx, w, ws.Id, stagePath)
+		}
+	}()
+	if firstRes.SizeBytes != int64(len(chunk0)) {
+		return nil, fmt.Errorf("upload %s: unexpected staged size %d, expected %d", req.Path, firstRes.SizeBytes, len(chunk0))
+	}
+	sent := int64(len(chunk0))
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		data, err := io.ReadAll(io.LimitReader(input, putChunkBytes))
+		data, err := io.ReadAll(io.LimitReader(rest, int64(chunkSize)))
 		if err != nil {
 			return nil, fmt.Errorf("read input for %s after %d bytes: %w", req.Path, sent, err)
 		}
-		// An empty input still creates or truncates the destination. An
-		// exact multiple of the chunk size needs no trailing empty write.
-		if len(data) == 0 && last != nil {
+		if len(data) == 0 {
+			break
+		}
+		off := sent
+		res, err := putChunkWithRetry(ctx, w, &pb.PutFileRequest{
+			WorkspaceId: ws.Id,
+			Path:        stagePath,
+			Data:        data,
+			Mode:        stageMode,
+			Offset:      &off,
+		}, req.Path, sent)
+		if err != nil {
+			return nil, fmt.Errorf("upload %s failed after %d staged bytes (destination unchanged): %w", req.Path, sent, err)
+		}
+		want := sent + int64(len(data))
+		if res.SizeBytes != want {
+			return nil, fmt.Errorf("upload %s: unexpected staged size %d, expected %d", req.Path, res.SizeBytes, want)
+		}
+		sent = want
+		if w.stderr != nil && sent%(16<<20) == 0 {
+			fmt.Fprintf(w.stderr, "hotbed: uploaded %s to %s\n", formatBytes(sent), req.Path)
+		}
+		if len(data) < chunkSize {
+			break
+		}
+	}
+	commitOff := sent
+	commitRes, err := putChunkWithRetry(ctx, w, &pb.PutFileRequest{
+		WorkspaceId: ws.Id,
+		Path:        stagePath,
+		Mode:        req.Mode,
+		Offset:      &commitOff,
+		RenameTo:    req.Path,
+	}, req.Path, sent)
+	if err != nil {
+		return nil, fmt.Errorf("commit upload %s after %d staged bytes (destination unchanged): %w", req.Path, sent, err)
+	}
+	if commitRes.SizeBytes != sent {
+		return nil, fmt.Errorf("upload %s: unexpected committed size %d, expected %d", req.Path, commitRes.SizeBytes, sent)
+	}
+	committed = true
+	return commitRes, nil
+}
+
+func putWorkspaceLegacyReplace(
+	ctx context.Context,
+	w workerClients,
+	ws *pb.Workspace,
+	chunkSize int,
+	chunk0 []byte,
+	rest io.Reader,
+	req *pb.PutFileRequest,
+) (*pb.PutFileResponse, error) {
+	firstRes, err := putChunkWithRetry(ctx, w, &pb.PutFileRequest{
+		WorkspaceId:  ws.Id,
+		Path:         req.Path,
+		Data:         chunk0,
+		Mode:         req.Mode,
+		MkdirParents: req.MkdirParents,
+		Append:       false,
+	}, req.Path, 0)
+	if err != nil {
+		return nil, err
+	}
+	if firstRes.SizeBytes != int64(len(chunk0)) {
+		return nil, fmt.Errorf("upload %s: unexpected size %d, expected %d", req.Path, firstRes.SizeBytes, len(chunk0))
+	}
+	last := firstRes
+	sent := int64(len(chunk0))
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(io.LimitReader(rest, int64(chunkSize)))
+		if err != nil {
+			return nil, fmt.Errorf("read input for %s after %d bytes: %w", req.Path, sent, err)
+		}
+		if len(data) == 0 {
 			return last, nil
 		}
-		req.Data = data
 		fctx, cancel, client := w.fileClient(ctx)
-		res, err := client.PutFile(fctx, req)
+		res, err := client.PutFile(fctx, &pb.PutFileRequest{
+			WorkspaceId: ws.Id,
+			Path:        req.Path,
+			Data:        data,
+			Mode:        req.Mode,
+			Append:      true,
+		})
 		cancel()
 		if err != nil {
-			if sent == 0 {
-				return nil, err
-			}
 			return nil, fmt.Errorf("upload %s after %d confirmed bytes (file may be partial): %w", req.Path, sent, err)
 		}
-		// The first explicit append can start at an unknown file size.
-		// Subsequent replies must account for exactly the bytes sent.
 		want := last.GetSizeBytes() + int64(len(data))
-		if (last != nil || !req.Append) && res.SizeBytes != want {
+		if res.SizeBytes != want {
 			return nil, fmt.Errorf("upload %s: unexpected size %d, expected %d", req.Path, res.SizeBytes, want)
-		}
-		if len(data) < putChunkBytes {
-			return res, nil
 		}
 		sent += int64(len(data))
 		if w.stderr != nil && sent%(16<<20) == 0 {
 			fmt.Fprintf(w.stderr, "hotbed: uploaded %s to %s\n", formatBytes(sent), req.Path)
 		}
 		last = res
-		req.Append = true
-		req.MkdirParents = false
+		if len(data) < chunkSize {
+			return res, nil
+		}
+	}
+}
+
+func putWorkspaceMultipartAppend(
+	ctx context.Context,
+	w workerClients,
+	ws *pb.Workspace,
+	chunkSize int,
+	chunk0 []byte,
+	rest io.Reader,
+	req *pb.PutFileRequest,
+) (*pb.PutFileResponse, error) {
+	fctx, cancel, client := w.fileClient(ctx)
+	last, err := client.PutFile(fctx, &pb.PutFileRequest{
+		WorkspaceId:  ws.Id,
+		Path:         req.Path,
+		Data:         chunk0,
+		Mode:         req.Mode,
+		MkdirParents: req.MkdirParents,
+		Append:       true,
+	})
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	useOffset := last.GetSupportsStagedPut()
+	sent := int64(len(chunk0))
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(io.LimitReader(rest, int64(chunkSize)))
+		if err != nil {
+			return nil, fmt.Errorf("read input for %s after %d bytes: %w", req.Path, sent, err)
+		}
+		if len(data) == 0 {
+			return last, nil
+		}
+		var (
+			res *pb.PutFileResponse
+			per error
+		)
+		if useOffset {
+			off := last.GetSizeBytes()
+			res, per = putChunkWithRetry(ctx, w, &pb.PutFileRequest{
+				WorkspaceId: ws.Id,
+				Path:        req.Path,
+				Data:        data,
+				Mode:        req.Mode,
+				Offset:      &off,
+			}, req.Path, sent)
+		} else {
+			fctx, cancel, client := w.fileClient(ctx)
+			res, per = client.PutFile(fctx, &pb.PutFileRequest{
+				WorkspaceId: ws.Id,
+				Path:        req.Path,
+				Data:        data,
+				Mode:        req.Mode,
+				Append:      true,
+			})
+			cancel()
+		}
+		if per != nil {
+			return nil, fmt.Errorf("upload %s after %d confirmed bytes (file may be partial): %w", req.Path, sent, per)
+		}
+		want := last.GetSizeBytes() + int64(len(data))
+		if res.SizeBytes != want {
+			return nil, fmt.Errorf("upload %s: unexpected size %d, expected %d", req.Path, res.SizeBytes, want)
+		}
+		sent += int64(len(data))
+		if w.stderr != nil && sent%(16<<20) == 0 {
+			fmt.Fprintf(w.stderr, "hotbed: uploaded %s to %s\n", formatBytes(sent), req.Path)
+		}
+		last = res
+		if len(data) < chunkSize {
+			return res, nil
+		}
 	}
 }
 

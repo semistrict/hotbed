@@ -1278,6 +1278,77 @@ func TestPutAndDeleteFile(t *testing.T) {
 		t.Fatalf("replaced content = %q, want replaced", got)
 	}
 
+	// Offset-based staged write, idempotent retry overwrite, and atomic rename_to commit.
+	staged := filepath.Join(filepath.Dir(nested), ".hotbed-put-test.tmp")
+	off0 := int64(0)
+	r0, err := client.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path:   staged,
+		Data:   []byte("chunk0-"),
+		Mode:   0o644,
+		Offset: &off0,
+	})
+	if err != nil || !r0.GetSupportsStagedPut() || r0.GetSizeBytes() != 7 {
+		t.Fatalf("PutFile offset 0 = %+v, %v", r0, err)
+	}
+	off1 := int64(7)
+	r1, err := client.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path:   staged,
+		Data:   []byte("chunk1-payload"),
+		Mode:   0o644,
+		Offset: &off1,
+	})
+	if err != nil || r1.GetSizeBytes() != 21 {
+		t.Fatalf("PutFile offset 7 = %+v, %v", r1, err)
+	}
+	// Retrying the exact same chunk at offset 7 is idempotent (no duplicate bytes).
+	r1Retry, err := client.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path:   staged,
+		Data:   []byte("chunk1-payload"),
+		Mode:   0o644,
+		Offset: &off1,
+	})
+	if err != nil || r1Retry.GetSizeBytes() != 21 {
+		t.Fatalf("PutFile offset 7 retry = %+v, %v", r1Retry, err)
+	}
+	// Offset beyond current EOF is refused rather than creating a sparse hole.
+	offTooFar := int64(100)
+	if _, err := client.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path:   staged,
+		Data:   []byte("x"),
+		Offset: &offTooFar,
+	}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PutFile offset past EOF = %v, want FailedPrecondition", err)
+	}
+	// Cross-directory rename_to is refused.
+	offCommit := int64(21)
+	if _, err := client.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path:     staged,
+		Offset:   &offCommit,
+		RenameTo: filepath.Join(workDir, "other-dir.bin"),
+	}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("PutFile cross-dir rename_to = %v, want InvalidArgument", err)
+	}
+	// Commit with 0-byte rename_to atomically replaces nested and applies final mode.
+	commitResp, err := client.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path:     staged,
+		Mode:     0o600,
+		Offset:   &offCommit,
+		RenameTo: nested,
+	})
+	if err != nil || commitResp.GetPath() != nested || commitResp.GetSizeBytes() != 21 {
+		t.Fatalf("PutFile commit = %+v, %v", commitResp, err)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("staging file still exists after commit: %v", err)
+	}
+	got, _ = os.ReadFile(nested)
+	if string(got) != "chunk0-chunk1-payload" {
+		t.Fatalf("committed content = %q, want chunk0-chunk1-payload", got)
+	}
+	if fi, err := os.Stat(nested); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("committed mode = %v, %v, want 0600", fi, err)
+	}
+
 	// Delete file.
 	delResp, err := client.DeleteFile(ctx, &guestdv1.DeleteFileRequest{Path: nested})
 	if err != nil || !delResp.GetDeleted() {

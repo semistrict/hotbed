@@ -922,7 +922,7 @@ func (e *Engine) fileViaRuntime(ctx context.Context, wsID, path string, repos []
 	return fc, nil
 }
 
-func (e *Engine) putFileViaRuntime(ctx context.Context, wsID, absPath string, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
+func (e *Engine) putFileViaRuntime(ctx context.Context, wsID, absPath, renameAbs string, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
 	releaseVM, err := e.useVM(wsID)
 	if err != nil {
 		return nil, err
@@ -938,6 +938,8 @@ func (e *Engine) putFileViaRuntime(ctx context.Context, wsID, absPath string, re
 		Append:       req.GetAppend(),
 		UID:          uid,
 		GID:          gid,
+		Offset:       req.Offset,
+		RenameTo:     renameAbs,
 	})
 }
 

@@ -127,6 +127,8 @@ type PutFileSpec struct {
 	Append       bool
 	UID          int
 	GID          int
+	Offset       *int64
+	RenameTo     string
 }
 
 // WorkspaceRuntime executes commands, syncs, interactive shells, file queries,

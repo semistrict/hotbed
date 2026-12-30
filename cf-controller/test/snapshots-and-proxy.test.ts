@@ -203,7 +203,13 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 		const project = `scratch-${Date.now()}`;
 		await clients.cluster.addProject({ name: project, repos: [] });
 
-		const putChunks: Array<{ len: number; append: boolean; mkdir: boolean }> = [];
+		const putChunks: Array<{
+			len: number;
+			append: boolean;
+			mkdir: boolean;
+			offset?: bigint;
+			renameTo: string;
+		}> = [];
 		const createReqs: Array<{ fromSnapshot: string; cell?: bigint; version?: bigint }> = [];
 		const deletedSnapCells: Array<{ cell: bigint; fencingToken: bigint }> = [];
 		const proxyReqHeaders: Array<[string, string][]> = [];
@@ -243,15 +249,24 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 							len: req.data.byteLength,
 							append: req.append,
 							mkdir: req.mkdirParents,
+							offset: req.offset,
+							renameTo: req.renameTo,
 						});
-						const total = putChunks.reduce((a, c) => a + c.len, 0);
+						const total =
+							req.offset !== undefined
+								? req.offset + BigInt(req.data.byteLength)
+								: BigInt(putChunks.reduce((a, c) => a + c.len, 0));
 						send({
 							type: "rpc_msg",
 							id: msg.id,
 							body: encodeBase64(
 								toBinary(
 									PutFileResponseSchema,
-									create(PutFileResponseSchema, { path: req.path, sizeBytes: BigInt(total) }),
+									create(PutFileResponseSchema, {
+										path: req.renameTo || req.path,
+										sizeBytes: total,
+										supportsStagedPut: true,
+									}),
 								),
 							),
 						});
@@ -436,9 +451,38 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 				mode: 0o644,
 			});
 			expect(putRes.sizeBytes).toBe(BigInt(big.byteLength));
+			expect(putRes.supportsStagedPut).toBe(true);
 			expect(putChunks).toEqual([
-				{ len: 512 * 1024, append: false, mkdir: true },
-				{ len: big.byteLength - 512 * 1024, append: true, mkdir: false },
+				{ len: 512 * 1024, append: false, mkdir: true, offset: undefined, renameTo: "" },
+				{
+					len: big.byteLength - 512 * 1024,
+					append: true,
+					mkdir: false,
+					offset: undefined,
+					renameTo: "",
+				},
+			]);
+			// Offset-based staged PutFile > 512 KiB advances offset per sub-chunk and forwards renameTo only on the final chunk.
+			putChunks.length = 0;
+			const stagedRes = await clients.workspaces.putFile({
+				workspaceId: ws.id,
+				path: "/work/.stage.tmp",
+				data: big,
+				offset: 1024n,
+				renameTo: "/work/attachment.bin",
+				mode: 0o600,
+			});
+			expect(stagedRes.path).toBe("/work/attachment.bin");
+			expect(stagedRes.sizeBytes).toBe(1024n + BigInt(big.byteLength));
+			expect(putChunks).toEqual([
+				{ len: 512 * 1024, append: false, mkdir: false, offset: 1024n, renameTo: "" },
+				{
+					len: big.byteLength - 512 * 1024,
+					append: false,
+					mkdir: false,
+					offset: 1024n + BigInt(512 * 1024),
+					renameTo: "/work/attachment.bin",
+				},
 			]);
 			const delRes = await clients.workspaces.deleteFile({
 				workspaceId: ws.id,

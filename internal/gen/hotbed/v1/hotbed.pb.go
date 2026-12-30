@@ -10907,7 +10907,14 @@ type PutFileRequest struct {
 	// Create missing parent directories (0755).
 	MkdirParents bool `protobuf:"varint,5,opt,name=mkdir_parents,json=mkdirParents,proto3" json:"mkdir_parents,omitempty"`
 	// Append data to an existing file instead of atomically replacing it.
-	Append        bool `protobuf:"varint,6,opt,name=append,proto3" json:"append,omitempty"`
+	Append bool `protobuf:"varint,6,opt,name=append,proto3" json:"append,omitempty"`
+	// Write data at this exact byte offset and truncate to offset + len(data)
+	// (idempotent chunk write; mutually exclusive with append). Requires the
+	// target file to already have at least offset bytes when offset > 0.
+	Offset *int64 `protobuf:"varint,7,opt,name=offset,proto3,oneof" json:"offset,omitempty"`
+	// Final destination path (in the same directory as path) to atomically
+	// rename path to after writing this chunk and applying mode. Requires offset.
+	RenameTo      string `protobuf:"bytes,8,opt,name=rename_to,json=renameTo,proto3" json:"rename_to,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -10984,12 +10991,28 @@ func (x *PutFileRequest) GetAppend() bool {
 	return false
 }
 
+func (x *PutFileRequest) GetOffset() int64 {
+	if x != nil && x.Offset != nil {
+		return *x.Offset
+	}
+	return 0
+}
+
+func (x *PutFileRequest) GetRenameTo() string {
+	if x != nil {
+		return x.RenameTo
+	}
+	return ""
+}
+
 type PutFileResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
-	SizeBytes     int64                  `protobuf:"varint,2,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Path      string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	SizeBytes int64                  `protobuf:"varint,2,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	// True when the handling worker and guestd honor offset writes and rename_to commits.
+	SupportsStagedPut bool `protobuf:"varint,3,opt,name=supports_staged_put,json=supportsStagedPut,proto3" json:"supports_staged_put,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *PutFileResponse) Reset() {
@@ -11034,6 +11057,13 @@ func (x *PutFileResponse) GetSizeBytes() int64 {
 		return x.SizeBytes
 	}
 	return 0
+}
+
+func (x *PutFileResponse) GetSupportsStagedPut() bool {
+	if x != nil {
+		return x.SupportsStagedPut
+	}
+	return false
 }
 
 type DeleteFileRequest struct {
@@ -68119,18 +68149,22 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rdeleted_paths\x18\x03 \x03(\tR\fdeletedPaths\x12\x12\n" +
 	"\x04data\x18\x04 \x01(\fR\x04data\x12\x1a\n" +
 	"\bencoding\x18\x05 \x01(\tR\bencoding\x12\x18\n" +
-	"\askipped\x18\x06 \x03(\tR\askipped\"\xac\x01\n" +
+	"\askipped\x18\x06 \x03(\tR\askipped\"\xf1\x01\n" +
 	"\x0ePutFileRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
 	"\x04data\x18\x03 \x01(\fR\x04data\x12\x12\n" +
 	"\x04mode\x18\x04 \x01(\rR\x04mode\x12#\n" +
 	"\rmkdir_parents\x18\x05 \x01(\bR\fmkdirParents\x12\x16\n" +
-	"\x06append\x18\x06 \x01(\bR\x06append\"D\n" +
+	"\x06append\x18\x06 \x01(\bR\x06append\x12\x1b\n" +
+	"\x06offset\x18\a \x01(\x03H\x00R\x06offset\x88\x01\x01\x12\x1b\n" +
+	"\trename_to\x18\b \x01(\tR\brenameToB\t\n" +
+	"\a_offset\"t\n" +
 	"\x0fPutFileResponse\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1d\n" +
 	"\n" +
-	"size_bytes\x18\x02 \x01(\x03R\tsizeBytes\"~\n" +
+	"size_bytes\x18\x02 \x01(\x03R\tsizeBytes\x12.\n" +
+	"\x13supports_staged_put\x18\x03 \x01(\bR\x11supportsStagedPut\"~\n" +
 	"\x11DeleteFileRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1c\n" +
@@ -77008,6 +77042,7 @@ func file_hotbed_v1_hotbed_proto_init() {
 		(*SyncRequest_Header)(nil),
 		(*SyncRequest_Chunk)(nil),
 	}
+	file_hotbed_v1_hotbed_proto_msgTypes[81].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[93].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[118].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[119].OneofWrappers = []any{}

@@ -229,8 +229,66 @@ func TestEnginePutAndDeleteFileHostConfined(t *testing.T) {
 		Data:        []byte{0x01, 0x02},
 		Append:      true,
 	})
-	if err != nil || appResp.SizeBytes != 7 {
+	if err != nil || appResp.SizeBytes != 7 || !appResp.SupportsStagedPut {
 		t.Fatalf("PutFile append = %+v, %v", appResp, err)
+	}
+
+	// Offset-based staged write, idempotent retry, and atomic rename_to commit.
+	off0 := int64(0)
+	if r, err := eng.PutFile(ctx, &pb.PutFileRequest{
+		WorkspaceId: "ws-files",
+		Path:        "sub/.stage.tmp",
+		Data:        []byte("hello "),
+		Mode:        0o644,
+		Offset:      &off0,
+	}); err != nil || r.SizeBytes != 6 || !r.SupportsStagedPut {
+		t.Fatalf("PutFile offset 0 = %+v, %v", r, err)
+	}
+	off1 := int64(6)
+	for attempt := range 2 {
+		if r, err := eng.PutFile(ctx, &pb.PutFileRequest{
+			WorkspaceId: "ws-files",
+			Path:        "sub/.stage.tmp",
+			Data:        []byte("world!"),
+			Mode:        0o644,
+			Offset:      &off1,
+		}); err != nil || r.SizeBytes != 12 {
+			t.Fatalf("PutFile offset 6 attempt %d = %+v, %v", attempt, r, err)
+		}
+	}
+	offFar := int64(99)
+	if _, err := eng.PutFile(ctx, &pb.PutFileRequest{
+		WorkspaceId: "ws-files",
+		Path:        "sub/.stage.tmp",
+		Data:        []byte("x"),
+		Offset:      &offFar,
+	}); api.CodeOf(err) != api.CodeConflict {
+		t.Fatalf("PutFile offset past EOF = %v, want CodeConflict", err)
+	}
+	offCommit := int64(12)
+	if _, err := eng.PutFile(ctx, &pb.PutFileRequest{
+		WorkspaceId: "ws-files",
+		Path:        "sub/.stage.tmp",
+		Offset:      &offCommit,
+		RenameTo:    "other/data.bin",
+	}); api.CodeOf(err) != api.CodeInvalidArgs {
+		t.Fatalf("PutFile cross-dir rename_to = %v, want CodeInvalidArgs", err)
+	}
+	commitResp, err := eng.PutFile(ctx, &pb.PutFileRequest{
+		WorkspaceId: "ws-files",
+		Path:        "sub/.stage.tmp",
+		Mode:        0o600,
+		Offset:      &offCommit,
+		RenameTo:    "sub/data.bin",
+	})
+	if err != nil || commitResp.Path != "/work/sub/data.bin" || commitResp.SizeBytes != 12 {
+		t.Fatalf("PutFile commit = %+v, %v", commitResp, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(volPath, "work", "sub", "data.bin")); err != nil || string(got) != "hello world!" {
+		t.Fatalf("committed data = %q, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(volPath, "work", "sub", ".stage.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("staging file survived commit: %v", err)
 	}
 
 	// Symlink escape outside volume must be refused by os.OpenRoot.

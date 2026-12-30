@@ -2288,11 +2288,20 @@ message PutFileRequest {
   bool mkdir_parents = 5;
   // Append data to an existing file instead of atomically replacing it.
   bool append = 6;
+  // Write data at this exact byte offset and truncate to offset + len(data)
+  // (idempotent chunk write; mutually exclusive with append). Requires the
+  // target file to already have at least offset bytes when offset > 0.
+  optional int64 offset = 7;
+  // Final destination path (in the same directory as path) to atomically
+  // rename path to after writing this chunk and applying mode. Requires offset.
+  string rename_to = 8;
 }
 
 message PutFileResponse {
   string path = 1;
   int64 size_bytes = 2;
+  // True when the handling worker and guestd honor offset writes and rename_to commits.
+  bool supports_staged_put = 3;
 }
 
 message DeleteFileRequest {

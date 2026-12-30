@@ -351,11 +351,19 @@ message PutFileRequest {
   // Owner UID/GID for newly created files and parent directories (0 leaves root/default).
   int32 uid = 6;
   int32 gid = 7;
+  // Write data at this exact byte offset and truncate to offset + len(data)
+  // (idempotent chunk write; mutually exclusive with append).
+  optional int64 offset = 8;
+  // Final absolute destination path (same directory as path) to atomically
+  // rename path to after writing this chunk and applying mode. Requires offset.
+  string rename_to = 9;
 }
 
 message PutFileResponse {
   string path = 1;
   int64 size_bytes = 2;
+  // True when guestd honors offset writes and rename_to commits.
+  bool supports_staged_put = 3;
 }
 
 message DeleteFileRequest {

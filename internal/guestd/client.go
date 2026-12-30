@@ -647,7 +647,7 @@ func (c *Client) PullRepoChanges(ctx context.Context, repo string, paths []strin
 func (c *Client) PutFile(ctx context.Context, req *guestdv1.PutFileRequest) (*guestdv1.PutFileResponse, error) {
 	ctx, cancel := c.withUnaryTimeout(ctx, 0)
 	defer cancel()
-	if req.GetAppend() {
+	if req.GetAppend() || req.GetRenameTo() != "" {
 		resp, err := c.rpc.PutFile(ctx, req)
 		if err != nil {
 			return nil, decodeGuestError(err, "writing file")
