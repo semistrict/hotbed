@@ -1808,9 +1808,9 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 	mu.Unlock()
 
 	capturedUnnorm, _, err := b.CaptureWorkspaceBase(ctx, "ws-unnorm", "cladefs", 10, &projectBase{
-		BaseKey:     "k",
-		Repos:       map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
-		SyncedHeads: map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
+		BaseKey:       "k",
+		Repos:         map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
+		CheckoutHeads: map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
 	})
 	if err != nil {
 		t.Fatalf("CaptureWorkspaceBase ws-unnorm: %v", err)
@@ -1841,9 +1841,9 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 	beforeCap := len(shutdownReqs)
 	mu.Unlock()
 	capturedNorm, _, err := b.CaptureWorkspaceBase(ctx, "ws-norm", "cladefs", 11, &projectBase{
-		BaseKey:     "k",
-		Repos:       map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
-		SyncedHeads: map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
+		BaseKey:       "k",
+		Repos:         map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
+		CheckoutHeads: map[string]string{"d7": "21fe729da3ad078066bc16b9a617fdb68ec2fdf8"},
 	})
 	if err != nil {
 		t.Fatalf("CaptureWorkspaceBase ws-norm: %v", err)
@@ -1878,6 +1878,33 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 	}
 }
 
+// A zero-file sync can still install a synthetic commit. Auto-capture must
+// leave the next skipped sync expecting that commit, not the upstream anchor.
+func TestCapturePreservesCheckoutIdentity(t *testing.T) {
+	t.Parallel()
+	const anchor = "4ef10691b2df40992d4573c2b197adc8c311f249"
+	const syncHead = "651cd141b10544c8885ba5abcd21253e1d55548e"
+	const tree = "81b55d7920426e246083144fd582508bee6def66"
+	repo := &pb.WorkspaceRepo{Repo: "cladefs", Head: syncHead, Tree: tree, AnchorCommit: anchor}
+	w := &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Repos: []*pb.WorkspaceRepo{repo}}}}
+	for _, probe := range []string{"", syncHead} {
+		captured, _ := workspaceCaptureMetaLocked(w, 0)
+		applyCaptureRepoHeads(captured, []*guestdv1.RepoHead{{Repo: repo.Repo, Head: probe}})
+		applyCapturedReposLocked(w, captured)
+		if repo.Head != syncHead || repo.Tree != tree || repo.BaseCommit != anchor || captured.Repos[repo.Repo] != anchor {
+			t.Fatalf("probe %q: capture confused checkout and upstream: %v", probe, repo)
+		}
+	}
+
+	// A real in-guest checkout makes the previous tree unsafe to skip.
+	captured, _ := workspaceCaptureMetaLocked(w, 0)
+	applyCaptureRepoHeads(captured, []*guestdv1.RepoHead{{Repo: repo.Repo, Head: anchor}})
+	applyCapturedReposLocked(w, captured)
+	if repo.Head != anchor || repo.Tree != "" {
+		t.Fatalf("changed checkout kept stale sync metadata: %v", repo)
+	}
+}
+
 func TestApplyCaptureRepoHeads(t *testing.T) {
 	t.Parallel()
 	const (
@@ -1892,7 +1919,7 @@ func TestApplyCaptureRepoHeads(t *testing.T) {
 	// capture must publish the new HEAD and commit time (#19823).
 	moved := &projectBase{
 		Repos:          map[string]string{"d7": oldBase},
-		SyncedHeads:    map[string]string{"d7": oldBase},
+		CheckoutHeads:  map[string]string{"d7": oldBase},
 		BaseCommitTime: 1_700_000_000,
 	}
 	applyCaptureRepoHeads(moved, []*guestdv1.RepoHead{{
@@ -1910,7 +1937,7 @@ func TestApplyCaptureRepoHeads(t *testing.T) {
 	// to an older in-VM origin/main ref.
 	synced := &projectBase{
 		Repos:          map[string]string{"hotbed": laptopMB},
-		SyncedHeads:    map[string]string{"hotbed": snapHead},
+		CheckoutHeads:  map[string]string{"hotbed": snapHead},
 		BaseCommitTime: 1_798_200_000,
 	}
 	applyCaptureRepoHeads(synced, []*guestdv1.RepoHead{{
@@ -2029,10 +2056,10 @@ func TestVMBackendStopVMForDiscardRespectsPreservedCell(t *testing.T) {
 
 type failingCaptureTeardownRuntime struct {
 	runtime.WorkspaceRuntime
-	mu             sync.Mutex
-	running        bool
-	teardownCalls  int
-	teardownErr    error
+	mu            sync.Mutex
+	running       bool
+	teardownCalls int
+	teardownErr   error
 }
 
 func (f *failingCaptureTeardownRuntime) IsVMRunning(string) bool {
@@ -2812,13 +2839,13 @@ func TestStaleCaptureBaseKeepsWarmVMAlive(t *testing.T) {
 
 type recordingRetireRuntime struct {
 	runtime.WorkspaceRuntime
-	mu                 sync.Mutex
-	running            map[string]bool
-	plainTeardowns     []string
-	captureTeardowns   []string
-	blockCapture       map[string]chan struct{}
-	captureStartedCh   chan string
-	plainStartedCh     chan string
+	mu               sync.Mutex
+	running          map[string]bool
+	plainTeardowns   []string
+	captureTeardowns []string
+	blockCapture     map[string]chan struct{}
+	captureStartedCh chan string
+	plainStartedCh   chan string
 }
 
 func (r *recordingRetireRuntime) IsVMRunning(wsID string) bool {

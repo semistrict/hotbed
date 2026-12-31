@@ -1839,7 +1839,7 @@ func dirtyProbedRepos(heads []*guestdv1.RepoHead) []string {
 // capture into capt (#19823). When a repo's checked-out HEAD moved away from
 // the workspace's last forked/synced Head (e.g. a command ran git fetch && git
 // checkout inside the VM), capt.Repos and capt.BaseCommitTime are updated to
-// reflect the actual commit on disk. When guest HEAD still matches SyncedHeads,
+// reflect the actual commit on disk. When guest HEAD still matches CheckoutHeads,
 // capt.Repos is preserved so a dirty synced workspace keeps its caller-derived
 // upstream anchor commit rather than regressing to an older in-VM remote ref.
 func applyCaptureRepoHeads(capt *projectBase, heads []*guestdv1.RepoHead) {
@@ -1852,9 +1852,13 @@ func applyCaptureRepoHeads(capt *projectBase, heads []*guestdv1.RepoHead) {
 		if repo == "" || head == "" {
 			continue
 		}
-		if prev := capt.SyncedHeads[repo]; prev != "" && strings.EqualFold(prev, head) {
+		if prev := capt.CheckoutHeads[repo]; prev != "" && strings.EqualFold(prev, head) {
 			continue
 		}
+		if capt.CheckoutHeads == nil {
+			capt.CheckoutHeads = map[string]string{}
+		}
+		capt.CheckoutHeads[repo] = head
 		commit := head
 		if anchor := rh.GetAnchorCommit(); anchor != "" &&
 			(strings.EqualFold(anchor, head) || !strings.EqualFold(anchor, capt.Repos[repo])) {

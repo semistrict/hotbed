@@ -1965,10 +1965,10 @@ func workspaceCaptureRepos(ws *pb.Workspace) (map[string]string, int64) {
 func workspaceCaptureMetaLocked(w *workspace, nowMs int64) (*projectBase, map[string]string) {
 	ws := w.ws()
 	repos, maxCommitTime := workspaceCaptureRepos(ws)
-	syncedHeads := make(map[string]string, len(ws.Repos))
+	checkoutHeads := make(map[string]string, len(ws.Repos))
 	for _, r := range ws.Repos {
 		if r.Repo != "" && r.Head != "" {
-			syncedHeads[r.Repo] = r.Head
+			checkoutHeads[r.Repo] = r.Head
 		}
 	}
 	return &projectBase{
@@ -1976,7 +1976,7 @@ func workspaceCaptureMetaLocked(w *workspace, nowMs int64) (*projectBase, map[st
 		SetupHash:      w.rec.SetupHash,
 		ScratchEpoch:   w.rec.ScratchEpoch,
 		Repos:          repos,
-		SyncedHeads:    syncedHeads,
+		CheckoutHeads:  checkoutHeads,
 		StepHashes:     maps.Clone(w.rec.StepHashes),
 		SetupRevision:  clonePtr(ws.SetupRevision),
 		BaseCommitTime: maxCommitTime,
@@ -1995,8 +1995,14 @@ func applyCapturedReposLocked(w *workspace, captured *projectBase) {
 		if !ok || head == "" {
 			continue
 		}
-		if r.Head != head || r.BaseCommit != head || r.AnchorCommit != head {
-			r.Head = head
+		// Repos identifies upstream history. Even a clean, zero-file sync
+		// can leave a distinct synthetic HEAD on the captured disk.
+		if actual := captured.CheckoutHeads[r.Repo]; actual != "" && actual != r.Head {
+			r.Head = actual
+			r.Tree = ""
+			r.FilesChanged = 0
+		}
+		if r.BaseCommit != head || r.AnchorCommit != head {
 			r.BaseCommit = head
 			r.AnchorCommit = head
 			if captured.BaseCommitTime > r.BaseCommitTime {

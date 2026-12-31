@@ -26,16 +26,16 @@ import (
 // bucket, which any node of its arch and runtime can fork, with what a freshen
 // or auto-capture on top of it needs to know of it.
 type projectBase struct {
-	Ref          cladefs.CellRef   `json:"ref"`
-	BaseID       string            `json:"baseId"`
-	Recipe       string            `json:"recipe"`
-	BaseKey      string            `json:"baseKey,omitempty"`
-	SetupHash    string            `json:"setupHash,omitempty"`
-	ScratchEpoch int64             `json:"scratchEpoch,omitempty"`
-	Repos        map[string]string `json:"repos"`                // repoID -> checked-out HEAD / anchor commit
-	SyncedHeads  map[string]string `json:"-"`                    // transient capture-time workspace r.Head map to detect in-guest git checkout/fetch (#19823)
-	RejectDirty  bool              `json:"-"`                    // transient capture-time flag: abort auto-capture if any guest repo has uncommitted edits (#20218)
-	StepHashes   map[string]string `json:"stepHashes,omitempty"` // step name -> last executed script hash
+	Ref           cladefs.CellRef   `json:"ref"`
+	BaseID        string            `json:"baseId"`
+	Recipe        string            `json:"recipe"`
+	BaseKey       string            `json:"baseKey,omitempty"`
+	SetupHash     string            `json:"setupHash,omitempty"`
+	ScratchEpoch  int64             `json:"scratchEpoch,omitempty"`
+	Repos         map[string]string `json:"repos"`                // repoID -> checked-out HEAD / anchor commit
+	CheckoutHeads map[string]string `json:"-"`                    // transient checkout HEADs, initialized from sync and refreshed by the guest probe
+	RejectDirty   bool              `json:"-"`                    // transient capture-time flag: abort auto-capture if any guest repo has uncommitted edits (#20218)
+	StepHashes    map[string]string `json:"stepHashes,omitempty"` // step name -> last executed script hash
 	// The project's setup revision it was built for; nil for one built
 	// before bases recorded it.
 	SetupRevision  *int64 `json:"setupRevision,omitempty"`
@@ -63,7 +63,7 @@ func (b *projectBase) clone() *projectBase {
 	}
 	c := *b
 	c.Repos = maps.Clone(b.Repos)
-	c.SyncedHeads = maps.Clone(b.SyncedHeads)
+	c.CheckoutHeads = maps.Clone(b.CheckoutHeads)
 	c.StepHashes = maps.Clone(b.StepHashes)
 	c.SetupRevision = clonePtr(b.SetupRevision)
 	return &c
@@ -246,9 +246,9 @@ type heldBases struct {
 	bases   map[string]*projectBase // project -> base
 	// Projects whose held base this node built since a heartbeat last told
 	// the controller of it: newer than any the controller hands out.
-	fresh    map[string]bool
-	retired  []*pb.CladefsCell          // deleted as the controller asked, not yet reported
-	deletes  *bucketCellDeletes         // paces those deletes; shared with the baseRetirer
+	fresh       map[string]bool
+	retired     []*pb.CladefsCell          // deleted as the controller asked, not yet reported
+	deletes     *bucketCellDeletes         // paces those deletes; shared with the baseRetirer
 	building    map[string]activeBaseBuild // project -> base currently being built under locks[project]
 	adopted     map[string]*projectBase    // baseID -> peer-published base adopted while baseID was building
 	adoptLogged map[string]string          // baseID -> last logged skip signature to avoid spamming
