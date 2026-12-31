@@ -389,6 +389,14 @@ service ClusterService {
       format: "{{if .node}}{{.node}}{{else}}defaults{{end}}  removed"
     };
   }
+  // Install an approved sandbox tar on one Linux machined worker without restarting it (fleet admins only).
+  rpc InstallSandboxImage(InstallSandboxImageRequest) returns (InstallSandboxImageResponse) {
+    option (command) = {
+      name: "system install-sandbox-image"
+      waits: true
+      format: "{{.node}}  sandbox-v1:{{.alias}}  sha256={{.sha256}}"
+    };
+  }
   // Explicitly upgrade host cladefs components (cladefsd, firecracker, guest
   // kernel) on one node or rolling across all online nodes one at a time.
   // Stages and SHA-256-verifies artifacts before draining the node, stopping
@@ -13835,4 +13843,21 @@ message SandboxControl {
 message SandboxReply {
   uint32 status = 1;
   CellMove move = 2;
+}
+
+message InstallSandboxImageRequest {
+  // One worker hostname or ID. The controller sends the resolved ID to the worker.
+  string node = 1 [(param) = {positional: true}];
+  // Immutable image alias.
+  string alias = 2 [(param) = {positional: true}];
+  // Approved lowercase SHA-256 of /artifacts/sandboxes/<sha256>/<alias>.tar.
+  string sha256 = 3 [(param) = {required: true}];
+}
+
+message InstallSandboxImageResponse {
+  string node = 1;
+  string alias = 2;
+  string sha256 = 3;
+  // Internal worker error. The controller surfaces it as a failed RPC.
+  string error = 4;
 }

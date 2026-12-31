@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -38,21 +37,24 @@ var sandboxImage = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,63}$")
 type sandboxHost struct {
 	machine.MachinedClient
 	disk.CladefsdClient
-	tenant uint64
-	images map[string]string
-	kernel func() (string, error)
-	store  func() *cladefs.Store
-	dir    string
+	tenant   uint64
+	images   map[string]string // guarded by Engine.mu
+	imageDir string
+	install  sync.Mutex
+	kernel   func() (string, error)
+	store    func() *cladefs.Store
+	dir      string
 }
 
 type sandbox struct {
-	mu      sync.Mutex // one lifecycle transition, never held by a proxied stream
-	name    string
-	spec    *pb.SandboxCreate // immutable, never includes boot environment
-	expires int64
-	root    *machine.Cell
-	socket  string
-	move    *pb.CellMove
+	mu        sync.Mutex // one lifecycle transition, never held by a proxied stream
+	name      string
+	imagePath string            // immutable snapshot taken at admission
+	spec      *pb.SandboxCreate // immutable, never includes boot environment
+	expires   int64
+	root      *machine.Cell
+	socket    string
+	move      *pb.CellMove
 }
 
 func (e *Engine) initSandboxes() {
@@ -72,24 +74,15 @@ func (e *Engine) initSandboxes() {
 		images: map[string]string{}, dir: filepath.Join(e.cfg.Dir, "sandboxes"),
 		kernel: func() (string, error) { return vmm.EnsureImage(b.CurrentKernelPath()) },
 	}
-	dir := filepath.Join(images, "sandboxes")
-	files, _ := os.ReadDir(dir)
-	for _, file := range files {
-		alias, ok := strings.CutSuffix(file.Name(), ".tar")
-		if !ok || !sandboxImage.MatchString(alias) || !file.Type().IsRegular() {
-			continue
-		}
-		h.images[alias] = filepath.Join(dir, file.Name())
-	}
+	h.imageDir = filepath.Join(images, "sandboxes")
+	h.loadImages()
 	// A worker crash fences the old boot. Journal only the ephemeral cell ID
 	// (before creating the machine), so cleanup needs no caller secrets.
 	pending, _ := os.ReadDir(h.dir)
-	if len(h.images) == 0 && len(pending) == 0 {
-		return
-	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.sandboxHost = h
+	e.resources.Capabilities = append(e.resources.Capabilities, "sandbox-install-v1")
 	e.sandboxes = make(map[string]*sandbox)
 	for alias := range h.images {
 		e.resources.Capabilities = append(e.resources.Capabilities, "sandbox-v1:"+alias)
@@ -160,11 +153,15 @@ func validSandbox(s *pb.SandboxCreate) bool {
 // is the last admission gate even when two requests see the same heartbeat.
 func (e *Engine) reserveSandbox(req *pb.SandboxControl) (*sandbox, uint32) {
 	c := req.Spec
-	if !validSandbox(c) || e.sandboxHost.images[c.Image] == "" {
+	if !validSandbox(c) {
 		return nil, 422
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	imagePath := e.sandboxHost.images[c.Image]
+	if imagePath == "" {
+		return nil, 422
+	}
 	if e.sandboxes[req.Name] != nil {
 		return nil, 409
 	}
@@ -176,7 +173,7 @@ func (e *Engine) reserveSandbox(req *pb.SandboxControl) (*sandbox, uint32) {
 		max(e.reserved(), e.usage.GetMemoryUsedBytes())+(int64(c.MemoryMiB)<<20) > e.resources.GetMemoryBytes()*95/100 || e.diskRoomForWorkspace(sandboxDisk) != nil {
 		return nil, 503
 	}
-	s := &sandbox{name: req.Name, expires: req.ExpiresAt, spec: &pb.SandboxCreate{
+	s := &sandbox{name: req.Name, imagePath: imagePath, expires: req.ExpiresAt, spec: &pb.SandboxCreate{
 		Image: c.Image, Vcpus: c.Vcpus, MemoryMiB: c.MemoryMiB,
 		Network: c.Network, Ports: slices.Clone(c.Ports),
 	}}
@@ -300,7 +297,7 @@ func (h *sandboxHost) boot(ctx context.Context, s *sandbox, r *pb.SandboxControl
 		s.root = &machine.Cell{Tenant: r.Move.Tenant, Cell: r.Move.Cell}
 	} else {
 		root, err := h.ImportImage(ctx, &disk.ImportImageRequest{
-			Tenant: h.tenant, Image: h.images[s.spec.Image], Capacity: sandboxDisk,
+			Tenant: h.tenant, Image: s.imagePath, Capacity: sandboxDisk,
 			Ephemeral: true, Filesystem: disk.ImportFilesystem_IMPORT_FILESYSTEM_EXT4,
 		})
 		if err != nil {

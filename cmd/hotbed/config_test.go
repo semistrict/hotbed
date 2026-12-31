@@ -285,3 +285,18 @@ func TestSystemUpgradeCLISkipsDarwinNode(t *testing.T) {
 		t.Fatalf("darwin dry-run out = %+v, want skipped darwin node", out)
 	}
 }
+
+func TestInstallSandboxImageCLI(t *testing.T) {
+	t.Parallel()
+	c := newFleet(t, 1)
+	install := func(alias, sha string) *api.Error {
+		_, err := c.fails("system", "install-sandbox-image", asahi.Hostname, alias, "--sha256", sha)
+		return err
+	}
+	if err := install("../other", strings.Repeat("a", 64)); err == nil || err.Code != api.CodeInvalidArgs {
+		t.Fatalf("unsafe alias: %v", err)
+	}
+	if err := install("browser", strings.Repeat("a", 64)); err == nil || err.Code != api.CodePlatformNotSupported {
+		t.Fatalf("worker without live installs: %v", err)
+	}
+}

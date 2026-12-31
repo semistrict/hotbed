@@ -11,6 +11,7 @@ function isCacheableMetaKey(key: string): boolean {
 	return !(
 		key.startsWith("sandbox:") ||
 		key.startsWith("sandbox-exp:") ||
+		key.startsWith("sandbox-grant:") ||
 		key.startsWith("cli_handoff:") ||
 		key.startsWith("cli_device:") ||
 		key.startsWith("cli_device_code:")

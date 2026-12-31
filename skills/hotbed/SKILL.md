@@ -35,6 +35,12 @@ Review submissions and standalone user comments can wake the linked owner's agen
 
 ## Service sandboxes
 
+Default fleet admins can install an approved tar live on a Linux machined worker.
+Upload once with `./scripts/upload-artifact.sh "sandboxes/$sha256/$alias.tar" "$file"` from the Hotbed checkout.
+Run `hotbed system install-sandbox-image NODE ALIAS --sha256 SHA256` for each selected node.
+The first dispatch permanently pins the alias to the full digest.
+Check `hotbed nodes --json` for `sandbox-install-v1` before install and `sandbox-v1:ALIAS` afterward.
+
 Use `hotbed sandbox create|inspect|renew|exec|migrate|stop ID` with an operator-issued
 `HOTBED_SANDBOX_KEY` and HTTPS `HOTBED_CONTROLLER`. Create, renew, exec and migrate read
 JSON on stdin. Generate and retain a fresh 32-hex boot ID before create. Use

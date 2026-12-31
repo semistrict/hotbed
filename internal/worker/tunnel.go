@@ -139,6 +139,7 @@ func TunnelWithMiddleware(
 	mux := http.NewServeMux()
 	mux.Handle("/", handler)
 	mux.HandleFunc("POST /internal/sandbox", eng.sandboxRPC)
+	mux.Handle("POST /internal/install-sandbox-image", eng.guardTransfer(http.HandlerFunc(eng.installSandboxImageRPC)))
 	handler = mux
 	if wrap != nil {
 		handler = wrap(handler)

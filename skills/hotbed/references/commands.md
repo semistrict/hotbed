@@ -385,6 +385,18 @@ Remove organization-scoped configuration overrides for a node (or organization d
 
 Upgrade host runtime components (cladefsd, firecracker, guest kernel).
 
+### `hotbed system install-sandbox-image NODE ALIAS`
+
+Install an approved sandbox tar on one Linux machined worker without restarting it (fleet admins only).
+
+*MCP tool: `system_install-sandbox-image` · waits (no short deadline)*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NODE` |  | One worker hostname or ID. The controller sends the resolved ID to the worker. |
+| `ALIAS` |  | Immutable image alias. |
+| `--sha256` |  | Approved lowercase SHA-256 of /artifacts/sandboxes/<sha256>/<alias>.tar. |
+
 ### `hotbed system upgrade [NODE]`
 
 Explicitly upgrade host cladefs components (cladefsd, firecracker, guest kernel) on one node or rolling across all online nodes one at a time. Stages and SHA-256-verifies artifacts before draining the node, stopping active commands/shells, releasing active cladefs/VM workspaces, installing binaries atomically, restarting cladefsd, and verifying health.
