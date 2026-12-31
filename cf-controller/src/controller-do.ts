@@ -1,3 +1,4 @@
+import { SandboxScheduler, type SandboxRequest, type SandboxResult } from "./sandboxes.ts";
 import { canonicalOrgId } from "./orgs.ts";
 import { D7Dispatch } from "./d7-dispatch.ts";
 import { D7 } from "./d7.ts";
@@ -112,6 +113,7 @@ import { isOrgAliasOf } from "./orgs.ts";
 import type { UniversalLinksEnv } from "./universal-links.ts";
 
 export interface ControllerEnv extends AuthEnv, BuildsEnv, CollectorBindings, UniversalLinksEnv {
+	SANDBOX_CLIENTS?: string;
 	CONTROLLER: DurableObjectNamespace<ControllerDO>;
 	TENANT_REGISTRY?: DurableObjectNamespace<TenantRegistryDO>;
 	COMMAND: DurableObjectNamespace<CommandDO>;
@@ -299,6 +301,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private questionBridge!: QuestionBridgeHub;
 	private builds!: BuildDistributor;
 	private ctrl!: ControllerContext;
+	private sandboxes!: SandboxScheduler;
+	async sandbox(request: SandboxRequest): Promise<SandboxResult> {
+		if (canonicalOrgId(request.caller.org, this.env) !== this.ctrl.orgId) return { status: 403 };
+		return this.sandboxes.handle(request);
+	}
 	private scheduleRunner!: ScheduleRunner;
 	private ciRunner!: CIRunner;
 	private boardSvc!: BoardServiceBundle;
@@ -496,6 +503,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		this.ctrl.onRunsSettledFn = () => this.ciRunner.settleCI();
 		this.ctrl.onSessionPriorityChangedFn = (sessionId, priority) =>
 			this.ciRunner.onSessionPriorityChanged(sessionId, priority);
+		this.sandboxes = new SandboxScheduler(this.ctrl);
 		this.boardSvc = createBoardService(this.ctrl, this.ctx.storage);
 		this.ctrl.boardCountsFn = () => this.boardSvc.store.projectBoardCounts(this.ctrl.now());
 		this.ctrl.onSessionsWorkFn = (sessionIds) => {
@@ -637,6 +645,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	}
 
 	async runMaintenance(): Promise<void> {
+		this.store.meta.pruneSandboxes(this.ctrl.now());
 		const steps: Array<{ name: string; level: DaemonLogLevel; fn: () => Promise<void> | void }> = [
 			{ name: "reap idle sessions", level: DaemonLogLevel.ERROR, fn: () => this.ctrl.reapIdle() },
 			{

@@ -9,6 +9,8 @@ import type { SqlKernel } from "./kernel.ts";
  */
 function isCacheableMetaKey(key: string): boolean {
 	return !(
+		key.startsWith("sandbox:") ||
+		key.startsWith("sandbox-exp:") ||
 		key.startsWith("cli_handoff:") ||
 		key.startsWith("cli_device:") ||
 		key.startsWith("cli_device_code:")
@@ -17,14 +19,35 @@ function isCacheableMetaKey(key: string): boolean {
 
 /** kv_meta: the controller's own settings and one-off markers, by key. */
 export class MetaStore {
+	private nextSandboxExpiry = 0;
 	private readonly cache = new Map<string, string | null>();
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
 			this.cache.clear();
+			this.nextSandboxExpiry = 0;
 		});
 	}
 
+	// Seek only due leases. Old expiry entries cannot erase a renewed placement.
+	pruneSandboxes(now: number): void {
+		if (now < this.nextSandboxExpiry) return;
+		const due = Array.from(
+			this.sql.exec<{ key: string; value: string }>(
+				"SELECT key,value FROM kv_meta WHERE key >= 'sandbox-exp:' AND key < ? ORDER BY key LIMIT 128",
+				"sandbox-exp:" + (now + 1) + ":",
+			),
+		);
+		for (const row of due) {
+			const current = this.get(row.value);
+			if (current && JSON.parse(current).expiresAt <= now) this.delete(row.value);
+			this.delete(row.key);
+		}
+		const [next] = this.sql.exec<{ key: string }>(
+			"SELECT key FROM kv_meta WHERE key >= 'sandbox-exp:' AND key < 'sandbox-exp;' ORDER BY key LIMIT 1",
+		);
+		this.nextSandboxExpiry = next ? Number(next.key.split(":")[1]) : Infinity;
+	}
 	get(key: string): string | null {
 		if (isCacheableMetaKey(key)) {
 			const cached = this.cache.get(key);
@@ -43,6 +66,8 @@ export class MetaStore {
 	}
 
 	set(key: string, value: string): void {
+		if (key.startsWith("sandbox-exp:"))
+			this.nextSandboxExpiry = Math.min(this.nextSandboxExpiry, Number(key.split(":")[1]));
 		try {
 			this.sql.db
 				.insert(dbSchema.kvMeta)

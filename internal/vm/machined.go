@@ -230,7 +230,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		}
 		disks = append(disks, &machinedv1.ExtraDisk{Cell: &machinedv1.Cell{Tenant: t, Cell: c}, Tag: disk.Tag, ReadOnly: disk.ReadOnly})
 	}
-	kernel, err := d.ensureImage(cfg.KernelPath)
+	kernel, err := d.EnsureImage(cfg.KernelPath)
 	if err != nil {
 		return Booted{}, fmt.Errorf("vm %s: kernel: %w", m.ID, err)
 	}
@@ -465,11 +465,11 @@ func (d *Machined) image(path string) (string, error) {
 	return rel, nil
 }
 
-// ensureImage returns path's relative name under d.images, staging an external
+// EnsureImage returns path's relative name under d.images, staging an external
 // kernel (such as a worker-cached artifact or /var/lib/cladefs/vmlinux on
 // Linux) into <images>/hotbed/kernel-<sha16> when path lies outside d.images.
 // Never uses symlinks because machined rejects symlinks escaping --images.
-func (d *Machined) ensureImage(path string) (string, error) {
+func (d *Machined) EnsureImage(path string) (string, error) {
 	if rel, err := d.image(path); err == nil {
 		return rel, nil
 	}

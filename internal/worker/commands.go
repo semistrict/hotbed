@@ -1040,6 +1040,9 @@ func (e *Engine) reservedWith(extra *command) int64 {
 	if extra != nil && !reserves(extra.cmd().State) {
 		add(extra)
 	}
+	for _, s := range e.sandboxes {
+		owed += int64(s.spec.MemoryMiB) << 20
+	}
 	return owed + e.falsimReservedLocked() + int64(math.Sqrt(squares))
 }
 

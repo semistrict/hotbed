@@ -154,7 +154,7 @@ func serveHTTPProxy(
 	var dialErrMu sync.Mutex
 	transport := &http.Transport{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-			conn, err := pipes.OpenPipe(dctx, "port", req.Workspace, req.Port)
+			conn, err := openProxyPort(dctx, pipes, req)
 			if err != nil {
 				dialErrMu.Lock()
 				dialErr = err
@@ -405,7 +405,7 @@ func serveWSProxy(
 	var dialErrMu sync.Mutex
 	transport := &http.Transport{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-			conn, err := pipes.OpenPipe(dctx, "port", req.Workspace, req.Port)
+			conn, err := openProxyPort(dctx, pipes, req)
 			if err != nil {
 				dialErrMu.Lock()
 				dialErr = err
@@ -434,7 +434,7 @@ func serveWSProxy(
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
 	conn, resp, err := websocket.Dial(dialCtx, targetURL, &websocket.DialOptions{
-		HTTPClient:   &http.Client{Transport: transport},
+		HTTPClient:   &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		HTTPHeader:   hdr,
 		Subprotocols: req.Protocols,
 	})

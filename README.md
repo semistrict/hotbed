@@ -13,6 +13,8 @@ Run AI coding agents' builds, tests, CI workflows, and dev servers on a fleet of
 
 ## What it does
 
+- **[Leased Linux sandboxes](docs/sandboxes.md)** let an authorized service request an isolated VM from an approved image, run commands, proxy HTTP and WebSockets, and move its ephemeral disk across compatible workers.
+
 - **Copy-on-write workspaces & shared warm bases:** Workspaces run on CladeFS copy-on-write disks forked from warm project bases (repos checked out at `/work/<repo>`, built by `.hotbed/steps/*.sh`, with shared `ccache`/`sccache` caches). Bases auto-capture to R2 and replicate across nodes; workspaces also support durable snapshots (`hotbed workspace snapshot`), manual base promotion (`hotbed workspace capture`), and live VM migration (`hotbed workspace migrate`).
 - **Load-aware placement & fleet management:** The controller places runs across self-hosted Linux (`amd64`/`arm64`, Firecracker microVMs), macOS workers (`hotbed daemon`), and on-demand bare-metal cloud workers (`hotbed cloud`). Local checkout edits sync incrementally (`hotbed run`, `hotbed sync`), with interactive SSH (`hotbed shell`), dev-server HTTP/WS proxying, live output streaming/filtering (`hotbed output`), and Linux debugging/profiling (`inspect`, `sample`, `trace`, continuous eBPF `profile`).
 - **GitHub-compatible CI & schedules:** Run workflow DAGs on CoW workspaces with Git-tree pass reuse, surgical node/matrix reruns, artifact uploads/downloads (`hotbed ci`), and cron-scheduled commands (`hotbed schedule`).

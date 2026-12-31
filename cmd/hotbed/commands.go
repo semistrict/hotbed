@@ -164,6 +164,7 @@ type cli struct {
 	Join      joinCmd      `cmd:"" hidden:"" help:"Join this machine to a cluster as a worker (low-level; prefer hotbed worker setup)."`
 	Worker    workerCmd    `cmd:"" help:"Set up and manage a local worker node on this machine."`
 	Serve     serveCmd     `cmd:"" hidden:"" help:"Run the worker whose state is in DIR, until stopped (used by service units)."`
+	Sandbox   sandboxCmd   `cmd:"" help:"Manage leased microVMs using a sandbox service key. Read JSON requests from stdin."`
 	Skills    skillsCmd    `cmd:"" aliases:"skill" help:"Manage Agent Skills stored in hotbed and built-in guides."`
 	Version   versionCmd   `cmd:"" help:"Show hotbed's version, OS, and architecture."`
 	Upgrade   upgradeCmd   `cmd:"" help:"Install the controller's build over this hotbed binary."`

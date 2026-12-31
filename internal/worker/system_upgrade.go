@@ -649,6 +649,12 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 
 	if req.GetDryRun() {
 		if needDrain {
+			e.mu.Lock()
+			activeSandboxes := len(e.sandboxes)
+			e.mu.Unlock()
+			if activeSandboxes != 0 {
+				return nil, api.Errorf(api.CodeConflict, "stop or migrate %d active sandbox leases before upgrading machined", activeSandboxes)
+			}
 			cmds, shells, wsIDs := e.snapshotActiveUpgradeTargets()
 			res.StoppedCommands = int32(len(cmds))
 			res.ClosedShells = int32(len(shells))
@@ -822,6 +828,12 @@ func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, s
 		}
 	}()
 
+	e.mu.Lock()
+	activeSandboxes := len(e.sandboxes)
+	e.mu.Unlock()
+	if activeSandboxes != 0 {
+		return api.Errorf(api.CodeConflict, "stop or migrate %d active sandbox leases before upgrading machined", activeSandboxes)
+	}
 	cmds, shells, wsIDs := e.snapshotActiveUpgradeTargets()
 	for _, cid := range cmds {
 		if _, err := e.Stop(ctx, cid, "cladefs system upgrade"); err != nil {

@@ -2239,6 +2239,14 @@ describe("ControllerDO SQLite writes", () => {
 					nextAt: BigInt(now + 3600_000),
 				}),
 			);
+			// A renewal must survive the previous expiry entry, and the next
+			// maintenance pass with no due leases must perform zero reads.
+			const lease = "sandbox:owner:nonce";
+			store.meta.set(lease, JSON.stringify({ expiresAt: now + 60000 }));
+			store.meta.set("sandbox-exp:" + now + ":" + lease, lease);
+			store.meta.set("sandbox-exp:" + (now + 60000) + ":" + lease, lease);
+			store.meta.pruneSandboxes(now);
+			expect(store.meta.get(lease)).not.toBeNull();
 			// Warm caches + maintenance pass once.
 			expect(store.nodeState.toRelease("node-m")).toEqual([]);
 			expect(store.sessions.idle(now - 3600_000)).toEqual([]);

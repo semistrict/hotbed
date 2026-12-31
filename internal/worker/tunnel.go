@@ -135,6 +135,11 @@ func TunnelWithMiddleware(
 		Hostname: "controller",
 		Login:    owner,
 	}, eng)
+	// Sandbox control is reachable exclusively from the authenticated reverse tunnel.
+	mux := http.NewServeMux()
+	mux.Handle("/", handler)
+	mux.HandleFunc("POST /internal/sandbox", eng.sandboxRPC)
+	handler = mux
 	if wrap != nil {
 		handler = wrap(handler)
 	}

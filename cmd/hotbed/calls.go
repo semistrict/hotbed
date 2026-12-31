@@ -51,6 +51,8 @@ type callRecord struct {
 // A command line that names no command (nil) is one: its error is what counts.
 func recordsItsCall(cmd command) bool {
 	switch c := cmd.(type) {
+	case *sandboxCmd:
+		return false // service operations have no build session
 	case *mcpCmd, *serveCmd, *daemonRunCmd:
 		return false
 	case *upgradeCmd:
