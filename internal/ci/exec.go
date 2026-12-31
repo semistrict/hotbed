@@ -2517,6 +2517,11 @@ func runnerOS() string {
 }
 
 func runnerArch() string {
+	// The static runner stays native while its shell, actions and tools
+	// execute inside the ARM64 root.
+	if os.Getenv("HOTBED_EMULATED_ARCH") == "arm64" {
+		return "ARM64"
+	}
 	switch runtime.GOARCH {
 	case "amd64":
 		return "X64"

@@ -18,6 +18,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/outq"
 	"github.com/semistrict/hotbed/internal/worker"
 	"golang.org/x/sys/unix"
@@ -296,7 +297,8 @@ func parseDuration(s string) (time.Duration, error) {
 }
 
 type runCmd struct {
-	KVM bool `name:"kvm" help:"Require nested KVM (/dev/kvm) in a workspace VM before starting work."`
+	Emulate string `enum:",arm64" default:"" help:"Run in an isolated ARM64 Linux userspace under QEMU on an amd64 VM. Slower than native. Use --arch arm64 for native hardware."`
+	KVM     bool   `name:"kvm" help:"Require nested KVM (/dev/kvm) in a workspace VM before starting work."`
 	controllerClient
 	sessionFlag
 	repoFlag
@@ -332,6 +334,26 @@ type runCmd struct {
 	commandFlags
 	placementFlags
 	filterFlags
+}
+
+// Keep placement native and send a command that fails closed even when
+// an older controller, worker or already-running guest handles the request.
+func (c *runCmd) emulateARM64(req *pb.RunCommandRequest) error {
+	if c.Arch != "" && c.Arch != "amd64" || c.Runtime == "host" || c.Bench || c.KVM {
+		return api.Errorf(api.CodeInvalidArgs, "--emulate arm64 requires an amd64 VM without --bench or --kvm")
+	}
+	if c.SyncBack || len(c.SyncBackPath) != 0 || c.CaptureBase || c.ResumeCapture != "" {
+		return api.Errorf(api.CodeInvalidArgs, "--emulate arm64 uses a separate checkout and cannot sync back or capture a native base")
+	}
+	c.Arch, c.Runtime, c.NoCapture = "amd64", "vm", true
+	mode := "run"
+	if c.NoSync {
+		mode = "reuse"
+	} else if c.Fresh {
+		mode = "fresh"
+	}
+	req.Args = append([]string{guestd.ToolsBinary, guestd.EmulateARM64Flag, mode}, req.Args...)
+	return nil
 }
 
 func (c *runCmd) SetDashArgs(args []string) (before []string) {
@@ -445,6 +467,11 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}
 	if !c.AllowLossyPipe {
 		if err := refuseLossyPipes(req.Args); err != nil {
+			return 0, false, err
+		}
+	}
+	if c.Emulate != "" {
+		if err := c.emulateARM64(req); err != nil {
 			return 0, false, err
 		}
 	}

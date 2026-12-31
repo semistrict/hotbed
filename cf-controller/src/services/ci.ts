@@ -718,6 +718,7 @@ interface ExecResultEnvelope {
 }
 
 export interface RunsOnPlacement {
+	emulate?: "arm64";
 	os: string;
 	arch: string;
 	runtime: string;
@@ -820,6 +821,11 @@ export function jobVMMemoryBytes(env: unknown, runtime: string): number | undefi
  */
 export function placementFromRunsOn(runsOn: string): RunsOnPlacement {
 	const low = runsOn.toLowerCase();
+	// Placement always describes hardware. Only this explicit runner label
+	// opts into emulation, including when native ARM nodes are unavailable.
+	if (low.split(",").some((label) => label.trim() === "hotbed-emulated-arm64")) {
+		return { os: "linux", arch: "amd64", runtime: "vm", baseImage: "", emulate: "arm64" };
+	}
 	if (low.includes("macos") || low.includes("darwin")) {
 		const isIntel =
 			low.includes("intel") ||
@@ -2292,6 +2298,7 @@ export function createCIService(
 			};
 			const runtime = vmSize.vmCpus || vmSize.vmMemoryBytes ? "vm" : inferred.runtime;
 			const baseImage = runtime === "host" ? "" : inferred.baseImage;
+			const cleanWorkspace = Boolean(baseImage || inferred.emulate);
 			const repoUrl = resolveRepoUrl(run.project, run.repo);
 
 			const targetArch = overrides.arch || inferred.arch;
@@ -2312,9 +2319,9 @@ export function createCIService(
 					sessionId: plannedSessionId,
 					repo: run.repo,
 					waitForCapacity: false,
-					fresh: Boolean(baseImage),
+					fresh: cleanWorkspace,
 					baseImage,
-					noCapture: Boolean(baseImage) || runtime === "host",
+					noCapture: cleanWorkspace || runtime === "host",
 					placement: create(PlacementSchema, {
 						os: inferred.os,
 						arch: overrides.arch || inferred.arch,
@@ -2362,7 +2369,7 @@ export function createCIService(
 						ctrl.now() + 24 * 3600_000,
 					);
 					if (run.project) {
-						const cacheScope = `${sanitizeKey(run.project)}-trusted`;
+						const cacheScope = `${sanitizeKey(run.project)}-trusted${inferred.emulate ? "-emulated-arm64" : ""}`;
 						const cacheWritable = runEnv.GITHUB_PR_IS_FORK !== "true";
 						cacheBaseURL = `${origin}/ci-cache/${ctrl.clusterId}/${cacheScope}`;
 						cacheToken = await signCICacheToken(
@@ -2393,7 +2400,7 @@ export function createCIService(
 				event_payload: eventPayload,
 				actor: run.actor,
 				workflow_yaml: run.workflowYaml,
-				work_dir: baseImage && run.repo ? `/work/${run.repo}` : "",
+				work_dir: cleanWorkspace && run.repo ? `/work/${run.repo}` : "",
 				matrix,
 				needs: needsPayload,
 				...(Object.keys(runInputs).length > 0 ? { inputs: runInputs } : {}),
@@ -2451,8 +2458,10 @@ export function createCIService(
 				workspaceId: w.id,
 				vmCpus: effectiveVmCpus,
 				vmMemoryBytes: vmSize.vmMemoryBytes,
-				repo: baseImage ? "" : run.repo,
-				args: ["sh", "-c", execCmd],
+				repo: cleanWorkspace ? "" : run.repo,
+				args: inferred.emulate
+					? ["/run/hotbed-tools/hotbed-guestd", "--emulate-arm64", "ci"]
+					: ["sh", "-c", execCmd],
 				env: [
 					specEnv,
 					`HOTBED_CI_RUN_ID=${run.id}`,
@@ -6155,6 +6164,19 @@ export function createCIService(
 				vmMemoryBytes: req.vmMemoryBytes > 0n ? Number(req.vmMemoryBytes) : undefined,
 				arch: req.arch.trim() || undefined,
 			};
+
+			if (
+				overrides.arch &&
+				overrides.arch !== "amd64" &&
+				existingJobs.some(
+					(j) =>
+						targetKeys.has(j.jobKey) &&
+						(!targetLeg || j.jobKey !== targetLeg.jobKey || j.id === targetLeg.id) &&
+						placementFromRunsOn(j.runsOn).emulate,
+				)
+			) {
+				throw hotbedError(ErrorCode.InvalidArgs, "hotbed-emulated-arm64 requires an amd64 worker");
+			}
 
 			// Reset ONLY the selected nodes (or single matrix cell!) to queued with incremented attempt,
 			// cleanly stopping any targeted running job while preserving all untouched/running siblings!

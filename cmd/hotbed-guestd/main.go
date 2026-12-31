@@ -25,6 +25,13 @@ import (
 
 func main() {
 	kept.ExitIfInvoked()
+	if len(os.Args) > 1 && (os.Args[1] == guestd.EmulateARM64Flag || os.Args[1] == "--inside-arm64") {
+		if err := arm64Main(os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, "hotbed: ARM64 emulation:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == ci.ExecSubcommand {
 		os.Exit(ci.RunExecMain(os.Args[2:]))
 	}
