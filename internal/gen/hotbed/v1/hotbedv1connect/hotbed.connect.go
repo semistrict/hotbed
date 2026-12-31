@@ -314,6 +314,9 @@ const (
 	// WorkspaceServiceUpgradeSystemProcedure is the procedure name of the WorkspaceService's
 	// UpgradeSystem RPC.
 	WorkspaceServiceUpgradeSystemProcedure = "/hotbed.v1.WorkspaceService/UpgradeSystem"
+	// WorkspaceServiceInstallCloudSSHKeyProcedure is the procedure name of the WorkspaceService's
+	// InstallCloudSSHKey RPC.
+	WorkspaceServiceInstallCloudSSHKeyProcedure = "/hotbed.v1.WorkspaceService/InstallCloudSSHKey"
 	// WorkspaceServiceRelayCloudRequestProcedure is the procedure name of the WorkspaceService's
 	// RelayCloudRequest RPC.
 	WorkspaceServiceRelayCloudRequestProcedure = "/hotbed.v1.WorkspaceService/RelayCloudRequest"
@@ -642,6 +645,12 @@ const (
 	// CloudServicePutCloudSecretProcedure is the procedure name of the CloudService's PutCloudSecret
 	// RPC.
 	CloudServicePutCloudSecretProcedure = "/hotbed.v1.CloudService/PutCloudSecret"
+	// CloudServiceEnsureCloudSSHKeyProcedure is the procedure name of the CloudService's
+	// EnsureCloudSSHKey RPC.
+	CloudServiceEnsureCloudSSHKeyProcedure = "/hotbed.v1.CloudService/EnsureCloudSSHKey"
+	// CloudServiceAuthorizeCloudSSHProcedure is the procedure name of the CloudService's
+	// AuthorizeCloudSSH RPC.
+	CloudServiceAuthorizeCloudSSHProcedure = "/hotbed.v1.CloudService/AuthorizeCloudSSH"
 	// CloudServiceListCloudSecretsProcedure is the procedure name of the CloudService's
 	// ListCloudSecrets RPC.
 	CloudServiceListCloudSecretsProcedure = "/hotbed.v1.CloudService/ListCloudSecrets"
@@ -3438,6 +3447,13 @@ var (
 			Procedure:  WorkspaceServiceUpgradeSystemProcedure,
 		}
 	})
+	workspaceServiceInstallCloudSSHKeySpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("InstallCloudSSHKey"),
+			Procedure:  WorkspaceServiceInstallCloudSSHKeyProcedure,
+		}
+	})
 	workspaceServiceRelayCloudRequestSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -3697,6 +3713,8 @@ type WorkspaceServiceClient interface {
 	// UpgradeSystem executes an explicit disruptive host cladefs/system upgrade
 	// on this worker. Called only by the controller on behalf of ClusterService.UpgradeSystem.
 	UpgradeSystem(context.Context, *v1.WorkerUpgradeSystemRequest) (*v1.NodeSystemUpgrade, error)
+	// Only the controller may install an approved key on a managed cloud node.
+	InstallCloudSSHKey(context.Context, *v1.InstallCloudSSHKeyRequest) (*v1.CloudSSHKeyResult, error)
 	// RelayCloudRequest makes one of the controller's calls to a cloud
 	// provider's API from this worker, whose network the provider accepts:
 	// Vultr refuses every request from Cloudflare Workers. Only to the
@@ -4054,6 +4072,8 @@ type WorkspaceServiceHandler interface {
 	// UpgradeSystem executes an explicit disruptive host cladefs/system upgrade
 	// on this worker. Called only by the controller on behalf of ClusterService.UpgradeSystem.
 	UpgradeSystem(context.Context, *v1.WorkerUpgradeSystemRequest) (*v1.NodeSystemUpgrade, error)
+	// Only the controller may install an approved key on a managed cloud node.
+	InstallCloudSSHKey(context.Context, *v1.InstallCloudSSHKeyRequest) (*v1.CloudSSHKeyResult, error)
 	// RelayCloudRequest makes one of the controller's calls to a cloud
 	// provider's API from this worker, whose network the provider accepts:
 	// Vultr refuses every request from Cloudflare Workers. Only to the
@@ -4149,6 +4169,7 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceGetProfileSpec(), Handler: adapter.getProfile},
 		connect.Method{Spec: workspaceServiceGetDaemonLogsSpec(), Handler: adapter.getDaemonLogs},
 		connect.Method{Spec: workspaceServiceUpgradeSystemSpec(), Handler: adapter.upgradeSystem},
+		connect.Method{Spec: workspaceServiceInstallCloudSSHKeySpec(), Handler: adapter.installCloudSSHKey},
 		connect.Method{Spec: workspaceServiceRelayCloudRequestSpec(), Handler: adapter.relayCloudRequest},
 		connect.Method{Spec: workspaceServicePrepareWorkspaceMigrationSpec(), Handler: adapter.prepareWorkspaceMigration},
 		connect.Method{Spec: workspaceServiceAllowWorkspacePreCopySpec(), Handler: adapter.allowWorkspacePreCopy},
@@ -4435,6 +4456,10 @@ func (UnimplementedWorkspaceServiceHandler) GetDaemonLogs(context.Context, *v1.G
 
 func (UnimplementedWorkspaceServiceHandler) UpgradeSystem(context.Context, *v1.WorkerUpgradeSystemRequest) (*v1.NodeSystemUpgrade, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.UpgradeSystem is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) InstallCloudSSHKey(context.Context, *v1.InstallCloudSSHKeyRequest) (*v1.CloudSSHKeyResult, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.InstallCloudSSHKey is not implemented")
 }
 
 func (UnimplementedWorkspaceServiceHandler) RelayCloudRequest(context.Context, *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error) {
@@ -4812,6 +4837,14 @@ func (c *workspaceServiceClient) GetDaemonLogs(ctx context.Context, req *v1.GetD
 func (c *workspaceServiceClient) UpgradeSystem(ctx context.Context, req *v1.WorkerUpgradeSystemRequest) (*v1.NodeSystemUpgrade, error) {
 	var res v1.NodeSystemUpgrade
 	if err := c.client.CallUnary(ctx, workspaceServiceUpgradeSystemSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) InstallCloudSSHKey(ctx context.Context, req *v1.InstallCloudSSHKeyRequest) (*v1.CloudSSHKeyResult, error) {
+	var res v1.CloudSSHKeyResult
+	if err := c.client.CallUnary(ctx, workspaceServiceInstallCloudSSHKeySpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -5381,6 +5414,18 @@ func (h workspaceServiceHandler) upgradeSystem(ctx context.Context, _ connect.Sp
 		return err
 	}
 	res, err := h.svc.UpgradeSystem(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) installCloudSSHKey(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.InstallCloudSSHKeyRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.InstallCloudSSHKey(ctx, &req)
 	if err != nil {
 		return err
 	}
@@ -9606,6 +9651,21 @@ var (
 			Procedure:  CloudServicePutCloudSecretProcedure,
 		}
 	})
+	cloudServiceEnsureCloudSSHKeySpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("EnsureCloudSSHKey"),
+			Procedure:        CloudServiceEnsureCloudSSHKeyProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cloudServiceAuthorizeCloudSSHSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("AuthorizeCloudSSH"),
+			Procedure:  CloudServiceAuthorizeCloudSSHProcedure,
+		}
+	})
 	cloudServiceListCloudSecretsSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -9669,6 +9729,13 @@ type CloudServiceClient interface {
 	// keys that may SSH in as root; without them no cloud node listens on
 	// port 22). Stored write-only on the controller: no call returns it.
 	PutCloudSecret(context.Context, *v1.PutCloudSecretRequest) (*v1.CloudSecret, error)
+	// Ensure one Ed25519 public key can log in as root on future cloud nodes
+	// in this organization. Preserves all existing keys. Admins only.
+	EnsureCloudSSHKey(context.Context, *v1.EnsureCloudSSHKeyRequest) (*v1.CloudSSHKeyResult, error)
+	// Authorize one Ed25519 key from the organization's provisioning list
+	// on an existing ready cloud node with root SSH already enabled.
+	// Returns its public host key over the authenticated worker tunnel. Admins only.
+	AuthorizeCloudSSH(context.Context, *v1.AuthorizeCloudSSHRequest) (*v1.CloudSSHKeyResult, error)
 	// The cloud secrets, and which are set (never their values).
 	ListCloudSecrets(context.Context, *v1.ListCloudSecretsRequest) (*v1.ListCloudSecretsResponse, error)
 	// Remove a cloud secret.
@@ -9721,6 +9788,13 @@ type CloudServiceHandler interface {
 	// keys that may SSH in as root; without them no cloud node listens on
 	// port 22). Stored write-only on the controller: no call returns it.
 	PutCloudSecret(context.Context, *v1.PutCloudSecretRequest) (*v1.CloudSecret, error)
+	// Ensure one Ed25519 public key can log in as root on future cloud nodes
+	// in this organization. Preserves all existing keys. Admins only.
+	EnsureCloudSSHKey(context.Context, *v1.EnsureCloudSSHKeyRequest) (*v1.CloudSSHKeyResult, error)
+	// Authorize one Ed25519 key from the organization's provisioning list
+	// on an existing ready cloud node with root SSH already enabled.
+	// Returns its public host key over the authenticated worker tunnel. Admins only.
+	AuthorizeCloudSSH(context.Context, *v1.AuthorizeCloudSSHRequest) (*v1.CloudSSHKeyResult, error)
 	// The cloud secrets, and which are set (never their values).
 	ListCloudSecrets(context.Context, *v1.ListCloudSecretsRequest) (*v1.ListCloudSecretsResponse, error)
 	// Remove a cloud secret.
@@ -9745,6 +9819,8 @@ func RegisterCloudServiceHandler(server *connect.Server, svc CloudServiceHandler
 		connect.Method{Spec: cloudServiceUpdateCloudNodeSpec(), Handler: adapter.updateCloudNode},
 		connect.Method{Spec: cloudServiceDestroyCloudNodeSpec(), Handler: adapter.destroyCloudNode},
 		connect.Method{Spec: cloudServicePutCloudSecretSpec(), Handler: adapter.putCloudSecret},
+		connect.Method{Spec: cloudServiceEnsureCloudSSHKeySpec(), Handler: adapter.ensureCloudSSHKey},
+		connect.Method{Spec: cloudServiceAuthorizeCloudSSHSpec(), Handler: adapter.authorizeCloudSSH},
 		connect.Method{Spec: cloudServiceListCloudSecretsSpec(), Handler: adapter.listCloudSecrets},
 		connect.Method{Spec: cloudServiceDeleteCloudSecretSpec(), Handler: adapter.deleteCloudSecret},
 		connect.Method{Spec: cloudServiceReportCloudBootSpec(), Handler: adapter.reportCloudBoot},
@@ -9777,6 +9853,14 @@ func (UnimplementedCloudServiceHandler) DestroyCloudNode(context.Context, *v1.De
 
 func (UnimplementedCloudServiceHandler) PutCloudSecret(context.Context, *v1.PutCloudSecretRequest) (*v1.CloudSecret, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.PutCloudSecret is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) EnsureCloudSSHKey(context.Context, *v1.EnsureCloudSSHKeyRequest) (*v1.CloudSSHKeyResult, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.EnsureCloudSSHKey is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) AuthorizeCloudSSH(context.Context, *v1.AuthorizeCloudSSHRequest) (*v1.CloudSSHKeyResult, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.AuthorizeCloudSSH is not implemented")
 }
 
 func (UnimplementedCloudServiceHandler) ListCloudSecrets(context.Context, *v1.ListCloudSecretsRequest) (*v1.ListCloudSecretsResponse, error) {
@@ -9842,6 +9926,22 @@ func (c *cloudServiceClient) DestroyCloudNode(ctx context.Context, req *v1.Destr
 func (c *cloudServiceClient) PutCloudSecret(ctx context.Context, req *v1.PutCloudSecretRequest) (*v1.CloudSecret, error) {
 	var res v1.CloudSecret
 	if err := c.client.CallUnary(ctx, cloudServicePutCloudSecretSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) EnsureCloudSSHKey(ctx context.Context, req *v1.EnsureCloudSSHKeyRequest) (*v1.CloudSSHKeyResult, error) {
+	var res v1.CloudSSHKeyResult
+	if err := c.client.CallUnary(ctx, cloudServiceEnsureCloudSSHKeySpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) AuthorizeCloudSSH(ctx context.Context, req *v1.AuthorizeCloudSSHRequest) (*v1.CloudSSHKeyResult, error) {
+	var res v1.CloudSSHKeyResult
+	if err := c.client.CallUnary(ctx, cloudServiceAuthorizeCloudSSHSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -9947,6 +10047,30 @@ func (h cloudServiceHandler) putCloudSecret(ctx context.Context, _ connect.Spec,
 		return err
 	}
 	res, err := h.svc.PutCloudSecret(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) ensureCloudSSHKey(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.EnsureCloudSSHKeyRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.EnsureCloudSSHKey(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) authorizeCloudSSH(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.AuthorizeCloudSSHRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.AuthorizeCloudSSH(ctx, &req)
 	if err != nil {
 		return err
 	}

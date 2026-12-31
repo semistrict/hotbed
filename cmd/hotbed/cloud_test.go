@@ -381,7 +381,26 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if _, e := c.failsIn("not a key\n", "cloud", "set-secret", "ssh-authorized-keys", "--file", "-"); e == nil || e.Code != api.CodeInvalidArgs {
 		t.Fatalf("set-secret ssh-authorized-keys with no public key = %+v, want INVALID_ARGS", e)
 	}
-	c.okIn("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample ramon@mac\n", nil, "cloud", "set-secret", "ssh-authorized-keys", "--file", "-")
+	const existing = "# preserve this comment\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample ramon@mac"
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"
+	c.okIn(existing+"\n", nil, "cloud", "set-secret", "ssh-authorized-keys", "--file", "-")
+	for _, bad := range []string{"not a key", "ssh-ed25519 " + strings.Repeat("A", 68), key + "\n" + key, "restrict " + key} {
+		if _, e := c.failsIn(bad, "cloud", "ensure-ssh-key", "--file", "-"); e == nil || e.Code != api.CodeInvalidArgs {
+			t.Fatalf("ensure-ssh-key accepted %q: %v", bad, e)
+		}
+	}
+	var result pb.CloudSSHKeyResult
+	c.okIn(key+" first\n", &result, "cloud", "ensure-ssh-key", "--file", "-")
+	if !result.Added || result.HostKey != "" {
+		t.Fatalf("ensure-ssh-key = %v", &result)
+	}
+	c.okIn(key+" renamed\r\n", &result, "cloud", "ensure-ssh-key", "--file", "-")
+	if result.Added {
+		t.Fatal("ensure-ssh-key duplicated a key with a different comment")
+	}
+	if _, e := c.failsIn(key, "cloud", "authorize-ssh", "not-managed", "--file", "-"); e == nil || e.Code != api.CodeNotFound {
+		t.Fatalf("authorize-ssh on an unmanaged host = %v", e)
+	}
 	if _, e := c.fails("cloud", "create", "--plan", "vbm-24c-256gb-amd"); e == nil || e.Code != api.CodeProviderFailed || e.Message != "vultr has no vbm-24c-256gb-amd in stock in ewr" {
 		t.Fatalf("cloud create of a plan out of stock in ewr = %+v, want PROVIDER_FAILED", e)
 	}
@@ -439,7 +458,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 		t.Errorf("the first-boot script's HOST is %q, want %q", got, host)
 	}
 	// With keys set, port 22 opens to them, keys only, before anything else.
-	if got := bootScriptValue(t, script, "SSH_KEYS"); got != "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample ramon@mac" {
+	if got := bootScriptValue(t, script, "SSH_KEYS"); got != existing+"\n"+key {
 		t.Errorf("the first-boot script's SSH_KEYS is %q", got)
 	}
 	if !strings.Contains(script, "PasswordAuthentication no") || strings.Index(script, `step "opening ssh to its keys"`) > strings.Index(script, `step "installing packages"`) {

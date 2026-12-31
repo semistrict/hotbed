@@ -4706,6 +4706,13 @@ export function createWorkspaceService(
 			).withSuggestion("run `hotbed system upgrade` instead");
 		},
 
+		installCloudSSHKey() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.InstallCloudSSHKey is an internal controller-to-worker RPC",
+			).withSuggestion("use hotbed cloud authorize-ssh");
+		},
+
 		relayCloudRequest() {
 			throw hotbedError(
 				ErrorCode.NotAuthorized,

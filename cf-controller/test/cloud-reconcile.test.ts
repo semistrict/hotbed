@@ -11,6 +11,9 @@ import type { ControllerContext } from "../src/context.ts";
 import { MAINTENANCE_STEP_TIMEOUT_MS } from "../src/controller-do.ts";
 import { ErrorCode, hotbedError } from "../src/errors.ts";
 import {
+	AuthorizeCloudSSHRequestSchema,
+	CloudSSHKeyResultSchema,
+	EnsureCloudSSHKeyRequestSchema,
 	CloudNodeSchema,
 	CloudNodeState,
 	CommandSchema,
@@ -213,6 +216,89 @@ function makeCloudHarness() {
 		},
 	};
 }
+
+describe("cloud SSH administration", () => {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+	const admin = (orgRole: string) =>
+		({
+			values: createContextValues().set(CALLER_KEY, {
+				role: "owner",
+				hostname: "pc",
+				login: "me",
+				orgRole,
+			} as never),
+		}) as never;
+
+	it("checks admin status before touching the store or dispatching either operation", async () => {
+		const h = makeCloudHarness();
+		const read = vi.spyOn(h.ctrl.store.cloud, "secret");
+		const ctx = admin("member");
+		expect(() =>
+			h.svc.impl.ensureCloudSSHKey(create(EnsureCloudSSHKeyRequestSchema, { publicKey: key }), ctx),
+		).toThrow("only organization admins");
+		await expect(
+			h.svc.impl.authorizeCloudSSH(create(AuthorizeCloudSSHRequestSchema, { publicKey: key }), ctx),
+		).rejects.toThrow("only organization admins");
+		expect(read).not.toHaveBeenCalled();
+	});
+
+	it("only sends approved keys to the bound, ready worker in this organization", async () => {
+		const h = makeCloudHarness();
+		const node = h.getNode();
+		const ctx = admin("admin");
+		const result = create(CloudSSHKeyResultSchema, { added: true, hostKey: key });
+		const callUnary = vi.fn().mockResolvedValue(result);
+		Object.assign(h.ctrl, { tunnel: { callUnary } });
+		const active = { id: node.nodeId, hostname: "different", draining: false };
+		Object.assign(h.ctrl.store.fleet, {
+			tryGetActive: (id: string) => (id === active.id ? { node: active } : undefined),
+		});
+		let saved = "";
+		const putSecret = vi.fn(({ value }: { value: string }) => {
+			saved = value;
+		});
+		Object.assign(h.ctrl.store.cloud, { secret: () => ({ value: saved }), putSecret });
+		const authorize = () =>
+			h.svc.impl.authorizeCloudSSH(
+				create(AuthorizeCloudSSHRequestSchema, {
+					hostname: node.hostname,
+					publicKey: key + " comment",
+				}),
+				ctx,
+			);
+		await expect(authorize()).rejects.toThrow("not approved");
+		const ensure = create(EnsureCloudSSHKeyRequestSchema, { publicKey: key });
+		await h.svc.impl.ensureCloudSSHKey(ensure, ctx);
+		await h.svc.impl.ensureCloudSSHKey(ensure, ctx);
+		expect(putSecret).toHaveBeenCalledExactlyOnceWith({
+			name: "ssh-authorized-keys",
+			value: key,
+			updatedAt: h.ctrl.now(),
+			updatedBy: "me",
+		});
+		await expect(authorize()).rejects.toThrow("ready managed");
+		active.hostname = node.hostname;
+		node.state = CloudNodeState.DESTROYING;
+		await expect(authorize()).rejects.toThrow("ready managed");
+		expect(callUnary).not.toHaveBeenCalled();
+		node.state = CloudNodeState.READY;
+		expect(await authorize()).toEqual(result);
+		expect(callUnary).toHaveBeenCalledExactlyOnceWith(
+			node.nodeId,
+			node.hostname,
+			"/hotbed.v1.WorkspaceService/InstallCloudSSHKey",
+			expect.anything(),
+			expect.objectContaining({
+				nodeId: node.nodeId,
+				hostname: node.hostname,
+				actor: "me",
+				publicKey: key,
+			}),
+			CloudSSHKeyResultSchema,
+			expect.any(Number),
+		);
+	});
+});
 
 describe("cloud reconcile polling", () => {
 	it("skips external provider list polls between 10m sweeps while READY nodes are online and within idle TTL", async () => {

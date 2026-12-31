@@ -94,6 +94,20 @@ hotbed cloud offers --region ewr                    # what is in stock, and its 
 hotbed cloud create                                 # the default plan in New Jersey
 ```
 
+An organization admin can add one OpenSSH Ed25519 public key to the write-only provisioning list.
+The first key enables key-only root SSH on port 22 for **future** cloud nodes.
+Use the second command separately for each existing ready cloud node that already has Hotbed SSH enabled.
+
+```sh
+hotbed cloud ensure-ssh-key --file ~/.ssh/id_ed25519.pub
+hotbed cloud authorize-ssh HOST --file ~/.ssh/id_ed25519.pub
+```
+
+Both commands preserve existing keys and ignore changes to the key comment.
+The live command checks the provisioning list, appends only to that host's existing root authorized_keys and returns its public Ed25519 host key over the worker tunnel.
+Verify the server against that key when connecting as `root` to the IP in `hotbed cloud ls`.
+Replacing or deleting the provisioning list does not revoke keys already on servers.
+
 The cladefs secrets are every node's, not only cloud nodes': each node's cladefs daemon must run
 with them, so all cells are in one bucket. `hotbed node show NAME` prints the bucket a node's
 daemon keeps its cells in (`cladefs bucket ...`), and `hotbed nodes` flags a node that is "not on

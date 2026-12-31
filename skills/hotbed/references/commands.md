@@ -1533,6 +1533,29 @@ Set a secret cloud nodes are made with: vultr (the Vultr API key), aws (AWS_ACCE
 | `--value` |  | Its value (prefer --file - to read it from stdin, which keeps it out of the command line). |
 | `--file` |  | Read `--value` from this file (`-` for stdin). |
 
+### `hotbed cloud ensure-ssh-key`
+
+Ensure one Ed25519 public key can log in as root on future cloud nodes in this organization. Preserves all existing keys. Admins only.
+
+*MCP tool: `cloud_ensure-ssh-key`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--public-key` |  | One OpenSSH Ed25519 public key (use --file ~/.ssh/id_ed25519.pub). |
+| `--file` |  | Read `--public-key` from this file (`-` for stdin). |
+
+### `hotbed cloud authorize-ssh HOSTNAME`
+
+Authorize one Ed25519 key from the organization's provisioning list on an existing ready cloud node with root SSH already enabled. Returns its public host key over the authenticated worker tunnel. Admins only.
+
+*MCP tool: `cloud_authorize-ssh`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `HOSTNAME` |  | Exact managed hostname from cloud ls. |
+| `--public-key` |  | Public key already approved via cloud ensure-ssh-key. |
+| `--file` |  | Read `--public-key` from this file (`-` for stdin). |
+
 ### `hotbed cloud secrets`
 
 The cloud secrets, and which are set (never their values).
