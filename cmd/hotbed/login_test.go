@@ -276,8 +276,26 @@ func TestAttachedClientRenewsBeforeNextRPC(t *testing.T) {
 	if fresh.Session == creds.Session || <-requests != "Bearer "+fresh.Session || s.ctrl.Count("POST /auth/refresh") != 1 {
 		t.Fatal("existing client did not use the renewed sign-in")
 	}
-	fresh.User.OrgID = "org_beta"
+	// A second CLI renews while this client is between polls. The next
+	// call must pick up the stored session without spending the old one again.
+	fresh.RefreshAt = time.Now().Unix()
 	save(fresh)
+	sibling, err := cliauth.ResolveCredentials(t.Context(), s.dir, srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := call(); err != nil {
+		t.Fatal(err)
+	}
+	if sibling.Session == fresh.Session || <-requests != "Bearer "+sibling.Session {
+		t.Fatal("attached client missed a renewal by another CLI")
+	}
+	if s.ctrl.Count("POST /auth/refresh") != 2 || s.ctrl.Reused() {
+		t.Fatal("expected a single renewal per expiry")
+	}
+
+	sibling.User.OrgID = "org_beta"
+	save(sibling)
 	if call() == nil || len(requests) != 0 {
 		t.Fatal("command continued after organization changed")
 	}
