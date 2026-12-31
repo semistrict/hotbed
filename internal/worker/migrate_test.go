@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -71,7 +72,33 @@ func (l *suspendingLauncher) Resume(_ context.Context, m vm.Machine, spec vm.Res
 	l.fakeVMLauncher.mu.Lock()
 	l.running[m.Unit] = true
 	l.fakeVMLauncher.mu.Unlock()
-	return vm.Booted{MemoryCell: spec.MemoryCell, VCPUs: spec.VCPUs, MemMiB: spec.MemMiB, CPUTemplate: spec.CPUTemplate}, nil
+	return vm.Booted{
+		VsockUDS:    filepath.Join(m.Dir, "vsock.sock"),
+		MemoryCell:  spec.MemoryCell,
+		VCPUs:       spec.VCPUs,
+		MemMiB:      spec.MemMiB,
+		CPUTemplate: spec.CPUTemplate,
+	}, nil
+}
+
+// The progress bridge appends its port to VsockUDS. An empty path makes
+// parallel fixtures bind the same socket in the package working directory.
+func TestMigrationResumeVsockPaths(t *testing.T) {
+	t.Parallel()
+	for _, host := range []string{"source", "destination"} {
+		t.Run(host, func(t *testing.T) {
+			t.Parallel()
+			l := &suspendingLauncher{fakeVMLauncher: newFakeVMLauncher()}
+			m := vm.Machine{ID: "ws", Unit: "hotbed-vm-ws", Dir: shortTempDir(t)}
+			b, err := l.Resume(t.Context(), m, vm.ResumeSpec{}, vm.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := filepath.Join(m.Dir, "vsock.sock"); b.VsockUDS != want {
+				t.Fatalf("resumed vsock path %q, want %q", b.VsockUDS, want)
+			}
+		})
+	}
 }
 
 func (l *suspendingLauncher) failResume(err error) {
