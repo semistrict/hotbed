@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -11,10 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"connectrpc.com/connect/v2"
-
 	"github.com/semistrict/hotbed/internal/cliauth"
 	"github.com/semistrict/hotbed/internal/cliauth/cliauthtest"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
 // signInTest is a CLI pointed at a fake controller's Bouncer sign-in, with
@@ -228,47 +228,81 @@ func TestLoginSkipsBrowserOpenOverSSH(t *testing.T) {
 	}
 }
 
-// A single client polls many times while other CLI processes share the sign-in.
-func TestControllerClientRenewsAcrossCalls(t *testing.T) {
+func TestAttachedClientRenewsBeforeNextRPC(t *testing.T) {
 	s := newSignInTest(t, nil)
-	s.ok(nil, "login", s.srv.URL)
-	ic, err := controllerAuthInterceptors(s.where.getenv, s.srv.URL, s.srv.Client())
+	requests := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/refresh" {
+			s.ctrl.ServeHTTP(w, r)
+			return
+		}
+		requests <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/proto")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	save := func(c cliauth.Credentials) {
+		t.Helper()
+		if err := cliauth.SaveCredentials(s.dir, srv.URL, c, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expiry := time.Now().Add(time.Hour)
+	creds := cliauth.Credentials{Session: s.ctrl.Issue("org_alpha", expiry), RefreshAt: expiry.Unix(),
+		User: cliauth.User{Sub: "usr_ramon", OrgID: "org_alpha"}}
+	save(creds)
+	cl, err := (controllerClient{Controller: srv.URL, Getenv: s.where.getenv}).clients(srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := ic[0](func(context.Context, connect.Spec) (connect.ClientStream, error) {
-		return nil, nil
-	})
-	check := func() {
-		t.Helper()
-		ctx, info := connect.NewClientContext(t.Context())
-		if _, err := call(ctx, connect.Spec{}); err != nil {
-			t.Fatal(err)
-		}
-		if info.RequestHeader().Get("Authorization") != "Bearer "+s.stored().Session {
-			t.Fatal("client kept a superseded session")
-		}
+	call := func() error {
+		_, err := cl.cluster.ListNodes(t.Context(), &pb.ListNodesRequest{})
+		return err
 	}
-	check()
-	due := func() {
-		t.Helper()
-		c := s.stored()
-		c.RefreshAt = time.Now().Unix()
-		if err := cliauth.SaveCredentials(s.dir, s.srv.URL, c, true); err != nil {
-			t.Fatal(err)
-		}
+	if err := call(); err != nil || <-requests != "Bearer "+creds.Session {
+		t.Fatalf("initial call failed: %v", err)
 	}
-	due()
-	s.ok(nil, "whoami") // A sibling CLI renews first.
-	check()
-	due()
-	check() // The long-running client must also renew on its own.
+	// Advance the stored renewal deadline without a wall-clock wait.
+	creds.RefreshAt = time.Now().Unix()
+	save(creds)
+	if err := call(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := cliauth.Load(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := store.Controllers[cliauth.NormalizeController(srv.URL)]
+	if fresh.Session == creds.Session || <-requests != "Bearer "+fresh.Session || s.ctrl.Count("POST /auth/refresh") != 1 {
+		t.Fatal("existing client did not use the renewed sign-in")
+	}
+	// A second CLI renews while this client is between polls. The next
+	// call must pick up the stored session without spending the old one again.
+	fresh.RefreshAt = time.Now().Unix()
+	save(fresh)
+	sibling, err := cliauth.ResolveCredentials(t.Context(), s.dir, srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := call(); err != nil {
+		t.Fatal(err)
+	}
+	if sibling.Session == fresh.Session || <-requests != "Bearer "+sibling.Session {
+		t.Fatal("attached client missed a renewal by another CLI")
+	}
 	if s.ctrl.Count("POST /auth/refresh") != 2 || s.ctrl.Reused() {
-		t.Fatal("expected one renewal per expiry")
+		t.Fatal("expected a single renewal per expiry")
 	}
-	s.ok(nil, "org", "switch", "Beta")
-	ctx, _ := connect.NewClientContext(t.Context())
-	if _, err := call(ctx, connect.Spec{}); err == nil {
-		t.Fatal("an active command followed an organization switch")
+
+	sibling.User.OrgID = "org_beta"
+	save(sibling)
+	if call() == nil || len(requests) != 0 {
+		t.Fatal("command continued after organization changed")
+	}
+	if err := cliauth.Save(s.dir, cliauth.Store{}); err != nil {
+		t.Fatal(err)
+	}
+	if call() == nil || len(requests) != 0 {
+		t.Fatal("command continued after sign-out")
 	}
 }

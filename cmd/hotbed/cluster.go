@@ -58,36 +58,38 @@ var defaultHotbedDir = setup.DefaultDir
 // for HTTPS controllers with no sign-in. A sign-in that cannot be used fails
 // closed and never falls back to ~/.hotbed/token.
 func resolveControllerAuthToken(ctx context.Context, getenv func(string) string, controller string, hc *http.Client) (string, error) {
-	auth, err := resolveControllerAuth(ctx, getenv, controller, hc)
-	return auth.token, err
+	tok, _, err := resolveControllerAuth(ctx, getenv, controller, hc)
+	return tok, err
 }
 
-type controllerAuth struct {
-	token string
-	dir   string // Set only for a renewable sign-in.
-	user  cliauth.User
+type controllerSignIn struct {
+	dir  string
+	user cliauth.User
 }
 
-func resolveControllerAuth(ctx context.Context, getenv func(string) string, controller string, hc *http.Client) (controllerAuth, error) {
+func resolveControllerAuth(ctx context.Context, getenv func(string) string, controller string, hc *http.Client) (string, *controllerSignIn, error) {
 	if tok := strings.TrimSpace(getenv("HOTBED_TOKEN")); tok != "" {
-		return controllerAuth{token: tok}, nil
+		return tok, nil, nil
 	}
 	dir, err := defaultHotbedDir()
 	if err != nil {
-		return controllerAuth{}, nil
+		return "", nil, nil
 	}
 	creds, err := cliauth.ResolveCredentials(ctx, dir, controller, hc)
-	if err != nil || creds.Session != "" {
-		return controllerAuth{token: creds.Session, dir: dir, user: creds.User}, err
+	if err != nil {
+		return "", nil, err
+	}
+	if creds.Session != "" {
+		return creds.Session, &controllerSignIn{dir: dir, user: creds.User}, nil
 	}
 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(controller)), "https://") {
-		return controllerAuth{}, nil
+		return "", nil, nil
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "token"))
 	if err != nil {
-		return controllerAuth{}, nil
+		return "", nil, nil
 	}
-	return controllerAuth{token: strings.TrimSpace(string(b))}, nil
+	return strings.TrimSpace(string(b)), nil, nil
 }
 
 // authorize sets on a plain HTTP request to the controller (one no RPC
@@ -125,24 +127,28 @@ func controllerAuthToken(getenv func(string) string, controller string) string {
 }
 
 func controllerAuthInterceptors(getenv func(string) string, controller string, hc *http.Client) ([]connect.ClientInterceptor, error) {
-	auth, err := resolveControllerAuth(context.Background(), getenv, controller, hc)
-	if err != nil || auth.token == "" {
+	tok, signIn, err := resolveControllerAuth(context.Background(), getenv, controller, hc)
+	if err != nil {
 		return nil, err
 	}
-	host, _ := os.Hostname()
-	if auth.dir == "" {
-		return []connect.ClientInterceptor{api.AuthInterceptor(auth.token, "", host)}, nil
+	if tok == "" {
+		return nil, nil
 	}
-	// A run can poll for longer than the sign-in lasts. Resolve before
-	// each RPC so a rotation never requires repeating a submitted command.
+	host, _ := os.Hostname()
+	if signIn == nil {
+		return []connect.ClientInterceptor{api.AuthInterceptor(tok, "", host)}, nil
+	}
+	// An attached command can outlive the session used to start it. Renew
+	// before each new RPC (including the final output drain), never replay
+	// an RPC on an auth error or switch identities under a running command.
 	renew := func(next connect.ClientFunc) connect.ClientFunc {
 		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
-			current, err := cliauth.ResolveCredentials(ctx, auth.dir, controller, hc)
+			current, err := cliauth.ResolveCredentials(ctx, signIn.dir, controller, hc)
 			if err != nil {
 				return nil, err
 			}
-			if current.Session == "" || current.User.Sub != auth.user.Sub || current.User.OrgID != auth.user.OrgID {
-				return nil, api.Errorf(api.CodeNotAuthorized, "Hotbed sign-in or organization changed during this command")
+			if current.Session == "" || current.User.Sub != signIn.user.Sub || current.User.OrgID != signIn.user.OrgID {
+				return nil, api.Errorf(api.CodeNotAuthorized, "controller sign-in changed while the command was running")
 			}
 			return api.AuthInterceptor(current.Session, "", host)(next)(ctx, spec)
 		}

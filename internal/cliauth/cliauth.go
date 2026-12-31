@@ -223,9 +223,8 @@ func ResolveToken(ctx context.Context, dir, controller string, hc *http.Client) 
 	return creds.Session, err
 }
 
-// ResolveCredentials returns the current session and its identity together.
-// A client spanning many calls can keep its original user and organization
-// while following renewals by other CLI processes.
+// ResolveCredentials returns the current sign-in and its identity together,
+// renewing it under the shared lock. A missing sign-in yields the zero value.
 func ResolveCredentials(ctx context.Context, dir, controller string, hc *http.Client) (Credentials, error) {
 	key := NormalizeController(controller)
 	if key == "" {
@@ -246,7 +245,7 @@ func ResolveCredentials(ctx context.Context, dir, controller string, hc *http.Cl
 	if !needsRefresh(creds, time.Now()) {
 		return creds, nil
 	}
-	var renewed Credentials
+	var resolved Credentials
 	err = withFileLock(dir, func() error {
 		// Re-read under the lock: a sibling CLI process may have renewed it already.
 		s, err := Load(dir)
@@ -258,7 +257,7 @@ func ResolveCredentials(ctx context.Context, dir, controller string, hc *http.Cl
 			return errSignInAgain(key, "signed out meanwhile")
 		}
 		if !needsRefresh(creds, time.Now()) {
-			renewed = creds
+			resolved = creds
 			return nil
 		}
 		next, err := Refresh(ctx, key, creds.Session, hc)
@@ -269,10 +268,10 @@ func ResolveCredentials(ctx context.Context, dir, controller string, hc *http.Cl
 		if err := Save(dir, s); err != nil {
 			return err
 		}
-		renewed = next
+		resolved = next
 		return nil
 	})
-	return renewed, err
+	return resolved, err
 }
 
 // SwitchOrg moves controller's stored session into organization orgID and
