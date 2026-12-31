@@ -192,3 +192,43 @@ func TestWorkspaceEnvFilesLoadedAutomatically(t *testing.T) {
 		t.Fatalf("override env: exit %d out=%q stderr=%q", code, out, stderr)
 	}
 }
+
+func TestPullEntryValidation(t *testing.T) {
+	t.Parallel()
+	open := func() *os.Root {
+		r, err := os.OpenRoot(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Close() })
+		return r
+	}
+	root, stage := open(), open()
+	for _, p := range []string{".git", ".GiT/config", "sub/.git/HEAD", ".gitmodules", ".", "dir/../file"} {
+		if validatePullEntries(root, stage, []string{p}, nil) == nil || validatePullEntries(root, stage, nil, []string{p}) == nil {
+			t.Errorf("accepted protected path %q", p)
+		}
+	}
+	for _, r := range []*os.Root{root, stage} {
+		if err := r.Symlink("other", "alias"); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkPullParents(r, "alias/sub/file"); err == nil {
+			t.Error("accepted symlink parent")
+		}
+	}
+	if err := stage.Symlink(t.TempDir(), "external"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"external", "external/file"} {
+		if err := validatePullEntries(root, stage, []string{p}, nil); err == nil {
+			t.Errorf("accepted external stage path %q", p)
+		}
+	}
+	if err := stage.Symlink("ordinary", "link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validatePullEntries(root, stage, []string{"link", "src/file"}, []string{"old"}); err != nil {
+		t.Fatal(err)
+	}
+}

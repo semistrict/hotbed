@@ -119,3 +119,17 @@ func TestCollectRepoChangesAndVerifyHead(t *testing.T) {
 		}
 	}
 }
+
+func TestValidatePullPath(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{".git", "src/.GIT/config", "src/.GitModules", ".g\u200cit/HEAD", "a/../b", "/abs", "a//b", ".", ""} {
+		if ValidatePullPath(name) == nil {
+			t.Errorf("accepted %q", name)
+		}
+	}
+	for _, name := range []string{".gitignore", ".github/workflows/test.yml", "a/b"} {
+		if err := ValidatePullPath(name); err != nil {
+			t.Error(err)
+		}
+	}
+}

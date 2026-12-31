@@ -163,12 +163,27 @@ func pullRepoChangesToCheckout(
 	}
 	res.Skipped = skipped
 
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return pullResult{}, fmt.Errorf("open checkout %s: %w", dir, err)
+	}
+	defer root.Close()
+
+	stage, err := os.OpenRoot(stageDir)
+	if err != nil {
+		return pullResult{}, err
+	}
+	defer stage.Close()
+	if err := validatePullEntries(root, stage, changed, deleted); err != nil {
+		return pullResult{}, err
+	}
+
 	compareHead := baseHead
 	if compareHead == "" {
 		compareHead = head
 	}
 	if !force {
-		conflicts, err := findLocalPullConflicts(ctx, dir, stageDir, compareHead, changed, deleted)
+		conflicts, err := findLocalPullConflicts(ctx, dir, root, stage, compareHead, changed, deleted)
 		if err != nil {
 			return pullResult{}, err
 		}
@@ -193,21 +208,15 @@ func pullRepoChangesToCheckout(
 	}
 
 	// Apply staged files and symlinks into dir.
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return pullResult{}, fmt.Errorf("open checkout %s: %w", dir, err)
-	}
-	defer root.Close()
-
 	var appliedChanged []string
 	var appliedFiles, appliedSymlinks int
 	var appliedBytes int64
 	for _, rel := range changed {
-		if !filepath.IsLocal(filepath.FromSlash(rel)) {
-			return pullResult{}, api.Errorf(api.CodeInvalidArgs, "pulled path %q escapes checkout", rel)
+		dstRel := filepath.FromSlash(rel)
+		if err := checkPullParents(root, dstRel); err != nil {
+			return pullResult{}, err
 		}
-		srcPath := filepath.Join(stageDir, filepath.FromSlash(rel))
-		fi, err := os.Lstat(srcPath)
+		fi, err := stage.Lstat(dstRel)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
@@ -219,9 +228,8 @@ func pullRepoChangesToCheckout(
 				return pullResult{}, err
 			}
 		}
-		dstRel := filepath.FromSlash(rel)
 		if fi.Mode()&fs.ModeSymlink != 0 {
-			target, err := os.Readlink(srcPath)
+			target, err := stage.Readlink(dstRel)
 			if err != nil {
 				return pullResult{}, err
 			}
@@ -236,7 +244,7 @@ func pullRepoChangesToCheckout(
 			appliedChanged = append(appliedChanged, rel)
 			continue
 		}
-		data, err := os.ReadFile(srcPath)
+		data, err := stage.ReadFile(dstRel)
 		if err != nil {
 			return pullResult{}, err
 		}
@@ -253,10 +261,10 @@ func pullRepoChangesToCheckout(
 
 	var appliedDeleted []string
 	for _, rel := range deleted {
-		if !filepath.IsLocal(filepath.FromSlash(rel)) {
-			return pullResult{}, api.Errorf(api.CodeInvalidArgs, "deleted path %q escapes checkout", rel)
-		}
 		dstRel := filepath.FromSlash(rel)
+		if err := checkPullParents(root, dstRel); err != nil {
+			return pullResult{}, err
+		}
 		if err := root.Remove(dstRel); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
@@ -387,9 +395,71 @@ func drainPullStream(
 	return nil
 }
 
+// Validate the whole manifest before conflict checks or mutations, even
+// with --force. Recheck destination parents during apply because an earlier
+// entry can itself have installed a link.
+func validatePullEntries(root, stage *os.Root, changed, deleted []string) error {
+	for _, paths := range [][]string{changed, deleted} {
+		for _, p := range paths {
+			if err := gitops.ValidatePullPath(p); err != nil {
+				return err
+			}
+			if err := checkPullParents(root, filepath.FromSlash(p)); err != nil {
+				return err
+			}
+		}
+	}
+	for _, p := range changed {
+		rel := filepath.FromSlash(p)
+		if err := checkPullParents(stage, rel); err != nil {
+			return err
+		}
+		fi, err := stage.Lstat(rel)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // Files skipped by the workspace are absent from the tar.
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			target, err := stage.Readlink(rel)
+			if err != nil {
+				return err
+			}
+			resolved := filepath.Join(filepath.Dir(rel), target)
+			if filepath.IsAbs(target) || gitops.ValidatePullPath(filepath.ToSlash(resolved)) != nil {
+				return api.Errorf(api.CodeInvalidArgs, "unsafe pull symlink %q", p)
+			}
+		} else if !fi.Mode().IsRegular() {
+			return api.Errorf(api.CodeInvalidArgs, "unexpected pull entry %q", p)
+		}
+	}
+	return nil
+}
+
+// os.Root confines traversal but permits links within the root, including
+// aliases for Git metadata. Pull only through real directories.
+func checkPullParents(root *os.Root, rel string) error {
+	parent := ""
+	for part := range strings.SplitSeq(filepath.Dir(rel), string(filepath.Separator)) {
+		parent = filepath.Join(parent, part)
+		fi, err := root.Lstat(parent)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !fi.IsDir() {
+			return api.Errorf(api.CodeInvalidArgs, "pull path %q has a non-directory parent %q", rel, parent)
+		}
+	}
+	return nil
+}
+
 // findLocalPullConflicts checks whether any path in changed or deleted was
 // edited locally since baseHead and differs from what is being pulled.
-func findLocalPullConflicts(ctx context.Context, dir, stageDir, baseHead string, changed, deleted []string) ([]string, error) {
+func findLocalPullConflicts(ctx context.Context, dir string, root, stage *os.Root, baseHead string, changed, deleted []string) ([]string, error) {
 	allPaths := make([]string, 0, len(changed)+len(deleted))
 	allPaths = append(allPaths, changed...)
 	allPaths = append(allPaths, deleted...)
@@ -451,17 +521,17 @@ func findLocalPullConflicts(ctx context.Context, dir, stageDir, baseHead string,
 		if !dirtySet[p] {
 			continue
 		}
-		localPath := filepath.Join(dir, filepath.FromSlash(p))
+		localPath := filepath.FromSlash(p)
 		if changedSet[p] {
 			// If the local file already matches the staged file byte-for-byte
 			// (e.g. idempotent re-pull), it is not a conflict.
-			if filesIdentical(localPath, filepath.Join(stageDir, filepath.FromSlash(p))) {
+			if filesIdentical(root, stage, localPath) {
 				continue
 			}
 			conflicts = append(conflicts, p)
 		} else {
 			// Deleted remotely: if already absent locally, not a conflict.
-			if _, err := os.Lstat(localPath); errors.Is(err, fs.ErrNotExist) {
+			if _, err := root.Lstat(localPath); errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 			conflicts = append(conflicts, p)
@@ -471,12 +541,12 @@ func findLocalPullConflicts(ctx context.Context, dir, stageDir, baseHead string,
 	return slices.Compact(conflicts), nil
 }
 
-func filesIdentical(a, b string) bool {
-	fa, err := os.Lstat(a)
+func filesIdentical(a, b *os.Root, rel string) bool {
+	fa, err := a.Lstat(rel)
 	if err != nil {
 		return false
 	}
-	fb, err := os.Lstat(b)
+	fb, err := b.Lstat(rel)
 	if err != nil {
 		return false
 	}
@@ -484,18 +554,18 @@ func filesIdentical(a, b string) bool {
 		return false
 	}
 	if fa.Mode()&fs.ModeSymlink != 0 {
-		ta, err1 := os.Readlink(a)
-		tb, err2 := os.Readlink(b)
+		ta, err1 := a.Readlink(rel)
+		tb, err2 := b.Readlink(rel)
 		return err1 == nil && err2 == nil && ta == tb
 	}
 	if !fa.Mode().IsRegular() || fa.Size() != fb.Size() || fa.Mode().Perm() != fb.Mode().Perm() {
 		return false
 	}
-	ba, err := os.ReadFile(a)
+	ba, err := a.ReadFile(rel)
 	if err != nil {
 		return false
 	}
-	bb, err := os.ReadFile(b)
+	bb, err := b.ReadFile(rel)
 	if err != nil {
 		return false
 	}

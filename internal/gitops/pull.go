@@ -59,7 +59,7 @@ func CollectRepoChanges(ctx context.Context, g Git, repoRoot *os.Root, filterPat
 		for i := 0; i+1 < len(parts); i += 2 {
 			status := parts[i]
 			p := parts[i+1]
-			if p == "" || isGitInternalPath(p) {
+			if p == "" || ValidatePullPath(p) != nil {
 				continue
 			}
 			switch status {
@@ -80,7 +80,7 @@ func CollectRepoChanges(ctx context.Context, g Git, repoRoot *os.Root, filterPat
 		return RepoChanges{}, err
 	}
 	for _, p := range strings.Split(untrackedOut, "\x00") {
-		if p == "" || isGitInternalPath(p) {
+		if p == "" || ValidatePullPath(p) != nil {
 			continue
 		}
 		if fi, err := repoRoot.Lstat(filepath.FromSlash(p)); err == nil && !fi.IsDir() {
@@ -159,14 +159,28 @@ func normalizePullPath(raw string) (string, error) {
 	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", api.Errorf(api.CodeInvalidArgs, "pull path %q is outside the repo checkout", raw)
 	}
-	if isGitInternalPath(clean) {
-		return "", api.Errorf(api.CodeInvalidArgs, "refusing to pull internal git metadata path %q", raw)
-	}
-	return clean, nil
+	return clean, ValidatePullPath(clean)
 }
 
-func isGitInternalPath(p string) bool {
-	return p == ".git" || strings.HasPrefix(p, ".git/")
+// ValidatePullPath checks the wire path at both ends of a pull. The checkout
+// may be case insensitive even when the workspace is not.
+func ValidatePullPath(p string) error {
+	if p == "." || !fs.ValidPath(p) || !filepath.IsLocal(filepath.FromSlash(p)) || strings.ContainsAny(p, "\x00\\") {
+		return api.Errorf(api.CodeInvalidArgs, "invalid pull path %q", p)
+	}
+	for part := range strings.SplitSeq(p, "/") {
+		// Ignore the format characters Git ignores on HFS+.
+		name := strings.Map(func(r rune) rune {
+			if (r >= 0x200c && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x206a && r <= 0x206f) || r == 0xfeff {
+				return -1
+			}
+			return r
+		}, part)
+		if strings.EqualFold(name, ".git") || strings.EqualFold(name, ".gitmodules") {
+			return api.Errorf(api.CodeInvalidArgs, "refusing to pull internal git metadata path %q", p)
+		}
+	}
+	return nil
 }
 
 func pathMatchesFilter(p, filter string) bool {
@@ -185,7 +199,7 @@ func collectDirFiles(root *os.Root, dir string, dst map[string]bool) error {
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		if name == ".git" {
+		if ValidatePullPath(name) != nil {
 			continue
 		}
 		rel := path.Join(dir, name)
