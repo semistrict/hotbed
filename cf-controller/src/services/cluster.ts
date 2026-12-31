@@ -52,6 +52,8 @@ import {
 	StepState,
 	StepStatusSchema,
 	TotalsSchema,
+	InstallSandboxImageRequestSchema,
+	InstallSandboxImageResponseSchema,
 	UpgradeSystemResponseSchema,
 	WorkerConfigSchema,
 	WorkerUpgradeSystemRequestSchema,
@@ -78,7 +80,7 @@ import { isSupportedPlatform } from "../builds.ts";
 import { isOrgAdminCaller, sha256Hex } from "../auth.ts";
 import { keptLogId } from "../command-do.ts";
 import { getCaller } from "../connect-adapter.ts";
-import { formatOrgToken } from "../orgs.ts";
+import { doNameForOrg, formatOrgToken, type OrgEnv } from "../orgs.ts";
 import { checkCloudHostname, linkCloudNode } from "./cloud.ts";
 import { cladefsStoreMismatch } from "../cloud/cladefs-secrets.ts";
 import {
@@ -389,6 +391,7 @@ export function createClusterService(
 	workspaces: WorkspaceHelpers,
 	gcBucket?: R2Bucket,
 	d7?: D7,
+	orgEnv: OrgEnv = {},
 ): ServiceImpl<typeof ClusterService> {
 	function checkClusterId(callerHost: string, clusterId: string): void {
 		if (clusterId !== ctrl.clusterId) {
@@ -2142,6 +2145,69 @@ export function createClusterService(
 				throw hotbedError(ErrorCode.NotFound, `no worker config set for ${label}`);
 			}
 			return create(DeleteWorkerConfigResponseSchema, { node: scope, deleted: true });
+		},
+
+		async installSandboxImage(req, ctx) {
+			const caller = getCaller(ctx.values);
+			if (!isOrgAdminCaller(caller) || doNameForOrg(ctrl.orgId, orgEnv) !== "default") {
+				throw hotbedError(
+					ErrorCode.NotAuthorized,
+					"only default fleet admins may install sandbox images",
+				);
+			}
+			const { alias, sha256 } = req;
+			if (
+				!req.node.trim() ||
+				!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(alias) ||
+				!/^[a-f0-9]{64}$/.test(sha256)
+			) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"specify one node, a sandbox alias and a lowercase SHA-256",
+				);
+			}
+			const node = ctrl.withOnline(ctrl.findNodeByNameOrId(req.node).node);
+			if (!node.online || !ctrl.tunnel.isConnected(node.id)) {
+				throw hotbedError(ErrorCode.WorkerUnreachable, node.hostname + " is offline");
+			}
+			if (!node.resources?.capabilities.includes("sandbox-install-v1")) {
+				throw hotbedError(
+					ErrorCode.PlatformNotSupported,
+					node.hostname + " needs a Linux machined worker with sandbox-install-v1",
+				);
+			}
+			// Bind before the first await. A lost acknowledgement can mean that
+			// installation succeeded, so even a failed call cannot rebind the alias.
+			const pin = "sandbox-image:" + alias;
+			const previous = ctrl.store.meta.get(pin);
+			if (previous && previous !== sha256) {
+				throw hotbedError(
+					ErrorCode.Conflict,
+					"sandbox image alias already pinned to another digest; use a new alias",
+				);
+			}
+			if (!previous) ctrl.store.meta.set(pin, sha256);
+			ctrl.store.meta.set(
+				"sandbox-grant:" + node.id + ":sandboxes/" + sha256 + "/" + alias + ".tar",
+				"1",
+			);
+			const res = await ctrl.tunnel.callUnary(
+				node.id,
+				node.hostname,
+				"/internal/install-sandbox-image",
+				InstallSandboxImageRequestSchema,
+				create(InstallSandboxImageRequestSchema, { node: node.id, alias, sha256 }),
+				InstallSandboxImageResponseSchema,
+				125_000,
+				ctx.signal,
+			);
+			if (res.error || res.node !== node.id || res.alias !== alias || res.sha256 !== sha256) {
+				throw hotbedError(
+					ErrorCode.Internal,
+					node.hostname + ": " + (res.error || "invalid image acknowledgement"),
+				);
+			}
+			return create(InstallSandboxImageResponseSchema, { node: node.hostname, alias, sha256 });
 		},
 
 		async upgradeSystem(req, ctx) {

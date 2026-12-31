@@ -1,5 +1,5 @@
 import { SandboxScheduler, type SandboxRequest, type SandboxResult } from "./sandboxes.ts";
-import { canonicalOrgId } from "./orgs.ts";
+import { canonicalOrgId, doNameForOrg } from "./orgs.ts";
 import { D7Dispatch } from "./d7-dispatch.ts";
 import { D7 } from "./d7.ts";
 import { d7Api } from "./d7-api.ts";
@@ -20,7 +20,7 @@ import {
 	type CallerIdentity,
 } from "./auth.ts";
 import { canonicalBouncerOrigin } from "./bouncer.ts";
-import { BuildDistributor, type BuildsEnv } from "./builds.ts";
+import { BuildDistributor, normalizeArtifactKey, type BuildsEnv } from "./builds.ts";
 import { CommandStoreClient, type CommandDO } from "./command-do.ts";
 import { WorkerStoreClient, type WorkerDO } from "./worker-do.ts";
 import { createConnectFetchDispatcher, type ConnectFetchDispatcher } from "./connect-adapter.ts";
@@ -543,6 +543,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				wsSvc.helpers,
 				this.env.GC_BUCKET,
 				this.d7,
+				this.env,
 			),
 			session: createSessionService(this.ctrl),
 			question: createQuestionService(this.ctrl),
@@ -1672,7 +1673,21 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		) {
 			const caller = await this.authOr(request, 403, { allowJoinToken: true });
 			if (caller instanceof Response) return caller;
-			return this.builds.serveArtifact(pathname.slice("/artifacts/".length), request.method);
+			const key = normalizeArtifactKey(pathname.slice("/artifacts/".length));
+			if (!key) return new Response(null, { status: 404 });
+			if (key.startsWith("sandboxes/")) {
+				// Managed artifacts share a global bucket. Only the publishing fleet
+				// and the worker selected for this exact image may retrieve the tar.
+				const selected =
+					caller.authMethod === "worker-token" &&
+					this.store.meta.get("sandbox-grant:" + caller.nodeId + ":" + key) === "1";
+				if (
+					doNameForOrg(this.ctrl.orgId, this.env) !== "default" ||
+					(!isOrgAdminCaller(caller) && !selected)
+				)
+					return new Response(null, { status: 403 });
+			}
+			return this.builds.serveArtifact(key, request.method);
 		}
 
 		// Board attachment downloads (/board/attachments/{id})

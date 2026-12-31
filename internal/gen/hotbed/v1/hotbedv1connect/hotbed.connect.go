@@ -173,6 +173,9 @@ const (
 	// ClusterServiceDeleteWorkerConfigProcedure is the procedure name of the ClusterService's
 	// DeleteWorkerConfig RPC.
 	ClusterServiceDeleteWorkerConfigProcedure = "/hotbed.v1.ClusterService/DeleteWorkerConfig"
+	// ClusterServiceInstallSandboxImageProcedure is the procedure name of the ClusterService's
+	// InstallSandboxImage RPC.
+	ClusterServiceInstallSandboxImageProcedure = "/hotbed.v1.ClusterService/InstallSandboxImage"
 	// ClusterServiceUpgradeSystemProcedure is the procedure name of the ClusterService's UpgradeSystem
 	// RPC.
 	ClusterServiceUpgradeSystemProcedure = "/hotbed.v1.ClusterService/UpgradeSystem"
@@ -1147,6 +1150,13 @@ var (
 			Procedure:  ClusterServiceDeleteWorkerConfigProcedure,
 		}
 	})
+	clusterServiceInstallSandboxImageSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("InstallSandboxImage"),
+			Procedure:  ClusterServiceInstallSandboxImageProcedure,
+		}
+	})
 	clusterServiceUpgradeSystemSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -1306,6 +1316,8 @@ type ClusterServiceClient interface {
 	// Remove organization-scoped configuration overrides for a node (or
 	// organization defaults with --defaults). Org admins only.
 	DeleteWorkerConfig(context.Context, *v1.DeleteWorkerConfigRequest) (*v1.DeleteWorkerConfigResponse, error)
+	// Install an approved sandbox tar on one Linux machined worker without restarting it (fleet admins only).
+	InstallSandboxImage(context.Context, *v1.InstallSandboxImageRequest) (*v1.InstallSandboxImageResponse, error)
 	// Explicitly upgrade host cladefs components (cladefsd, firecracker, guest
 	// kernel) on one node or rolling across all online nodes one at a time.
 	// Stages and SHA-256-verifies artifacts before draining the node, stopping
@@ -1470,6 +1482,8 @@ type ClusterServiceHandler interface {
 	// Remove organization-scoped configuration overrides for a node (or
 	// organization defaults with --defaults). Org admins only.
 	DeleteWorkerConfig(context.Context, *v1.DeleteWorkerConfigRequest) (*v1.DeleteWorkerConfigResponse, error)
+	// Install an approved sandbox tar on one Linux machined worker without restarting it (fleet admins only).
+	InstallSandboxImage(context.Context, *v1.InstallSandboxImageRequest) (*v1.InstallSandboxImageResponse, error)
 	// Explicitly upgrade host cladefs components (cladefsd, firecracker, guest
 	// kernel) on one node or rolling across all online nodes one at a time.
 	// Stages and SHA-256-verifies artifacts before draining the node, stopping
@@ -1527,6 +1541,7 @@ func RegisterClusterServiceHandler(server *connect.Server, svc ClusterServiceHan
 		connect.Method{Spec: clusterServiceGetWorkerConfigSpec(), Handler: adapter.getWorkerConfig},
 		connect.Method{Spec: clusterServiceSetWorkerConfigSpec(), Handler: adapter.setWorkerConfig},
 		connect.Method{Spec: clusterServiceDeleteWorkerConfigSpec(), Handler: adapter.deleteWorkerConfig},
+		connect.Method{Spec: clusterServiceInstallSandboxImageSpec(), Handler: adapter.installSandboxImage},
 		connect.Method{Spec: clusterServiceUpgradeSystemSpec(), Handler: adapter.upgradeSystem},
 	)
 }
@@ -1708,6 +1723,10 @@ func (UnimplementedClusterServiceHandler) SetWorkerConfig(context.Context, *v1.S
 
 func (UnimplementedClusterServiceHandler) DeleteWorkerConfig(context.Context, *v1.DeleteWorkerConfigRequest) (*v1.DeleteWorkerConfigResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.DeleteWorkerConfig is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) InstallSandboxImage(context.Context, *v1.InstallSandboxImageRequest) (*v1.InstallSandboxImageResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.InstallSandboxImage is not implemented")
 }
 
 func (UnimplementedClusterServiceHandler) UpgradeSystem(context.Context, *v1.UpgradeSystemRequest) (*v1.UpgradeSystemResponse, error) {
@@ -2065,6 +2084,14 @@ func (c *clusterServiceClient) SetWorkerConfig(ctx context.Context, req *v1.SetW
 func (c *clusterServiceClient) DeleteWorkerConfig(ctx context.Context, req *v1.DeleteWorkerConfigRequest) (*v1.DeleteWorkerConfigResponse, error) {
 	var res v1.DeleteWorkerConfigResponse
 	if err := c.client.CallUnary(ctx, clusterServiceDeleteWorkerConfigSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) InstallSandboxImage(ctx context.Context, req *v1.InstallSandboxImageRequest) (*v1.InstallSandboxImageResponse, error) {
+	var res v1.InstallSandboxImageResponse
+	if err := c.client.CallUnary(ctx, clusterServiceInstallSandboxImageSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -2602,6 +2629,18 @@ func (h clusterServiceHandler) deleteWorkerConfig(ctx context.Context, _ connect
 		return err
 	}
 	res, err := h.svc.DeleteWorkerConfig(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) installSandboxImage(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.InstallSandboxImageRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.InstallSandboxImage(ctx, &req)
 	if err != nil {
 		return err
 	}

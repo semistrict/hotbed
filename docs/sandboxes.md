@@ -5,9 +5,40 @@ Use this opt-in API when a trusted service needs a disposable Firecracker VM wit
 ## Operator prerequisites
 
 * Use Linux workers with KVM, a working machined/Firecracker backend, CladeFS ephemeral storage, and a guest kernel matching the installed virtio-extent device protocol. Verify the worker's active vm.kernelPath against the installed machined release. An older file at the default path can have an incompatible protocol and hang root mount. The worker stages its configured kernel in machined's image directory.
-* On each eligible node, place a regular, immutable exported root tar at `<machined --images>/sandboxes/<alias>.tar` before worker startup. The default directory is `/var/lib/machined/images/sandboxes`. Restrict writes to trusted operators, including all parent directories. Make the tar readable by machined. Use a new alias for every revision. Install the same contents and architecture under that alias on all eligible nodes. A worker advertises `sandbox-v1:<alias>` on startup. Never include credentials in an image. Each boot imports an independent sparse 20 GiB ext4 cell.
+* Install a credential-free exported root tar for the worker architecture using the admin workflow below.
+  Each boot imports an independent sparse 20 GiB ext4 cell.
 * Configure the edge secret `SANDBOX_CLIENTS` as a JSON object keyed by the lowercase SHA-256 hex digest of the **ASCII text** of each random 64-lowercase-hex service key, without a newline. Each value identifies a bound Hotbed organization, a stable owner unique within that organization and its authorized aliases. For example, a value could be `{"org":"org_example","owner":"automation","images":["agent-v3"]}`. Keep the original key in the calling service's secret store. Two keys with the same org and owner share access to the same handles for the images they can use. Use that only for deliberate rotation.
 * For cold migration, configure the same CladeFS bucket and tenant, working peer addresses, the same site and architecture, and mutually authenticated peer transport on both workers. Both need the approved alias. Keep clocks synchronized. Allow at least 120 seconds on the lease before requesting a move.
+
+## Live image installation
+
+Sign in to Hotbed as an admin of the default fleet and verify the approved SHA-256 independently.
+Use the same HTTPS controller and organization for upload and install.
+Use a new alias for each revision and architecture.
+From a Hotbed checkout, upload once and select each worker explicitly.
+
+```sh
+set -eu
+image=agent-v3
+file=/path/to/approved.tar
+sha256=REPLACE_WITH_APPROVED_LOWERCASE_SHA256
+printf '%s  %s\n' "$sha256" "$file" | sha256sum --check -
+./scripts/upload-artifact.sh "sandboxes/$sha256/$image.tar" "$file"
+hotbed system install-sandbox-image ubu1 "$image" --sha256 "$sha256"
+hotbed nodes --json | jq '.data.nodes[] | {hostname, online, capabilities: .resources.capabilities}'
+```
+
+Wait for the target to advertise `sandbox-install-v1` before installation and `sandbox-v1:<alias>` on its next heartbeat afterward.
+The first dispatch permanently pins the alias to the full digest even if the acknowledgement is lost.
+Retry with the same values.
+Only the selected worker and fleet admins can download that managed artifact.
+A service key cannot install images, and installing an image does not grant a service access to it.
+
+The worker verifies the download before publishing a read-only file in `<machined --images>/sandboxes/<alias>.tar` (normally under `/var/lib/machined/images`).
+It verifies a preinstalled file in place and refuses to replace conflicting contents.
+Keep the image directory and its parents under operator control.
+Use regular, world-readable files with no additional hard links and no group or other write permissions.
+No shell, worker, or machined restart is required.
 
 ## Guest protocol
 

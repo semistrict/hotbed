@@ -99,6 +99,8 @@ import {
 	WorkerFalsimShardStatusSchema,
 	WorkerFreshenConfigSchema,
 	WorkerSystemConfigSchema,
+	InstallSandboxImageRequestSchema,
+	InstallSandboxImageResponseSchema,
 	WorkerUpgradeSystemRequestSchema,
 	WorkerVMConfigSchema,
 	WorkspaceSchema,
@@ -3498,6 +3500,73 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			create(HeartbeatRequestSchema, { clusterId: j.clusterId, resources: resourcesB }),
 		);
 		expect(hbDone.adoptBases).toEqual([]);
+	});
+
+	it("pins sandbox aliases and grants only the selected worker access to that artifact", async () => {
+		const admin = ownerClients().cluster;
+		const id = "node-image-1",
+			node = "ubu-image-1";
+		const { workerToken, clusterId } = await workerClients(OWNER_TOKEN, id, node).cluster.join({});
+		const other = await workerClients(OWNER_TOKEN, "node-image-2", "ubu-image-2").cluster.join({});
+		const worker = workerClients(workerToken, id, node).cluster;
+		const req = { node, alias: "browser-v1", sha256: "a".repeat(64) };
+		const key = "sandboxes/" + req.sha256 + "/" + req.alias + ".tar";
+		await env.BUILDS_BUCKET.put("artifacts/" + key, "image");
+		const read = async (token: string, path = key) =>
+			(
+				await SELF.fetch("https://controller.test/artifacts/" + path, {
+					method: "HEAD",
+					headers: { Authorization: "Bearer " + token },
+				})
+			).status;
+		await expect(worker.installSandboxImage(req)).rejects.toThrow(/not authorized|admins/);
+		await expect(admin.installSandboxImage({ ...req, node: "" })).rejects.toThrow(/specify/);
+		await expect(admin.installSandboxImage({ ...req, alias: "../other" })).rejects.toThrow(
+			/specify/,
+		);
+		await expect(admin.installSandboxImage({ ...req, sha256: "x".repeat(64) })).rejects.toThrow(
+			/specify/,
+		);
+		expect(await read(workerToken)).toBe(403);
+		expect(await read(JOIN_TOKEN, "/" + key)).toBe(403);
+		const calls: string[] = [];
+		const tunnel = await openMockWorkerTunnel(workerToken, id, node, {
+			unary: {
+				"/internal/install-sandbox-image": (bytes) => {
+					const r = fromBinary(InstallSandboxImageRequestSchema, bytes);
+					calls.push(r.node);
+					return toBinary(
+						InstallSandboxImageResponseSchema,
+						create(InstallSandboxImageResponseSchema, {
+							node: r.node,
+							alias: r.alias,
+							sha256: r.sha256,
+							error: calls.length === 1 ? "bad digest" : "",
+						}),
+					);
+				},
+			},
+		});
+		try {
+			await worker.heartbeat({ clusterId, resources: { os: "linux", arch: "amd64" } });
+			await expect(admin.installSandboxImage(req)).rejects.toThrow(/sandbox-install-v1/);
+			await worker.heartbeat({
+				clusterId,
+				resources: { os: "linux", arch: "amd64", capabilities: ["sandbox-install-v1"] },
+			});
+			await expect(admin.installSandboxImage(req)).rejects.toThrow(/bad digest/);
+			await expect(admin.installSandboxImage({ ...req, sha256: "b".repeat(64) })).rejects.toThrow(
+				/already pinned/,
+			);
+			expect(await admin.installSandboxImage({ ...req, node: id })).toMatchObject(req);
+			expect(calls).toEqual([id, id]);
+			expect(await read(workerToken)).toBe(200);
+			expect(await read(workerToken, key + "2")).toBe(403);
+			expect(await read(other.workerToken)).toBe(403);
+			expect(await read(JOIN_TOKEN)).toBe(403);
+		} finally {
+			tunnel.close();
+		}
 	});
 
 	it("validates WorkerSystemConfig and orchestrates explicit system upgrade over worker tunnel", async () => {
