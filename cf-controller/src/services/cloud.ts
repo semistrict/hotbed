@@ -11,6 +11,8 @@ import {
 	CloudOfferSchema,
 	CloudSecretSchema,
 	CloudService,
+	CloudSSHKeyResultSchema,
+	InstallCloudSSHKeyRequestSchema,
 	ListCloudNodesResponseSchema,
 	ListCloudOffersResponseSchema,
 	ListCloudSecretsResponseSchema,
@@ -38,7 +40,13 @@ import type { CloudInstance, CloudProvider } from "../cloud/provider.ts";
 import { ORIGIN_KEY, getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
 import { parseDurationMs } from "../durations.ts";
-import { ErrorCode, HotbedError, fromUnknownError, hotbedError } from "../errors.ts";
+import {
+	ErrorCode,
+	HotbedError,
+	fromUnknownError,
+	fromWorkerError,
+	hotbedError,
+} from "../errors.ts";
 import { randomHex } from "../ids.ts";
 import { LIVE_CLOUD_STATES } from "../store/cloud.ts";
 import { formatOrgToken } from "../orgs.ts";
@@ -51,6 +59,34 @@ import {
 	policyOf,
 } from "./cloud-reconcile.ts";
 import { drainNode } from "./migration.ts";
+
+const SSH_KEYS = "ssh-authorized-keys";
+
+// Store only the key identity. A comment is neither part of the identity
+// nor something to copy to every future server. The SSH wire format has
+// two length-prefixed strings, the algorithm name and 32 public bytes.
+function ed25519Key(input: string): string {
+	const match = /^[ \t]*ssh-ed25519[ \t]+([A-Za-z0-9+/]{68})(?:[ \t]+[^\r\n\0]*)?(?:\r?\n)?$/.exec(
+		input,
+	);
+	if (!match || !atob(match[1]).startsWith("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")) {
+		throw hotbedError(
+			ErrorCode.InvalidArgs,
+			"expected one OpenSSH Ed25519 public key",
+		).withSuggestion("use --file ~/.ssh/id_ed25519.pub");
+	}
+	return "ssh-ed25519 " + match[1];
+}
+
+function hasSSHKey(keys: string, key: string): boolean {
+	return keys.split("\n").some(
+		(line) =>
+			line
+				.trim()
+				.split(/[ \t]+/, 2)
+				.join(" ") === key,
+	);
+}
 
 /** The secrets cloud nodes are made with, and what each is. */
 export const CLOUD_SECRETS: Record<string, string> = {
@@ -741,6 +777,66 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				updatedBy: by,
 				help: CLOUD_SECRETS[name],
 			});
+		},
+
+		ensureCloudSSHKey(req, ctx) {
+			const caller = getCaller(ctx.values);
+			requireAdmin(caller, "authorize cloud SSH keys");
+			const key = ed25519Key(req.publicKey);
+			// No await between read and write in this organization's ControllerDO.
+			const current = secret(SSH_KEYS);
+			const added = !hasSSHKey(current, key);
+			if (added) {
+				ctrl.store.cloud.putSecret({
+					name: SSH_KEYS,
+					value: current ? current + "\n" + key : key,
+					updatedAt: ctrl.now(),
+					updatedBy: caller.login || caller.hostname || "unknown",
+				});
+			}
+			return create(CloudSSHKeyResultSchema, { added });
+		},
+
+		async authorizeCloudSSH(req, ctx) {
+			const caller = getCaller(ctx.values);
+			requireAdmin(caller, "authorize cloud SSH keys");
+			const publicKey = ed25519Key(req.publicKey);
+			if (!hasSSHKey(secret(SSH_KEYS), publicKey)) {
+				throw hotbedError(
+					ErrorCode.NotAuthorized,
+					"this key is not approved for cloud nodes",
+				).withSuggestion("use hotbed cloud ensure-ssh-key first");
+			}
+			const n = ctrl.store.cloud.get(req.hostname);
+			const row = ctrl.store.fleet.tryGetActive(n.nodeId);
+			if (
+				n.state !== CloudNodeState.READY ||
+				!n.instanceId ||
+				!n.nodeId ||
+				!row ||
+				row.node.hostname !== n.hostname ||
+				row.node.draining
+			) {
+				throw hotbedError(ErrorCode.Conflict, "expected a ready managed cloud node");
+			}
+			try {
+				return await ctrl.tunnel.callUnary(
+					n.nodeId,
+					n.hostname,
+					"/hotbed.v1.WorkspaceService/InstallCloudSSHKey",
+					InstallCloudSSHKeyRequestSchema,
+					create(InstallCloudSSHKeyRequestSchema, {
+						nodeId: n.nodeId,
+						hostname: n.hostname,
+						publicKey,
+						actor: caller.login || caller.hostname || "unknown",
+					}),
+					CloudSSHKeyResultSchema,
+					15_000,
+				);
+			} catch (err) {
+				throw fromWorkerError(n.hostname, err);
+			}
 		},
 
 		listCloudSecrets() {

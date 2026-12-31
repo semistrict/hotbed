@@ -724,6 +724,8 @@ service WorkspaceService {
   // UpgradeSystem executes an explicit disruptive host cladefs/system upgrade
   // on this worker. Called only by the controller on behalf of ClusterService.UpgradeSystem.
   rpc UpgradeSystem(WorkerUpgradeSystemRequest) returns (NodeSystemUpgrade);
+  // Only the controller may install an approved key on a managed cloud node.
+  rpc InstallCloudSSHKey(InstallCloudSSHKeyRequest) returns (CloudSSHKeyResult);
   // RelayCloudRequest makes one of the controller's calls to a cloud
   // provider's API from this worker, whose network the provider accepts:
   // Vultr refuses every request from Cloudflare Workers. Only to the
@@ -10116,6 +10118,24 @@ service CloudService {
       format: "{{.name}}  set"
     };
   }
+  // Ensure one Ed25519 public key can log in as root on future cloud nodes
+  // in this organization. Preserves all existing keys. Admins only.
+  rpc EnsureCloudSSHKey(EnsureCloudSSHKeyRequest) returns (CloudSSHKeyResult) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "cloud ensure-ssh-key"
+      format: "future cloud nodes  {{if .added}}added{{else}}already authorized{{end}}"
+    };
+  }
+  // Authorize one Ed25519 key from the organization's provisioning list
+  // on an existing ready cloud node with root SSH already enabled.
+  // Returns its public host key over the authenticated worker tunnel. Admins only.
+  rpc AuthorizeCloudSSH(AuthorizeCloudSSHRequest) returns (CloudSSHKeyResult) {
+    option (command) = {
+      name: "cloud authorize-ssh"
+      format: "{{if .added}}added{{else}}already authorized{{end}}  host key: {{.hostKey}}"
+    };
+  }
   // The cloud secrets, and which are set (never their values).
   rpc ListCloudSecrets(ListCloudSecretsRequest) returns (ListCloudSecretsResponse) {
     option idempotency_level = IDEMPOTENT;
@@ -10350,6 +10370,31 @@ message PutCloudSecretRequest {
   // Its value (prefer --file - to read it from stdin, which keeps it out of
   // the command line).
   string value = 2 [(param) = {file_flag: "file"}];
+}
+
+message EnsureCloudSSHKeyRequest {
+  // One OpenSSH Ed25519 public key (use --file ~/.ssh/id_ed25519.pub).
+  string public_key = 1 [(param) = {file_flag: "file"}];
+}
+
+message AuthorizeCloudSSHRequest {
+  // Exact managed hostname from cloud ls.
+  string hostname = 1 [(param) = {positional: true required: true}];
+  // Public key already approved via cloud ensure-ssh-key.
+  string public_key = 2 [(param) = {file_flag: "file"}];
+}
+
+message InstallCloudSSHKeyRequest {
+  string node_id = 1;
+  string hostname = 2;
+  string public_key = 3;
+  string actor = 4;
+}
+
+message CloudSSHKeyResult {
+  bool added = 1;
+  // The node's public Ed25519 host key, only for a live installation.
+  string host_key = 2;
 }
 
 message ListCloudSecretsRequest {}

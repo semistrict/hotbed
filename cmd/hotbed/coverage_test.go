@@ -41,6 +41,8 @@ var nodeProtocol = []string{
 	"/hotbed.v1.CloudService/TakeCloudBootSecrets",
 	// Controller-to-worker RPC invoked over the worker tunnel by ClusterService.UpgradeSystem.
 	"/hotbed.v1.WorkspaceService/UpgradeSystem",
+	// Only CloudService.AuthorizeCloudSSH may dispatch a key to a managed node.
+	"/hotbed.v1.WorkspaceService/InstallCloudSSHKey",
 	// Controller-to-worker RPC: CloudService's Vultr calls, made from a worker's network.
 	"/hotbed.v1.WorkspaceService/RelayCloudRequest",
 	// Controller-to-worker RPCs: orchestrated by WorkspaceService.MigrateWorkspace and ClusterService.DrainNode.
