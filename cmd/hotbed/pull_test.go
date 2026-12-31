@@ -112,6 +112,25 @@ func TestRunSyncBackAndPull(t *testing.T) {
 		t.Fatalf("src/mod.txt after --force = %q, want after\\n", got)
 	}
 
+	// A new file can be in the sync snapshot without being in the user's
+	// index. A formatter may change that file, but a later local edit wins.
+	style := filepath.Join(agent, "site/src/style.css")
+	write(t, style, "a{}\n")
+	code, _, stderr = c.hotbed("run", "-s", S, "-r", "app", "--sync-back-path", "site", "-d", "format new file", "-c", "echo 'a { }' > site/src/style.css")
+	if code != exitOK {
+		t.Fatalf("format new file: exit %d stderr=%q", code, stderr)
+	}
+	if got, err := os.ReadFile(style); err != nil || string(got) != "a { }\n" {
+		t.Fatalf("formatted style = %q, %v", got, err)
+	}
+	if got := gitIn(t, agent, "ls-files", "--", "site/src/style.css"); got != "" {
+		t.Fatalf("sync-back staged untracked file: %q", got)
+	}
+	write(t, style, "local edit\n")
+	if _, e := c.fails("pull", "-s", S, "site"); e.Code != api.CodeConflict || !strings.Contains(e.Message, "site/src/style.css") {
+		t.Fatalf("pull over new local edit = %+v, want conflict", e)
+	}
+
 	// 5. Invalid flag combinations with --sync-back fail fast.
 	for _, badArgs := range [][]string{
 		{"run", "-s", S, "--sync-back", "--detach", "-d", "bad", "--mem", "1G", "--", "true"},

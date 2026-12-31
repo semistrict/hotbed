@@ -808,6 +808,11 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}
 	if err == nil && code == exitOK {
 		if wantsSyncBack {
+			// A reused workspace can have a different commit for the same
+			// tree. Use the local snapshot for conflict checks in that case.
+			if prepared := waitPrepared(); prepared != nil {
+				syncedHead = prepared.snap.Commit
+			}
 			pullRes, perr := pullRepoChangesToCheckout(ctx, d, w, ws, repo, dir, c.SyncBackPath, syncedHead, false, false)
 			if perr != nil {
 				return exitError, true, perr
