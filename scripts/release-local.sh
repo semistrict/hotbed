@@ -482,8 +482,7 @@ fi
 
 if [[ "$NO_UPGRADE" -eq 0 ]] && command -v hotbed >/dev/null 2>&1; then
   echo "==> Upgrading local hotbed CLI from Cloudflare Worker/R2..."
-  hotbed upgrade
-  hotbed version
+  bash "${ROOT}/scripts/upgrade-release-cli.sh" "$BUILD_NUM"
 fi
 
 echo "==> Done! Fleet nodes will auto-upgrade to build ${BUILD_NUM} from Cloudflare R2."
