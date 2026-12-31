@@ -219,26 +219,33 @@ func errSignInAgain(controller, why string) error {
 // its session, renewed first when its refresh_at is near. "" when there is
 // no sign-in for controller.
 func ResolveToken(ctx context.Context, dir, controller string, hc *http.Client) (string, error) {
+	creds, err := ResolveCredentials(ctx, dir, controller, hc)
+	return creds.Session, err
+}
+
+// ResolveCredentials returns the current sign-in and its identity together,
+// renewing it under the shared lock. A missing sign-in yields the zero value.
+func ResolveCredentials(ctx context.Context, dir, controller string, hc *http.Client) (Credentials, error) {
 	key := NormalizeController(controller)
 	if key == "" {
-		return "", nil
+		return Credentials{}, nil
 	}
 	s, err := Load(dir)
 	if err != nil {
-		return "", err
+		return Credentials{}, err
 	}
 	creds, ok := s.Controllers[key]
 	if !ok {
-		return "", nil
+		return Credentials{}, nil
 	}
 	if creds.Session == "" {
 		// A sign-in from before the controller moved to Bouncer.
-		return "", errSignInAgain(key, "this sign-in is from before hotbed signed in with Bouncer")
+		return Credentials{}, errSignInAgain(key, "this sign-in is from before hotbed signed in with Bouncer")
 	}
 	if !needsRefresh(creds, time.Now()) {
-		return creds.Session, nil
+		return creds, nil
 	}
-	var token string
+	var resolved Credentials
 	err = withFileLock(dir, func() error {
 		// Re-read under the lock: a sibling CLI process may have renewed it already.
 		s, err := Load(dir)
@@ -250,7 +257,7 @@ func ResolveToken(ctx context.Context, dir, controller string, hc *http.Client) 
 			return errSignInAgain(key, "signed out meanwhile")
 		}
 		if !needsRefresh(creds, time.Now()) {
-			token = creds.Session
+			resolved = creds
 			return nil
 		}
 		next, err := Refresh(ctx, key, creds.Session, hc)
@@ -261,10 +268,10 @@ func ResolveToken(ctx context.Context, dir, controller string, hc *http.Client) 
 		if err := Save(dir, s); err != nil {
 			return err
 		}
-		token = next.Session
+		resolved = next
 		return nil
 	})
-	return token, err
+	return resolved, err
 }
 
 // SwitchOrg moves controller's stored session into organization orgID and
