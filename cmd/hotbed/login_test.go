@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/cliauth"
 	"github.com/semistrict/hotbed/internal/cliauth/cliauthtest"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
 // signInTest is a CLI pointed at a fake controller's Bouncer sign-in, with
@@ -223,5 +225,66 @@ func TestLoginSkipsBrowserOpenOverSSH(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "WXYZ-1234") || !strings.Contains(stderr, "https://bouncer.example/device?user_code=WXYZ-1234") {
 		t.Fatalf("stderr lacks the code or URL: %s", stderr)
+	}
+}
+
+func TestAttachedClientRenewsBeforeNextRPC(t *testing.T) {
+	s := newSignInTest(t, nil)
+	requests := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/refresh" {
+			s.ctrl.ServeHTTP(w, r)
+			return
+		}
+		requests <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/proto")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	save := func(c cliauth.Credentials) {
+		t.Helper()
+		if err := cliauth.SaveCredentials(s.dir, srv.URL, c, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expiry := time.Now().Add(time.Hour)
+	creds := cliauth.Credentials{Session: s.ctrl.Issue("org_alpha", expiry), RefreshAt: expiry.Unix(),
+		User: cliauth.User{Sub: "usr_ramon", OrgID: "org_alpha"}}
+	save(creds)
+	cl, err := (controllerClient{Controller: srv.URL, Getenv: s.where.getenv}).clients(srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func() error {
+		_, err := cl.cluster.ListNodes(t.Context(), &pb.ListNodesRequest{})
+		return err
+	}
+	if err := call(); err != nil || <-requests != "Bearer "+creds.Session {
+		t.Fatalf("initial call failed: %v", err)
+	}
+	// Advance the stored renewal deadline without a wall-clock wait.
+	creds.RefreshAt = time.Now().Unix()
+	save(creds)
+	if err := call(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := cliauth.Load(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := store.Controllers[cliauth.NormalizeController(srv.URL)]
+	if fresh.Session == creds.Session || <-requests != "Bearer "+fresh.Session || s.ctrl.Count("POST /auth/refresh") != 1 {
+		t.Fatal("existing client did not use the renewed sign-in")
+	}
+	fresh.User.OrgID = "org_beta"
+	save(fresh)
+	if call() == nil || len(requests) != 0 {
+		t.Fatal("command continued after organization changed")
+	}
+	if err := cliauth.Save(s.dir, cliauth.Store{}); err != nil {
+		t.Fatal(err)
+	}
+	if call() == nil || len(requests) != 0 {
+		t.Fatal("command continued after sign-out")
 	}
 }
