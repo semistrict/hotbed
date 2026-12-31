@@ -83,6 +83,11 @@ same time (30 minutes when it is 0), kept for a look. Every server carries the t
 `hotbed-CLUSTER_ID`: one no cloud node owns is deleted, and a provider's key cannot change while its
 cloud nodes are up.
 
+First boot builds the CladeFS-pinned e2fsprogs formatter for machined under `/opt/hotbed/ext4/bin`.
+It verifies a streamed tar import and reads the file back before joining.
+The system formatter stays in place.
+For existing workers, check `hotbed daemon-logs --source NODE --query "sandbox ext4 image import failed"` and see `docs/sandboxes.md` in the Hotbed checkout.
+
 Once per organization (an admin):
 
 ```sh

@@ -536,6 +536,7 @@ func TestAWSCloudNodeLifecycle(t *testing.T) {
 
 	script := aws.bootScript()
 	checkBootPython(t, script)
+	checkCloudExt4Import(t, script)
 	if got := bootScriptValue(t, script, "HOST"); got != n.Hostname {
 		t.Errorf("the first-boot script's HOST is %q, want %q", got, n.Hostname)
 	}

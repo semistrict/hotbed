@@ -18,6 +18,10 @@
 // call on it mutually authenticated by the hosts' CA), and its worker reports
 // the address so the controller adds it to every node's peers.
 
+import installMke2fs from "./mke2fs.sh?raw";
+
+const EXT4_TOOLS = "/opt/hotbed/ext4/bin";
+
 /** A binary the script downloads: from url, or from the controller's path with the join token. */
 export interface BootArtifact {
 	url: string;
@@ -199,7 +203,8 @@ export DEBIAN_FRONTEND=noninteractive
 # cloud-init's and unattended-upgrades' apt runs may hold the lock a while.
 # The kernel is 6.9+, which provides pidfs for cladefsd's ServeMemory Mappings backend.
 apt-get -o DPkg::Lock::Timeout=900 update -qq
-apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certificates curl python3 ${s.kernelPackage}
+apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certificates curl \\
+  build-essential pkg-config libarchive-dev uuid-dev libblkid-dev xz-utils e2fsprogs python3 ${s.kernelPackage}
 
 step "guarding the public network"
 # Workers listen on nothing: drop what comes in on the public interface but
@@ -264,6 +269,17 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable --now hotbed-guard.service
+
+step "building and verifying mke2fs tar import"
+bash -s -- ${EXT4_TOOLS} <<'HOTBED_EXT4'
+${installMke2fs}
+HOTBED_EXT4
+# A drop-in survives replacement of the base unit by managed host upgrades.
+install -d -m 0755 /etc/systemd/system/machined.service.d
+cat > /etc/systemd/system/machined.service.d/hotbed-ext4.conf <<'EOF'
+[Service]
+Environment=PATH=${EXT4_TOOLS}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EOF
 
 step "preparing disks"
 # Each whole disk with nothing on it (Vultr's mdisk_mode none leaves the
