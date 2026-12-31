@@ -423,6 +423,9 @@ func TestCloudNodeLifecycle(t *testing.T) {
 		}
 	}
 	script := vultr.bootScript()
+	// A successful join used to tell us nothing about whether machined could
+	// import an ext4 tar. Check the actual cloud-init payload sent to Vultr.
+	checkCloudExt4Import(t, script)
 	// cladefsd owns cells/ and part-cache/ under each [[disks]] root and its
 	// ephemeral journal at roots[0]/ephemeral; the first-boot script makes them
 	// and boots cladefsd via --config /etc/cladefs/cladefs.toml.
@@ -680,6 +683,61 @@ func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 	}
 	if scoped := reply.GetCladefsScopedPeers(); len(scoped) != 1 || scoped[0].GetAddress() != peerAddr || scoped[0].GetSite() != peerSite {
 		t.Fatalf("the heartbeat's scoped peers = %+v, want [{%s %s}]", scoped, peerAddr, peerSite)
+	}
+}
+
+func checkCloudExt4Import(t *testing.T, script string) {
+	t.Helper()
+	const dir = "/opt/hotbed/ext4/bin"
+	beforeSecrets, _, _ := strings.Cut(script, "call TakeCloudBootSecrets")
+	for _, want := range []string{
+		"libarchive-dev", "pkg-config", "libblkid-dev", "uuid-dev", "build-essential",
+		"/etc/systemd/system/machined.service.d/", "Environment=PATH=" + dir + ":",
+	} {
+		if !strings.Contains(beforeSecrets, want) {
+			t.Errorf("cloud boot lacks %q before retrieving credentials", want)
+		}
+	}
+	_, body, ok := strings.Cut(beforeSecrets, "bash -s -- "+dir+" <<'HOTBED_EXT4'\n")
+	installer, _, closed := strings.Cut(body, "\nHOTBED_EXT4\n")
+	if !ok || !closed {
+		t.Fatal("missing private formatter installer before retrieving credentials")
+	}
+	// bash -n on the outer cloud-init script treats the heredoc as data.
+	cmd := exec.Command("bash", "-n")
+	cmd.Stdin = strings.NewReader(installer)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("formatter installer: %v: %s", err, out)
+	}
+	verify := strings.Index(installer, "sha256sum -c -")
+	if !regexp.MustCompile(`(?m)^sha256=[0-9a-f]{64}$`).MatchString(installer) || verify < 0 || verify >= strings.Index(installer, "tar -x") || !strings.Contains(installer, "CONFIG_DLOPEN_LIBARCHIVE") {
+		t.Fatal("expected a verified source archive and a libarchive-enabled build")
+	}
+
+	// Exercise the rendered probe without downloading or building anything.
+	// A successful exit alone is insufficient if the file was never imported.
+	_, probe, ok := strings.Cut(installer, "export PATH=\"$dest:$PATH\"\n")
+	if !ok {
+		t.Fatal("probe does not select the private formatter")
+	}
+	const tools = `set -euo pipefail
+mke2fs() {
+  [[ "$1" == -V ]] && return 0
+  [[ " $* " == *" -d - "* ]] || exit 2
+  tar -xOf - probe > imported
+  [[ "$1" != -V && "$mode" != unsupported ]]
+}
+debugfs() {
+  if [[ "$mode" == compatible ]]; then cat imported; fi
+}
+`
+	for _, mode := range []string{"compatible", "unsupported", "empty"} {
+		cmd := exec.Command("bash", "-c", tools+probe)
+		cmd.Dir = t.TempDir()
+		cmd.Env = append(os.Environ(), "mode="+mode)
+		if out, err := cmd.CombinedOutput(); (err == nil) != (mode == "compatible") {
+			t.Errorf("probe with %s formatter: %v: %s", mode, err, out)
+		}
 	}
 }
 

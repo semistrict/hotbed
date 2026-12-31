@@ -40,6 +40,23 @@ Keep the image directory and its parents under operator control.
 Use regular, world-readable files with no additional hard links and no group or other write permissions.
 No shell, worker, or machined restart is required.
 
+## Diagnosing ext4 import failures
+
+An advertised alias confirms that the tar is installed.
+Booting a sandbox also requires machined to stream the tar into `mke2fs -d -`.
+That requires e2fsprogs 1.47.1 or newer with libarchive support at build time and the libarchive shared library at runtime.
+Ubuntu 24.04's stock 1.47.0 treats the dash as a directory and fails the import.
+
+For an HTTP 502 during creation, check `hotbed daemon-logs --source NODE --query "sandbox ext4 image import failed"`.
+The warning identifies the image alias, import stage and RPC status without recording the boot environment or raw error.
+Check the formatter on **machined's service PATH**, which can differ from the login shell's.
+New Hotbed cloud nodes build and verify a private copy before joining.
+For a manually provisioned host, install the prerequisites from `cf-controller/src/cloud/bootstrap.ts` and run `sudo bash cf-controller/src/cloud/mke2fs.sh /opt/hotbed/ext4/bin` from the checkout.
+The script imports a test file and reads it back with debugfs.
+Put that directory first on machined's service PATH during planned maintenance.
+Changing a unit's environment takes effect on its next start.
+Leave active VMs running.
+
 ## Guest protocol
 
 The tar supplies executable `/init`. Start a host-only HTTP server on vsock port 80 and reject any peer other than the host CID, including guest loopback. Accept these requests without redirects.

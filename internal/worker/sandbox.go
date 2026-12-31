@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -301,6 +302,10 @@ func (h *sandboxHost) boot(ctx context.Context, s *sandbox, r *pb.SandboxControl
 			Ephemeral: true, Filesystem: disk.ImportFilesystem_IMPORT_FILESYSTEM_EXT4,
 		})
 		if err != nil {
+			// Only report the stage and safe fields. The RPC description can
+			// contain archive data, and the boot request holds the guest env.
+			slog.Warn("sandbox ext4 image import failed", "image", s.spec.Image, "code", status.Code(err).String(),
+				"action", "check machined's PATH for mke2fs -d - tar support (e2fsprogs >= 1.47.1 built with libarchive and its runtime library)")
 			return err
 		}
 		s.root = &machine.Cell{Tenant: root.Tenant, Cell: root.Cell}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -22,6 +23,8 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/vm"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -156,8 +159,9 @@ func (m *sandboxMachines) DeleteMachine(context.Context, *machine.DeleteMachineR
 
 type sandboxCells struct {
 	fakeHandovers
-	imported *disk.ImportImageRequest
-	deleted  []uint64
+	imported  *disk.ImportImageRequest
+	importErr error
+	deleted   []uint64
 }
 
 func (f *sandboxCells) GetStats(context.Context, *disk.GetStatsRequest, ...grpc.CallOption) (*disk.GetStatsResponse, error) {
@@ -165,6 +169,9 @@ func (f *sandboxCells) GetStats(context.Context, *disk.GetStatsRequest, ...grpc.
 }
 func (f *sandboxCells) ImportImage(_ context.Context, r *disk.ImportImageRequest, _ ...grpc.CallOption) (*disk.ImportImageResponse, error) {
 	f.imported = r
+	if f.importErr != nil {
+		return nil, f.importErr
+	}
 	return &disk.ImportImageResponse{Cell: 44}, nil
 }
 func (f *sandboxCells) DeleteCell(_ context.Context, r *disk.DeleteCellRequest, _ ...grpc.CallOption) (*disk.DeleteCellResponse, error) {
@@ -278,6 +285,30 @@ func TestSandboxControlIsolationAndHandover(t *testing.T) {
 	call(dst, "renew", 410)
 	if stops.Load() != 2 || len(cells.deleted) != 1 || dst.reserved() != 0 || len(dst.sandboxes) != 0 {
 		t.Fatal("expired lease was not reclaimed")
+	}
+}
+
+func TestSandboxImportFailureReportsOnlySafeOperatorContext(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	cells := &sandboxCells{importErr: status.Error(codes.FailedPrecondition, "mke2fs 1.47.0: private-rpc-detail")}
+	e, r := sandboxFixture(t)
+	e.sandboxHost.CladefsdClient = cells
+	r.Spec.Env = map[string]string{"TOKEN": "private-boot-input"}
+	reply := e.controlSandbox(t.Context(), r)
+	if !proto.Equal(reply, &pb.SandboxReply{Status: 502}) || e.reserved() != 0 {
+		t.Fatalf("import failure exposed details or leaked the reservation: %v", reply)
+	}
+	for _, want := range []string{"sandbox ext4 image import failed", "demo", "FailedPrecondition", "mke2fs -d -", "1.47.1", "libarchive"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("missing %q in %q", want, logs.String())
+		}
+	}
+	if strings.Contains(logs.String(), "private-") {
+		t.Fatal("logged raw RPC details or guest environment")
 	}
 }
 
