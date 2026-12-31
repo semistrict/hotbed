@@ -447,6 +447,27 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   loads automatically (explicit `--env` flags override them). `hotbed shell -w ID` targets a specific
   workspace by ID.
 
+## Linux ARM64 on x86
+
+`hotbed run --emulate arm64 -- cargo test` runs an ARM64 Linux build and its tests under QEMU inside an amd64 workspace VM.
+The same flag works with `go test ./...`, `pnpm test` and arbitrary commands.
+Use `--arch arm64` when you need native hardware, including for measurements, kernel tests and memory ordering.
+Emulation uses an x86 Linux kernel and can be substantially slower.
+There is no automatic switch between native and emulated execution.
+
+The first run needs network access to install QEMU, unpack a pinned Debian ARM64 image using Docker and install toolchains.
+The target has GCC, Python, Go, Rust, Node and Corepack with pnpm.
+A normal run copies the current repository's synced Git snapshot into a separate shallow checkout and runs its `.hotbed/steps` there.
+The host workspace still follows normal native setup rules.
+Use `--fresh` to start from the OS image and skip project setup.
+Only the selected repository is copied into the ARM environment.
+
+Reuse the same workspace with `-w ID` to keep the ARM64 root, tool caches and ignored build outputs.
+Add `--no-sync` to use the existing ARM checkout as-is.
+To retrieve a build, use `hotbed workspace download -w ID /work/.hotbed/arm64/REPO/PATH -o DEST`.
+Emulated runs disable auto-capture and reject `--sync-back`, explicit base captures, `--bench`, `--kvm` and host execution.
+For CI, use `runs-on: hotbed-emulated-arm64` and an explicit checkout step.
+
 ## Reading output: output
 
 `hotbed output CMD` (also the `output` MCP tool) reads a command's output, live or ended, as its

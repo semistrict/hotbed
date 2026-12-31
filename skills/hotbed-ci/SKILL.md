@@ -8,6 +8,21 @@ license: MIT
 
 Run `.github/workflows/*.yml` DAGs directly on hotbed's pre-built copy-on-write workspaces, with fast live log streaming, R2 object-store archival (with TTL expiration) for completed logs and large job outputs, eBPF profiling, and surgical DAG node reruns without GitHub Actions' limitations.
 
+Use `runs-on: hotbed-emulated-arm64` for Linux ARM64 builds and functional tests on amd64 VMs.
+The job starts in a clean Debian ARM64 userspace under QEMU with a separate Actions cache, so include `actions/checkout` and the setup steps your project needs.
+Both `runner.arch` and `RUNNER_ARCH` report `ARM64`.
+Use a native label such as `ubuntu-24.04-arm` for hardware or kernel tests and benchmarks.
+Native labels never opt into emulation.
+
+```yaml
+jobs:
+  arm-test:
+    runs-on: hotbed-emulated-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - run: go test ./...
+```
+
 After placement, a CI command can wait up to one hour for worker capacity. The job’s `timeout-minutes` applies to execution.
 
 To request a specific VM size, set `env: { HOTBED_VM_MEMORY: "56G", HOTBED_VM_CPUS: "16" }` (either or both) directly on a Linux job alongside `runs-on: ubuntu-24.04`. Use literal positive whole MiB (`512M`) or GiB (`56G`) for memory, and a positive integer (`1`–`256`) for vCPUs. Workflow-wide and step env do not control placement. A rerun's `--vm-mem` / `--vm-cpus` takes precedence. When `HOTBED_VM_CPUS` is omitted, scheduled workflows and multi-job/matrix fan-outs default to at most 16 vCPUs on larger hosts so parallel shards do not oversubscribe a node.

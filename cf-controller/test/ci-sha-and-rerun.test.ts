@@ -30,6 +30,8 @@ import { CALLER_KEY } from "../src/connect-adapter.ts";
 import type { ControllerContext } from "../src/context.ts";
 import { ErrorCode, HotbedError } from "../src/errors.ts";
 import {
+	type RunCommandRequest,
+	type CreateWorkspaceRequest,
 	CancelCIRunRequestSchema,
 	CIAnnotationSchema,
 	CIMergeSpecSchema,
@@ -225,6 +227,8 @@ function makeInMemoryCIHarness(
 	const pending: Array<Promise<unknown>> = [];
 	const r2 = makeMemoryR2();
 	const launched: string[][] = [];
+	const requests: RunCommandRequest[] = [];
+	const placements: CreateWorkspaceRequest[] = [];
 	const trials: CIJobRow[] = [];
 	const results = new Map<string, { state: CommandState; text: string }>();
 
@@ -458,12 +462,16 @@ function makeInMemoryCIHarness(
 	} as unknown as ControllerContext;
 
 	const ws = {
-		createWhenFree: async () => {
+		createWhenFree: async (req: CreateWorkspaceRequest) => {
+			placements.push(req);
 			if (worker.busy) throw new HotbedError(ErrorCode.NodesBusy, "worker full");
 			await placement;
 			return { id: "ws-" + launched.length, nodeId: "node" };
 		},
-		runCommandInternal: async (req: { env: string[] }) => ({ id: "cmd-" + launched.push(req.env) }),
+		runCommandInternal: async (req: RunCommandRequest) => {
+			requests.push(req);
+			return { id: "cmd-" + launched.push(req.env) };
+		},
 		stopCommandInternal: async (req: { id: string; reason: string }) => {
 			stoppedCommands.push({ id: req.id, reason: req.reason });
 			return {};
@@ -482,6 +490,8 @@ function makeInMemoryCIHarness(
 			clock += ms;
 		},
 		launched,
+		requests,
+		placements,
 		trials,
 		finish: (
 			j: CIJobRow,
@@ -872,6 +882,25 @@ describe("PR priority over scheduled workflows", () => {
 		return (key: string) => h.jobs.get(`${run.id}/${key}`)!;
 	}
 	const check = "  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+
+	it("launches emulation on x86 with a clean ARM checkout and a separate cache", async () => {
+		const h = makeInMemoryCIHarness();
+		h.worker.online = true;
+		await start(h, "push", check.replace("ubuntu-latest", "hotbed-emulated-arm64"));
+		expect(h.placements[0]).toMatchObject({
+			placement: { arch: "amd64", os: "linux", runtime: "vm" },
+			fresh: true,
+			noCapture: true,
+			baseImage: "",
+		});
+		expect(h.requests[0]).toMatchObject({
+			args: ["/run/hotbed-tools/hotbed-guestd", "--emulate-arm64", "ci"],
+			repo: "",
+		});
+		const spec = JSON.parse(atob(h.launched[0][0].split("=").slice(1).join("=")));
+		expect(spec.work_dir).toBe("/work/demo");
+		expect(spec.cache_base_url).toContain("/demo-trusted-emulated-arm64");
+	});
 
 	it("keeps the next slot for a PR during capacity backoff, including a new cron run", async () => {
 		const h = makeInMemoryCIHarness();

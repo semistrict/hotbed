@@ -449,7 +449,10 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 	uid, gid := s.resolveIdentity(req.GetUser(), int(req.Uid), int(req.Gid))
 	runtimeDir := s.ensureRuntimeDir(uid, gid)
 	env := s.withResolvedRuntimeEnv(req.Env, int(req.Uid), uid, runtimeDir)
-	env = workenv.MergeDefaults(env, workenv.Load(s.workDir))
+	// The ARM launcher loads the target's environment after switching roots.
+	if len(req.Argv) < 2 || req.Argv[0] != ToolsBinary || req.Argv[1] != EmulateARM64Flag {
+		env = workenv.MergeDefaults(env, workenv.Load(s.workDir))
+	}
 	if u := req.GetUser(); u != "" {
 		env = withEnvDefault(env, "USER", u)
 		env = withEnvDefault(env, "LOGNAME", u)

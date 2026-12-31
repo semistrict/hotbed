@@ -10,6 +10,13 @@ import (
 	"io"
 )
 
+// EmulateARM64Flag uses a leading dash so an older guestd rejects it at
+// flag parsing, before it can start a second server or run anything natively.
+const (
+	ToolsBinary      = "/run/hotbed-tools/hotbed-guestd"
+	EmulateARM64Flag = "--emulate-arm64"
+)
+
 // Well-known virtio-vsock ports shared between hotbed-worker (host, CID 2)
 // and hotbed-guestd (inside each workspace Firecracker microVM).
 const (

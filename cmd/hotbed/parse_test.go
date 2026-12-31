@@ -211,3 +211,42 @@ func TestCommandsReadNoProcessEnvironment(t *testing.T) {
 		})
 	}
 }
+
+func TestRunEmulateARM64(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		flags []string
+		mode  string
+	}{
+		{nil, "run"}, {[]string{"--no-sync"}, "reuse"}, {[]string{"--fresh"}, "fresh"},
+		{[]string{"--arch", "arm64"}, ""}, {[]string{"--runtime", "host"}, ""},
+		{[]string{"--bench"}, ""}, {[]string{"--kvm"}, ""},
+		{[]string{"--sync-back-path", "foo"}, ""}, {[]string{"--capture-base"}, ""},
+	} {
+		args := append([]string{"run", "--emulate", "arm64"}, tc.flags...)
+		inv, err := parse(append(args, "--", "echo", "a * b"), io.Discard, noEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := inv.cmd.(*runCmd)
+		if c.Emulate != "arm64" {
+			t.Fatal("missing emulation target")
+		}
+		req, err := c.request(c.Args, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.emulateARM64(req)
+		if tc.mode == "" {
+			if err == nil {
+				t.Errorf("accepted %v", tc.flags)
+			}
+			continue
+		}
+		pl := c.placement(req)
+		want := []string{"/run/hotbed-tools/hotbed-guestd", "--emulate-arm64", tc.mode, "echo", "a * b"}
+		if err != nil || !slices.Equal(req.Args, want) || pl.Arch != "amd64" || pl.Runtime != "vm" || !c.NoCapture {
+			t.Errorf("run %v: argv %q placement %v, noCapture %v, err %v", tc.flags, req.Args, pl, c.NoCapture, err)
+		}
+	}
+}
