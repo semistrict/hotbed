@@ -477,32 +477,44 @@ func findLocalPullConflicts(ctx context.Context, dir string, root, stage *os.Roo
 		}
 	}
 
+	// Workspace paths are literal filenames, not Git pathspec patterns.
+	g.Env = append(g.Env, "GIT_LITERAL_PATHSPECS=1")
 	if hasBase {
-		args := append([]string{"diff", "--name-only", "-z", baseHead, "--"}, allPaths...)
-		if out, err := g.Run(ctx, args...); err == nil {
-			for _, p := range strings.Split(out, "\x00") {
-				if p != "" {
-					dirtySet[p] = true
-				}
-			}
+		// The real index does not include untracked files that were sent in
+		// the snapshot. Compare the worktree against a private index seeded
+		// from that snapshot, leaving the user's staging area untouched.
+		tmp, err := os.MkdirTemp("", "hotbed-pull-index-*")
+		if err != nil {
+			return nil, err
 		}
-		// Also check if an untracked local file already exists where the workspace
-		// created a new file not present in baseHead.
-		uargs := append([]string{"ls-files", "--others", "--exclude-standard", "-z", "--"}, allPaths...)
-		if out, err := g.Run(ctx, uargs...); err == nil {
-			for _, p := range strings.Split(out, "\x00") {
+		defer os.RemoveAll(tmp)
+		g.Env = append(g.Env, "GIT_INDEX_FILE="+filepath.Join(tmp, "index"))
+		if _, err := g.Run(ctx, "read-tree", baseHead); err != nil {
+			return nil, err
+		}
+		for _, args := range [][]string{
+			{"diff", "--name-only", "--no-renames", "-z", "--"},
+			{"ls-files", "--others", "--exclude-standard", "-z", "--"},
+		} {
+			out, err := g.Raw(ctx, append(args, allPaths...)...)
+			if err != nil {
+				return nil, err
+			}
+			for p := range strings.SplitSeq(out, "\x00") {
 				if p != "" {
 					dirtySet[p] = true
 				}
 			}
 		}
 	} else {
-		args := append([]string{"status", "--porcelain=v1", "-z", "--"}, allPaths...)
-		if out, err := g.Run(ctx, args...); err == nil {
-			for _, entry := range strings.Split(out, "\x00") {
-				if len(entry) > 3 {
-					dirtySet[entry[3:]] = true
-				}
+		args := append([]string{"status", "--porcelain=v1", "--no-renames", "-uall", "-z", "--"}, allPaths...)
+		out, err := g.Raw(ctx, args...)
+		if err != nil {
+			return nil, err
+		}
+		for entry := range strings.SplitSeq(out, "\x00") {
+			if len(entry) > 3 {
+				dirtySet[entry[3:]] = true
 			}
 		}
 	}
