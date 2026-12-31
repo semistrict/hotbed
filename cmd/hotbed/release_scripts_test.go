@@ -164,3 +164,66 @@ JSON
 		}
 	})
 }
+
+func TestUpgradeReleaseCLI(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+	for _, tc := range []struct {
+		name, initial, upgrade, worker, want string
+		fail                                 bool
+	}{
+		{"already current", "42", "unexpected", "active", "build 42", false},
+		{"newer", "43", "unexpected", "active", "build 43", false},
+		{"ordinary install", "41", "install", "inactive", "build 42", false},
+		{"worker installs after delay", "41", "lock", "active", "build 42", false},
+		{"worker stays behind", "41", "lock", "stalled", "still build 41", true},
+		{"inactive worker", "41", "lock", "inactive", "permission denied", true},
+		{"different installation", "41", "other", "active", "other.upgrade.lock", true},
+		{"upgrade fails", "41", "unexpected", "active", "download failed", true},
+		{"success but stale", "41", "noop", "active", "still build 41", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			put := func(name, body string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put("build", tc.initial)
+			put("hotbed", `#!/bin/bash
+case "$1" in
+  version)
+    build=$(cat "$BIN/build")
+    if [[ "$2" == --json ]]; then echo "{\"data\":{\"build\":$build}}"; else echo "build $build"; fi ;;
+  upgrade)
+    case "$UPGRADE" in
+      install) echo 42 > "$BIN/build" ;;
+      noop) exit 0 ;;
+      lock) echo "hotbed: open /opt/hotbed.upgrade.lock: permission denied" >&2; exit 1 ;;
+      other) echo "open /opt/other.upgrade.lock: permission denied" >&2; exit 1 ;;
+      *) echo "download failed" >&2; exit 1 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+`)
+			put("systemctl", `#!/bin/bash
+if [[ "$1" == is-active ]]; then
+  [[ "$WORKER" != inactive ]]
+else
+  echo "{ path=/opt/hotbed ; argv[]=/opt/hotbed worker ; }"
+fi
+`)
+			put("sleep", `#!/bin/bash
+if [[ "$WORKER" == active ]]; then echo 42 > "$BIN/build"; fi
+`)
+			cmd := exec.Command("bash", "../../scripts/upgrade-release-cli.sh", "42")
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "BIN="+dir, "WORKER="+tc.worker, "UPGRADE="+tc.upgrade)
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.fail || !strings.Contains(string(out), tc.want) {
+				t.Fatalf("got %v, %s; want failure=%v and %q", err, out, tc.fail, tc.want)
+			}
+		})
+	}
+}
