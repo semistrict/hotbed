@@ -58,25 +58,36 @@ var defaultHotbedDir = setup.DefaultDir
 // for HTTPS controllers with no sign-in. A sign-in that cannot be used fails
 // closed and never falls back to ~/.hotbed/token.
 func resolveControllerAuthToken(ctx context.Context, getenv func(string) string, controller string, hc *http.Client) (string, error) {
+	auth, err := resolveControllerAuth(ctx, getenv, controller, hc)
+	return auth.token, err
+}
+
+type controllerAuth struct {
+	token string
+	dir   string // Set only for a renewable sign-in.
+	user  cliauth.User
+}
+
+func resolveControllerAuth(ctx context.Context, getenv func(string) string, controller string, hc *http.Client) (controllerAuth, error) {
 	if tok := strings.TrimSpace(getenv("HOTBED_TOKEN")); tok != "" {
-		return tok, nil
+		return controllerAuth{token: tok}, nil
 	}
 	dir, err := defaultHotbedDir()
 	if err != nil {
-		return "", nil
+		return controllerAuth{}, nil
 	}
-	tok, err := cliauth.ResolveToken(ctx, dir, controller, hc)
-	if err != nil || tok != "" {
-		return tok, err
+	creds, err := cliauth.ResolveCredentials(ctx, dir, controller, hc)
+	if err != nil || creds.Session != "" {
+		return controllerAuth{token: creds.Session, dir: dir, user: creds.User}, err
 	}
 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(controller)), "https://") {
-		return "", nil
+		return controllerAuth{}, nil
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "token"))
 	if err != nil {
-		return "", nil
+		return controllerAuth{}, nil
 	}
-	return strings.TrimSpace(string(b)), nil
+	return controllerAuth{token: strings.TrimSpace(string(b))}, nil
 }
 
 // authorize sets on a plain HTTP request to the controller (one no RPC
@@ -114,15 +125,29 @@ func controllerAuthToken(getenv func(string) string, controller string) string {
 }
 
 func controllerAuthInterceptors(getenv func(string) string, controller string, hc *http.Client) ([]connect.ClientInterceptor, error) {
-	tok, err := resolveControllerAuthToken(context.Background(), getenv, controller, hc)
-	if err != nil {
+	auth, err := resolveControllerAuth(context.Background(), getenv, controller, hc)
+	if err != nil || auth.token == "" {
 		return nil, err
 	}
-	if tok == "" {
-		return nil, nil
-	}
 	host, _ := os.Hostname()
-	return []connect.ClientInterceptor{api.AuthInterceptor(tok, "", host)}, nil
+	if auth.dir == "" {
+		return []connect.ClientInterceptor{api.AuthInterceptor(auth.token, "", host)}, nil
+	}
+	// A run can poll for longer than the sign-in lasts. Resolve before
+	// each RPC so a rotation never requires repeating a submitted command.
+	renew := func(next connect.ClientFunc) connect.ClientFunc {
+		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+			current, err := cliauth.ResolveCredentials(ctx, auth.dir, controller, hc)
+			if err != nil {
+				return nil, err
+			}
+			if current.Session == "" || current.User.Sub != auth.user.Sub || current.User.OrgID != auth.user.OrgID {
+				return nil, api.Errorf(api.CodeNotAuthorized, "Hotbed sign-in or organization changed during this command")
+			}
+			return api.AuthInterceptor(current.Session, "", host)(next)(ctx, spec)
+		}
+	}
+	return []connect.ClientInterceptor{renew}, nil
 }
 
 func (f controllerClient) interceptors(hc *http.Client) ([]connect.ClientInterceptor, error) {

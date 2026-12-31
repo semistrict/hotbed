@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
+
 	"github.com/semistrict/hotbed/internal/cliauth"
 	"github.com/semistrict/hotbed/internal/cliauth/cliauthtest"
 )
@@ -223,5 +225,50 @@ func TestLoginSkipsBrowserOpenOverSSH(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "WXYZ-1234") || !strings.Contains(stderr, "https://bouncer.example/device?user_code=WXYZ-1234") {
 		t.Fatalf("stderr lacks the code or URL: %s", stderr)
+	}
+}
+
+// A single client polls many times while other CLI processes share the sign-in.
+func TestControllerClientRenewsAcrossCalls(t *testing.T) {
+	s := newSignInTest(t, nil)
+	s.ok(nil, "login", s.srv.URL)
+	ic, err := controllerAuthInterceptors(s.where.getenv, s.srv.URL, s.srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := ic[0](func(context.Context, connect.Spec) (connect.ClientStream, error) {
+		return nil, nil
+	})
+	check := func() {
+		t.Helper()
+		ctx, info := connect.NewClientContext(t.Context())
+		if _, err := call(ctx, connect.Spec{}); err != nil {
+			t.Fatal(err)
+		}
+		if info.RequestHeader().Get("Authorization") != "Bearer "+s.stored().Session {
+			t.Fatal("client kept a superseded session")
+		}
+	}
+	check()
+	due := func() {
+		t.Helper()
+		c := s.stored()
+		c.RefreshAt = time.Now().Unix()
+		if err := cliauth.SaveCredentials(s.dir, s.srv.URL, c, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	due()
+	s.ok(nil, "whoami") // A sibling CLI renews first.
+	check()
+	due()
+	check() // The long-running client must also renew on its own.
+	if s.ctrl.Count("POST /auth/refresh") != 2 || s.ctrl.Reused() {
+		t.Fatal("expected one renewal per expiry")
+	}
+	s.ok(nil, "org", "switch", "Beta")
+	ctx, _ := connect.NewClientContext(t.Context())
+	if _, err := call(ctx, connect.Spec{}); err == nil {
+		t.Fatal("an active command followed an organization switch")
 	}
 }
