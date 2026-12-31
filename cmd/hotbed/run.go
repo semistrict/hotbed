@@ -356,6 +356,16 @@ func (c *runCmd) emulateARM64(req *pb.RunCommandRequest) error {
 	return nil
 }
 
+func (c *runCmd) prepareRunSync(ctx context.Context, repo, dir string) *preparedSync {
+	// The ARM launcher owns setup. Send the files in the snapshot, but
+	// never schedule their scripts on x86 first (even for a fresh VM).
+	if c.Emulate != "" {
+		snap, err := gitops.Snapshot(ctx, dir)
+		return &preparedSync{snap: snap, err: err}
+	}
+	return prepareSync(ctx, repo, dir, "", 0, false)
+}
+
 func (c *runCmd) SetDashArgs(args []string) (before []string) {
 	before, c.Args = c.Args, args
 	return before
@@ -559,7 +569,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}()
 	if dir != "" {
 		prepWG.Go(func() {
-			preparedSyncRes = prepareSync(prepCtx, repo, dir, "", 0, false)
+			preparedSyncRes = c.prepareRunSync(prepCtx, repo, dir)
 		})
 	}
 	anchorCtx, cancelAnchor := context.WithCancel(ctx)

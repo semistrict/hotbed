@@ -458,7 +458,7 @@ There is no automatic switch between native and emulated execution.
 The first run needs network access to install QEMU, unpack a pinned Debian ARM64 image using Docker and install toolchains.
 The target has GCC, Python, Go, Rust, Node and Corepack with pnpm.
 A normal run copies the current repository's synced Git snapshot into a separate shallow checkout and runs its `.hotbed/steps` there.
-The host workspace still follows normal native setup rules.
+The sync sends the step files without scheduling them on x86.
 Use `--fresh` to start from the OS image and skip project setup.
 Only the selected repository is copied into the ARM environment.
 

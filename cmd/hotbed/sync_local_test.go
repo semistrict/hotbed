@@ -107,3 +107,20 @@ func TestPrepareSyncReusesSnapshotAndAnchor(t *testing.T) {
 		t.Fatalf("syncToPrepared error = %v, want %v", err, wantErr)
 	}
 }
+
+func TestEmulatedSyncLeavesSetupToTarget(t *testing.T) {
+	t.Parallel()
+	checkout := filepath.Join(t.TempDir(), "agent")
+	gitIn(t, filepath.Dir(checkout), "clone", "--quiet", upstream(t), checkout)
+	write(t, filepath.Join(checkout, ".hotbed/steps/10-arm.sh"), "test \"$(uname -m)\" = aarch64\n")
+	native := (&runCmd{}).prepareRunSync(t.Context(), "app", checkout)
+	if native.err != nil || len(native.steps) != 1 {
+		t.Fatalf("native setup: %v, %v", native.steps, native.err)
+	}
+	for _, fresh := range []bool{false, true} {
+		arm := (&runCmd{Emulate: "arm64", Fresh: fresh}).prepareRunSync(t.Context(), "app", checkout)
+		if arm.err != nil || arm.snap.Tree != native.snap.Tree || len(arm.steps) != 0 {
+			t.Fatalf("emulated sync (fresh=%t): tree %s, want %s, native steps %v, err %v", fresh, arm.snap.Tree, native.snap.Tree, arm.steps, arm.err)
+		}
+	}
+}
