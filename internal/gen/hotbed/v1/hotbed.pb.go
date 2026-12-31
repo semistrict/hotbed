@@ -67145,6 +67145,486 @@ func (x *WorkerMergeFalsimReportsResponse) GetError() string {
 	return ""
 }
 
+// Service-only HTTPS /v1/sandboxes ingress. JSON names are part of the public
+// contract. Boot and exec inputs are transient, never command or session data.
+type SandboxCreate struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Image         string                 `protobuf:"bytes,1,opt,name=image,proto3" json:"image,omitempty"`
+	Vcpus         uint32                 `protobuf:"varint,2,opt,name=vcpus,proto3" json:"vcpus,omitempty"`
+	MemoryMiB     uint32                 `protobuf:"varint,3,opt,name=memory_mi_b,json=memoryMiB,proto3" json:"memory_mi_b,omitempty"`
+	Network       string                 `protobuf:"bytes,4,opt,name=network,proto3" json:"network,omitempty"`
+	Ports         []uint32               `protobuf:"varint,5,rep,packed,name=ports,proto3" json:"ports,omitempty"`
+	LeaseSeconds  uint32                 `protobuf:"varint,6,opt,name=lease_seconds,json=leaseSeconds,proto3" json:"lease_seconds,omitempty"`
+	Env           map[string]string      `protobuf:"bytes,7,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Maintenance   bool                   `protobuf:"varint,8,opt,name=maintenance,proto3" json:"maintenance,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxCreate) Reset() {
+	*x = SandboxCreate{}
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[704]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxCreate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxCreate) ProtoMessage() {}
+
+func (x *SandboxCreate) ProtoReflect() protoreflect.Message {
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[704]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxCreate.ProtoReflect.Descriptor instead.
+func (*SandboxCreate) Descriptor() ([]byte, []int) {
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{704}
+}
+
+func (x *SandboxCreate) GetImage() string {
+	if x != nil {
+		return x.Image
+	}
+	return ""
+}
+
+func (x *SandboxCreate) GetVcpus() uint32 {
+	if x != nil {
+		return x.Vcpus
+	}
+	return 0
+}
+
+func (x *SandboxCreate) GetMemoryMiB() uint32 {
+	if x != nil {
+		return x.MemoryMiB
+	}
+	return 0
+}
+
+func (x *SandboxCreate) GetNetwork() string {
+	if x != nil {
+		return x.Network
+	}
+	return ""
+}
+
+func (x *SandboxCreate) GetPorts() []uint32 {
+	if x != nil {
+		return x.Ports
+	}
+	return nil
+}
+
+func (x *SandboxCreate) GetLeaseSeconds() uint32 {
+	if x != nil {
+		return x.LeaseSeconds
+	}
+	return 0
+}
+
+func (x *SandboxCreate) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *SandboxCreate) GetMaintenance() bool {
+	if x != nil {
+		return x.Maintenance
+	}
+	return false
+}
+
+type SandboxBoot struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Env           map[string]string      `protobuf:"bytes,1,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Maintenance   bool                   `protobuf:"varint,2,opt,name=maintenance,proto3" json:"maintenance,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxBoot) Reset() {
+	*x = SandboxBoot{}
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[705]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxBoot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxBoot) ProtoMessage() {}
+
+func (x *SandboxBoot) ProtoReflect() protoreflect.Message {
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[705]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxBoot.ProtoReflect.Descriptor instead.
+func (*SandboxBoot) Descriptor() ([]byte, []int) {
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{705}
+}
+
+func (x *SandboxBoot) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *SandboxBoot) GetMaintenance() bool {
+	if x != nil {
+		return x.Maintenance
+	}
+	return false
+}
+
+type SandboxExec struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Args          []string               `protobuf:"bytes,1,rep,name=args,proto3" json:"args,omitempty"`
+	Env           map[string]string      `protobuf:"bytes,2,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Stdin         string                 `protobuf:"bytes,3,opt,name=stdin,proto3" json:"stdin,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxExec) Reset() {
+	*x = SandboxExec{}
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[706]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxExec) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxExec) ProtoMessage() {}
+
+func (x *SandboxExec) ProtoReflect() protoreflect.Message {
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[706]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxExec.ProtoReflect.Descriptor instead.
+func (*SandboxExec) Descriptor() ([]byte, []int) {
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{706}
+}
+
+func (x *SandboxExec) GetArgs() []string {
+	if x != nil {
+		return x.Args
+	}
+	return nil
+}
+
+func (x *SandboxExec) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *SandboxExec) GetStdin() string {
+	if x != nil {
+		return x.Stdin
+	}
+	return ""
+}
+
+type SandboxExecResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Stdout        string                 `protobuf:"bytes,1,opt,name=stdout,proto3" json:"stdout,omitempty"`
+	Stderr        string                 `protobuf:"bytes,2,opt,name=stderr,proto3" json:"stderr,omitempty"`
+	ExitCode      int32                  `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxExecResult) Reset() {
+	*x = SandboxExecResult{}
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[707]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxExecResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxExecResult) ProtoMessage() {}
+
+func (x *SandboxExecResult) ProtoReflect() protoreflect.Message {
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[707]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxExecResult.ProtoReflect.Descriptor instead.
+func (*SandboxExecResult) Descriptor() ([]byte, []int) {
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{707}
+}
+
+func (x *SandboxExecResult) GetStdout() string {
+	if x != nil {
+		return x.Stdout
+	}
+	return ""
+}
+
+func (x *SandboxExecResult) GetStderr() string {
+	if x != nil {
+		return x.Stderr
+	}
+	return ""
+}
+
+func (x *SandboxExecResult) GetExitCode() int32 {
+	if x != nil {
+		return x.ExitCode
+	}
+	return 0
+}
+
+type SandboxStatus struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	State         string                 `protobuf:"bytes,2,opt,name=state,proto3" json:"state,omitempty"`
+	ExpiresAt     float64                `protobuf:"fixed64,3,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxStatus) Reset() {
+	*x = SandboxStatus{}
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[708]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxStatus) ProtoMessage() {}
+
+func (x *SandboxStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[708]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxStatus.ProtoReflect.Descriptor instead.
+func (*SandboxStatus) Descriptor() ([]byte, []int) {
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{708}
+}
+
+func (x *SandboxStatus) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *SandboxStatus) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *SandboxStatus) GetExpiresAt() float64 {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return 0
+}
+
+// Private worker tunnel POST. Never mount this on the worker's local API.
+// Name is a controller-generated placement ID, independent of caller IDs.
+type SandboxControl struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Operation     string                 `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Spec          *SandboxCreate         `protobuf:"bytes,3,opt,name=spec,proto3" json:"spec,omitempty"`
+	ExpiresAt     int64                  `protobuf:"varint,4,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	Destination   uint64                 `protobuf:"varint,5,opt,name=destination,proto3" json:"destination,omitempty"`
+	Move          *CellMove              `protobuf:"bytes,6,opt,name=move,proto3" json:"move,omitempty"`
+	Peer          string                 `protobuf:"bytes,7,opt,name=peer,proto3" json:"peer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxControl) Reset() {
+	*x = SandboxControl{}
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[709]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxControl) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxControl) ProtoMessage() {}
+
+func (x *SandboxControl) ProtoReflect() protoreflect.Message {
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[709]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxControl.ProtoReflect.Descriptor instead.
+func (*SandboxControl) Descriptor() ([]byte, []int) {
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{709}
+}
+
+func (x *SandboxControl) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *SandboxControl) GetOperation() string {
+	if x != nil {
+		return x.Operation
+	}
+	return ""
+}
+
+func (x *SandboxControl) GetSpec() *SandboxCreate {
+	if x != nil {
+		return x.Spec
+	}
+	return nil
+}
+
+func (x *SandboxControl) GetExpiresAt() int64 {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return 0
+}
+
+func (x *SandboxControl) GetDestination() uint64 {
+	if x != nil {
+		return x.Destination
+	}
+	return 0
+}
+
+func (x *SandboxControl) GetMove() *CellMove {
+	if x != nil {
+		return x.Move
+	}
+	return nil
+}
+
+func (x *SandboxControl) GetPeer() string {
+	if x != nil {
+		return x.Peer
+	}
+	return ""
+}
+
+type SandboxReply struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Status        uint32                 `protobuf:"varint,1,opt,name=status,proto3" json:"status,omitempty"`
+	Move          *CellMove              `protobuf:"bytes,2,opt,name=move,proto3" json:"move,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxReply) Reset() {
+	*x = SandboxReply{}
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[710]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxReply) ProtoMessage() {}
+
+func (x *SandboxReply) ProtoReflect() protoreflect.Message {
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[710]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxReply.ProtoReflect.Descriptor instead.
+func (*SandboxReply) Descriptor() ([]byte, []int) {
+	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{710}
+}
+
+func (x *SandboxReply) GetStatus() uint32 {
+	if x != nil {
+		return x.Status
+	}
+	return 0
+}
+
+func (x *SandboxReply) GetMove() *CellMove {
+	if x != nil {
+		return x.Move
+	}
+	return nil
+}
+
 type CIMergeGroup_Member struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
@@ -67156,7 +67636,7 @@ type CIMergeGroup_Member struct {
 
 func (x *CIMergeGroup_Member) Reset() {
 	*x = CIMergeGroup_Member{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[746]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[753]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -67168,7 +67648,7 @@ func (x *CIMergeGroup_Member) String() string {
 func (*CIMergeGroup_Member) ProtoMessage() {}
 
 func (x *CIMergeGroup_Member) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[746]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[753]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -67215,7 +67695,7 @@ type CIMergeSpec_Bundle struct {
 
 func (x *CIMergeSpec_Bundle) Reset() {
 	*x = CIMergeSpec_Bundle{}
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[747]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[754]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -67227,7 +67707,7 @@ func (x *CIMergeSpec_Bundle) String() string {
 func (*CIMergeSpec_Bundle) ProtoMessage() {}
 
 func (x *CIMergeSpec_Bundle) ProtoReflect() protoreflect.Message {
-	mi := &file_hotbed_v1_hotbed_proto_msgTypes[747]
+	mi := &file_hotbed_v1_hotbed_proto_msgTypes[754]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -73912,7 +74392,53 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	" WorkerMergeFalsimReportsResponse\x127\n" +
 	"\tartifacts\x18\x01 \x03(\v2\x19.hotbed.v1.FalsimArtifactR\tartifacts\x12!\n" +
 	"\fsummary_json\x18\x02 \x01(\tR\vsummaryJson\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error*\xce\x01\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\"\xbf\x02\n" +
+	"\rSandboxCreate\x12\x14\n" +
+	"\x05image\x18\x01 \x01(\tR\x05image\x12\x14\n" +
+	"\x05vcpus\x18\x02 \x01(\rR\x05vcpus\x12\x1e\n" +
+	"\vmemory_mi_b\x18\x03 \x01(\rR\tmemoryMiB\x12\x18\n" +
+	"\anetwork\x18\x04 \x01(\tR\anetwork\x12\x14\n" +
+	"\x05ports\x18\x05 \x03(\rR\x05ports\x12#\n" +
+	"\rlease_seconds\x18\x06 \x01(\rR\fleaseSeconds\x123\n" +
+	"\x03env\x18\a \x03(\v2!.hotbed.v1.SandboxCreate.EnvEntryR\x03env\x12 \n" +
+	"\vmaintenance\x18\b \x01(\bR\vmaintenance\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9a\x01\n" +
+	"\vSandboxBoot\x121\n" +
+	"\x03env\x18\x01 \x03(\v2\x1f.hotbed.v1.SandboxBoot.EnvEntryR\x03env\x12 \n" +
+	"\vmaintenance\x18\x02 \x01(\bR\vmaintenance\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa2\x01\n" +
+	"\vSandboxExec\x12\x12\n" +
+	"\x04args\x18\x01 \x03(\tR\x04args\x121\n" +
+	"\x03env\x18\x02 \x03(\v2\x1f.hotbed.v1.SandboxExec.EnvEntryR\x03env\x12\x14\n" +
+	"\x05stdin\x18\x03 \x01(\tR\x05stdin\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"`\n" +
+	"\x11SandboxExecResult\x12\x16\n" +
+	"\x06stdout\x18\x01 \x01(\tR\x06stdout\x12\x16\n" +
+	"\x06stderr\x18\x02 \x01(\tR\x06stderr\x12\x1b\n" +
+	"\texit_code\x18\x03 \x01(\x05R\bexitCode\"T\n" +
+	"\rSandboxStatus\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
+	"\x05state\x18\x02 \x01(\tR\x05state\x12\x1d\n" +
+	"\n" +
+	"expires_at\x18\x03 \x01(\x01R\texpiresAt\"\xee\x01\n" +
+	"\x0eSandboxControl\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
+	"\toperation\x18\x02 \x01(\tR\toperation\x12,\n" +
+	"\x04spec\x18\x03 \x01(\v2\x18.hotbed.v1.SandboxCreateR\x04spec\x12\x1d\n" +
+	"\n" +
+	"expires_at\x18\x04 \x01(\x03R\texpiresAt\x12 \n" +
+	"\vdestination\x18\x05 \x01(\x04R\vdestination\x12'\n" +
+	"\x04move\x18\x06 \x01(\v2\x13.hotbed.v1.CellMoveR\x04move\x12\x12\n" +
+	"\x04peer\x18\a \x01(\tR\x04peer\"O\n" +
+	"\fSandboxReply\x12\x16\n" +
+	"\x06status\x18\x01 \x01(\rR\x06status\x12'\n" +
+	"\x04move\x18\x02 \x01(\v2\x13.hotbed.v1.CellMoveR\x04move*\xce\x01\n" +
 	"\x13PartCacheShardState\x12&\n" +
 	"\"PART_CACHE_SHARD_STATE_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dPART_CACHE_SHARD_STATE_ONLINE\x10\x01\x12\"\n" +
@@ -74944,7 +75470,7 @@ func file_hotbed_v1_hotbed_proto_rawDescGZIP() []byte {
 }
 
 var file_hotbed_v1_hotbed_proto_enumTypes = make([]protoimpl.EnumInfo, 49)
-var file_hotbed_v1_hotbed_proto_msgTypes = make([]protoimpl.MessageInfo, 749)
+var file_hotbed_v1_hotbed_proto_msgTypes = make([]protoimpl.MessageInfo, 759)
 var file_hotbed_v1_hotbed_proto_goTypes = []any{
 	(PartCacheShardState)(0),                   // 0: hotbed.v1.PartCacheShardState
 	(StepState)(0),                             // 1: hotbed.v1.StepState
@@ -75699,61 +76225,71 @@ var file_hotbed_v1_hotbed_proto_goTypes = []any{
 	(*ReportFalsimShardStatusResponse)(nil),    // 750: hotbed.v1.ReportFalsimShardStatusResponse
 	(*WorkerMergeFalsimReportsRequest)(nil),    // 751: hotbed.v1.WorkerMergeFalsimReportsRequest
 	(*WorkerMergeFalsimReportsResponse)(nil),   // 752: hotbed.v1.WorkerMergeFalsimReportsResponse
-	nil,                                        // 753: hotbed.v1.RelayCloudRequestRequest.HeadersEntry
-	nil,                                        // 754: hotbed.v1.SharedBase.ReposEntry
-	nil,                                        // 755: hotbed.v1.SharedBase.StepHashesEntry
-	nil,                                        // 756: hotbed.v1.WorkerVMConfig.KernelsEntry
-	nil,                                        // 757: hotbed.v1.WorkerVMConfig.GuestdEntry
-	nil,                                        // 758: hotbed.v1.WorkerSystemConfig.CladefsdEntry
-	nil,                                        // 759: hotbed.v1.WorkerSystemConfig.FirecrackerEntry
-	nil,                                        // 760: hotbed.v1.WorkerSystemConfig.FalsimEntry
-	nil,                                        // 761: hotbed.v1.WorkerSystemConfig.FalsimKernelEntry
-	nil,                                        // 762: hotbed.v1.WorkerSystemConfig.FalsimInitrdEntry
-	nil,                                        // 763: hotbed.v1.WorkspaceCaptureMeta.StepHashesEntry
-	nil,                                        // 764: hotbed.v1.WorkspaceCaptureMeta.ReposEntry
-	nil,                                        // 765: hotbed.v1.WorkspaceCaptureMeta.RepoTreesEntry
-	nil,                                        // 766: hotbed.v1.NodeProjectFreshenSummary.ColdReasonsEntry
-	nil,                                        // 767: hotbed.v1.GetSessionResponse.NodeHostsEntry
-	nil,                                        // 768: hotbed.v1.HeartbeatResponse.SessionPrioritiesEntry
-	nil,                                        // 769: hotbed.v1.Snapshot.SeriesEntry
-	nil,                                        // 770: hotbed.v1.Snapshot.NodeHourlyEntry
-	nil,                                        // 771: hotbed.v1.MigratedCommand.SetupStepHashesEntry
-	nil,                                        // 772: hotbed.v1.MigrationPayload.StepHashesEntry
-	nil,                                        // 773: hotbed.v1.MigrationPayload.FailedStepHashesEntry
-	nil,                                        // 774: hotbed.v1.SampledThread.StateCountsEntry
-	nil,                                        // 775: hotbed.v1.SampledThread.SyscallCountsEntry
-	nil,                                        // 776: hotbed.v1.BoardMessage.LabelsEntry
-	nil,                                        // 777: hotbed.v1.BoardSchedule.LabelsEntry
-	nil,                                        // 778: hotbed.v1.PostBoardMessageRequest.LabelsEntry
-	nil,                                        // 779: hotbed.v1.LabelBoardMessageRequest.SetEntry
-	nil,                                        // 780: hotbed.v1.LabelBoardMessageRequest.IfEqualsEntry
-	nil,                                        // 781: hotbed.v1.ScheduleBoardMessageRequest.LabelsEntry
-	nil,                                        // 782: hotbed.v1.CreateBoardTaskRequest.LabelsEntry
-	nil,                                        // 783: hotbed.v1.BatchBoardTaskSpec.LabelsEntry
-	nil,                                        // 784: hotbed.v1.ImportedBoardMessage.LabelsEntry
-	nil,                                        // 785: hotbed.v1.ImportBoardResponse.IdMapEntry
-	nil,                                        // 786: hotbed.v1.ListCloudOffersResponse.RegionNamesEntry
-	nil,                                        // 787: hotbed.v1.ListCloudOffersResponse.DefaultPlansEntry
-	nil,                                        // 788: hotbed.v1.ListCloudOffersResponse.DefaultRegionsEntry
-	nil,                                        // 789: hotbed.v1.CIJob.MatrixEntry
-	nil,                                        // 790: hotbed.v1.CIJob.OutputsEntry
-	nil,                                        // 791: hotbed.v1.GetCIOutputResponse.OutputsEntry
-	nil,                                        // 792: hotbed.v1.ReportCIJobResultRequest.OutputsEntry
-	nil,                                        // 793: hotbed.v1.FindCoveringCIJobsRequest.CheckoutWorkflowsEntry
-	nil,                                        // 794: hotbed.v1.CoveringCIJob.MatrixEntry
-	(*CIMergeGroup_Member)(nil),                // 795: hotbed.v1.CIMergeGroup.Member
-	(*CIMergeSpec_Bundle)(nil),                 // 796: hotbed.v1.CIMergeSpec.Bundle
-	nil,                                        // 797: hotbed.v1.CIMergeSpec.BundlesEntry
-	(*descriptorpb.ServiceOptions)(nil),        // 798: google.protobuf.ServiceOptions
-	(*descriptorpb.MethodOptions)(nil),         // 799: google.protobuf.MethodOptions
-	(*descriptorpb.FieldOptions)(nil),          // 800: google.protobuf.FieldOptions
+	(*SandboxCreate)(nil),                      // 753: hotbed.v1.SandboxCreate
+	(*SandboxBoot)(nil),                        // 754: hotbed.v1.SandboxBoot
+	(*SandboxExec)(nil),                        // 755: hotbed.v1.SandboxExec
+	(*SandboxExecResult)(nil),                  // 756: hotbed.v1.SandboxExecResult
+	(*SandboxStatus)(nil),                      // 757: hotbed.v1.SandboxStatus
+	(*SandboxControl)(nil),                     // 758: hotbed.v1.SandboxControl
+	(*SandboxReply)(nil),                       // 759: hotbed.v1.SandboxReply
+	nil,                                        // 760: hotbed.v1.RelayCloudRequestRequest.HeadersEntry
+	nil,                                        // 761: hotbed.v1.SharedBase.ReposEntry
+	nil,                                        // 762: hotbed.v1.SharedBase.StepHashesEntry
+	nil,                                        // 763: hotbed.v1.WorkerVMConfig.KernelsEntry
+	nil,                                        // 764: hotbed.v1.WorkerVMConfig.GuestdEntry
+	nil,                                        // 765: hotbed.v1.WorkerSystemConfig.CladefsdEntry
+	nil,                                        // 766: hotbed.v1.WorkerSystemConfig.FirecrackerEntry
+	nil,                                        // 767: hotbed.v1.WorkerSystemConfig.FalsimEntry
+	nil,                                        // 768: hotbed.v1.WorkerSystemConfig.FalsimKernelEntry
+	nil,                                        // 769: hotbed.v1.WorkerSystemConfig.FalsimInitrdEntry
+	nil,                                        // 770: hotbed.v1.WorkspaceCaptureMeta.StepHashesEntry
+	nil,                                        // 771: hotbed.v1.WorkspaceCaptureMeta.ReposEntry
+	nil,                                        // 772: hotbed.v1.WorkspaceCaptureMeta.RepoTreesEntry
+	nil,                                        // 773: hotbed.v1.NodeProjectFreshenSummary.ColdReasonsEntry
+	nil,                                        // 774: hotbed.v1.GetSessionResponse.NodeHostsEntry
+	nil,                                        // 775: hotbed.v1.HeartbeatResponse.SessionPrioritiesEntry
+	nil,                                        // 776: hotbed.v1.Snapshot.SeriesEntry
+	nil,                                        // 777: hotbed.v1.Snapshot.NodeHourlyEntry
+	nil,                                        // 778: hotbed.v1.MigratedCommand.SetupStepHashesEntry
+	nil,                                        // 779: hotbed.v1.MigrationPayload.StepHashesEntry
+	nil,                                        // 780: hotbed.v1.MigrationPayload.FailedStepHashesEntry
+	nil,                                        // 781: hotbed.v1.SampledThread.StateCountsEntry
+	nil,                                        // 782: hotbed.v1.SampledThread.SyscallCountsEntry
+	nil,                                        // 783: hotbed.v1.BoardMessage.LabelsEntry
+	nil,                                        // 784: hotbed.v1.BoardSchedule.LabelsEntry
+	nil,                                        // 785: hotbed.v1.PostBoardMessageRequest.LabelsEntry
+	nil,                                        // 786: hotbed.v1.LabelBoardMessageRequest.SetEntry
+	nil,                                        // 787: hotbed.v1.LabelBoardMessageRequest.IfEqualsEntry
+	nil,                                        // 788: hotbed.v1.ScheduleBoardMessageRequest.LabelsEntry
+	nil,                                        // 789: hotbed.v1.CreateBoardTaskRequest.LabelsEntry
+	nil,                                        // 790: hotbed.v1.BatchBoardTaskSpec.LabelsEntry
+	nil,                                        // 791: hotbed.v1.ImportedBoardMessage.LabelsEntry
+	nil,                                        // 792: hotbed.v1.ImportBoardResponse.IdMapEntry
+	nil,                                        // 793: hotbed.v1.ListCloudOffersResponse.RegionNamesEntry
+	nil,                                        // 794: hotbed.v1.ListCloudOffersResponse.DefaultPlansEntry
+	nil,                                        // 795: hotbed.v1.ListCloudOffersResponse.DefaultRegionsEntry
+	nil,                                        // 796: hotbed.v1.CIJob.MatrixEntry
+	nil,                                        // 797: hotbed.v1.CIJob.OutputsEntry
+	nil,                                        // 798: hotbed.v1.GetCIOutputResponse.OutputsEntry
+	nil,                                        // 799: hotbed.v1.ReportCIJobResultRequest.OutputsEntry
+	nil,                                        // 800: hotbed.v1.FindCoveringCIJobsRequest.CheckoutWorkflowsEntry
+	nil,                                        // 801: hotbed.v1.CoveringCIJob.MatrixEntry
+	(*CIMergeGroup_Member)(nil),                // 802: hotbed.v1.CIMergeGroup.Member
+	(*CIMergeSpec_Bundle)(nil),                 // 803: hotbed.v1.CIMergeSpec.Bundle
+	nil,                                        // 804: hotbed.v1.CIMergeSpec.BundlesEntry
+	nil,                                        // 805: hotbed.v1.SandboxCreate.EnvEntry
+	nil,                                        // 806: hotbed.v1.SandboxBoot.EnvEntry
+	nil,                                        // 807: hotbed.v1.SandboxExec.EnvEntry
+	(*descriptorpb.ServiceOptions)(nil),        // 808: google.protobuf.ServiceOptions
+	(*descriptorpb.MethodOptions)(nil),         // 809: google.protobuf.MethodOptions
+	(*descriptorpb.FieldOptions)(nil),          // 810: google.protobuf.FieldOptions
 }
 var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
-	753, // 0: hotbed.v1.RelayCloudRequestRequest.headers:type_name -> hotbed.v1.RelayCloudRequestRequest.HeadersEntry
+	760, // 0: hotbed.v1.RelayCloudRequestRequest.headers:type_name -> hotbed.v1.RelayCloudRequestRequest.HeadersEntry
 	53,  // 1: hotbed.v1.CladefsCell.forked_from:type_name -> hotbed.v1.CladefsCell
 	53,  // 2: hotbed.v1.SharedBase.cell:type_name -> hotbed.v1.CladefsCell
-	754, // 3: hotbed.v1.SharedBase.repos:type_name -> hotbed.v1.SharedBase.ReposEntry
-	755, // 4: hotbed.v1.SharedBase.step_hashes:type_name -> hotbed.v1.SharedBase.StepHashesEntry
+	761, // 3: hotbed.v1.SharedBase.repos:type_name -> hotbed.v1.SharedBase.ReposEntry
+	762, // 4: hotbed.v1.SharedBase.step_hashes:type_name -> hotbed.v1.SharedBase.StepHashesEntry
 	58,  // 5: hotbed.v1.Admission.signals:type_name -> hotbed.v1.AdmissionSignal
 	52,  // 6: hotbed.v1.Node.resources:type_name -> hotbed.v1.Resources
 	56,  // 7: hotbed.v1.Node.usage:type_name -> hotbed.v1.NodeUsage
@@ -75769,13 +76305,13 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	60,  // 17: hotbed.v1.JoinResponse.node:type_name -> hotbed.v1.Node
 	60,  // 18: hotbed.v1.ListNodesResponse.nodes:type_name -> hotbed.v1.Node
 	69,  // 19: hotbed.v1.Build.guestd:type_name -> hotbed.v1.ManagedArtifact
-	756, // 20: hotbed.v1.WorkerVMConfig.kernels:type_name -> hotbed.v1.WorkerVMConfig.KernelsEntry
-	757, // 21: hotbed.v1.WorkerVMConfig.guestd:type_name -> hotbed.v1.WorkerVMConfig.GuestdEntry
-	758, // 22: hotbed.v1.WorkerSystemConfig.cladefsd:type_name -> hotbed.v1.WorkerSystemConfig.CladefsdEntry
-	759, // 23: hotbed.v1.WorkerSystemConfig.firecracker:type_name -> hotbed.v1.WorkerSystemConfig.FirecrackerEntry
-	760, // 24: hotbed.v1.WorkerSystemConfig.falsim:type_name -> hotbed.v1.WorkerSystemConfig.FalsimEntry
-	761, // 25: hotbed.v1.WorkerSystemConfig.falsim_kernel:type_name -> hotbed.v1.WorkerSystemConfig.FalsimKernelEntry
-	762, // 26: hotbed.v1.WorkerSystemConfig.falsim_initrd:type_name -> hotbed.v1.WorkerSystemConfig.FalsimInitrdEntry
+	763, // 20: hotbed.v1.WorkerVMConfig.kernels:type_name -> hotbed.v1.WorkerVMConfig.KernelsEntry
+	764, // 21: hotbed.v1.WorkerVMConfig.guestd:type_name -> hotbed.v1.WorkerVMConfig.GuestdEntry
+	765, // 22: hotbed.v1.WorkerSystemConfig.cladefsd:type_name -> hotbed.v1.WorkerSystemConfig.CladefsdEntry
+	766, // 23: hotbed.v1.WorkerSystemConfig.firecracker:type_name -> hotbed.v1.WorkerSystemConfig.FirecrackerEntry
+	767, // 24: hotbed.v1.WorkerSystemConfig.falsim:type_name -> hotbed.v1.WorkerSystemConfig.FalsimEntry
+	768, // 25: hotbed.v1.WorkerSystemConfig.falsim_kernel:type_name -> hotbed.v1.WorkerSystemConfig.FalsimKernelEntry
+	769, // 26: hotbed.v1.WorkerSystemConfig.falsim_initrd:type_name -> hotbed.v1.WorkerSystemConfig.FalsimInitrdEntry
 	71,  // 27: hotbed.v1.WorkerConfig.vm:type_name -> hotbed.v1.WorkerVMConfig
 	72,  // 28: hotbed.v1.WorkerConfig.system:type_name -> hotbed.v1.WorkerSystemConfig
 	73,  // 29: hotbed.v1.WorkerConfig.freshen:type_name -> hotbed.v1.WorkerFreshenConfig
@@ -75831,9 +76367,9 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	142, // 79: hotbed.v1.WorkspaceSnapshot.meta:type_name -> hotbed.v1.WorkspaceCaptureMeta
 	134, // 80: hotbed.v1.ListWorkspaceSnapshotsResponse.snapshots:type_name -> hotbed.v1.WorkspaceSnapshot
 	53,  // 81: hotbed.v1.DeleteWorkspaceSnapshotRequest.cell:type_name -> hotbed.v1.CladefsCell
-	763, // 82: hotbed.v1.WorkspaceCaptureMeta.step_hashes:type_name -> hotbed.v1.WorkspaceCaptureMeta.StepHashesEntry
-	764, // 83: hotbed.v1.WorkspaceCaptureMeta.repos:type_name -> hotbed.v1.WorkspaceCaptureMeta.ReposEntry
-	765, // 84: hotbed.v1.WorkspaceCaptureMeta.repo_trees:type_name -> hotbed.v1.WorkspaceCaptureMeta.RepoTreesEntry
+	770, // 82: hotbed.v1.WorkspaceCaptureMeta.step_hashes:type_name -> hotbed.v1.WorkspaceCaptureMeta.StepHashesEntry
+	771, // 83: hotbed.v1.WorkspaceCaptureMeta.repos:type_name -> hotbed.v1.WorkspaceCaptureMeta.ReposEntry
+	772, // 84: hotbed.v1.WorkspaceCaptureMeta.repo_trees:type_name -> hotbed.v1.WorkspaceCaptureMeta.RepoTreesEntry
 	53,  // 85: hotbed.v1.WorkspaceCapture.cell:type_name -> hotbed.v1.CladefsCell
 	142, // 86: hotbed.v1.WorkspaceCapture.meta:type_name -> hotbed.v1.WorkspaceCaptureMeta
 	143, // 87: hotbed.v1.ListWorkspaceCapturesResponse.captures:type_name -> hotbed.v1.WorkspaceCapture
@@ -75909,7 +76445,7 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	105, // 157: hotbed.v1.BaseFreshen.phases:type_name -> hotbed.v1.FreshenPhase
 	165, // 158: hotbed.v1.BaseFreshen.timeline:type_name -> hotbed.v1.CommandEvent
 	7,   // 159: hotbed.v1.NodeProjectFreshenSummary.active_state:type_name -> hotbed.v1.FreshenState
-	766, // 160: hotbed.v1.NodeProjectFreshenSummary.cold_reasons:type_name -> hotbed.v1.NodeProjectFreshenSummary.ColdReasonsEntry
+	773, // 160: hotbed.v1.NodeProjectFreshenSummary.cold_reasons:type_name -> hotbed.v1.NodeProjectFreshenSummary.ColdReasonsEntry
 	215, // 161: hotbed.v1.FreshenSummary.total_duration:type_name -> hotbed.v1.DurationStats
 	215, // 162: hotbed.v1.FreshenSummary.queue_duration:type_name -> hotbed.v1.DurationStats
 	215, // 163: hotbed.v1.FreshenSummary.prep_duration:type_name -> hotbed.v1.DurationStats
@@ -75922,7 +76458,7 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	191, // 170: hotbed.v1.GetSessionResponse.session:type_name -> hotbed.v1.Session
 	107, // 171: hotbed.v1.GetSessionResponse.workspaces:type_name -> hotbed.v1.Workspace
 	169, // 172: hotbed.v1.GetSessionResponse.commands:type_name -> hotbed.v1.Command
-	767, // 173: hotbed.v1.GetSessionResponse.node_hosts:type_name -> hotbed.v1.GetSessionResponse.NodeHostsEntry
+	774, // 173: hotbed.v1.GetSessionResponse.node_hosts:type_name -> hotbed.v1.GetSessionResponse.NodeHostsEntry
 	233, // 174: hotbed.v1.SessionEvents.events:type_name -> hotbed.v1.SessionEvent
 	9,   // 175: hotbed.v1.SessionCall.client:type_name -> hotbed.v1.CallClient
 	8,   // 176: hotbed.v1.SessionCall.outcome:type_name -> hotbed.v1.CallOutcome
@@ -75990,7 +76526,7 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	259, // 238: hotbed.v1.HeartbeatResponse.cloudflare_auth:type_name -> hotbed.v1.CloudflareAuthStatus
 	256, // 239: hotbed.v1.HeartbeatResponse.cladefs_scoped_peers:type_name -> hotbed.v1.CladefsPeerEndpoint
 	55,  // 240: hotbed.v1.HeartbeatResponse.adopt_bases:type_name -> hotbed.v1.SharedBase
-	768, // 241: hotbed.v1.HeartbeatResponse.session_priorities:type_name -> hotbed.v1.HeartbeatResponse.SessionPrioritiesEntry
+	775, // 241: hotbed.v1.HeartbeatResponse.session_priorities:type_name -> hotbed.v1.HeartbeatResponse.SessionPrioritiesEntry
 	258, // 242: hotbed.v1.HeartbeatResponse.kept_rooms:type_name -> hotbed.v1.KeptRoom
 	242, // 243: hotbed.v1.ClusterEvent.ref:type_name -> hotbed.v1.EventRef
 	263, // 244: hotbed.v1.Samples.samples:type_name -> hotbed.v1.Sample
@@ -76002,10 +76538,10 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	169, // 250: hotbed.v1.Snapshot.commands:type_name -> hotbed.v1.Command
 	261, // 251: hotbed.v1.Snapshot.events:type_name -> hotbed.v1.ClusterEvent
 	262, // 252: hotbed.v1.Snapshot.totals24h:type_name -> hotbed.v1.Totals
-	769, // 253: hotbed.v1.Snapshot.series:type_name -> hotbed.v1.Snapshot.SeriesEntry
+	776, // 253: hotbed.v1.Snapshot.series:type_name -> hotbed.v1.Snapshot.SeriesEntry
 	265, // 254: hotbed.v1.Snapshot.load:type_name -> hotbed.v1.LoadSample
 	266, // 255: hotbed.v1.Snapshot.hourly:type_name -> hotbed.v1.HourBucket
-	770, // 256: hotbed.v1.Snapshot.node_hourly:type_name -> hotbed.v1.Snapshot.NodeHourlyEntry
+	777, // 256: hotbed.v1.Snapshot.node_hourly:type_name -> hotbed.v1.Snapshot.NodeHourlyEntry
 	170, // 257: hotbed.v1.Snapshot.history:type_name -> hotbed.v1.FinishedCommand
 	191, // 258: hotbed.v1.Snapshot.sessions:type_name -> hotbed.v1.Session
 	318, // 259: hotbed.v1.Snapshot.schedules:type_name -> hotbed.v1.ScheduledCommand
@@ -76020,15 +76556,15 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	53,  // 268: hotbed.v1.SuspendedVM.memory_cell:type_name -> hotbed.v1.CladefsCell
 	282, // 269: hotbed.v1.CellMove.offer:type_name -> hotbed.v1.CellMoveOffer
 	169, // 270: hotbed.v1.MigratedCommand.command:type_name -> hotbed.v1.Command
-	771, // 271: hotbed.v1.MigratedCommand.setup_step_hashes:type_name -> hotbed.v1.MigratedCommand.SetupStepHashesEntry
+	778, // 271: hotbed.v1.MigratedCommand.setup_step_hashes:type_name -> hotbed.v1.MigratedCommand.SetupStepHashesEntry
 	284, // 272: hotbed.v1.MigratedCommand.kept_state:type_name -> hotbed.v1.KeptState
 	285, // 273: hotbed.v1.KeptState.open:type_name -> hotbed.v1.KeptWriter
 	107, // 274: hotbed.v1.MigrationPayload.workspace:type_name -> hotbed.v1.Workspace
 	283, // 275: hotbed.v1.MigrationPayload.commands:type_name -> hotbed.v1.MigratedCommand
 	281, // 276: hotbed.v1.MigrationPayload.cells:type_name -> hotbed.v1.CellMove
 	280, // 277: hotbed.v1.MigrationPayload.vm:type_name -> hotbed.v1.SuspendedVM
-	772, // 278: hotbed.v1.MigrationPayload.step_hashes:type_name -> hotbed.v1.MigrationPayload.StepHashesEntry
-	773, // 279: hotbed.v1.MigrationPayload.failed_step_hashes:type_name -> hotbed.v1.MigrationPayload.FailedStepHashesEntry
+	779, // 278: hotbed.v1.MigrationPayload.step_hashes:type_name -> hotbed.v1.MigrationPayload.StepHashesEntry
+	780, // 279: hotbed.v1.MigrationPayload.failed_step_hashes:type_name -> hotbed.v1.MigrationPayload.FailedStepHashesEntry
 	289, // 280: hotbed.v1.AllowWorkspacePreCopyRequest.target:type_name -> hotbed.v1.MigrationTarget
 	281, // 281: hotbed.v1.AllowWorkspacePreCopyResponse.cells:type_name -> hotbed.v1.CellMove
 	281, // 282: hotbed.v1.PreCopyWorkspaceRequest.cells:type_name -> hotbed.v1.CellMove
@@ -76076,9 +76612,9 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	344, // 324: hotbed.v1.TraceCommandChunk.summary:type_name -> hotbed.v1.TraceSummary
 	356, // 325: hotbed.v1.SampleCommandChunk.sample:type_name -> hotbed.v1.ProcessSample
 	156, // 326: hotbed.v1.SampleCommandChunk.kept:type_name -> hotbed.v1.CommandSample
-	774, // 327: hotbed.v1.SampledThread.state_counts:type_name -> hotbed.v1.SampledThread.StateCountsEntry
+	781, // 327: hotbed.v1.SampledThread.state_counts:type_name -> hotbed.v1.SampledThread.StateCountsEntry
 	349, // 328: hotbed.v1.SampledThread.syscall:type_name -> hotbed.v1.ThreadSyscall
-	775, // 329: hotbed.v1.SampledThread.syscall_counts:type_name -> hotbed.v1.SampledThread.SyscallCountsEntry
+	782, // 329: hotbed.v1.SampledThread.syscall_counts:type_name -> hotbed.v1.SampledThread.SyscallCountsEntry
 	350, // 330: hotbed.v1.SampledThread.user_frames:type_name -> hotbed.v1.StackFrame
 	351, // 331: hotbed.v1.SampledProcess.threads:type_name -> hotbed.v1.SampledThread
 	336, // 332: hotbed.v1.SampledProcess.memory_map:type_name -> hotbed.v1.ProcessMemoryMap
@@ -76244,7 +76780,7 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	35,  // 492: hotbed.v1.BoardTask.state:type_name -> hotbed.v1.BoardTaskState
 	495, // 493: hotbed.v1.BoardTask.claim:type_name -> hotbed.v1.BoardTaskClaimView
 	496, // 494: hotbed.v1.BoardTask.blocked:type_name -> hotbed.v1.BoardTaskBlocked
-	776, // 495: hotbed.v1.BoardMessage.labels:type_name -> hotbed.v1.BoardMessage.LabelsEntry
+	783, // 495: hotbed.v1.BoardMessage.labels:type_name -> hotbed.v1.BoardMessage.LabelsEntry
 	492, // 496: hotbed.v1.BoardMessage.reactions:type_name -> hotbed.v1.BoardReaction
 	489, // 497: hotbed.v1.BoardMessage.by:type_name -> hotbed.v1.BoardAuthor
 	490, // 498: hotbed.v1.BoardMessage.author:type_name -> hotbed.v1.BoardActor
@@ -76253,7 +76789,7 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	497, // 501: hotbed.v1.BoardMessage.task:type_name -> hotbed.v1.BoardTask
 	499, // 502: hotbed.v1.BoardThreadSummary.message:type_name -> hotbed.v1.BoardMessage
 	499, // 503: hotbed.v1.BoardThreadSummary.last:type_name -> hotbed.v1.BoardMessage
-	777, // 504: hotbed.v1.BoardSchedule.labels:type_name -> hotbed.v1.BoardSchedule.LabelsEntry
+	784, // 504: hotbed.v1.BoardSchedule.labels:type_name -> hotbed.v1.BoardSchedule.LabelsEntry
 	491, // 505: hotbed.v1.BoardSchedule.attachments:type_name -> hotbed.v1.BoardAttachment
 	489, // 506: hotbed.v1.BoardSchedule.by:type_name -> hotbed.v1.BoardAuthor
 	490, // 507: hotbed.v1.BoardSchedule.author:type_name -> hotbed.v1.BoardActor
@@ -76267,9 +76803,9 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	494, // 515: hotbed.v1.BoardTaskResult.mentions:type_name -> hotbed.v1.BoardMention
 	501, // 516: hotbed.v1.BoardScheduleResult.schedule:type_name -> hotbed.v1.BoardSchedule
 	494, // 517: hotbed.v1.BoardScheduleResult.mentions:type_name -> hotbed.v1.BoardMention
-	778, // 518: hotbed.v1.PostBoardMessageRequest.labels:type_name -> hotbed.v1.PostBoardMessageRequest.LabelsEntry
-	779, // 519: hotbed.v1.LabelBoardMessageRequest.set:type_name -> hotbed.v1.LabelBoardMessageRequest.SetEntry
-	780, // 520: hotbed.v1.LabelBoardMessageRequest.if_equals:type_name -> hotbed.v1.LabelBoardMessageRequest.IfEqualsEntry
+	785, // 518: hotbed.v1.PostBoardMessageRequest.labels:type_name -> hotbed.v1.PostBoardMessageRequest.LabelsEntry
+	786, // 519: hotbed.v1.LabelBoardMessageRequest.set:type_name -> hotbed.v1.LabelBoardMessageRequest.SetEntry
+	787, // 520: hotbed.v1.LabelBoardMessageRequest.if_equals:type_name -> hotbed.v1.LabelBoardMessageRequest.IfEqualsEntry
 	504, // 521: hotbed.v1.ListBoardThreadsRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
 	500, // 522: hotbed.v1.ListBoardThreadsResponse.threads:type_name -> hotbed.v1.BoardThreadSummary
 	504, // 523: hotbed.v1.GetBoardThreadRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
@@ -76282,11 +76818,11 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	491, // 530: hotbed.v1.DownloadBoardAttachmentResponse.attachment:type_name -> hotbed.v1.BoardAttachment
 	502, // 531: hotbed.v1.ListBoardSchemasResponse.schemas:type_name -> hotbed.v1.BoardSchema
 	502, // 532: hotbed.v1.CreateBoardSchemaResponse.schema:type_name -> hotbed.v1.BoardSchema
-	781, // 533: hotbed.v1.ScheduleBoardMessageRequest.labels:type_name -> hotbed.v1.ScheduleBoardMessageRequest.LabelsEntry
+	788, // 533: hotbed.v1.ScheduleBoardMessageRequest.labels:type_name -> hotbed.v1.ScheduleBoardMessageRequest.LabelsEntry
 	501, // 534: hotbed.v1.ListBoardSchedulesResponse.schedules:type_name -> hotbed.v1.BoardSchedule
 	501, // 535: hotbed.v1.CancelBoardScheduleResponse.schedule:type_name -> hotbed.v1.BoardSchedule
-	782, // 536: hotbed.v1.CreateBoardTaskRequest.labels:type_name -> hotbed.v1.CreateBoardTaskRequest.LabelsEntry
-	783, // 537: hotbed.v1.BatchBoardTaskSpec.labels:type_name -> hotbed.v1.BatchBoardTaskSpec.LabelsEntry
+	789, // 536: hotbed.v1.CreateBoardTaskRequest.labels:type_name -> hotbed.v1.CreateBoardTaskRequest.LabelsEntry
+	790, // 537: hotbed.v1.BatchBoardTaskSpec.labels:type_name -> hotbed.v1.BatchBoardTaskSpec.LabelsEntry
 	535, // 538: hotbed.v1.BatchBoardTaskSpec.needs:type_name -> hotbed.v1.BatchBoardTaskNeed
 	536, // 539: hotbed.v1.BatchCreateBoardTasksRequest.tasks:type_name -> hotbed.v1.BatchBoardTaskSpec
 	499, // 540: hotbed.v1.BatchCreateBoardTasksResponse.tasks:type_name -> hotbed.v1.BoardMessage
@@ -76295,7 +76831,7 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	500, // 543: hotbed.v1.ListBoardTasksResponse.tasks:type_name -> hotbed.v1.BoardThreadSummary
 	504, // 544: hotbed.v1.ClaimBoardTaskRequest.labels:type_name -> hotbed.v1.BoardLabelFilter
 	35,  // 545: hotbed.v1.ImportedBoardTask.state:type_name -> hotbed.v1.BoardTaskState
-	784, // 546: hotbed.v1.ImportedBoardMessage.labels:type_name -> hotbed.v1.ImportedBoardMessage.LabelsEntry
+	791, // 546: hotbed.v1.ImportedBoardMessage.labels:type_name -> hotbed.v1.ImportedBoardMessage.LabelsEntry
 	492, // 547: hotbed.v1.ImportedBoardMessage.reactions:type_name -> hotbed.v1.BoardReaction
 	489, // 548: hotbed.v1.ImportedBoardMessage.by:type_name -> hotbed.v1.BoardAuthor
 	490, // 549: hotbed.v1.ImportedBoardMessage.author:type_name -> hotbed.v1.BoardActor
@@ -76304,24 +76840,24 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	490, // 552: hotbed.v1.ImportBoardRequest.actors:type_name -> hotbed.v1.BoardActor
 	527, // 553: hotbed.v1.ImportBoardRequest.schemas:type_name -> hotbed.v1.CreateBoardSchemaRequest
 	553, // 554: hotbed.v1.ImportBoardRequest.messages:type_name -> hotbed.v1.ImportedBoardMessage
-	785, // 555: hotbed.v1.ImportBoardResponse.id_map:type_name -> hotbed.v1.ImportBoardResponse.IdMapEntry
+	792, // 555: hotbed.v1.ImportBoardResponse.id_map:type_name -> hotbed.v1.ImportBoardResponse.IdMapEntry
 	37,  // 556: hotbed.v1.CloudNode.state:type_name -> hotbed.v1.CloudNodeState
 	367, // 557: hotbed.v1.CloudNode.created:type_name -> hotbed.v1.Stamp
 	367, // 558: hotbed.v1.CloudNode.destroyed:type_name -> hotbed.v1.Stamp
 	557, // 559: hotbed.v1.ListCloudOffersResponse.offers:type_name -> hotbed.v1.CloudOffer
-	786, // 560: hotbed.v1.ListCloudOffersResponse.region_names:type_name -> hotbed.v1.ListCloudOffersResponse.RegionNamesEntry
-	787, // 561: hotbed.v1.ListCloudOffersResponse.default_plans:type_name -> hotbed.v1.ListCloudOffersResponse.DefaultPlansEntry
+	793, // 560: hotbed.v1.ListCloudOffersResponse.region_names:type_name -> hotbed.v1.ListCloudOffersResponse.RegionNamesEntry
+	794, // 561: hotbed.v1.ListCloudOffersResponse.default_plans:type_name -> hotbed.v1.ListCloudOffersResponse.DefaultPlansEntry
 	559, // 562: hotbed.v1.ListCloudOffersResponse.omitted:type_name -> hotbed.v1.OmittedCloudOffer
 	560, // 563: hotbed.v1.ListCloudOffersResponse.unavailable:type_name -> hotbed.v1.UnavailableCloudProvider
-	788, // 564: hotbed.v1.ListCloudOffersResponse.default_regions:type_name -> hotbed.v1.ListCloudOffersResponse.DefaultRegionsEntry
+	795, // 564: hotbed.v1.ListCloudOffersResponse.default_regions:type_name -> hotbed.v1.ListCloudOffersResponse.DefaultRegionsEntry
 	556, // 565: hotbed.v1.ListCloudNodesResponse.nodes:type_name -> hotbed.v1.CloudNode
 	567, // 566: hotbed.v1.ListCloudSecretsResponse.secrets:type_name -> hotbed.v1.CloudSecret
 	576, // 567: hotbed.v1.CladefsSecrets.peer_tls:type_name -> hotbed.v1.CladefsPeerTLS
 	53,  // 568: hotbed.v1.EnsureOSBaseImageRequest.publish_cell:type_name -> hotbed.v1.CladefsCell
 	53,  // 569: hotbed.v1.EnsureOSBaseImageResponse.cell:type_name -> hotbed.v1.CladefsCell
 	53,  // 570: hotbed.v1.ImportOSBaseImageResponse.cell:type_name -> hotbed.v1.CladefsCell
-	789, // 571: hotbed.v1.CIJob.matrix:type_name -> hotbed.v1.CIJob.MatrixEntry
-	790, // 572: hotbed.v1.CIJob.outputs:type_name -> hotbed.v1.CIJob.OutputsEntry
+	796, // 571: hotbed.v1.CIJob.matrix:type_name -> hotbed.v1.CIJob.MatrixEntry
+	797, // 572: hotbed.v1.CIJob.outputs:type_name -> hotbed.v1.CIJob.OutputsEntry
 	583, // 573: hotbed.v1.CIJob.steps:type_name -> hotbed.v1.CIStep
 	715, // 574: hotbed.v1.CIJob.merge_group:type_name -> hotbed.v1.CIMergeGroup
 	582, // 575: hotbed.v1.CIRunDetail.run:type_name -> hotbed.v1.CIRun
@@ -76332,11 +76868,11 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	599, // 580: hotbed.v1.CIRunDetail.artifacts:type_name -> hotbed.v1.CIArtifact
 	582, // 581: hotbed.v1.ListCIRunsResponse.runs:type_name -> hotbed.v1.CIRun
 	38,  // 582: hotbed.v1.RerunCINodesRequest.mode:type_name -> hotbed.v1.CIRerunMode
-	791, // 583: hotbed.v1.GetCIOutputResponse.outputs:type_name -> hotbed.v1.GetCIOutputResponse.OutputsEntry
+	798, // 583: hotbed.v1.GetCIOutputResponse.outputs:type_name -> hotbed.v1.GetCIOutputResponse.OutputsEntry
 	599, // 584: hotbed.v1.ListCIArtifactsResponse.artifacts:type_name -> hotbed.v1.CIArtifact
 	599, // 585: hotbed.v1.GetCIArtifactResponse.artifact:type_name -> hotbed.v1.CIArtifact
 	603, // 586: hotbed.v1.GetCIArtifactResponse.entries:type_name -> hotbed.v1.CIArtifactEntry
-	792, // 587: hotbed.v1.ReportCIJobResultRequest.outputs:type_name -> hotbed.v1.ReportCIJobResultRequest.OutputsEntry
+	799, // 587: hotbed.v1.ReportCIJobResultRequest.outputs:type_name -> hotbed.v1.ReportCIJobResultRequest.OutputsEntry
 	583, // 588: hotbed.v1.ReportCIJobResultRequest.steps:type_name -> hotbed.v1.CIStep
 	584, // 589: hotbed.v1.ReportCIJobResultRequest.annotations:type_name -> hotbed.v1.CIAnnotation
 	586, // 590: hotbed.v1.PutCIBlobResponse.blob:type_name -> hotbed.v1.CIBlob
@@ -76347,9 +76883,9 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	620, // 595: hotbed.v1.UpdateCIWebhookResponse.webhook:type_name -> hotbed.v1.CIWebhook
 	630, // 596: hotbed.v1.SkipCIJobsResponse.skip:type_name -> hotbed.v1.CIJobSkip
 	630, // 597: hotbed.v1.ListCISkipsResponse.skips:type_name -> hotbed.v1.CIJobSkip
-	793, // 598: hotbed.v1.FindCoveringCIJobsRequest.checkout_workflows:type_name -> hotbed.v1.FindCoveringCIJobsRequest.CheckoutWorkflowsEntry
+	800, // 598: hotbed.v1.FindCoveringCIJobsRequest.checkout_workflows:type_name -> hotbed.v1.FindCoveringCIJobsRequest.CheckoutWorkflowsEntry
 	639, // 599: hotbed.v1.FindCoveringCIJobsResponse.jobs:type_name -> hotbed.v1.CoveringCIJob
-	794, // 600: hotbed.v1.CoveringCIJob.matrix:type_name -> hotbed.v1.CoveringCIJob.MatrixEntry
+	801, // 600: hotbed.v1.CoveringCIJob.matrix:type_name -> hotbed.v1.CoveringCIJob.MatrixEntry
 	640, // 601: hotbed.v1.CoveringCIJob.steps:type_name -> hotbed.v1.CoveredCIStep
 	39,  // 602: hotbed.v1.PersistentAgent.state:type_name -> hotbed.v1.PersistentAgentState
 	367, // 603: hotbed.v1.PersistentAgent.created:type_name -> hotbed.v1.Stamp
@@ -76414,9 +76950,9 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	711, // 662: hotbed.v1.CommandSpec.fixed:type_name -> hotbed.v1.FixedField
 	712, // 663: hotbed.v1.CommandSpec.input:type_name -> hotbed.v1.InputSpec
 	710, // 664: hotbed.v1.CommandSpec.params:type_name -> hotbed.v1.CommandParam
-	795, // 665: hotbed.v1.CIMergeGroup.members:type_name -> hotbed.v1.CIMergeGroup.Member
+	802, // 665: hotbed.v1.CIMergeGroup.members:type_name -> hotbed.v1.CIMergeGroup.Member
 	715, // 666: hotbed.v1.CIMergeSpec.group:type_name -> hotbed.v1.CIMergeGroup
-	797, // 667: hotbed.v1.CIMergeSpec.bundles:type_name -> hotbed.v1.CIMergeSpec.BundlesEntry
+	804, // 667: hotbed.v1.CIMergeSpec.bundles:type_name -> hotbed.v1.CIMergeSpec.BundlesEntry
 	69,  // 668: hotbed.v1.FalsimArtifactOverride.falsim:type_name -> hotbed.v1.ManagedArtifact
 	69,  // 669: hotbed.v1.FalsimArtifactOverride.kernel:type_name -> hotbed.v1.ManagedArtifact
 	69,  // 670: hotbed.v1.FalsimArtifactOverride.initrd:type_name -> hotbed.v1.ManagedArtifact
@@ -76443,583 +76979,589 @@ var file_hotbed_v1_hotbed_proto_depIdxs = []int32{
 	748, // 691: hotbed.v1.ReportFalsimShardStatusRequest.status:type_name -> hotbed.v1.WorkerFalsimShardStatus
 	723, // 692: hotbed.v1.WorkerMergeFalsimReportsRequest.override:type_name -> hotbed.v1.FalsimArtifactOverride
 	724, // 693: hotbed.v1.WorkerMergeFalsimReportsResponse.artifacts:type_name -> hotbed.v1.FalsimArtifact
-	69,  // 694: hotbed.v1.WorkerVMConfig.KernelsEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	69,  // 695: hotbed.v1.WorkerVMConfig.GuestdEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	69,  // 696: hotbed.v1.WorkerSystemConfig.CladefsdEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	69,  // 697: hotbed.v1.WorkerSystemConfig.FirecrackerEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	69,  // 698: hotbed.v1.WorkerSystemConfig.FalsimEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	69,  // 699: hotbed.v1.WorkerSystemConfig.FalsimKernelEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	69,  // 700: hotbed.v1.WorkerSystemConfig.FalsimInitrdEntry.value:type_name -> hotbed.v1.ManagedArtifact
-	264, // 701: hotbed.v1.Snapshot.SeriesEntry.value:type_name -> hotbed.v1.Samples
-	268, // 702: hotbed.v1.Snapshot.NodeHourlyEntry.value:type_name -> hotbed.v1.NodeHours
-	796, // 703: hotbed.v1.CIMergeSpec.BundlesEntry.value:type_name -> hotbed.v1.CIMergeSpec.Bundle
-	798, // 704: hotbed.v1.group:extendee -> google.protobuf.ServiceOptions
-	799, // 705: hotbed.v1.command:extendee -> google.protobuf.MethodOptions
-	800, // 706: hotbed.v1.param:extendee -> google.protobuf.FieldOptions
-	708, // 707: hotbed.v1.group:type_name -> hotbed.v1.GroupSpec
-	709, // 708: hotbed.v1.command:type_name -> hotbed.v1.CommandSpec
-	713, // 709: hotbed.v1.param:type_name -> hotbed.v1.ParamSpec
-	65,  // 710: hotbed.v1.ClusterService.Join:input_type -> hotbed.v1.JoinRequest
-	249, // 711: hotbed.v1.ClusterService.PushEvents:input_type -> hotbed.v1.PushEventsRequest
-	254, // 712: hotbed.v1.ClusterService.Heartbeat:input_type -> hotbed.v1.HeartbeatRequest
-	577, // 713: hotbed.v1.ClusterService.GetCladefsSecrets:input_type -> hotbed.v1.GetCladefsSecretsRequest
-	578, // 714: hotbed.v1.ClusterService.EnsureOSBaseImage:input_type -> hotbed.v1.EnsureOSBaseImageRequest
-	67,  // 715: hotbed.v1.ClusterService.ListNodes:input_type -> hotbed.v1.ListNodesRequest
-	717, // 716: hotbed.v1.ClusterService.ConnectD7:input_type -> hotbed.v1.ConnectD7Request
-	718, // 717: hotbed.v1.ClusterService.GetD7Link:input_type -> hotbed.v1.GetD7LinkRequest
-	719, // 718: hotbed.v1.ClusterService.DisconnectD7:input_type -> hotbed.v1.DisconnectD7Request
-	721, // 719: hotbed.v1.ClusterService.ResolveD7Thread:input_type -> hotbed.v1.ResolveD7ThreadRequest
-	81,  // 720: hotbed.v1.ClusterService.GetBuild:input_type -> hotbed.v1.GetBuildRequest
-	96,  // 721: hotbed.v1.ClusterService.ListRepos:input_type -> hotbed.v1.ListReposRequest
-	98,  // 722: hotbed.v1.ClusterService.PutRepo:input_type -> hotbed.v1.PutRepoRequest
-	99,  // 723: hotbed.v1.ClusterService.DeleteRepo:input_type -> hotbed.v1.DeleteRepoRequest
-	101, // 724: hotbed.v1.ClusterService.RebuildProject:input_type -> hotbed.v1.RebuildProjectRequest
-	102, // 725: hotbed.v1.ClusterService.SetProjectHosts:input_type -> hotbed.v1.SetProjectHostsRequest
-	90,  // 726: hotbed.v1.ClusterService.PutStep:input_type -> hotbed.v1.PutStepRequest
-	91,  // 727: hotbed.v1.ClusterService.DeleteStep:input_type -> hotbed.v1.DeleteStepRequest
-	92,  // 728: hotbed.v1.ClusterService.ListSteps:input_type -> hotbed.v1.ListStepsRequest
-	201, // 729: hotbed.v1.ClusterService.AddProject:input_type -> hotbed.v1.AddProjectRequest
-	202, // 730: hotbed.v1.ClusterService.RemoveProjectRepos:input_type -> hotbed.v1.RemoveProjectReposRequest
-	203, // 731: hotbed.v1.ClusterService.RenameProject:input_type -> hotbed.v1.RenameProjectRequest
-	205, // 732: hotbed.v1.ClusterService.ListProjects:input_type -> hotbed.v1.ListProjectsRequest
-	204, // 733: hotbed.v1.ClusterService.GetProject:input_type -> hotbed.v1.GetProjectRequest
-	207, // 734: hotbed.v1.ClusterService.ListBases:input_type -> hotbed.v1.ListBasesRequest
-	210, // 735: hotbed.v1.ClusterService.ListFreshens:input_type -> hotbed.v1.ListFreshensRequest
-	212, // 736: hotbed.v1.ClusterService.GetFreshen:input_type -> hotbed.v1.GetFreshenRequest
-	269, // 737: hotbed.v1.ClusterService.GetSnapshot:input_type -> hotbed.v1.GetSnapshotRequest
-	152, // 738: hotbed.v1.ClusterService.GetCommandDiagnostics:input_type -> hotbed.v1.GetCommandDiagnosticsRequest
-	154, // 739: hotbed.v1.ClusterService.SaveCommandDiagnostics:input_type -> hotbed.v1.SaveCommandDiagnosticsRequest
-	157, // 740: hotbed.v1.ClusterService.ListCommandSamples:input_type -> hotbed.v1.ListCommandSamplesRequest
-	159, // 741: hotbed.v1.ClusterService.GetCommandSample:input_type -> hotbed.v1.GetCommandSampleRequest
-	160, // 742: hotbed.v1.ClusterService.SaveCommandSample:input_type -> hotbed.v1.SaveCommandSampleRequest
-	163, // 743: hotbed.v1.ClusterService.PushCommandOutput:input_type -> hotbed.v1.PushCommandOutputRequest
-	314, // 744: hotbed.v1.ClusterService.PushDaemonLogs:input_type -> hotbed.v1.PushDaemonLogsRequest
-	306, // 745: hotbed.v1.ClusterService.GetNode:input_type -> hotbed.v1.GetNodeRequest
-	274, // 746: hotbed.v1.ClusterService.RetireNode:input_type -> hotbed.v1.RetireNodeRequest
-	275, // 747: hotbed.v1.ClusterService.DrainNode:input_type -> hotbed.v1.DrainNodeRequest
-	277, // 748: hotbed.v1.ClusterService.UncordonNode:input_type -> hotbed.v1.UncordonNodeRequest
-	308, // 749: hotbed.v1.ClusterService.ListPlacements:input_type -> hotbed.v1.ListPlacementsRequest
-	310, // 750: hotbed.v1.ClusterService.ListEvents:input_type -> hotbed.v1.ListEventsRequest
-	76,  // 751: hotbed.v1.ClusterService.GetWorkerConfig:input_type -> hotbed.v1.GetWorkerConfigRequest
-	78,  // 752: hotbed.v1.ClusterService.SetWorkerConfig:input_type -> hotbed.v1.SetWorkerConfigRequest
-	79,  // 753: hotbed.v1.ClusterService.DeleteWorkerConfig:input_type -> hotbed.v1.DeleteWorkerConfigRequest
-	82,  // 754: hotbed.v1.ClusterService.UpgradeSystem:input_type -> hotbed.v1.UpgradeSystemRequest
-	194, // 755: hotbed.v1.SessionService.StartSession:input_type -> hotbed.v1.StartSessionRequest
-	219, // 756: hotbed.v1.SessionService.GetSession:input_type -> hotbed.v1.GetSessionRequest
-	195, // 757: hotbed.v1.SessionService.ListSessions:input_type -> hotbed.v1.ListSessionsRequest
-	197, // 758: hotbed.v1.SessionService.SearchSessions:input_type -> hotbed.v1.SearchSessionsRequest
-	221, // 759: hotbed.v1.SessionService.EndSession:input_type -> hotbed.v1.EndSessionRequest
-	192, // 760: hotbed.v1.SessionService.SetSessionPriority:input_type -> hotbed.v1.SetSessionPriorityRequest
-	222, // 761: hotbed.v1.SessionService.WatchSession:input_type -> hotbed.v1.WatchSessionRequest
-	223, // 762: hotbed.v1.SessionService.Poll:input_type -> hotbed.v1.PollRequest
-	226, // 763: hotbed.v1.SessionService.RecordCalls:input_type -> hotbed.v1.RecordCallsRequest
-	228, // 764: hotbed.v1.SessionService.ListCalls:input_type -> hotbed.v1.ListCallsRequest
-	230, // 765: hotbed.v1.SessionService.SummarizeCalls:input_type -> hotbed.v1.SummarizeCallsRequest
-	109, // 766: hotbed.v1.WorkspaceService.CreateWorkspace:input_type -> hotbed.v1.CreateWorkspaceRequest
-	111, // 767: hotbed.v1.WorkspaceService.GetWorkspace:input_type -> hotbed.v1.GetWorkspaceRequest
-	112, // 768: hotbed.v1.WorkspaceService.WatchWorkspace:input_type -> hotbed.v1.WatchWorkspaceRequest
-	113, // 769: hotbed.v1.WorkspaceService.ListWorkspaces:input_type -> hotbed.v1.ListWorkspacesRequest
-	115, // 770: hotbed.v1.WorkspaceService.ReleaseWorkspace:input_type -> hotbed.v1.ReleaseWorkspaceRequest
-	117, // 771: hotbed.v1.WorkspaceService.Sync:input_type -> hotbed.v1.SyncRequest
-	122, // 772: hotbed.v1.WorkspaceService.ListFiles:input_type -> hotbed.v1.ListFilesRequest
-	124, // 773: hotbed.v1.WorkspaceService.GetFile:input_type -> hotbed.v1.GetFileRequest
-	126, // 774: hotbed.v1.WorkspaceService.DownloadFiles:input_type -> hotbed.v1.DownloadFilesRequest
-	128, // 775: hotbed.v1.WorkspaceService.PullRepoChanges:input_type -> hotbed.v1.PullRepoChangesRequest
-	130, // 776: hotbed.v1.WorkspaceService.PutFile:input_type -> hotbed.v1.PutFileRequest
-	132, // 777: hotbed.v1.WorkspaceService.DeleteFile:input_type -> hotbed.v1.DeleteFileRequest
-	135, // 778: hotbed.v1.WorkspaceService.SnapshotWorkspace:input_type -> hotbed.v1.SnapshotWorkspaceRequest
-	136, // 779: hotbed.v1.WorkspaceService.GetWorkspaceSnapshot:input_type -> hotbed.v1.GetWorkspaceSnapshotRequest
-	137, // 780: hotbed.v1.WorkspaceService.ListWorkspaceSnapshots:input_type -> hotbed.v1.ListWorkspaceSnapshotsRequest
-	139, // 781: hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot:input_type -> hotbed.v1.DeleteWorkspaceSnapshotRequest
-	141, // 782: hotbed.v1.WorkspaceService.CaptureWorkspaceBase:input_type -> hotbed.v1.CaptureWorkspaceBaseRequest
-	144, // 783: hotbed.v1.WorkspaceService.ListWorkspaceCaptures:input_type -> hotbed.v1.ListWorkspaceCapturesRequest
-	146, // 784: hotbed.v1.WorkspaceService.DeleteWorkspaceCapture:input_type -> hotbed.v1.DeleteWorkspaceCaptureRequest
-	278, // 785: hotbed.v1.WorkspaceService.MigrateWorkspace:input_type -> hotbed.v1.MigrateWorkspaceRequest
-	171, // 786: hotbed.v1.WorkspaceService.RunCommand:input_type -> hotbed.v1.RunCommandRequest
-	180, // 787: hotbed.v1.WorkspaceService.OpenShell:input_type -> hotbed.v1.OpenShellRequest
-	182, // 788: hotbed.v1.WorkspaceService.GetCommand:input_type -> hotbed.v1.GetCommandRequest
-	183, // 789: hotbed.v1.WorkspaceService.ListCommands:input_type -> hotbed.v1.ListCommandsRequest
-	185, // 790: hotbed.v1.WorkspaceService.StopCommand:input_type -> hotbed.v1.StopCommandRequest
-	186, // 791: hotbed.v1.WorkspaceService.PauseCommand:input_type -> hotbed.v1.PauseCommandRequest
-	187, // 792: hotbed.v1.WorkspaceService.ResumeCommand:input_type -> hotbed.v1.ResumeCommandRequest
-	188, // 793: hotbed.v1.WorkspaceService.StartCommand:input_type -> hotbed.v1.StartCommandRequest
-	189, // 794: hotbed.v1.WorkspaceService.FollowLog:input_type -> hotbed.v1.FollowLogRequest
-	239, // 795: hotbed.v1.WorkspaceService.GetLogLines:input_type -> hotbed.v1.GetLogLinesRequest
-	174, // 796: hotbed.v1.WorkspaceService.QueryOutput:input_type -> hotbed.v1.QueryOutputRequest
-	177, // 797: hotbed.v1.WorkspaceService.DetachCommand:input_type -> hotbed.v1.DetachCommandRequest
-	178, // 798: hotbed.v1.WorkspaceService.SendInput:input_type -> hotbed.v1.SendInputRequest
-	328, // 799: hotbed.v1.WorkspaceService.InspectCommand:input_type -> hotbed.v1.InspectCommandRequest
-	341, // 800: hotbed.v1.WorkspaceService.TraceCommand:input_type -> hotbed.v1.TraceCommandRequest
-	346, // 801: hotbed.v1.WorkspaceService.SampleCommand:input_type -> hotbed.v1.SampleCommandRequest
-	357, // 802: hotbed.v1.WorkspaceService.GetProfile:input_type -> hotbed.v1.GetProfileRequest
-	312, // 803: hotbed.v1.WorkspaceService.GetDaemonLogs:input_type -> hotbed.v1.GetDaemonLogsRequest
-	83,  // 804: hotbed.v1.WorkspaceService.UpgradeSystem:input_type -> hotbed.v1.WorkerUpgradeSystemRequest
-	49,  // 805: hotbed.v1.WorkspaceService.RelayCloudRequest:input_type -> hotbed.v1.RelayCloudRequestRequest
-	287, // 806: hotbed.v1.WorkspaceService.PrepareWorkspaceMigration:input_type -> hotbed.v1.PrepareWorkspaceMigrationRequest
-	290, // 807: hotbed.v1.WorkspaceService.AllowWorkspacePreCopy:input_type -> hotbed.v1.AllowWorkspacePreCopyRequest
-	292, // 808: hotbed.v1.WorkspaceService.PreCopyWorkspace:input_type -> hotbed.v1.PreCopyWorkspaceRequest
-	294, // 809: hotbed.v1.WorkspaceService.FreezeWorkspaceMigration:input_type -> hotbed.v1.FreezeWorkspaceMigrationRequest
-	300, // 810: hotbed.v1.WorkspaceService.ImportWorkspaceMigration:input_type -> hotbed.v1.ImportWorkspaceMigrationRequest
-	302, // 811: hotbed.v1.WorkspaceService.FinalizeWorkspaceMigration:input_type -> hotbed.v1.FinalizeWorkspaceMigrationRequest
-	304, // 812: hotbed.v1.WorkspaceService.AbortWorkspaceMigration:input_type -> hotbed.v1.AbortWorkspaceMigrationRequest
-	296, // 813: hotbed.v1.WorkspaceService.ReadKeptLog:input_type -> hotbed.v1.ReadKeptLogRequest
-	298, // 814: hotbed.v1.WorkspaceService.WriteKeptLog:input_type -> hotbed.v1.WriteKeptLogRequest
-	580, // 815: hotbed.v1.WorkspaceService.ImportOSBaseImage:input_type -> hotbed.v1.ImportOSBaseImageRequest
-	745, // 816: hotbed.v1.WorkspaceService.StartWorkerFalsimShard:input_type -> hotbed.v1.WorkerStartFalsimShardRequest
-	746, // 817: hotbed.v1.WorkspaceService.GetWorkerFalsimShard:input_type -> hotbed.v1.WorkerGetFalsimShardRequest
-	747, // 818: hotbed.v1.WorkspaceService.CancelWorkerFalsimShard:input_type -> hotbed.v1.WorkerCancelFalsimShardRequest
-	751, // 819: hotbed.v1.WorkspaceService.MergeWorkerFalsimReports:input_type -> hotbed.v1.WorkerMergeFalsimReportsRequest
-	731, // 820: hotbed.v1.WorkspaceService.CommitWorkerFalsimRootfs:input_type -> hotbed.v1.WorkerCommitFalsimRootfsRequest
-	320, // 821: hotbed.v1.ScheduleService.PutSchedule:input_type -> hotbed.v1.PutScheduleRequest
-	321, // 822: hotbed.v1.ScheduleService.ListSchedules:input_type -> hotbed.v1.ListSchedulesRequest
-	323, // 823: hotbed.v1.ScheduleService.GetSchedule:input_type -> hotbed.v1.GetScheduleRequest
-	324, // 824: hotbed.v1.ScheduleService.DeleteSchedule:input_type -> hotbed.v1.DeleteScheduleRequest
-	326, // 825: hotbed.v1.ScheduleService.RunSchedule:input_type -> hotbed.v1.RunScheduleRequest
-	327, // 826: hotbed.v1.ScheduleService.PauseSchedule:input_type -> hotbed.v1.PauseScheduleRequest
-	371, // 827: hotbed.v1.QuestionService.AddQuestions:input_type -> hotbed.v1.AddQuestionsRequest
-	373, // 828: hotbed.v1.QuestionService.EditQuestion:input_type -> hotbed.v1.EditQuestionRequest
-	374, // 829: hotbed.v1.QuestionService.DeleteQuestion:input_type -> hotbed.v1.DeleteQuestionRequest
-	375, // 830: hotbed.v1.QuestionService.ListQuestions:input_type -> hotbed.v1.ListQuestionsRequest
-	378, // 831: hotbed.v1.QuestionService.ListQuestionProjects:input_type -> hotbed.v1.ListQuestionProjectsRequest
-	381, // 832: hotbed.v1.QuestionService.GetQuestion:input_type -> hotbed.v1.GetQuestionRequest
-	382, // 833: hotbed.v1.QuestionService.AnswerQuestion:input_type -> hotbed.v1.AnswerQuestionRequest
-	383, // 834: hotbed.v1.QuestionService.DismissQuestion:input_type -> hotbed.v1.DismissQuestionRequest
-	384, // 835: hotbed.v1.QuestionService.ReviseQuestion:input_type -> hotbed.v1.ReviseQuestionRequest
-	385, // 836: hotbed.v1.QuestionService.ReopenQuestion:input_type -> hotbed.v1.ReopenQuestionRequest
-	386, // 837: hotbed.v1.QuestionService.MoveQuestion:input_type -> hotbed.v1.MoveQuestionRequest
-	387, // 838: hotbed.v1.QuestionService.AckQuestions:input_type -> hotbed.v1.AckQuestionsRequest
-	396, // 839: hotbed.v1.ReviewService.RequestReview:input_type -> hotbed.v1.RequestReviewRequest
-	397, // 840: hotbed.v1.ReviewService.ListReviews:input_type -> hotbed.v1.ListReviewsRequest
-	399, // 841: hotbed.v1.ReviewService.GetReview:input_type -> hotbed.v1.GetReviewRequest
-	400, // 842: hotbed.v1.ReviewService.StartReview:input_type -> hotbed.v1.StartReviewRequest
-	401, // 843: hotbed.v1.ReviewService.AddFindings:input_type -> hotbed.v1.AddFindingsRequest
-	403, // 844: hotbed.v1.ReviewService.FinishReview:input_type -> hotbed.v1.FinishReviewRequest
-	404, // 845: hotbed.v1.ReviewService.CancelReview:input_type -> hotbed.v1.CancelReviewRequest
-	405, // 846: hotbed.v1.ReviewService.CloseReview:input_type -> hotbed.v1.CloseReviewRequest
-	406, // 847: hotbed.v1.ReviewService.DecideFindings:input_type -> hotbed.v1.DecideFindingsRequest
-	408, // 848: hotbed.v1.ReviewService.Respond:input_type -> hotbed.v1.RespondRequest
-	409, // 849: hotbed.v1.ReviewService.ListResponses:input_type -> hotbed.v1.ListResponsesRequest
-	419, // 850: hotbed.v1.ReviewService.SetWalkthrough:input_type -> hotbed.v1.SetWalkthroughRequest
-	420, // 851: hotbed.v1.ReviewService.GetWalkthrough:input_type -> hotbed.v1.GetWalkthroughRequest
-	424, // 852: hotbed.v1.ReviewService.SubmitReviewComments:input_type -> hotbed.v1.SubmitReviewCommentsRequest
-	426, // 853: hotbed.v1.GitAuthService.StartGitHubLogin:input_type -> hotbed.v1.StartGitHubLoginRequest
-	428, // 854: hotbed.v1.GitAuthService.CompleteGitHubLogin:input_type -> hotbed.v1.CompleteGitHubLoginRequest
-	429, // 855: hotbed.v1.GitAuthService.PutGitCredential:input_type -> hotbed.v1.PutGitCredentialRequest
-	430, // 856: hotbed.v1.GitAuthService.ListGitCredentials:input_type -> hotbed.v1.ListGitCredentialsRequest
-	432, // 857: hotbed.v1.GitAuthService.DeleteGitCredential:input_type -> hotbed.v1.DeleteGitCredentialRequest
-	434, // 858: hotbed.v1.GitAuthService.MintGitToken:input_type -> hotbed.v1.MintGitTokenRequest
-	436, // 859: hotbed.v1.GitAuthService.ProxyGitHubAPI:input_type -> hotbed.v1.ProxyGitHubAPIRequest
-	439, // 860: hotbed.v1.CloudflareAuthService.StartCloudflareLogin:input_type -> hotbed.v1.StartCloudflareLoginRequest
-	441, // 861: hotbed.v1.CloudflareAuthService.CompleteCloudflareLogin:input_type -> hotbed.v1.CompleteCloudflareLoginRequest
-	442, // 862: hotbed.v1.CloudflareAuthService.PutCloudflareCredential:input_type -> hotbed.v1.PutCloudflareCredentialRequest
-	443, // 863: hotbed.v1.CloudflareAuthService.ListCloudflareCredentials:input_type -> hotbed.v1.ListCloudflareCredentialsRequest
-	445, // 864: hotbed.v1.CloudflareAuthService.DeleteCloudflareCredential:input_type -> hotbed.v1.DeleteCloudflareCredentialRequest
-	447, // 865: hotbed.v1.CloudflareAuthService.ProxyCloudflareAPI:input_type -> hotbed.v1.ProxyCloudflareAPIRequest
-	449, // 866: hotbed.v1.IssueService.ReportIssue:input_type -> hotbed.v1.ReportIssueRequest
-	458, // 867: hotbed.v1.MemoryService.ProposeMemory:input_type -> hotbed.v1.ProposeMemoryRequest
-	459, // 868: hotbed.v1.MemoryService.ListMemories:input_type -> hotbed.v1.ListMemoriesRequest
-	462, // 869: hotbed.v1.MemoryService.GetMemories:input_type -> hotbed.v1.GetMemoriesRequest
-	464, // 870: hotbed.v1.MemoryService.ShowMemory:input_type -> hotbed.v1.ShowMemoryRequest
-	465, // 871: hotbed.v1.MemoryService.ReviseMemory:input_type -> hotbed.v1.ReviseMemoryRequest
-	466, // 872: hotbed.v1.MemoryService.ArchiveMemory:input_type -> hotbed.v1.ArchiveMemoryRequest
-	467, // 873: hotbed.v1.MemoryService.RestoreMemory:input_type -> hotbed.v1.RestoreMemoryRequest
-	468, // 874: hotbed.v1.MemoryService.DeleteMemory:input_type -> hotbed.v1.DeleteMemoryRequest
-	469, // 875: hotbed.v1.MemoryService.MoveMemory:input_type -> hotbed.v1.MoveMemoryRequest
-	478, // 876: hotbed.v1.SkillService.PutSkill:input_type -> hotbed.v1.PutSkillRequest
-	479, // 877: hotbed.v1.SkillService.ListSkills:input_type -> hotbed.v1.ListSkillsRequest
-	481, // 878: hotbed.v1.SkillService.GetSkill:input_type -> hotbed.v1.GetSkillRequest
-	483, // 879: hotbed.v1.SkillService.ShowSkill:input_type -> hotbed.v1.ShowSkillRequest
-	484, // 880: hotbed.v1.SkillService.ReviseSkill:input_type -> hotbed.v1.ReviseSkillRequest
-	485, // 881: hotbed.v1.SkillService.ArchiveSkill:input_type -> hotbed.v1.ArchiveSkillRequest
-	486, // 882: hotbed.v1.SkillService.RestoreSkill:input_type -> hotbed.v1.RestoreSkillRequest
-	487, // 883: hotbed.v1.SkillService.DeleteSkill:input_type -> hotbed.v1.DeleteSkillRequest
-	488, // 884: hotbed.v1.SkillService.MoveSkill:input_type -> hotbed.v1.MoveSkillRequest
-	508, // 885: hotbed.v1.BoardService.PostBoardMessage:input_type -> hotbed.v1.PostBoardMessageRequest
-	509, // 886: hotbed.v1.BoardService.EditBoardMessage:input_type -> hotbed.v1.EditBoardMessageRequest
-	510, // 887: hotbed.v1.BoardService.DeleteBoardMessage:input_type -> hotbed.v1.DeleteBoardMessageRequest
-	511, // 888: hotbed.v1.BoardService.ReactBoardMessage:input_type -> hotbed.v1.ReactBoardMessageRequest
-	512, // 889: hotbed.v1.BoardService.LabelBoardMessage:input_type -> hotbed.v1.LabelBoardMessageRequest
-	513, // 890: hotbed.v1.BoardService.ListBoardThreads:input_type -> hotbed.v1.ListBoardThreadsRequest
-	515, // 891: hotbed.v1.BoardService.GetBoardThread:input_type -> hotbed.v1.GetBoardThreadRequest
-	517, // 892: hotbed.v1.BoardService.ListBoardEvents:input_type -> hotbed.v1.ListBoardEventsRequest
-	519, // 893: hotbed.v1.BoardService.ListBoardActors:input_type -> hotbed.v1.ListBoardActorsRequest
-	521, // 894: hotbed.v1.BoardService.UploadBoardAttachment:input_type -> hotbed.v1.UploadBoardAttachmentRequest
-	522, // 895: hotbed.v1.BoardService.DownloadBoardAttachment:input_type -> hotbed.v1.DownloadBoardAttachmentRequest
-	524, // 896: hotbed.v1.BoardService.ListBoardSchemas:input_type -> hotbed.v1.ListBoardSchemasRequest
-	526, // 897: hotbed.v1.BoardService.GetBoardSchema:input_type -> hotbed.v1.GetBoardSchemaRequest
-	527, // 898: hotbed.v1.BoardService.CreateBoardSchema:input_type -> hotbed.v1.CreateBoardSchemaRequest
-	529, // 899: hotbed.v1.BoardService.ScheduleBoardMessage:input_type -> hotbed.v1.ScheduleBoardMessageRequest
-	530, // 900: hotbed.v1.BoardService.ListBoardSchedules:input_type -> hotbed.v1.ListBoardSchedulesRequest
-	532, // 901: hotbed.v1.BoardService.CancelBoardSchedule:input_type -> hotbed.v1.CancelBoardScheduleRequest
-	534, // 902: hotbed.v1.BoardService.CreateBoardTask:input_type -> hotbed.v1.CreateBoardTaskRequest
-	537, // 903: hotbed.v1.BoardService.BatchCreateBoardTasks:input_type -> hotbed.v1.BatchCreateBoardTasksRequest
-	539, // 904: hotbed.v1.BoardService.ListBoardTasks:input_type -> hotbed.v1.ListBoardTasksRequest
-	541, // 905: hotbed.v1.BoardService.ClaimBoardTask:input_type -> hotbed.v1.ClaimBoardTaskRequest
-	542, // 906: hotbed.v1.BoardService.RenewBoardTask:input_type -> hotbed.v1.RenewBoardTaskRequest
-	543, // 907: hotbed.v1.BoardService.ReleaseBoardTask:input_type -> hotbed.v1.ReleaseBoardTaskRequest
-	544, // 908: hotbed.v1.BoardService.CompleteBoardTask:input_type -> hotbed.v1.CompleteBoardTaskRequest
-	545, // 909: hotbed.v1.BoardService.FailBoardTask:input_type -> hotbed.v1.FailBoardTaskRequest
-	546, // 910: hotbed.v1.BoardService.BlockBoardTask:input_type -> hotbed.v1.BlockBoardTaskRequest
-	547, // 911: hotbed.v1.BoardService.UnblockBoardTask:input_type -> hotbed.v1.UnblockBoardTaskRequest
-	548, // 912: hotbed.v1.BoardService.ReopenBoardTask:input_type -> hotbed.v1.ReopenBoardTaskRequest
-	549, // 913: hotbed.v1.BoardService.AssignBoardTask:input_type -> hotbed.v1.AssignBoardTaskRequest
-	550, // 914: hotbed.v1.BoardService.SetBoardTaskNeeds:input_type -> hotbed.v1.SetBoardTaskNeedsRequest
-	551, // 915: hotbed.v1.BoardService.CancelBoardTask:input_type -> hotbed.v1.CancelBoardTaskRequest
-	554, // 916: hotbed.v1.BoardService.ImportBoard:input_type -> hotbed.v1.ImportBoardRequest
-	558, // 917: hotbed.v1.CloudService.ListCloudOffers:input_type -> hotbed.v1.ListCloudOffersRequest
-	562, // 918: hotbed.v1.CloudService.CreateCloudNode:input_type -> hotbed.v1.CreateCloudNodeRequest
-	563, // 919: hotbed.v1.CloudService.ListCloudNodes:input_type -> hotbed.v1.ListCloudNodesRequest
-	565, // 920: hotbed.v1.CloudService.UpdateCloudNode:input_type -> hotbed.v1.UpdateCloudNodeRequest
-	566, // 921: hotbed.v1.CloudService.DestroyCloudNode:input_type -> hotbed.v1.DestroyCloudNodeRequest
-	568, // 922: hotbed.v1.CloudService.PutCloudSecret:input_type -> hotbed.v1.PutCloudSecretRequest
-	569, // 923: hotbed.v1.CloudService.ListCloudSecrets:input_type -> hotbed.v1.ListCloudSecretsRequest
-	571, // 924: hotbed.v1.CloudService.DeleteCloudSecret:input_type -> hotbed.v1.DeleteCloudSecretRequest
-	572, // 925: hotbed.v1.CloudService.ReportCloudBoot:input_type -> hotbed.v1.ReportCloudBootRequest
-	574, // 926: hotbed.v1.CloudService.TakeCloudBootSecrets:input_type -> hotbed.v1.TakeCloudBootSecretsRequest
-	589, // 927: hotbed.v1.CIService.StartCIRun:input_type -> hotbed.v1.StartCIRunRequest
-	590, // 928: hotbed.v1.CIService.ListCIRuns:input_type -> hotbed.v1.ListCIRunsRequest
-	592, // 929: hotbed.v1.CIService.GetCIRun:input_type -> hotbed.v1.GetCIRunRequest
-	593, // 930: hotbed.v1.CIService.RerunCINodes:input_type -> hotbed.v1.RerunCINodesRequest
-	594, // 931: hotbed.v1.CIService.CancelCIRun:input_type -> hotbed.v1.CancelCIRunRequest
-	595, // 932: hotbed.v1.CIService.GetCILog:input_type -> hotbed.v1.GetCILogRequest
-	597, // 933: hotbed.v1.CIService.GetCIOutput:input_type -> hotbed.v1.GetCIOutputRequest
-	600, // 934: hotbed.v1.CIService.ListCIArtifacts:input_type -> hotbed.v1.ListCIArtifactsRequest
-	602, // 935: hotbed.v1.CIService.GetCIArtifact:input_type -> hotbed.v1.GetCIArtifactRequest
-	605, // 936: hotbed.v1.CIService.SweepCIObjects:input_type -> hotbed.v1.SweepCIObjectsRequest
-	614, // 937: hotbed.v1.CIService.RegisterCIWorkflow:input_type -> hotbed.v1.RegisterCIWorkflowRequest
-	615, // 938: hotbed.v1.CIService.ListCIWorkflows:input_type -> hotbed.v1.ListCIWorkflowsRequest
-	617, // 939: hotbed.v1.CIService.TriggerCIWorkflow:input_type -> hotbed.v1.TriggerCIWorkflowRequest
-	618, // 940: hotbed.v1.CIService.UnregisterCIWorkflow:input_type -> hotbed.v1.UnregisterCIWorkflowRequest
-	621, // 941: hotbed.v1.CIService.CreateCIWebhook:input_type -> hotbed.v1.CreateCIWebhookRequest
-	623, // 942: hotbed.v1.CIService.ListCIWebhooks:input_type -> hotbed.v1.ListCIWebhooksRequest
-	625, // 943: hotbed.v1.CIService.GetCIWebhook:input_type -> hotbed.v1.GetCIWebhookRequest
-	626, // 944: hotbed.v1.CIService.UpdateCIWebhook:input_type -> hotbed.v1.UpdateCIWebhookRequest
-	628, // 945: hotbed.v1.CIService.DeleteCIWebhook:input_type -> hotbed.v1.DeleteCIWebhookRequest
-	631, // 946: hotbed.v1.CIService.SkipCIJobs:input_type -> hotbed.v1.SkipCIJobsRequest
-	633, // 947: hotbed.v1.CIService.ListCISkips:input_type -> hotbed.v1.ListCISkipsRequest
-	635, // 948: hotbed.v1.CIService.DeleteCISkip:input_type -> hotbed.v1.DeleteCISkipRequest
-	637, // 949: hotbed.v1.CIService.FindCoveringCIJobs:input_type -> hotbed.v1.FindCoveringCIJobsRequest
-	607, // 950: hotbed.v1.CIService.ReportCIJobResult:input_type -> hotbed.v1.ReportCIJobResultRequest
-	609, // 951: hotbed.v1.CIService.PutCIBlob:input_type -> hotbed.v1.PutCIBlobRequest
-	611, // 952: hotbed.v1.CIService.GetCIBlob:input_type -> hotbed.v1.GetCIBlobRequest
-	649, // 953: hotbed.v1.AgentService.SetAgent:input_type -> hotbed.v1.SetAgentRequest
-	650, // 954: hotbed.v1.AgentService.TakeoverAgent:input_type -> hotbed.v1.TakeoverAgentRequest
-	651, // 955: hotbed.v1.AgentService.ListAgents:input_type -> hotbed.v1.ListAgentsRequest
-	653, // 956: hotbed.v1.AgentService.ShowAgent:input_type -> hotbed.v1.ShowAgentRequest
-	654, // 957: hotbed.v1.AgentService.EditAgent:input_type -> hotbed.v1.EditAgentRequest
-	655, // 958: hotbed.v1.AgentService.ArchiveAgent:input_type -> hotbed.v1.ArchiveAgentRequest
-	656, // 959: hotbed.v1.AgentService.RestoreAgent:input_type -> hotbed.v1.RestoreAgentRequest
-	657, // 960: hotbed.v1.AgentService.DeleteAgent:input_type -> hotbed.v1.DeleteAgentRequest
-	658, // 961: hotbed.v1.AgentService.MoveAgent:input_type -> hotbed.v1.MoveAgentRequest
-	659, // 962: hotbed.v1.AgentService.SendAgentMessage:input_type -> hotbed.v1.SendAgentMessageRequest
-	661, // 963: hotbed.v1.AgentService.ListAgentMessages:input_type -> hotbed.v1.ListAgentMessagesRequest
-	682, // 964: hotbed.v1.BenchmarkService.RecordBenchmark:input_type -> hotbed.v1.RecordBenchmarkRequest
-	683, // 965: hotbed.v1.BenchmarkService.ListBenchmarks:input_type -> hotbed.v1.ListBenchmarksRequest
-	685, // 966: hotbed.v1.BenchmarkService.GetBenchmark:input_type -> hotbed.v1.GetBenchmarkRequest
-	686, // 967: hotbed.v1.BenchmarkService.CompareBenchmarks:input_type -> hotbed.v1.CompareBenchmarksRequest
-	690, // 968: hotbed.v1.BenchmarkService.UpdateBenchmark:input_type -> hotbed.v1.UpdateBenchmarkRequest
-	691, // 969: hotbed.v1.BenchmarkService.DeleteBenchmark:input_type -> hotbed.v1.DeleteBenchmarkRequest
-	696, // 970: hotbed.v1.FailureWatchService.PutFailureWatch:input_type -> hotbed.v1.PutFailureWatchRequest
-	697, // 971: hotbed.v1.FailureWatchService.ListFailureWatches:input_type -> hotbed.v1.ListFailureWatchesRequest
-	699, // 972: hotbed.v1.FailureWatchService.GetFailureWatch:input_type -> hotbed.v1.GetFailureWatchRequest
-	700, // 973: hotbed.v1.FailureWatchService.DeleteFailureWatch:input_type -> hotbed.v1.DeleteFailureWatchRequest
-	702, // 974: hotbed.v1.FailureWatchService.PauseFailureWatch:input_type -> hotbed.v1.PauseFailureWatchRequest
-	703, // 975: hotbed.v1.FailureWatchService.LaunchFailureThread:input_type -> hotbed.v1.LaunchFailureThreadRequest
-	704, // 976: hotbed.v1.FailureWatchService.ClaimThreadLaunch:input_type -> hotbed.v1.ClaimThreadLaunchRequest
-	706, // 977: hotbed.v1.FailureWatchService.ReportThreadLaunch:input_type -> hotbed.v1.ReportThreadLaunchRequest
-	737, // 978: hotbed.v1.FalsimService.StartFalsimRun:input_type -> hotbed.v1.StartFalsimRunRequest
-	740, // 979: hotbed.v1.FalsimService.GetFalsimRun:input_type -> hotbed.v1.GetFalsimRunRequest
-	741, // 980: hotbed.v1.FalsimService.ListFalsimRuns:input_type -> hotbed.v1.ListFalsimRunsRequest
-	743, // 981: hotbed.v1.FalsimService.CancelFalsimRun:input_type -> hotbed.v1.CancelFalsimRunRequest
-	728, // 982: hotbed.v1.FalsimService.PlanFalsimRootfs:input_type -> hotbed.v1.PlanFalsimRootfsRequest
-	730, // 983: hotbed.v1.FalsimService.CommitFalsimRootfs:input_type -> hotbed.v1.CommitFalsimRootfsRequest
-	732, // 984: hotbed.v1.FalsimService.GetFalsimRootfs:input_type -> hotbed.v1.GetFalsimRootfsRequest
-	733, // 985: hotbed.v1.FalsimService.ListFalsimRootfs:input_type -> hotbed.v1.ListFalsimRootfsRequest
-	735, // 986: hotbed.v1.FalsimService.DeleteFalsimRootfs:input_type -> hotbed.v1.DeleteFalsimRootfsRequest
-	749, // 987: hotbed.v1.FalsimService.ReportFalsimShardStatus:input_type -> hotbed.v1.ReportFalsimShardStatusRequest
-	66,  // 988: hotbed.v1.ClusterService.Join:output_type -> hotbed.v1.JoinResponse
-	250, // 989: hotbed.v1.ClusterService.PushEvents:output_type -> hotbed.v1.PushEventsResponse
-	257, // 990: hotbed.v1.ClusterService.Heartbeat:output_type -> hotbed.v1.HeartbeatResponse
-	575, // 991: hotbed.v1.ClusterService.GetCladefsSecrets:output_type -> hotbed.v1.CladefsSecrets
-	579, // 992: hotbed.v1.ClusterService.EnsureOSBaseImage:output_type -> hotbed.v1.EnsureOSBaseImageResponse
-	68,  // 993: hotbed.v1.ClusterService.ListNodes:output_type -> hotbed.v1.ListNodesResponse
-	720, // 994: hotbed.v1.ClusterService.ConnectD7:output_type -> hotbed.v1.D7Link
-	720, // 995: hotbed.v1.ClusterService.GetD7Link:output_type -> hotbed.v1.D7Link
-	720, // 996: hotbed.v1.ClusterService.DisconnectD7:output_type -> hotbed.v1.D7Link
-	722, // 997: hotbed.v1.ClusterService.ResolveD7Thread:output_type -> hotbed.v1.D7Thread
-	70,  // 998: hotbed.v1.ClusterService.GetBuild:output_type -> hotbed.v1.Build
-	97,  // 999: hotbed.v1.ClusterService.ListRepos:output_type -> hotbed.v1.ListReposResponse
-	87,  // 1000: hotbed.v1.ClusterService.PutRepo:output_type -> hotbed.v1.Repo
-	100, // 1001: hotbed.v1.ClusterService.DeleteRepo:output_type -> hotbed.v1.DeleteRepoResponse
-	199, // 1002: hotbed.v1.ClusterService.RebuildProject:output_type -> hotbed.v1.Project
-	199, // 1003: hotbed.v1.ClusterService.SetProjectHosts:output_type -> hotbed.v1.Project
-	199, // 1004: hotbed.v1.ClusterService.PutStep:output_type -> hotbed.v1.Project
-	199, // 1005: hotbed.v1.ClusterService.DeleteStep:output_type -> hotbed.v1.Project
-	93,  // 1006: hotbed.v1.ClusterService.ListSteps:output_type -> hotbed.v1.ListStepsResponse
-	199, // 1007: hotbed.v1.ClusterService.AddProject:output_type -> hotbed.v1.Project
-	199, // 1008: hotbed.v1.ClusterService.RemoveProjectRepos:output_type -> hotbed.v1.Project
-	199, // 1009: hotbed.v1.ClusterService.RenameProject:output_type -> hotbed.v1.Project
-	206, // 1010: hotbed.v1.ClusterService.ListProjects:output_type -> hotbed.v1.ListProjectsResponse
-	199, // 1011: hotbed.v1.ClusterService.GetProject:output_type -> hotbed.v1.Project
-	208, // 1012: hotbed.v1.ClusterService.ListBases:output_type -> hotbed.v1.ListBasesResponse
-	211, // 1013: hotbed.v1.ClusterService.ListFreshens:output_type -> hotbed.v1.ListFreshensResponse
-	213, // 1014: hotbed.v1.ClusterService.GetFreshen:output_type -> hotbed.v1.GetFreshenResponse
-	270, // 1015: hotbed.v1.ClusterService.GetSnapshot:output_type -> hotbed.v1.Snapshot
-	153, // 1016: hotbed.v1.ClusterService.GetCommandDiagnostics:output_type -> hotbed.v1.GetCommandDiagnosticsResponse
-	155, // 1017: hotbed.v1.ClusterService.SaveCommandDiagnostics:output_type -> hotbed.v1.SaveCommandDiagnosticsResponse
-	158, // 1018: hotbed.v1.ClusterService.ListCommandSamples:output_type -> hotbed.v1.ListCommandSamplesResponse
-	156, // 1019: hotbed.v1.ClusterService.GetCommandSample:output_type -> hotbed.v1.CommandSample
-	161, // 1020: hotbed.v1.ClusterService.SaveCommandSample:output_type -> hotbed.v1.SaveCommandSampleResponse
-	164, // 1021: hotbed.v1.ClusterService.PushCommandOutput:output_type -> hotbed.v1.PushCommandOutputResponse
-	315, // 1022: hotbed.v1.ClusterService.PushDaemonLogs:output_type -> hotbed.v1.PushDaemonLogsResponse
-	307, // 1023: hotbed.v1.ClusterService.GetNode:output_type -> hotbed.v1.NodeDetail
-	60,  // 1024: hotbed.v1.ClusterService.RetireNode:output_type -> hotbed.v1.Node
-	276, // 1025: hotbed.v1.ClusterService.DrainNode:output_type -> hotbed.v1.DrainNodeResponse
-	60,  // 1026: hotbed.v1.ClusterService.UncordonNode:output_type -> hotbed.v1.Node
-	309, // 1027: hotbed.v1.ClusterService.ListPlacements:output_type -> hotbed.v1.ListPlacementsResponse
-	311, // 1028: hotbed.v1.ClusterService.ListEvents:output_type -> hotbed.v1.ListEventsResponse
-	77,  // 1029: hotbed.v1.ClusterService.GetWorkerConfig:output_type -> hotbed.v1.GetWorkerConfigResponse
-	75,  // 1030: hotbed.v1.ClusterService.SetWorkerConfig:output_type -> hotbed.v1.WorkerConfig
-	80,  // 1031: hotbed.v1.ClusterService.DeleteWorkerConfig:output_type -> hotbed.v1.DeleteWorkerConfigResponse
-	85,  // 1032: hotbed.v1.ClusterService.UpgradeSystem:output_type -> hotbed.v1.UpgradeSystemResponse
-	191, // 1033: hotbed.v1.SessionService.StartSession:output_type -> hotbed.v1.Session
-	220, // 1034: hotbed.v1.SessionService.GetSession:output_type -> hotbed.v1.GetSessionResponse
-	196, // 1035: hotbed.v1.SessionService.ListSessions:output_type -> hotbed.v1.ListSessionsResponse
-	198, // 1036: hotbed.v1.SessionService.SearchSessions:output_type -> hotbed.v1.SearchSessionsResponse
-	191, // 1037: hotbed.v1.SessionService.EndSession:output_type -> hotbed.v1.Session
-	191, // 1038: hotbed.v1.SessionService.SetSessionPriority:output_type -> hotbed.v1.Session
-	224, // 1039: hotbed.v1.SessionService.WatchSession:output_type -> hotbed.v1.SessionEvents
-	224, // 1040: hotbed.v1.SessionService.Poll:output_type -> hotbed.v1.SessionEvents
-	227, // 1041: hotbed.v1.SessionService.RecordCalls:output_type -> hotbed.v1.RecordCallsResponse
-	229, // 1042: hotbed.v1.SessionService.ListCalls:output_type -> hotbed.v1.ListCallsResponse
-	231, // 1043: hotbed.v1.SessionService.SummarizeCalls:output_type -> hotbed.v1.SummarizeCallsResponse
-	107, // 1044: hotbed.v1.WorkspaceService.CreateWorkspace:output_type -> hotbed.v1.Workspace
-	107, // 1045: hotbed.v1.WorkspaceService.GetWorkspace:output_type -> hotbed.v1.Workspace
-	107, // 1046: hotbed.v1.WorkspaceService.WatchWorkspace:output_type -> hotbed.v1.Workspace
-	114, // 1047: hotbed.v1.WorkspaceService.ListWorkspaces:output_type -> hotbed.v1.ListWorkspacesResponse
-	116, // 1048: hotbed.v1.WorkspaceService.ReleaseWorkspace:output_type -> hotbed.v1.ReleaseWorkspaceResponse
-	120, // 1049: hotbed.v1.WorkspaceService.Sync:output_type -> hotbed.v1.SyncResponse
-	123, // 1050: hotbed.v1.WorkspaceService.ListFiles:output_type -> hotbed.v1.ListFilesResponse
-	125, // 1051: hotbed.v1.WorkspaceService.GetFile:output_type -> hotbed.v1.FileContent
-	127, // 1052: hotbed.v1.WorkspaceService.DownloadFiles:output_type -> hotbed.v1.FileArchiveChunk
-	129, // 1053: hotbed.v1.WorkspaceService.PullRepoChanges:output_type -> hotbed.v1.PullRepoChangesChunk
-	131, // 1054: hotbed.v1.WorkspaceService.PutFile:output_type -> hotbed.v1.PutFileResponse
-	133, // 1055: hotbed.v1.WorkspaceService.DeleteFile:output_type -> hotbed.v1.DeleteFileResponse
-	134, // 1056: hotbed.v1.WorkspaceService.SnapshotWorkspace:output_type -> hotbed.v1.WorkspaceSnapshot
-	134, // 1057: hotbed.v1.WorkspaceService.GetWorkspaceSnapshot:output_type -> hotbed.v1.WorkspaceSnapshot
-	138, // 1058: hotbed.v1.WorkspaceService.ListWorkspaceSnapshots:output_type -> hotbed.v1.ListWorkspaceSnapshotsResponse
-	140, // 1059: hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot:output_type -> hotbed.v1.DeleteWorkspaceSnapshotResponse
-	55,  // 1060: hotbed.v1.WorkspaceService.CaptureWorkspaceBase:output_type -> hotbed.v1.SharedBase
-	145, // 1061: hotbed.v1.WorkspaceService.ListWorkspaceCaptures:output_type -> hotbed.v1.ListWorkspaceCapturesResponse
-	147, // 1062: hotbed.v1.WorkspaceService.DeleteWorkspaceCapture:output_type -> hotbed.v1.DeleteWorkspaceCaptureResponse
-	279, // 1063: hotbed.v1.WorkspaceService.MigrateWorkspace:output_type -> hotbed.v1.MigratedWorkspace
-	169, // 1064: hotbed.v1.WorkspaceService.RunCommand:output_type -> hotbed.v1.Command
-	181, // 1065: hotbed.v1.WorkspaceService.OpenShell:output_type -> hotbed.v1.OpenShellResponse
-	169, // 1066: hotbed.v1.WorkspaceService.GetCommand:output_type -> hotbed.v1.Command
-	184, // 1067: hotbed.v1.WorkspaceService.ListCommands:output_type -> hotbed.v1.ListCommandsResponse
-	169, // 1068: hotbed.v1.WorkspaceService.StopCommand:output_type -> hotbed.v1.Command
-	169, // 1069: hotbed.v1.WorkspaceService.PauseCommand:output_type -> hotbed.v1.Command
-	169, // 1070: hotbed.v1.WorkspaceService.ResumeCommand:output_type -> hotbed.v1.Command
-	169, // 1071: hotbed.v1.WorkspaceService.StartCommand:output_type -> hotbed.v1.Command
-	190, // 1072: hotbed.v1.WorkspaceService.FollowLog:output_type -> hotbed.v1.LogChunk
-	240, // 1073: hotbed.v1.WorkspaceService.GetLogLines:output_type -> hotbed.v1.CommandLog
-	176, // 1074: hotbed.v1.WorkspaceService.QueryOutput:output_type -> hotbed.v1.OutputQuery
-	169, // 1075: hotbed.v1.WorkspaceService.DetachCommand:output_type -> hotbed.v1.Command
-	179, // 1076: hotbed.v1.WorkspaceService.SendInput:output_type -> hotbed.v1.SendInputResponse
-	340, // 1077: hotbed.v1.WorkspaceService.InspectCommand:output_type -> hotbed.v1.InspectCommandResponse
-	345, // 1078: hotbed.v1.WorkspaceService.TraceCommand:output_type -> hotbed.v1.TraceCommandChunk
-	347, // 1079: hotbed.v1.WorkspaceService.SampleCommand:output_type -> hotbed.v1.SampleCommandChunk
-	362, // 1080: hotbed.v1.WorkspaceService.GetProfile:output_type -> hotbed.v1.CommandProfile
-	317, // 1081: hotbed.v1.WorkspaceService.GetDaemonLogs:output_type -> hotbed.v1.GetDaemonLogsResponse
-	84,  // 1082: hotbed.v1.WorkspaceService.UpgradeSystem:output_type -> hotbed.v1.NodeSystemUpgrade
-	50,  // 1083: hotbed.v1.WorkspaceService.RelayCloudRequest:output_type -> hotbed.v1.RelayCloudRequestResponse
-	288, // 1084: hotbed.v1.WorkspaceService.PrepareWorkspaceMigration:output_type -> hotbed.v1.PrepareWorkspaceMigrationResponse
-	291, // 1085: hotbed.v1.WorkspaceService.AllowWorkspacePreCopy:output_type -> hotbed.v1.AllowWorkspacePreCopyResponse
-	293, // 1086: hotbed.v1.WorkspaceService.PreCopyWorkspace:output_type -> hotbed.v1.PreCopyWorkspaceResponse
-	295, // 1087: hotbed.v1.WorkspaceService.FreezeWorkspaceMigration:output_type -> hotbed.v1.FreezeWorkspaceMigrationResponse
-	301, // 1088: hotbed.v1.WorkspaceService.ImportWorkspaceMigration:output_type -> hotbed.v1.ImportWorkspaceMigrationResponse
-	303, // 1089: hotbed.v1.WorkspaceService.FinalizeWorkspaceMigration:output_type -> hotbed.v1.FinalizeWorkspaceMigrationResponse
-	305, // 1090: hotbed.v1.WorkspaceService.AbortWorkspaceMigration:output_type -> hotbed.v1.AbortWorkspaceMigrationResponse
-	297, // 1091: hotbed.v1.WorkspaceService.ReadKeptLog:output_type -> hotbed.v1.ReadKeptLogResponse
-	299, // 1092: hotbed.v1.WorkspaceService.WriteKeptLog:output_type -> hotbed.v1.WriteKeptLogResponse
-	581, // 1093: hotbed.v1.WorkspaceService.ImportOSBaseImage:output_type -> hotbed.v1.ImportOSBaseImageResponse
-	748, // 1094: hotbed.v1.WorkspaceService.StartWorkerFalsimShard:output_type -> hotbed.v1.WorkerFalsimShardStatus
-	748, // 1095: hotbed.v1.WorkspaceService.GetWorkerFalsimShard:output_type -> hotbed.v1.WorkerFalsimShardStatus
-	748, // 1096: hotbed.v1.WorkspaceService.CancelWorkerFalsimShard:output_type -> hotbed.v1.WorkerFalsimShardStatus
-	752, // 1097: hotbed.v1.WorkspaceService.MergeWorkerFalsimReports:output_type -> hotbed.v1.WorkerMergeFalsimReportsResponse
-	727, // 1098: hotbed.v1.WorkspaceService.CommitWorkerFalsimRootfs:output_type -> hotbed.v1.FalsimRootfsSnapshot
-	318, // 1099: hotbed.v1.ScheduleService.PutSchedule:output_type -> hotbed.v1.ScheduledCommand
-	322, // 1100: hotbed.v1.ScheduleService.ListSchedules:output_type -> hotbed.v1.ListSchedulesResponse
-	318, // 1101: hotbed.v1.ScheduleService.GetSchedule:output_type -> hotbed.v1.ScheduledCommand
-	325, // 1102: hotbed.v1.ScheduleService.DeleteSchedule:output_type -> hotbed.v1.DeleteScheduleResponse
-	319, // 1103: hotbed.v1.ScheduleService.RunSchedule:output_type -> hotbed.v1.ScheduledRun
-	318, // 1104: hotbed.v1.ScheduleService.PauseSchedule:output_type -> hotbed.v1.ScheduledCommand
-	372, // 1105: hotbed.v1.QuestionService.AddQuestions:output_type -> hotbed.v1.AddQuestionsResponse
-	369, // 1106: hotbed.v1.QuestionService.EditQuestion:output_type -> hotbed.v1.Question
-	369, // 1107: hotbed.v1.QuestionService.DeleteQuestion:output_type -> hotbed.v1.Question
-	377, // 1108: hotbed.v1.QuestionService.ListQuestions:output_type -> hotbed.v1.ListQuestionsResponse
-	379, // 1109: hotbed.v1.QuestionService.ListQuestionProjects:output_type -> hotbed.v1.ListQuestionProjectsResponse
-	369, // 1110: hotbed.v1.QuestionService.GetQuestion:output_type -> hotbed.v1.Question
-	369, // 1111: hotbed.v1.QuestionService.AnswerQuestion:output_type -> hotbed.v1.Question
-	369, // 1112: hotbed.v1.QuestionService.DismissQuestion:output_type -> hotbed.v1.Question
-	369, // 1113: hotbed.v1.QuestionService.ReviseQuestion:output_type -> hotbed.v1.Question
-	369, // 1114: hotbed.v1.QuestionService.ReopenQuestion:output_type -> hotbed.v1.Question
-	369, // 1115: hotbed.v1.QuestionService.MoveQuestion:output_type -> hotbed.v1.Question
-	388, // 1116: hotbed.v1.QuestionService.AckQuestions:output_type -> hotbed.v1.AckQuestionsResponse
-	394, // 1117: hotbed.v1.ReviewService.RequestReview:output_type -> hotbed.v1.Review
-	398, // 1118: hotbed.v1.ReviewService.ListReviews:output_type -> hotbed.v1.ListReviewsResponse
-	394, // 1119: hotbed.v1.ReviewService.GetReview:output_type -> hotbed.v1.Review
-	394, // 1120: hotbed.v1.ReviewService.StartReview:output_type -> hotbed.v1.Review
-	402, // 1121: hotbed.v1.ReviewService.AddFindings:output_type -> hotbed.v1.AddFindingsResponse
-	394, // 1122: hotbed.v1.ReviewService.FinishReview:output_type -> hotbed.v1.Review
-	394, // 1123: hotbed.v1.ReviewService.CancelReview:output_type -> hotbed.v1.Review
-	394, // 1124: hotbed.v1.ReviewService.CloseReview:output_type -> hotbed.v1.Review
-	407, // 1125: hotbed.v1.ReviewService.DecideFindings:output_type -> hotbed.v1.DecideFindingsResponse
-	395, // 1126: hotbed.v1.ReviewService.Respond:output_type -> hotbed.v1.ReviewEvent
-	410, // 1127: hotbed.v1.ReviewService.ListResponses:output_type -> hotbed.v1.ListResponsesResponse
-	418, // 1128: hotbed.v1.ReviewService.SetWalkthrough:output_type -> hotbed.v1.ReviewWalkthrough
-	418, // 1129: hotbed.v1.ReviewService.GetWalkthrough:output_type -> hotbed.v1.ReviewWalkthrough
-	422, // 1130: hotbed.v1.ReviewService.SubmitReviewComments:output_type -> hotbed.v1.ReviewBatch
-	427, // 1131: hotbed.v1.GitAuthService.StartGitHubLogin:output_type -> hotbed.v1.GitHubLoginChallenge
-	425, // 1132: hotbed.v1.GitAuthService.CompleteGitHubLogin:output_type -> hotbed.v1.GitCredential
-	425, // 1133: hotbed.v1.GitAuthService.PutGitCredential:output_type -> hotbed.v1.GitCredential
-	431, // 1134: hotbed.v1.GitAuthService.ListGitCredentials:output_type -> hotbed.v1.ListGitCredentialsResponse
-	433, // 1135: hotbed.v1.GitAuthService.DeleteGitCredential:output_type -> hotbed.v1.DeleteGitCredentialResponse
-	435, // 1136: hotbed.v1.GitAuthService.MintGitToken:output_type -> hotbed.v1.GitToken
-	437, // 1137: hotbed.v1.GitAuthService.ProxyGitHubAPI:output_type -> hotbed.v1.ProxyGitHubAPIResponse
-	440, // 1138: hotbed.v1.CloudflareAuthService.StartCloudflareLogin:output_type -> hotbed.v1.CloudflareLoginChallenge
-	438, // 1139: hotbed.v1.CloudflareAuthService.CompleteCloudflareLogin:output_type -> hotbed.v1.CloudflareCredential
-	438, // 1140: hotbed.v1.CloudflareAuthService.PutCloudflareCredential:output_type -> hotbed.v1.CloudflareCredential
-	444, // 1141: hotbed.v1.CloudflareAuthService.ListCloudflareCredentials:output_type -> hotbed.v1.ListCloudflareCredentialsResponse
-	446, // 1142: hotbed.v1.CloudflareAuthService.DeleteCloudflareCredential:output_type -> hotbed.v1.DeleteCloudflareCredentialResponse
-	448, // 1143: hotbed.v1.CloudflareAuthService.ProxyCloudflareAPI:output_type -> hotbed.v1.ProxyCloudflareAPIResponse
-	506, // 1144: hotbed.v1.IssueService.ReportIssue:output_type -> hotbed.v1.BoardTaskResult
-	452, // 1145: hotbed.v1.MemoryService.ProposeMemory:output_type -> hotbed.v1.Memory
-	461, // 1146: hotbed.v1.MemoryService.ListMemories:output_type -> hotbed.v1.ListMemoriesResponse
-	463, // 1147: hotbed.v1.MemoryService.GetMemories:output_type -> hotbed.v1.GetMemoriesResponse
-	452, // 1148: hotbed.v1.MemoryService.ShowMemory:output_type -> hotbed.v1.Memory
-	452, // 1149: hotbed.v1.MemoryService.ReviseMemory:output_type -> hotbed.v1.Memory
-	452, // 1150: hotbed.v1.MemoryService.ArchiveMemory:output_type -> hotbed.v1.Memory
-	452, // 1151: hotbed.v1.MemoryService.RestoreMemory:output_type -> hotbed.v1.Memory
-	452, // 1152: hotbed.v1.MemoryService.DeleteMemory:output_type -> hotbed.v1.Memory
-	452, // 1153: hotbed.v1.MemoryService.MoveMemory:output_type -> hotbed.v1.Memory
-	474, // 1154: hotbed.v1.SkillService.PutSkill:output_type -> hotbed.v1.Skill
-	480, // 1155: hotbed.v1.SkillService.ListSkills:output_type -> hotbed.v1.ListSkillsResponse
-	482, // 1156: hotbed.v1.SkillService.GetSkill:output_type -> hotbed.v1.GetSkillResponse
-	474, // 1157: hotbed.v1.SkillService.ShowSkill:output_type -> hotbed.v1.Skill
-	474, // 1158: hotbed.v1.SkillService.ReviseSkill:output_type -> hotbed.v1.Skill
-	474, // 1159: hotbed.v1.SkillService.ArchiveSkill:output_type -> hotbed.v1.Skill
-	474, // 1160: hotbed.v1.SkillService.RestoreSkill:output_type -> hotbed.v1.Skill
-	474, // 1161: hotbed.v1.SkillService.DeleteSkill:output_type -> hotbed.v1.Skill
-	474, // 1162: hotbed.v1.SkillService.MoveSkill:output_type -> hotbed.v1.Skill
-	505, // 1163: hotbed.v1.BoardService.PostBoardMessage:output_type -> hotbed.v1.BoardMessageResult
-	505, // 1164: hotbed.v1.BoardService.EditBoardMessage:output_type -> hotbed.v1.BoardMessageResult
-	499, // 1165: hotbed.v1.BoardService.DeleteBoardMessage:output_type -> hotbed.v1.BoardMessage
-	499, // 1166: hotbed.v1.BoardService.ReactBoardMessage:output_type -> hotbed.v1.BoardMessage
-	499, // 1167: hotbed.v1.BoardService.LabelBoardMessage:output_type -> hotbed.v1.BoardMessage
-	514, // 1168: hotbed.v1.BoardService.ListBoardThreads:output_type -> hotbed.v1.ListBoardThreadsResponse
-	516, // 1169: hotbed.v1.BoardService.GetBoardThread:output_type -> hotbed.v1.GetBoardThreadResponse
-	518, // 1170: hotbed.v1.BoardService.ListBoardEvents:output_type -> hotbed.v1.ListBoardEventsResponse
-	520, // 1171: hotbed.v1.BoardService.ListBoardActors:output_type -> hotbed.v1.ListBoardActorsResponse
-	491, // 1172: hotbed.v1.BoardService.UploadBoardAttachment:output_type -> hotbed.v1.BoardAttachment
-	523, // 1173: hotbed.v1.BoardService.DownloadBoardAttachment:output_type -> hotbed.v1.DownloadBoardAttachmentResponse
-	525, // 1174: hotbed.v1.BoardService.ListBoardSchemas:output_type -> hotbed.v1.ListBoardSchemasResponse
-	502, // 1175: hotbed.v1.BoardService.GetBoardSchema:output_type -> hotbed.v1.BoardSchema
-	528, // 1176: hotbed.v1.BoardService.CreateBoardSchema:output_type -> hotbed.v1.CreateBoardSchemaResponse
-	507, // 1177: hotbed.v1.BoardService.ScheduleBoardMessage:output_type -> hotbed.v1.BoardScheduleResult
-	531, // 1178: hotbed.v1.BoardService.ListBoardSchedules:output_type -> hotbed.v1.ListBoardSchedulesResponse
-	533, // 1179: hotbed.v1.BoardService.CancelBoardSchedule:output_type -> hotbed.v1.CancelBoardScheduleResponse
-	506, // 1180: hotbed.v1.BoardService.CreateBoardTask:output_type -> hotbed.v1.BoardTaskResult
-	538, // 1181: hotbed.v1.BoardService.BatchCreateBoardTasks:output_type -> hotbed.v1.BatchCreateBoardTasksResponse
-	540, // 1182: hotbed.v1.BoardService.ListBoardTasks:output_type -> hotbed.v1.ListBoardTasksResponse
-	506, // 1183: hotbed.v1.BoardService.ClaimBoardTask:output_type -> hotbed.v1.BoardTaskResult
-	506, // 1184: hotbed.v1.BoardService.RenewBoardTask:output_type -> hotbed.v1.BoardTaskResult
-	499, // 1185: hotbed.v1.BoardService.ReleaseBoardTask:output_type -> hotbed.v1.BoardMessage
-	499, // 1186: hotbed.v1.BoardService.CompleteBoardTask:output_type -> hotbed.v1.BoardMessage
-	499, // 1187: hotbed.v1.BoardService.FailBoardTask:output_type -> hotbed.v1.BoardMessage
-	499, // 1188: hotbed.v1.BoardService.BlockBoardTask:output_type -> hotbed.v1.BoardMessage
-	499, // 1189: hotbed.v1.BoardService.UnblockBoardTask:output_type -> hotbed.v1.BoardMessage
-	499, // 1190: hotbed.v1.BoardService.ReopenBoardTask:output_type -> hotbed.v1.BoardMessage
-	499, // 1191: hotbed.v1.BoardService.AssignBoardTask:output_type -> hotbed.v1.BoardMessage
-	499, // 1192: hotbed.v1.BoardService.SetBoardTaskNeeds:output_type -> hotbed.v1.BoardMessage
-	499, // 1193: hotbed.v1.BoardService.CancelBoardTask:output_type -> hotbed.v1.BoardMessage
-	555, // 1194: hotbed.v1.BoardService.ImportBoard:output_type -> hotbed.v1.ImportBoardResponse
-	561, // 1195: hotbed.v1.CloudService.ListCloudOffers:output_type -> hotbed.v1.ListCloudOffersResponse
-	556, // 1196: hotbed.v1.CloudService.CreateCloudNode:output_type -> hotbed.v1.CloudNode
-	564, // 1197: hotbed.v1.CloudService.ListCloudNodes:output_type -> hotbed.v1.ListCloudNodesResponse
-	556, // 1198: hotbed.v1.CloudService.UpdateCloudNode:output_type -> hotbed.v1.CloudNode
-	556, // 1199: hotbed.v1.CloudService.DestroyCloudNode:output_type -> hotbed.v1.CloudNode
-	567, // 1200: hotbed.v1.CloudService.PutCloudSecret:output_type -> hotbed.v1.CloudSecret
-	570, // 1201: hotbed.v1.CloudService.ListCloudSecrets:output_type -> hotbed.v1.ListCloudSecretsResponse
-	567, // 1202: hotbed.v1.CloudService.DeleteCloudSecret:output_type -> hotbed.v1.CloudSecret
-	573, // 1203: hotbed.v1.CloudService.ReportCloudBoot:output_type -> hotbed.v1.ReportCloudBootResponse
-	575, // 1204: hotbed.v1.CloudService.TakeCloudBootSecrets:output_type -> hotbed.v1.CladefsSecrets
-	582, // 1205: hotbed.v1.CIService.StartCIRun:output_type -> hotbed.v1.CIRun
-	591, // 1206: hotbed.v1.CIService.ListCIRuns:output_type -> hotbed.v1.ListCIRunsResponse
-	588, // 1207: hotbed.v1.CIService.GetCIRun:output_type -> hotbed.v1.CIRunDetail
-	588, // 1208: hotbed.v1.CIService.RerunCINodes:output_type -> hotbed.v1.CIRunDetail
-	582, // 1209: hotbed.v1.CIService.CancelCIRun:output_type -> hotbed.v1.CIRun
-	596, // 1210: hotbed.v1.CIService.GetCILog:output_type -> hotbed.v1.GetCILogResponse
-	598, // 1211: hotbed.v1.CIService.GetCIOutput:output_type -> hotbed.v1.GetCIOutputResponse
-	601, // 1212: hotbed.v1.CIService.ListCIArtifacts:output_type -> hotbed.v1.ListCIArtifactsResponse
-	604, // 1213: hotbed.v1.CIService.GetCIArtifact:output_type -> hotbed.v1.GetCIArtifactResponse
-	606, // 1214: hotbed.v1.CIService.SweepCIObjects:output_type -> hotbed.v1.SweepCIObjectsResponse
-	613, // 1215: hotbed.v1.CIService.RegisterCIWorkflow:output_type -> hotbed.v1.CIWorkflow
-	616, // 1216: hotbed.v1.CIService.ListCIWorkflows:output_type -> hotbed.v1.ListCIWorkflowsResponse
-	582, // 1217: hotbed.v1.CIService.TriggerCIWorkflow:output_type -> hotbed.v1.CIRun
-	619, // 1218: hotbed.v1.CIService.UnregisterCIWorkflow:output_type -> hotbed.v1.UnregisterCIWorkflowResponse
-	622, // 1219: hotbed.v1.CIService.CreateCIWebhook:output_type -> hotbed.v1.CreateCIWebhookResponse
-	624, // 1220: hotbed.v1.CIService.ListCIWebhooks:output_type -> hotbed.v1.ListCIWebhooksResponse
-	620, // 1221: hotbed.v1.CIService.GetCIWebhook:output_type -> hotbed.v1.CIWebhook
-	627, // 1222: hotbed.v1.CIService.UpdateCIWebhook:output_type -> hotbed.v1.UpdateCIWebhookResponse
-	629, // 1223: hotbed.v1.CIService.DeleteCIWebhook:output_type -> hotbed.v1.DeleteCIWebhookResponse
-	632, // 1224: hotbed.v1.CIService.SkipCIJobs:output_type -> hotbed.v1.SkipCIJobsResponse
-	634, // 1225: hotbed.v1.CIService.ListCISkips:output_type -> hotbed.v1.ListCISkipsResponse
-	636, // 1226: hotbed.v1.CIService.DeleteCISkip:output_type -> hotbed.v1.DeleteCISkipResponse
-	638, // 1227: hotbed.v1.CIService.FindCoveringCIJobs:output_type -> hotbed.v1.FindCoveringCIJobsResponse
-	608, // 1228: hotbed.v1.CIService.ReportCIJobResult:output_type -> hotbed.v1.ReportCIJobResultResponse
-	610, // 1229: hotbed.v1.CIService.PutCIBlob:output_type -> hotbed.v1.PutCIBlobResponse
-	612, // 1230: hotbed.v1.CIService.GetCIBlob:output_type -> hotbed.v1.GetCIBlobResponse
-	641, // 1231: hotbed.v1.AgentService.SetAgent:output_type -> hotbed.v1.PersistentAgent
-	641, // 1232: hotbed.v1.AgentService.TakeoverAgent:output_type -> hotbed.v1.PersistentAgent
-	652, // 1233: hotbed.v1.AgentService.ListAgents:output_type -> hotbed.v1.ListAgentsResponse
-	641, // 1234: hotbed.v1.AgentService.ShowAgent:output_type -> hotbed.v1.PersistentAgent
-	641, // 1235: hotbed.v1.AgentService.EditAgent:output_type -> hotbed.v1.PersistentAgent
-	641, // 1236: hotbed.v1.AgentService.ArchiveAgent:output_type -> hotbed.v1.PersistentAgent
-	641, // 1237: hotbed.v1.AgentService.RestoreAgent:output_type -> hotbed.v1.PersistentAgent
-	641, // 1238: hotbed.v1.AgentService.DeleteAgent:output_type -> hotbed.v1.PersistentAgent
-	641, // 1239: hotbed.v1.AgentService.MoveAgent:output_type -> hotbed.v1.PersistentAgent
-	660, // 1240: hotbed.v1.AgentService.SendAgentMessage:output_type -> hotbed.v1.SendAgentMessageResponse
-	662, // 1241: hotbed.v1.AgentService.ListAgentMessages:output_type -> hotbed.v1.ListAgentMessagesResponse
-	679, // 1242: hotbed.v1.BenchmarkService.RecordBenchmark:output_type -> hotbed.v1.BenchmarkRun
-	684, // 1243: hotbed.v1.BenchmarkService.ListBenchmarks:output_type -> hotbed.v1.ListBenchmarksResponse
-	679, // 1244: hotbed.v1.BenchmarkService.GetBenchmark:output_type -> hotbed.v1.BenchmarkRun
-	689, // 1245: hotbed.v1.BenchmarkService.CompareBenchmarks:output_type -> hotbed.v1.CompareBenchmarksResponse
-	679, // 1246: hotbed.v1.BenchmarkService.UpdateBenchmark:output_type -> hotbed.v1.BenchmarkRun
-	692, // 1247: hotbed.v1.BenchmarkService.DeleteBenchmark:output_type -> hotbed.v1.DeleteBenchmarkResponse
-	693, // 1248: hotbed.v1.FailureWatchService.PutFailureWatch:output_type -> hotbed.v1.FailureWatch
-	698, // 1249: hotbed.v1.FailureWatchService.ListFailureWatches:output_type -> hotbed.v1.ListFailureWatchesResponse
-	693, // 1250: hotbed.v1.FailureWatchService.GetFailureWatch:output_type -> hotbed.v1.FailureWatch
-	701, // 1251: hotbed.v1.FailureWatchService.DeleteFailureWatch:output_type -> hotbed.v1.DeleteFailureWatchResponse
-	693, // 1252: hotbed.v1.FailureWatchService.PauseFailureWatch:output_type -> hotbed.v1.FailureWatch
-	694, // 1253: hotbed.v1.FailureWatchService.LaunchFailureThread:output_type -> hotbed.v1.ThreadLaunch
-	705, // 1254: hotbed.v1.FailureWatchService.ClaimThreadLaunch:output_type -> hotbed.v1.ClaimThreadLaunchResponse
-	707, // 1255: hotbed.v1.FailureWatchService.ReportThreadLaunch:output_type -> hotbed.v1.ReportThreadLaunchResponse
-	739, // 1256: hotbed.v1.FalsimService.StartFalsimRun:output_type -> hotbed.v1.FalsimRun
-	739, // 1257: hotbed.v1.FalsimService.GetFalsimRun:output_type -> hotbed.v1.FalsimRun
-	742, // 1258: hotbed.v1.FalsimService.ListFalsimRuns:output_type -> hotbed.v1.ListFalsimRunsResponse
-	739, // 1259: hotbed.v1.FalsimService.CancelFalsimRun:output_type -> hotbed.v1.FalsimRun
-	729, // 1260: hotbed.v1.FalsimService.PlanFalsimRootfs:output_type -> hotbed.v1.PlanFalsimRootfsResponse
-	727, // 1261: hotbed.v1.FalsimService.CommitFalsimRootfs:output_type -> hotbed.v1.FalsimRootfsSnapshot
-	727, // 1262: hotbed.v1.FalsimService.GetFalsimRootfs:output_type -> hotbed.v1.FalsimRootfsSnapshot
-	734, // 1263: hotbed.v1.FalsimService.ListFalsimRootfs:output_type -> hotbed.v1.ListFalsimRootfsResponse
-	736, // 1264: hotbed.v1.FalsimService.DeleteFalsimRootfs:output_type -> hotbed.v1.DeleteFalsimRootfsResponse
-	750, // 1265: hotbed.v1.FalsimService.ReportFalsimShardStatus:output_type -> hotbed.v1.ReportFalsimShardStatusResponse
-	988, // [988:1266] is the sub-list for method output_type
-	710, // [710:988] is the sub-list for method input_type
-	707, // [707:710] is the sub-list for extension type_name
-	704, // [704:707] is the sub-list for extension extendee
-	0,   // [0:704] is the sub-list for field type_name
+	805, // 694: hotbed.v1.SandboxCreate.env:type_name -> hotbed.v1.SandboxCreate.EnvEntry
+	806, // 695: hotbed.v1.SandboxBoot.env:type_name -> hotbed.v1.SandboxBoot.EnvEntry
+	807, // 696: hotbed.v1.SandboxExec.env:type_name -> hotbed.v1.SandboxExec.EnvEntry
+	753, // 697: hotbed.v1.SandboxControl.spec:type_name -> hotbed.v1.SandboxCreate
+	281, // 698: hotbed.v1.SandboxControl.move:type_name -> hotbed.v1.CellMove
+	281, // 699: hotbed.v1.SandboxReply.move:type_name -> hotbed.v1.CellMove
+	69,  // 700: hotbed.v1.WorkerVMConfig.KernelsEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	69,  // 701: hotbed.v1.WorkerVMConfig.GuestdEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	69,  // 702: hotbed.v1.WorkerSystemConfig.CladefsdEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	69,  // 703: hotbed.v1.WorkerSystemConfig.FirecrackerEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	69,  // 704: hotbed.v1.WorkerSystemConfig.FalsimEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	69,  // 705: hotbed.v1.WorkerSystemConfig.FalsimKernelEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	69,  // 706: hotbed.v1.WorkerSystemConfig.FalsimInitrdEntry.value:type_name -> hotbed.v1.ManagedArtifact
+	264, // 707: hotbed.v1.Snapshot.SeriesEntry.value:type_name -> hotbed.v1.Samples
+	268, // 708: hotbed.v1.Snapshot.NodeHourlyEntry.value:type_name -> hotbed.v1.NodeHours
+	803, // 709: hotbed.v1.CIMergeSpec.BundlesEntry.value:type_name -> hotbed.v1.CIMergeSpec.Bundle
+	808, // 710: hotbed.v1.group:extendee -> google.protobuf.ServiceOptions
+	809, // 711: hotbed.v1.command:extendee -> google.protobuf.MethodOptions
+	810, // 712: hotbed.v1.param:extendee -> google.protobuf.FieldOptions
+	708, // 713: hotbed.v1.group:type_name -> hotbed.v1.GroupSpec
+	709, // 714: hotbed.v1.command:type_name -> hotbed.v1.CommandSpec
+	713, // 715: hotbed.v1.param:type_name -> hotbed.v1.ParamSpec
+	65,  // 716: hotbed.v1.ClusterService.Join:input_type -> hotbed.v1.JoinRequest
+	249, // 717: hotbed.v1.ClusterService.PushEvents:input_type -> hotbed.v1.PushEventsRequest
+	254, // 718: hotbed.v1.ClusterService.Heartbeat:input_type -> hotbed.v1.HeartbeatRequest
+	577, // 719: hotbed.v1.ClusterService.GetCladefsSecrets:input_type -> hotbed.v1.GetCladefsSecretsRequest
+	578, // 720: hotbed.v1.ClusterService.EnsureOSBaseImage:input_type -> hotbed.v1.EnsureOSBaseImageRequest
+	67,  // 721: hotbed.v1.ClusterService.ListNodes:input_type -> hotbed.v1.ListNodesRequest
+	717, // 722: hotbed.v1.ClusterService.ConnectD7:input_type -> hotbed.v1.ConnectD7Request
+	718, // 723: hotbed.v1.ClusterService.GetD7Link:input_type -> hotbed.v1.GetD7LinkRequest
+	719, // 724: hotbed.v1.ClusterService.DisconnectD7:input_type -> hotbed.v1.DisconnectD7Request
+	721, // 725: hotbed.v1.ClusterService.ResolveD7Thread:input_type -> hotbed.v1.ResolveD7ThreadRequest
+	81,  // 726: hotbed.v1.ClusterService.GetBuild:input_type -> hotbed.v1.GetBuildRequest
+	96,  // 727: hotbed.v1.ClusterService.ListRepos:input_type -> hotbed.v1.ListReposRequest
+	98,  // 728: hotbed.v1.ClusterService.PutRepo:input_type -> hotbed.v1.PutRepoRequest
+	99,  // 729: hotbed.v1.ClusterService.DeleteRepo:input_type -> hotbed.v1.DeleteRepoRequest
+	101, // 730: hotbed.v1.ClusterService.RebuildProject:input_type -> hotbed.v1.RebuildProjectRequest
+	102, // 731: hotbed.v1.ClusterService.SetProjectHosts:input_type -> hotbed.v1.SetProjectHostsRequest
+	90,  // 732: hotbed.v1.ClusterService.PutStep:input_type -> hotbed.v1.PutStepRequest
+	91,  // 733: hotbed.v1.ClusterService.DeleteStep:input_type -> hotbed.v1.DeleteStepRequest
+	92,  // 734: hotbed.v1.ClusterService.ListSteps:input_type -> hotbed.v1.ListStepsRequest
+	201, // 735: hotbed.v1.ClusterService.AddProject:input_type -> hotbed.v1.AddProjectRequest
+	202, // 736: hotbed.v1.ClusterService.RemoveProjectRepos:input_type -> hotbed.v1.RemoveProjectReposRequest
+	203, // 737: hotbed.v1.ClusterService.RenameProject:input_type -> hotbed.v1.RenameProjectRequest
+	205, // 738: hotbed.v1.ClusterService.ListProjects:input_type -> hotbed.v1.ListProjectsRequest
+	204, // 739: hotbed.v1.ClusterService.GetProject:input_type -> hotbed.v1.GetProjectRequest
+	207, // 740: hotbed.v1.ClusterService.ListBases:input_type -> hotbed.v1.ListBasesRequest
+	210, // 741: hotbed.v1.ClusterService.ListFreshens:input_type -> hotbed.v1.ListFreshensRequest
+	212, // 742: hotbed.v1.ClusterService.GetFreshen:input_type -> hotbed.v1.GetFreshenRequest
+	269, // 743: hotbed.v1.ClusterService.GetSnapshot:input_type -> hotbed.v1.GetSnapshotRequest
+	152, // 744: hotbed.v1.ClusterService.GetCommandDiagnostics:input_type -> hotbed.v1.GetCommandDiagnosticsRequest
+	154, // 745: hotbed.v1.ClusterService.SaveCommandDiagnostics:input_type -> hotbed.v1.SaveCommandDiagnosticsRequest
+	157, // 746: hotbed.v1.ClusterService.ListCommandSamples:input_type -> hotbed.v1.ListCommandSamplesRequest
+	159, // 747: hotbed.v1.ClusterService.GetCommandSample:input_type -> hotbed.v1.GetCommandSampleRequest
+	160, // 748: hotbed.v1.ClusterService.SaveCommandSample:input_type -> hotbed.v1.SaveCommandSampleRequest
+	163, // 749: hotbed.v1.ClusterService.PushCommandOutput:input_type -> hotbed.v1.PushCommandOutputRequest
+	314, // 750: hotbed.v1.ClusterService.PushDaemonLogs:input_type -> hotbed.v1.PushDaemonLogsRequest
+	306, // 751: hotbed.v1.ClusterService.GetNode:input_type -> hotbed.v1.GetNodeRequest
+	274, // 752: hotbed.v1.ClusterService.RetireNode:input_type -> hotbed.v1.RetireNodeRequest
+	275, // 753: hotbed.v1.ClusterService.DrainNode:input_type -> hotbed.v1.DrainNodeRequest
+	277, // 754: hotbed.v1.ClusterService.UncordonNode:input_type -> hotbed.v1.UncordonNodeRequest
+	308, // 755: hotbed.v1.ClusterService.ListPlacements:input_type -> hotbed.v1.ListPlacementsRequest
+	310, // 756: hotbed.v1.ClusterService.ListEvents:input_type -> hotbed.v1.ListEventsRequest
+	76,  // 757: hotbed.v1.ClusterService.GetWorkerConfig:input_type -> hotbed.v1.GetWorkerConfigRequest
+	78,  // 758: hotbed.v1.ClusterService.SetWorkerConfig:input_type -> hotbed.v1.SetWorkerConfigRequest
+	79,  // 759: hotbed.v1.ClusterService.DeleteWorkerConfig:input_type -> hotbed.v1.DeleteWorkerConfigRequest
+	82,  // 760: hotbed.v1.ClusterService.UpgradeSystem:input_type -> hotbed.v1.UpgradeSystemRequest
+	194, // 761: hotbed.v1.SessionService.StartSession:input_type -> hotbed.v1.StartSessionRequest
+	219, // 762: hotbed.v1.SessionService.GetSession:input_type -> hotbed.v1.GetSessionRequest
+	195, // 763: hotbed.v1.SessionService.ListSessions:input_type -> hotbed.v1.ListSessionsRequest
+	197, // 764: hotbed.v1.SessionService.SearchSessions:input_type -> hotbed.v1.SearchSessionsRequest
+	221, // 765: hotbed.v1.SessionService.EndSession:input_type -> hotbed.v1.EndSessionRequest
+	192, // 766: hotbed.v1.SessionService.SetSessionPriority:input_type -> hotbed.v1.SetSessionPriorityRequest
+	222, // 767: hotbed.v1.SessionService.WatchSession:input_type -> hotbed.v1.WatchSessionRequest
+	223, // 768: hotbed.v1.SessionService.Poll:input_type -> hotbed.v1.PollRequest
+	226, // 769: hotbed.v1.SessionService.RecordCalls:input_type -> hotbed.v1.RecordCallsRequest
+	228, // 770: hotbed.v1.SessionService.ListCalls:input_type -> hotbed.v1.ListCallsRequest
+	230, // 771: hotbed.v1.SessionService.SummarizeCalls:input_type -> hotbed.v1.SummarizeCallsRequest
+	109, // 772: hotbed.v1.WorkspaceService.CreateWorkspace:input_type -> hotbed.v1.CreateWorkspaceRequest
+	111, // 773: hotbed.v1.WorkspaceService.GetWorkspace:input_type -> hotbed.v1.GetWorkspaceRequest
+	112, // 774: hotbed.v1.WorkspaceService.WatchWorkspace:input_type -> hotbed.v1.WatchWorkspaceRequest
+	113, // 775: hotbed.v1.WorkspaceService.ListWorkspaces:input_type -> hotbed.v1.ListWorkspacesRequest
+	115, // 776: hotbed.v1.WorkspaceService.ReleaseWorkspace:input_type -> hotbed.v1.ReleaseWorkspaceRequest
+	117, // 777: hotbed.v1.WorkspaceService.Sync:input_type -> hotbed.v1.SyncRequest
+	122, // 778: hotbed.v1.WorkspaceService.ListFiles:input_type -> hotbed.v1.ListFilesRequest
+	124, // 779: hotbed.v1.WorkspaceService.GetFile:input_type -> hotbed.v1.GetFileRequest
+	126, // 780: hotbed.v1.WorkspaceService.DownloadFiles:input_type -> hotbed.v1.DownloadFilesRequest
+	128, // 781: hotbed.v1.WorkspaceService.PullRepoChanges:input_type -> hotbed.v1.PullRepoChangesRequest
+	130, // 782: hotbed.v1.WorkspaceService.PutFile:input_type -> hotbed.v1.PutFileRequest
+	132, // 783: hotbed.v1.WorkspaceService.DeleteFile:input_type -> hotbed.v1.DeleteFileRequest
+	135, // 784: hotbed.v1.WorkspaceService.SnapshotWorkspace:input_type -> hotbed.v1.SnapshotWorkspaceRequest
+	136, // 785: hotbed.v1.WorkspaceService.GetWorkspaceSnapshot:input_type -> hotbed.v1.GetWorkspaceSnapshotRequest
+	137, // 786: hotbed.v1.WorkspaceService.ListWorkspaceSnapshots:input_type -> hotbed.v1.ListWorkspaceSnapshotsRequest
+	139, // 787: hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot:input_type -> hotbed.v1.DeleteWorkspaceSnapshotRequest
+	141, // 788: hotbed.v1.WorkspaceService.CaptureWorkspaceBase:input_type -> hotbed.v1.CaptureWorkspaceBaseRequest
+	144, // 789: hotbed.v1.WorkspaceService.ListWorkspaceCaptures:input_type -> hotbed.v1.ListWorkspaceCapturesRequest
+	146, // 790: hotbed.v1.WorkspaceService.DeleteWorkspaceCapture:input_type -> hotbed.v1.DeleteWorkspaceCaptureRequest
+	278, // 791: hotbed.v1.WorkspaceService.MigrateWorkspace:input_type -> hotbed.v1.MigrateWorkspaceRequest
+	171, // 792: hotbed.v1.WorkspaceService.RunCommand:input_type -> hotbed.v1.RunCommandRequest
+	180, // 793: hotbed.v1.WorkspaceService.OpenShell:input_type -> hotbed.v1.OpenShellRequest
+	182, // 794: hotbed.v1.WorkspaceService.GetCommand:input_type -> hotbed.v1.GetCommandRequest
+	183, // 795: hotbed.v1.WorkspaceService.ListCommands:input_type -> hotbed.v1.ListCommandsRequest
+	185, // 796: hotbed.v1.WorkspaceService.StopCommand:input_type -> hotbed.v1.StopCommandRequest
+	186, // 797: hotbed.v1.WorkspaceService.PauseCommand:input_type -> hotbed.v1.PauseCommandRequest
+	187, // 798: hotbed.v1.WorkspaceService.ResumeCommand:input_type -> hotbed.v1.ResumeCommandRequest
+	188, // 799: hotbed.v1.WorkspaceService.StartCommand:input_type -> hotbed.v1.StartCommandRequest
+	189, // 800: hotbed.v1.WorkspaceService.FollowLog:input_type -> hotbed.v1.FollowLogRequest
+	239, // 801: hotbed.v1.WorkspaceService.GetLogLines:input_type -> hotbed.v1.GetLogLinesRequest
+	174, // 802: hotbed.v1.WorkspaceService.QueryOutput:input_type -> hotbed.v1.QueryOutputRequest
+	177, // 803: hotbed.v1.WorkspaceService.DetachCommand:input_type -> hotbed.v1.DetachCommandRequest
+	178, // 804: hotbed.v1.WorkspaceService.SendInput:input_type -> hotbed.v1.SendInputRequest
+	328, // 805: hotbed.v1.WorkspaceService.InspectCommand:input_type -> hotbed.v1.InspectCommandRequest
+	341, // 806: hotbed.v1.WorkspaceService.TraceCommand:input_type -> hotbed.v1.TraceCommandRequest
+	346, // 807: hotbed.v1.WorkspaceService.SampleCommand:input_type -> hotbed.v1.SampleCommandRequest
+	357, // 808: hotbed.v1.WorkspaceService.GetProfile:input_type -> hotbed.v1.GetProfileRequest
+	312, // 809: hotbed.v1.WorkspaceService.GetDaemonLogs:input_type -> hotbed.v1.GetDaemonLogsRequest
+	83,  // 810: hotbed.v1.WorkspaceService.UpgradeSystem:input_type -> hotbed.v1.WorkerUpgradeSystemRequest
+	49,  // 811: hotbed.v1.WorkspaceService.RelayCloudRequest:input_type -> hotbed.v1.RelayCloudRequestRequest
+	287, // 812: hotbed.v1.WorkspaceService.PrepareWorkspaceMigration:input_type -> hotbed.v1.PrepareWorkspaceMigrationRequest
+	290, // 813: hotbed.v1.WorkspaceService.AllowWorkspacePreCopy:input_type -> hotbed.v1.AllowWorkspacePreCopyRequest
+	292, // 814: hotbed.v1.WorkspaceService.PreCopyWorkspace:input_type -> hotbed.v1.PreCopyWorkspaceRequest
+	294, // 815: hotbed.v1.WorkspaceService.FreezeWorkspaceMigration:input_type -> hotbed.v1.FreezeWorkspaceMigrationRequest
+	300, // 816: hotbed.v1.WorkspaceService.ImportWorkspaceMigration:input_type -> hotbed.v1.ImportWorkspaceMigrationRequest
+	302, // 817: hotbed.v1.WorkspaceService.FinalizeWorkspaceMigration:input_type -> hotbed.v1.FinalizeWorkspaceMigrationRequest
+	304, // 818: hotbed.v1.WorkspaceService.AbortWorkspaceMigration:input_type -> hotbed.v1.AbortWorkspaceMigrationRequest
+	296, // 819: hotbed.v1.WorkspaceService.ReadKeptLog:input_type -> hotbed.v1.ReadKeptLogRequest
+	298, // 820: hotbed.v1.WorkspaceService.WriteKeptLog:input_type -> hotbed.v1.WriteKeptLogRequest
+	580, // 821: hotbed.v1.WorkspaceService.ImportOSBaseImage:input_type -> hotbed.v1.ImportOSBaseImageRequest
+	745, // 822: hotbed.v1.WorkspaceService.StartWorkerFalsimShard:input_type -> hotbed.v1.WorkerStartFalsimShardRequest
+	746, // 823: hotbed.v1.WorkspaceService.GetWorkerFalsimShard:input_type -> hotbed.v1.WorkerGetFalsimShardRequest
+	747, // 824: hotbed.v1.WorkspaceService.CancelWorkerFalsimShard:input_type -> hotbed.v1.WorkerCancelFalsimShardRequest
+	751, // 825: hotbed.v1.WorkspaceService.MergeWorkerFalsimReports:input_type -> hotbed.v1.WorkerMergeFalsimReportsRequest
+	731, // 826: hotbed.v1.WorkspaceService.CommitWorkerFalsimRootfs:input_type -> hotbed.v1.WorkerCommitFalsimRootfsRequest
+	320, // 827: hotbed.v1.ScheduleService.PutSchedule:input_type -> hotbed.v1.PutScheduleRequest
+	321, // 828: hotbed.v1.ScheduleService.ListSchedules:input_type -> hotbed.v1.ListSchedulesRequest
+	323, // 829: hotbed.v1.ScheduleService.GetSchedule:input_type -> hotbed.v1.GetScheduleRequest
+	324, // 830: hotbed.v1.ScheduleService.DeleteSchedule:input_type -> hotbed.v1.DeleteScheduleRequest
+	326, // 831: hotbed.v1.ScheduleService.RunSchedule:input_type -> hotbed.v1.RunScheduleRequest
+	327, // 832: hotbed.v1.ScheduleService.PauseSchedule:input_type -> hotbed.v1.PauseScheduleRequest
+	371, // 833: hotbed.v1.QuestionService.AddQuestions:input_type -> hotbed.v1.AddQuestionsRequest
+	373, // 834: hotbed.v1.QuestionService.EditQuestion:input_type -> hotbed.v1.EditQuestionRequest
+	374, // 835: hotbed.v1.QuestionService.DeleteQuestion:input_type -> hotbed.v1.DeleteQuestionRequest
+	375, // 836: hotbed.v1.QuestionService.ListQuestions:input_type -> hotbed.v1.ListQuestionsRequest
+	378, // 837: hotbed.v1.QuestionService.ListQuestionProjects:input_type -> hotbed.v1.ListQuestionProjectsRequest
+	381, // 838: hotbed.v1.QuestionService.GetQuestion:input_type -> hotbed.v1.GetQuestionRequest
+	382, // 839: hotbed.v1.QuestionService.AnswerQuestion:input_type -> hotbed.v1.AnswerQuestionRequest
+	383, // 840: hotbed.v1.QuestionService.DismissQuestion:input_type -> hotbed.v1.DismissQuestionRequest
+	384, // 841: hotbed.v1.QuestionService.ReviseQuestion:input_type -> hotbed.v1.ReviseQuestionRequest
+	385, // 842: hotbed.v1.QuestionService.ReopenQuestion:input_type -> hotbed.v1.ReopenQuestionRequest
+	386, // 843: hotbed.v1.QuestionService.MoveQuestion:input_type -> hotbed.v1.MoveQuestionRequest
+	387, // 844: hotbed.v1.QuestionService.AckQuestions:input_type -> hotbed.v1.AckQuestionsRequest
+	396, // 845: hotbed.v1.ReviewService.RequestReview:input_type -> hotbed.v1.RequestReviewRequest
+	397, // 846: hotbed.v1.ReviewService.ListReviews:input_type -> hotbed.v1.ListReviewsRequest
+	399, // 847: hotbed.v1.ReviewService.GetReview:input_type -> hotbed.v1.GetReviewRequest
+	400, // 848: hotbed.v1.ReviewService.StartReview:input_type -> hotbed.v1.StartReviewRequest
+	401, // 849: hotbed.v1.ReviewService.AddFindings:input_type -> hotbed.v1.AddFindingsRequest
+	403, // 850: hotbed.v1.ReviewService.FinishReview:input_type -> hotbed.v1.FinishReviewRequest
+	404, // 851: hotbed.v1.ReviewService.CancelReview:input_type -> hotbed.v1.CancelReviewRequest
+	405, // 852: hotbed.v1.ReviewService.CloseReview:input_type -> hotbed.v1.CloseReviewRequest
+	406, // 853: hotbed.v1.ReviewService.DecideFindings:input_type -> hotbed.v1.DecideFindingsRequest
+	408, // 854: hotbed.v1.ReviewService.Respond:input_type -> hotbed.v1.RespondRequest
+	409, // 855: hotbed.v1.ReviewService.ListResponses:input_type -> hotbed.v1.ListResponsesRequest
+	419, // 856: hotbed.v1.ReviewService.SetWalkthrough:input_type -> hotbed.v1.SetWalkthroughRequest
+	420, // 857: hotbed.v1.ReviewService.GetWalkthrough:input_type -> hotbed.v1.GetWalkthroughRequest
+	424, // 858: hotbed.v1.ReviewService.SubmitReviewComments:input_type -> hotbed.v1.SubmitReviewCommentsRequest
+	426, // 859: hotbed.v1.GitAuthService.StartGitHubLogin:input_type -> hotbed.v1.StartGitHubLoginRequest
+	428, // 860: hotbed.v1.GitAuthService.CompleteGitHubLogin:input_type -> hotbed.v1.CompleteGitHubLoginRequest
+	429, // 861: hotbed.v1.GitAuthService.PutGitCredential:input_type -> hotbed.v1.PutGitCredentialRequest
+	430, // 862: hotbed.v1.GitAuthService.ListGitCredentials:input_type -> hotbed.v1.ListGitCredentialsRequest
+	432, // 863: hotbed.v1.GitAuthService.DeleteGitCredential:input_type -> hotbed.v1.DeleteGitCredentialRequest
+	434, // 864: hotbed.v1.GitAuthService.MintGitToken:input_type -> hotbed.v1.MintGitTokenRequest
+	436, // 865: hotbed.v1.GitAuthService.ProxyGitHubAPI:input_type -> hotbed.v1.ProxyGitHubAPIRequest
+	439, // 866: hotbed.v1.CloudflareAuthService.StartCloudflareLogin:input_type -> hotbed.v1.StartCloudflareLoginRequest
+	441, // 867: hotbed.v1.CloudflareAuthService.CompleteCloudflareLogin:input_type -> hotbed.v1.CompleteCloudflareLoginRequest
+	442, // 868: hotbed.v1.CloudflareAuthService.PutCloudflareCredential:input_type -> hotbed.v1.PutCloudflareCredentialRequest
+	443, // 869: hotbed.v1.CloudflareAuthService.ListCloudflareCredentials:input_type -> hotbed.v1.ListCloudflareCredentialsRequest
+	445, // 870: hotbed.v1.CloudflareAuthService.DeleteCloudflareCredential:input_type -> hotbed.v1.DeleteCloudflareCredentialRequest
+	447, // 871: hotbed.v1.CloudflareAuthService.ProxyCloudflareAPI:input_type -> hotbed.v1.ProxyCloudflareAPIRequest
+	449, // 872: hotbed.v1.IssueService.ReportIssue:input_type -> hotbed.v1.ReportIssueRequest
+	458, // 873: hotbed.v1.MemoryService.ProposeMemory:input_type -> hotbed.v1.ProposeMemoryRequest
+	459, // 874: hotbed.v1.MemoryService.ListMemories:input_type -> hotbed.v1.ListMemoriesRequest
+	462, // 875: hotbed.v1.MemoryService.GetMemories:input_type -> hotbed.v1.GetMemoriesRequest
+	464, // 876: hotbed.v1.MemoryService.ShowMemory:input_type -> hotbed.v1.ShowMemoryRequest
+	465, // 877: hotbed.v1.MemoryService.ReviseMemory:input_type -> hotbed.v1.ReviseMemoryRequest
+	466, // 878: hotbed.v1.MemoryService.ArchiveMemory:input_type -> hotbed.v1.ArchiveMemoryRequest
+	467, // 879: hotbed.v1.MemoryService.RestoreMemory:input_type -> hotbed.v1.RestoreMemoryRequest
+	468, // 880: hotbed.v1.MemoryService.DeleteMemory:input_type -> hotbed.v1.DeleteMemoryRequest
+	469, // 881: hotbed.v1.MemoryService.MoveMemory:input_type -> hotbed.v1.MoveMemoryRequest
+	478, // 882: hotbed.v1.SkillService.PutSkill:input_type -> hotbed.v1.PutSkillRequest
+	479, // 883: hotbed.v1.SkillService.ListSkills:input_type -> hotbed.v1.ListSkillsRequest
+	481, // 884: hotbed.v1.SkillService.GetSkill:input_type -> hotbed.v1.GetSkillRequest
+	483, // 885: hotbed.v1.SkillService.ShowSkill:input_type -> hotbed.v1.ShowSkillRequest
+	484, // 886: hotbed.v1.SkillService.ReviseSkill:input_type -> hotbed.v1.ReviseSkillRequest
+	485, // 887: hotbed.v1.SkillService.ArchiveSkill:input_type -> hotbed.v1.ArchiveSkillRequest
+	486, // 888: hotbed.v1.SkillService.RestoreSkill:input_type -> hotbed.v1.RestoreSkillRequest
+	487, // 889: hotbed.v1.SkillService.DeleteSkill:input_type -> hotbed.v1.DeleteSkillRequest
+	488, // 890: hotbed.v1.SkillService.MoveSkill:input_type -> hotbed.v1.MoveSkillRequest
+	508, // 891: hotbed.v1.BoardService.PostBoardMessage:input_type -> hotbed.v1.PostBoardMessageRequest
+	509, // 892: hotbed.v1.BoardService.EditBoardMessage:input_type -> hotbed.v1.EditBoardMessageRequest
+	510, // 893: hotbed.v1.BoardService.DeleteBoardMessage:input_type -> hotbed.v1.DeleteBoardMessageRequest
+	511, // 894: hotbed.v1.BoardService.ReactBoardMessage:input_type -> hotbed.v1.ReactBoardMessageRequest
+	512, // 895: hotbed.v1.BoardService.LabelBoardMessage:input_type -> hotbed.v1.LabelBoardMessageRequest
+	513, // 896: hotbed.v1.BoardService.ListBoardThreads:input_type -> hotbed.v1.ListBoardThreadsRequest
+	515, // 897: hotbed.v1.BoardService.GetBoardThread:input_type -> hotbed.v1.GetBoardThreadRequest
+	517, // 898: hotbed.v1.BoardService.ListBoardEvents:input_type -> hotbed.v1.ListBoardEventsRequest
+	519, // 899: hotbed.v1.BoardService.ListBoardActors:input_type -> hotbed.v1.ListBoardActorsRequest
+	521, // 900: hotbed.v1.BoardService.UploadBoardAttachment:input_type -> hotbed.v1.UploadBoardAttachmentRequest
+	522, // 901: hotbed.v1.BoardService.DownloadBoardAttachment:input_type -> hotbed.v1.DownloadBoardAttachmentRequest
+	524, // 902: hotbed.v1.BoardService.ListBoardSchemas:input_type -> hotbed.v1.ListBoardSchemasRequest
+	526, // 903: hotbed.v1.BoardService.GetBoardSchema:input_type -> hotbed.v1.GetBoardSchemaRequest
+	527, // 904: hotbed.v1.BoardService.CreateBoardSchema:input_type -> hotbed.v1.CreateBoardSchemaRequest
+	529, // 905: hotbed.v1.BoardService.ScheduleBoardMessage:input_type -> hotbed.v1.ScheduleBoardMessageRequest
+	530, // 906: hotbed.v1.BoardService.ListBoardSchedules:input_type -> hotbed.v1.ListBoardSchedulesRequest
+	532, // 907: hotbed.v1.BoardService.CancelBoardSchedule:input_type -> hotbed.v1.CancelBoardScheduleRequest
+	534, // 908: hotbed.v1.BoardService.CreateBoardTask:input_type -> hotbed.v1.CreateBoardTaskRequest
+	537, // 909: hotbed.v1.BoardService.BatchCreateBoardTasks:input_type -> hotbed.v1.BatchCreateBoardTasksRequest
+	539, // 910: hotbed.v1.BoardService.ListBoardTasks:input_type -> hotbed.v1.ListBoardTasksRequest
+	541, // 911: hotbed.v1.BoardService.ClaimBoardTask:input_type -> hotbed.v1.ClaimBoardTaskRequest
+	542, // 912: hotbed.v1.BoardService.RenewBoardTask:input_type -> hotbed.v1.RenewBoardTaskRequest
+	543, // 913: hotbed.v1.BoardService.ReleaseBoardTask:input_type -> hotbed.v1.ReleaseBoardTaskRequest
+	544, // 914: hotbed.v1.BoardService.CompleteBoardTask:input_type -> hotbed.v1.CompleteBoardTaskRequest
+	545, // 915: hotbed.v1.BoardService.FailBoardTask:input_type -> hotbed.v1.FailBoardTaskRequest
+	546, // 916: hotbed.v1.BoardService.BlockBoardTask:input_type -> hotbed.v1.BlockBoardTaskRequest
+	547, // 917: hotbed.v1.BoardService.UnblockBoardTask:input_type -> hotbed.v1.UnblockBoardTaskRequest
+	548, // 918: hotbed.v1.BoardService.ReopenBoardTask:input_type -> hotbed.v1.ReopenBoardTaskRequest
+	549, // 919: hotbed.v1.BoardService.AssignBoardTask:input_type -> hotbed.v1.AssignBoardTaskRequest
+	550, // 920: hotbed.v1.BoardService.SetBoardTaskNeeds:input_type -> hotbed.v1.SetBoardTaskNeedsRequest
+	551, // 921: hotbed.v1.BoardService.CancelBoardTask:input_type -> hotbed.v1.CancelBoardTaskRequest
+	554, // 922: hotbed.v1.BoardService.ImportBoard:input_type -> hotbed.v1.ImportBoardRequest
+	558, // 923: hotbed.v1.CloudService.ListCloudOffers:input_type -> hotbed.v1.ListCloudOffersRequest
+	562, // 924: hotbed.v1.CloudService.CreateCloudNode:input_type -> hotbed.v1.CreateCloudNodeRequest
+	563, // 925: hotbed.v1.CloudService.ListCloudNodes:input_type -> hotbed.v1.ListCloudNodesRequest
+	565, // 926: hotbed.v1.CloudService.UpdateCloudNode:input_type -> hotbed.v1.UpdateCloudNodeRequest
+	566, // 927: hotbed.v1.CloudService.DestroyCloudNode:input_type -> hotbed.v1.DestroyCloudNodeRequest
+	568, // 928: hotbed.v1.CloudService.PutCloudSecret:input_type -> hotbed.v1.PutCloudSecretRequest
+	569, // 929: hotbed.v1.CloudService.ListCloudSecrets:input_type -> hotbed.v1.ListCloudSecretsRequest
+	571, // 930: hotbed.v1.CloudService.DeleteCloudSecret:input_type -> hotbed.v1.DeleteCloudSecretRequest
+	572, // 931: hotbed.v1.CloudService.ReportCloudBoot:input_type -> hotbed.v1.ReportCloudBootRequest
+	574, // 932: hotbed.v1.CloudService.TakeCloudBootSecrets:input_type -> hotbed.v1.TakeCloudBootSecretsRequest
+	589, // 933: hotbed.v1.CIService.StartCIRun:input_type -> hotbed.v1.StartCIRunRequest
+	590, // 934: hotbed.v1.CIService.ListCIRuns:input_type -> hotbed.v1.ListCIRunsRequest
+	592, // 935: hotbed.v1.CIService.GetCIRun:input_type -> hotbed.v1.GetCIRunRequest
+	593, // 936: hotbed.v1.CIService.RerunCINodes:input_type -> hotbed.v1.RerunCINodesRequest
+	594, // 937: hotbed.v1.CIService.CancelCIRun:input_type -> hotbed.v1.CancelCIRunRequest
+	595, // 938: hotbed.v1.CIService.GetCILog:input_type -> hotbed.v1.GetCILogRequest
+	597, // 939: hotbed.v1.CIService.GetCIOutput:input_type -> hotbed.v1.GetCIOutputRequest
+	600, // 940: hotbed.v1.CIService.ListCIArtifacts:input_type -> hotbed.v1.ListCIArtifactsRequest
+	602, // 941: hotbed.v1.CIService.GetCIArtifact:input_type -> hotbed.v1.GetCIArtifactRequest
+	605, // 942: hotbed.v1.CIService.SweepCIObjects:input_type -> hotbed.v1.SweepCIObjectsRequest
+	614, // 943: hotbed.v1.CIService.RegisterCIWorkflow:input_type -> hotbed.v1.RegisterCIWorkflowRequest
+	615, // 944: hotbed.v1.CIService.ListCIWorkflows:input_type -> hotbed.v1.ListCIWorkflowsRequest
+	617, // 945: hotbed.v1.CIService.TriggerCIWorkflow:input_type -> hotbed.v1.TriggerCIWorkflowRequest
+	618, // 946: hotbed.v1.CIService.UnregisterCIWorkflow:input_type -> hotbed.v1.UnregisterCIWorkflowRequest
+	621, // 947: hotbed.v1.CIService.CreateCIWebhook:input_type -> hotbed.v1.CreateCIWebhookRequest
+	623, // 948: hotbed.v1.CIService.ListCIWebhooks:input_type -> hotbed.v1.ListCIWebhooksRequest
+	625, // 949: hotbed.v1.CIService.GetCIWebhook:input_type -> hotbed.v1.GetCIWebhookRequest
+	626, // 950: hotbed.v1.CIService.UpdateCIWebhook:input_type -> hotbed.v1.UpdateCIWebhookRequest
+	628, // 951: hotbed.v1.CIService.DeleteCIWebhook:input_type -> hotbed.v1.DeleteCIWebhookRequest
+	631, // 952: hotbed.v1.CIService.SkipCIJobs:input_type -> hotbed.v1.SkipCIJobsRequest
+	633, // 953: hotbed.v1.CIService.ListCISkips:input_type -> hotbed.v1.ListCISkipsRequest
+	635, // 954: hotbed.v1.CIService.DeleteCISkip:input_type -> hotbed.v1.DeleteCISkipRequest
+	637, // 955: hotbed.v1.CIService.FindCoveringCIJobs:input_type -> hotbed.v1.FindCoveringCIJobsRequest
+	607, // 956: hotbed.v1.CIService.ReportCIJobResult:input_type -> hotbed.v1.ReportCIJobResultRequest
+	609, // 957: hotbed.v1.CIService.PutCIBlob:input_type -> hotbed.v1.PutCIBlobRequest
+	611, // 958: hotbed.v1.CIService.GetCIBlob:input_type -> hotbed.v1.GetCIBlobRequest
+	649, // 959: hotbed.v1.AgentService.SetAgent:input_type -> hotbed.v1.SetAgentRequest
+	650, // 960: hotbed.v1.AgentService.TakeoverAgent:input_type -> hotbed.v1.TakeoverAgentRequest
+	651, // 961: hotbed.v1.AgentService.ListAgents:input_type -> hotbed.v1.ListAgentsRequest
+	653, // 962: hotbed.v1.AgentService.ShowAgent:input_type -> hotbed.v1.ShowAgentRequest
+	654, // 963: hotbed.v1.AgentService.EditAgent:input_type -> hotbed.v1.EditAgentRequest
+	655, // 964: hotbed.v1.AgentService.ArchiveAgent:input_type -> hotbed.v1.ArchiveAgentRequest
+	656, // 965: hotbed.v1.AgentService.RestoreAgent:input_type -> hotbed.v1.RestoreAgentRequest
+	657, // 966: hotbed.v1.AgentService.DeleteAgent:input_type -> hotbed.v1.DeleteAgentRequest
+	658, // 967: hotbed.v1.AgentService.MoveAgent:input_type -> hotbed.v1.MoveAgentRequest
+	659, // 968: hotbed.v1.AgentService.SendAgentMessage:input_type -> hotbed.v1.SendAgentMessageRequest
+	661, // 969: hotbed.v1.AgentService.ListAgentMessages:input_type -> hotbed.v1.ListAgentMessagesRequest
+	682, // 970: hotbed.v1.BenchmarkService.RecordBenchmark:input_type -> hotbed.v1.RecordBenchmarkRequest
+	683, // 971: hotbed.v1.BenchmarkService.ListBenchmarks:input_type -> hotbed.v1.ListBenchmarksRequest
+	685, // 972: hotbed.v1.BenchmarkService.GetBenchmark:input_type -> hotbed.v1.GetBenchmarkRequest
+	686, // 973: hotbed.v1.BenchmarkService.CompareBenchmarks:input_type -> hotbed.v1.CompareBenchmarksRequest
+	690, // 974: hotbed.v1.BenchmarkService.UpdateBenchmark:input_type -> hotbed.v1.UpdateBenchmarkRequest
+	691, // 975: hotbed.v1.BenchmarkService.DeleteBenchmark:input_type -> hotbed.v1.DeleteBenchmarkRequest
+	696, // 976: hotbed.v1.FailureWatchService.PutFailureWatch:input_type -> hotbed.v1.PutFailureWatchRequest
+	697, // 977: hotbed.v1.FailureWatchService.ListFailureWatches:input_type -> hotbed.v1.ListFailureWatchesRequest
+	699, // 978: hotbed.v1.FailureWatchService.GetFailureWatch:input_type -> hotbed.v1.GetFailureWatchRequest
+	700, // 979: hotbed.v1.FailureWatchService.DeleteFailureWatch:input_type -> hotbed.v1.DeleteFailureWatchRequest
+	702, // 980: hotbed.v1.FailureWatchService.PauseFailureWatch:input_type -> hotbed.v1.PauseFailureWatchRequest
+	703, // 981: hotbed.v1.FailureWatchService.LaunchFailureThread:input_type -> hotbed.v1.LaunchFailureThreadRequest
+	704, // 982: hotbed.v1.FailureWatchService.ClaimThreadLaunch:input_type -> hotbed.v1.ClaimThreadLaunchRequest
+	706, // 983: hotbed.v1.FailureWatchService.ReportThreadLaunch:input_type -> hotbed.v1.ReportThreadLaunchRequest
+	737, // 984: hotbed.v1.FalsimService.StartFalsimRun:input_type -> hotbed.v1.StartFalsimRunRequest
+	740, // 985: hotbed.v1.FalsimService.GetFalsimRun:input_type -> hotbed.v1.GetFalsimRunRequest
+	741, // 986: hotbed.v1.FalsimService.ListFalsimRuns:input_type -> hotbed.v1.ListFalsimRunsRequest
+	743, // 987: hotbed.v1.FalsimService.CancelFalsimRun:input_type -> hotbed.v1.CancelFalsimRunRequest
+	728, // 988: hotbed.v1.FalsimService.PlanFalsimRootfs:input_type -> hotbed.v1.PlanFalsimRootfsRequest
+	730, // 989: hotbed.v1.FalsimService.CommitFalsimRootfs:input_type -> hotbed.v1.CommitFalsimRootfsRequest
+	732, // 990: hotbed.v1.FalsimService.GetFalsimRootfs:input_type -> hotbed.v1.GetFalsimRootfsRequest
+	733, // 991: hotbed.v1.FalsimService.ListFalsimRootfs:input_type -> hotbed.v1.ListFalsimRootfsRequest
+	735, // 992: hotbed.v1.FalsimService.DeleteFalsimRootfs:input_type -> hotbed.v1.DeleteFalsimRootfsRequest
+	749, // 993: hotbed.v1.FalsimService.ReportFalsimShardStatus:input_type -> hotbed.v1.ReportFalsimShardStatusRequest
+	66,  // 994: hotbed.v1.ClusterService.Join:output_type -> hotbed.v1.JoinResponse
+	250, // 995: hotbed.v1.ClusterService.PushEvents:output_type -> hotbed.v1.PushEventsResponse
+	257, // 996: hotbed.v1.ClusterService.Heartbeat:output_type -> hotbed.v1.HeartbeatResponse
+	575, // 997: hotbed.v1.ClusterService.GetCladefsSecrets:output_type -> hotbed.v1.CladefsSecrets
+	579, // 998: hotbed.v1.ClusterService.EnsureOSBaseImage:output_type -> hotbed.v1.EnsureOSBaseImageResponse
+	68,  // 999: hotbed.v1.ClusterService.ListNodes:output_type -> hotbed.v1.ListNodesResponse
+	720, // 1000: hotbed.v1.ClusterService.ConnectD7:output_type -> hotbed.v1.D7Link
+	720, // 1001: hotbed.v1.ClusterService.GetD7Link:output_type -> hotbed.v1.D7Link
+	720, // 1002: hotbed.v1.ClusterService.DisconnectD7:output_type -> hotbed.v1.D7Link
+	722, // 1003: hotbed.v1.ClusterService.ResolveD7Thread:output_type -> hotbed.v1.D7Thread
+	70,  // 1004: hotbed.v1.ClusterService.GetBuild:output_type -> hotbed.v1.Build
+	97,  // 1005: hotbed.v1.ClusterService.ListRepos:output_type -> hotbed.v1.ListReposResponse
+	87,  // 1006: hotbed.v1.ClusterService.PutRepo:output_type -> hotbed.v1.Repo
+	100, // 1007: hotbed.v1.ClusterService.DeleteRepo:output_type -> hotbed.v1.DeleteRepoResponse
+	199, // 1008: hotbed.v1.ClusterService.RebuildProject:output_type -> hotbed.v1.Project
+	199, // 1009: hotbed.v1.ClusterService.SetProjectHosts:output_type -> hotbed.v1.Project
+	199, // 1010: hotbed.v1.ClusterService.PutStep:output_type -> hotbed.v1.Project
+	199, // 1011: hotbed.v1.ClusterService.DeleteStep:output_type -> hotbed.v1.Project
+	93,  // 1012: hotbed.v1.ClusterService.ListSteps:output_type -> hotbed.v1.ListStepsResponse
+	199, // 1013: hotbed.v1.ClusterService.AddProject:output_type -> hotbed.v1.Project
+	199, // 1014: hotbed.v1.ClusterService.RemoveProjectRepos:output_type -> hotbed.v1.Project
+	199, // 1015: hotbed.v1.ClusterService.RenameProject:output_type -> hotbed.v1.Project
+	206, // 1016: hotbed.v1.ClusterService.ListProjects:output_type -> hotbed.v1.ListProjectsResponse
+	199, // 1017: hotbed.v1.ClusterService.GetProject:output_type -> hotbed.v1.Project
+	208, // 1018: hotbed.v1.ClusterService.ListBases:output_type -> hotbed.v1.ListBasesResponse
+	211, // 1019: hotbed.v1.ClusterService.ListFreshens:output_type -> hotbed.v1.ListFreshensResponse
+	213, // 1020: hotbed.v1.ClusterService.GetFreshen:output_type -> hotbed.v1.GetFreshenResponse
+	270, // 1021: hotbed.v1.ClusterService.GetSnapshot:output_type -> hotbed.v1.Snapshot
+	153, // 1022: hotbed.v1.ClusterService.GetCommandDiagnostics:output_type -> hotbed.v1.GetCommandDiagnosticsResponse
+	155, // 1023: hotbed.v1.ClusterService.SaveCommandDiagnostics:output_type -> hotbed.v1.SaveCommandDiagnosticsResponse
+	158, // 1024: hotbed.v1.ClusterService.ListCommandSamples:output_type -> hotbed.v1.ListCommandSamplesResponse
+	156, // 1025: hotbed.v1.ClusterService.GetCommandSample:output_type -> hotbed.v1.CommandSample
+	161, // 1026: hotbed.v1.ClusterService.SaveCommandSample:output_type -> hotbed.v1.SaveCommandSampleResponse
+	164, // 1027: hotbed.v1.ClusterService.PushCommandOutput:output_type -> hotbed.v1.PushCommandOutputResponse
+	315, // 1028: hotbed.v1.ClusterService.PushDaemonLogs:output_type -> hotbed.v1.PushDaemonLogsResponse
+	307, // 1029: hotbed.v1.ClusterService.GetNode:output_type -> hotbed.v1.NodeDetail
+	60,  // 1030: hotbed.v1.ClusterService.RetireNode:output_type -> hotbed.v1.Node
+	276, // 1031: hotbed.v1.ClusterService.DrainNode:output_type -> hotbed.v1.DrainNodeResponse
+	60,  // 1032: hotbed.v1.ClusterService.UncordonNode:output_type -> hotbed.v1.Node
+	309, // 1033: hotbed.v1.ClusterService.ListPlacements:output_type -> hotbed.v1.ListPlacementsResponse
+	311, // 1034: hotbed.v1.ClusterService.ListEvents:output_type -> hotbed.v1.ListEventsResponse
+	77,  // 1035: hotbed.v1.ClusterService.GetWorkerConfig:output_type -> hotbed.v1.GetWorkerConfigResponse
+	75,  // 1036: hotbed.v1.ClusterService.SetWorkerConfig:output_type -> hotbed.v1.WorkerConfig
+	80,  // 1037: hotbed.v1.ClusterService.DeleteWorkerConfig:output_type -> hotbed.v1.DeleteWorkerConfigResponse
+	85,  // 1038: hotbed.v1.ClusterService.UpgradeSystem:output_type -> hotbed.v1.UpgradeSystemResponse
+	191, // 1039: hotbed.v1.SessionService.StartSession:output_type -> hotbed.v1.Session
+	220, // 1040: hotbed.v1.SessionService.GetSession:output_type -> hotbed.v1.GetSessionResponse
+	196, // 1041: hotbed.v1.SessionService.ListSessions:output_type -> hotbed.v1.ListSessionsResponse
+	198, // 1042: hotbed.v1.SessionService.SearchSessions:output_type -> hotbed.v1.SearchSessionsResponse
+	191, // 1043: hotbed.v1.SessionService.EndSession:output_type -> hotbed.v1.Session
+	191, // 1044: hotbed.v1.SessionService.SetSessionPriority:output_type -> hotbed.v1.Session
+	224, // 1045: hotbed.v1.SessionService.WatchSession:output_type -> hotbed.v1.SessionEvents
+	224, // 1046: hotbed.v1.SessionService.Poll:output_type -> hotbed.v1.SessionEvents
+	227, // 1047: hotbed.v1.SessionService.RecordCalls:output_type -> hotbed.v1.RecordCallsResponse
+	229, // 1048: hotbed.v1.SessionService.ListCalls:output_type -> hotbed.v1.ListCallsResponse
+	231, // 1049: hotbed.v1.SessionService.SummarizeCalls:output_type -> hotbed.v1.SummarizeCallsResponse
+	107, // 1050: hotbed.v1.WorkspaceService.CreateWorkspace:output_type -> hotbed.v1.Workspace
+	107, // 1051: hotbed.v1.WorkspaceService.GetWorkspace:output_type -> hotbed.v1.Workspace
+	107, // 1052: hotbed.v1.WorkspaceService.WatchWorkspace:output_type -> hotbed.v1.Workspace
+	114, // 1053: hotbed.v1.WorkspaceService.ListWorkspaces:output_type -> hotbed.v1.ListWorkspacesResponse
+	116, // 1054: hotbed.v1.WorkspaceService.ReleaseWorkspace:output_type -> hotbed.v1.ReleaseWorkspaceResponse
+	120, // 1055: hotbed.v1.WorkspaceService.Sync:output_type -> hotbed.v1.SyncResponse
+	123, // 1056: hotbed.v1.WorkspaceService.ListFiles:output_type -> hotbed.v1.ListFilesResponse
+	125, // 1057: hotbed.v1.WorkspaceService.GetFile:output_type -> hotbed.v1.FileContent
+	127, // 1058: hotbed.v1.WorkspaceService.DownloadFiles:output_type -> hotbed.v1.FileArchiveChunk
+	129, // 1059: hotbed.v1.WorkspaceService.PullRepoChanges:output_type -> hotbed.v1.PullRepoChangesChunk
+	131, // 1060: hotbed.v1.WorkspaceService.PutFile:output_type -> hotbed.v1.PutFileResponse
+	133, // 1061: hotbed.v1.WorkspaceService.DeleteFile:output_type -> hotbed.v1.DeleteFileResponse
+	134, // 1062: hotbed.v1.WorkspaceService.SnapshotWorkspace:output_type -> hotbed.v1.WorkspaceSnapshot
+	134, // 1063: hotbed.v1.WorkspaceService.GetWorkspaceSnapshot:output_type -> hotbed.v1.WorkspaceSnapshot
+	138, // 1064: hotbed.v1.WorkspaceService.ListWorkspaceSnapshots:output_type -> hotbed.v1.ListWorkspaceSnapshotsResponse
+	140, // 1065: hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot:output_type -> hotbed.v1.DeleteWorkspaceSnapshotResponse
+	55,  // 1066: hotbed.v1.WorkspaceService.CaptureWorkspaceBase:output_type -> hotbed.v1.SharedBase
+	145, // 1067: hotbed.v1.WorkspaceService.ListWorkspaceCaptures:output_type -> hotbed.v1.ListWorkspaceCapturesResponse
+	147, // 1068: hotbed.v1.WorkspaceService.DeleteWorkspaceCapture:output_type -> hotbed.v1.DeleteWorkspaceCaptureResponse
+	279, // 1069: hotbed.v1.WorkspaceService.MigrateWorkspace:output_type -> hotbed.v1.MigratedWorkspace
+	169, // 1070: hotbed.v1.WorkspaceService.RunCommand:output_type -> hotbed.v1.Command
+	181, // 1071: hotbed.v1.WorkspaceService.OpenShell:output_type -> hotbed.v1.OpenShellResponse
+	169, // 1072: hotbed.v1.WorkspaceService.GetCommand:output_type -> hotbed.v1.Command
+	184, // 1073: hotbed.v1.WorkspaceService.ListCommands:output_type -> hotbed.v1.ListCommandsResponse
+	169, // 1074: hotbed.v1.WorkspaceService.StopCommand:output_type -> hotbed.v1.Command
+	169, // 1075: hotbed.v1.WorkspaceService.PauseCommand:output_type -> hotbed.v1.Command
+	169, // 1076: hotbed.v1.WorkspaceService.ResumeCommand:output_type -> hotbed.v1.Command
+	169, // 1077: hotbed.v1.WorkspaceService.StartCommand:output_type -> hotbed.v1.Command
+	190, // 1078: hotbed.v1.WorkspaceService.FollowLog:output_type -> hotbed.v1.LogChunk
+	240, // 1079: hotbed.v1.WorkspaceService.GetLogLines:output_type -> hotbed.v1.CommandLog
+	176, // 1080: hotbed.v1.WorkspaceService.QueryOutput:output_type -> hotbed.v1.OutputQuery
+	169, // 1081: hotbed.v1.WorkspaceService.DetachCommand:output_type -> hotbed.v1.Command
+	179, // 1082: hotbed.v1.WorkspaceService.SendInput:output_type -> hotbed.v1.SendInputResponse
+	340, // 1083: hotbed.v1.WorkspaceService.InspectCommand:output_type -> hotbed.v1.InspectCommandResponse
+	345, // 1084: hotbed.v1.WorkspaceService.TraceCommand:output_type -> hotbed.v1.TraceCommandChunk
+	347, // 1085: hotbed.v1.WorkspaceService.SampleCommand:output_type -> hotbed.v1.SampleCommandChunk
+	362, // 1086: hotbed.v1.WorkspaceService.GetProfile:output_type -> hotbed.v1.CommandProfile
+	317, // 1087: hotbed.v1.WorkspaceService.GetDaemonLogs:output_type -> hotbed.v1.GetDaemonLogsResponse
+	84,  // 1088: hotbed.v1.WorkspaceService.UpgradeSystem:output_type -> hotbed.v1.NodeSystemUpgrade
+	50,  // 1089: hotbed.v1.WorkspaceService.RelayCloudRequest:output_type -> hotbed.v1.RelayCloudRequestResponse
+	288, // 1090: hotbed.v1.WorkspaceService.PrepareWorkspaceMigration:output_type -> hotbed.v1.PrepareWorkspaceMigrationResponse
+	291, // 1091: hotbed.v1.WorkspaceService.AllowWorkspacePreCopy:output_type -> hotbed.v1.AllowWorkspacePreCopyResponse
+	293, // 1092: hotbed.v1.WorkspaceService.PreCopyWorkspace:output_type -> hotbed.v1.PreCopyWorkspaceResponse
+	295, // 1093: hotbed.v1.WorkspaceService.FreezeWorkspaceMigration:output_type -> hotbed.v1.FreezeWorkspaceMigrationResponse
+	301, // 1094: hotbed.v1.WorkspaceService.ImportWorkspaceMigration:output_type -> hotbed.v1.ImportWorkspaceMigrationResponse
+	303, // 1095: hotbed.v1.WorkspaceService.FinalizeWorkspaceMigration:output_type -> hotbed.v1.FinalizeWorkspaceMigrationResponse
+	305, // 1096: hotbed.v1.WorkspaceService.AbortWorkspaceMigration:output_type -> hotbed.v1.AbortWorkspaceMigrationResponse
+	297, // 1097: hotbed.v1.WorkspaceService.ReadKeptLog:output_type -> hotbed.v1.ReadKeptLogResponse
+	299, // 1098: hotbed.v1.WorkspaceService.WriteKeptLog:output_type -> hotbed.v1.WriteKeptLogResponse
+	581, // 1099: hotbed.v1.WorkspaceService.ImportOSBaseImage:output_type -> hotbed.v1.ImportOSBaseImageResponse
+	748, // 1100: hotbed.v1.WorkspaceService.StartWorkerFalsimShard:output_type -> hotbed.v1.WorkerFalsimShardStatus
+	748, // 1101: hotbed.v1.WorkspaceService.GetWorkerFalsimShard:output_type -> hotbed.v1.WorkerFalsimShardStatus
+	748, // 1102: hotbed.v1.WorkspaceService.CancelWorkerFalsimShard:output_type -> hotbed.v1.WorkerFalsimShardStatus
+	752, // 1103: hotbed.v1.WorkspaceService.MergeWorkerFalsimReports:output_type -> hotbed.v1.WorkerMergeFalsimReportsResponse
+	727, // 1104: hotbed.v1.WorkspaceService.CommitWorkerFalsimRootfs:output_type -> hotbed.v1.FalsimRootfsSnapshot
+	318, // 1105: hotbed.v1.ScheduleService.PutSchedule:output_type -> hotbed.v1.ScheduledCommand
+	322, // 1106: hotbed.v1.ScheduleService.ListSchedules:output_type -> hotbed.v1.ListSchedulesResponse
+	318, // 1107: hotbed.v1.ScheduleService.GetSchedule:output_type -> hotbed.v1.ScheduledCommand
+	325, // 1108: hotbed.v1.ScheduleService.DeleteSchedule:output_type -> hotbed.v1.DeleteScheduleResponse
+	319, // 1109: hotbed.v1.ScheduleService.RunSchedule:output_type -> hotbed.v1.ScheduledRun
+	318, // 1110: hotbed.v1.ScheduleService.PauseSchedule:output_type -> hotbed.v1.ScheduledCommand
+	372, // 1111: hotbed.v1.QuestionService.AddQuestions:output_type -> hotbed.v1.AddQuestionsResponse
+	369, // 1112: hotbed.v1.QuestionService.EditQuestion:output_type -> hotbed.v1.Question
+	369, // 1113: hotbed.v1.QuestionService.DeleteQuestion:output_type -> hotbed.v1.Question
+	377, // 1114: hotbed.v1.QuestionService.ListQuestions:output_type -> hotbed.v1.ListQuestionsResponse
+	379, // 1115: hotbed.v1.QuestionService.ListQuestionProjects:output_type -> hotbed.v1.ListQuestionProjectsResponse
+	369, // 1116: hotbed.v1.QuestionService.GetQuestion:output_type -> hotbed.v1.Question
+	369, // 1117: hotbed.v1.QuestionService.AnswerQuestion:output_type -> hotbed.v1.Question
+	369, // 1118: hotbed.v1.QuestionService.DismissQuestion:output_type -> hotbed.v1.Question
+	369, // 1119: hotbed.v1.QuestionService.ReviseQuestion:output_type -> hotbed.v1.Question
+	369, // 1120: hotbed.v1.QuestionService.ReopenQuestion:output_type -> hotbed.v1.Question
+	369, // 1121: hotbed.v1.QuestionService.MoveQuestion:output_type -> hotbed.v1.Question
+	388, // 1122: hotbed.v1.QuestionService.AckQuestions:output_type -> hotbed.v1.AckQuestionsResponse
+	394, // 1123: hotbed.v1.ReviewService.RequestReview:output_type -> hotbed.v1.Review
+	398, // 1124: hotbed.v1.ReviewService.ListReviews:output_type -> hotbed.v1.ListReviewsResponse
+	394, // 1125: hotbed.v1.ReviewService.GetReview:output_type -> hotbed.v1.Review
+	394, // 1126: hotbed.v1.ReviewService.StartReview:output_type -> hotbed.v1.Review
+	402, // 1127: hotbed.v1.ReviewService.AddFindings:output_type -> hotbed.v1.AddFindingsResponse
+	394, // 1128: hotbed.v1.ReviewService.FinishReview:output_type -> hotbed.v1.Review
+	394, // 1129: hotbed.v1.ReviewService.CancelReview:output_type -> hotbed.v1.Review
+	394, // 1130: hotbed.v1.ReviewService.CloseReview:output_type -> hotbed.v1.Review
+	407, // 1131: hotbed.v1.ReviewService.DecideFindings:output_type -> hotbed.v1.DecideFindingsResponse
+	395, // 1132: hotbed.v1.ReviewService.Respond:output_type -> hotbed.v1.ReviewEvent
+	410, // 1133: hotbed.v1.ReviewService.ListResponses:output_type -> hotbed.v1.ListResponsesResponse
+	418, // 1134: hotbed.v1.ReviewService.SetWalkthrough:output_type -> hotbed.v1.ReviewWalkthrough
+	418, // 1135: hotbed.v1.ReviewService.GetWalkthrough:output_type -> hotbed.v1.ReviewWalkthrough
+	422, // 1136: hotbed.v1.ReviewService.SubmitReviewComments:output_type -> hotbed.v1.ReviewBatch
+	427, // 1137: hotbed.v1.GitAuthService.StartGitHubLogin:output_type -> hotbed.v1.GitHubLoginChallenge
+	425, // 1138: hotbed.v1.GitAuthService.CompleteGitHubLogin:output_type -> hotbed.v1.GitCredential
+	425, // 1139: hotbed.v1.GitAuthService.PutGitCredential:output_type -> hotbed.v1.GitCredential
+	431, // 1140: hotbed.v1.GitAuthService.ListGitCredentials:output_type -> hotbed.v1.ListGitCredentialsResponse
+	433, // 1141: hotbed.v1.GitAuthService.DeleteGitCredential:output_type -> hotbed.v1.DeleteGitCredentialResponse
+	435, // 1142: hotbed.v1.GitAuthService.MintGitToken:output_type -> hotbed.v1.GitToken
+	437, // 1143: hotbed.v1.GitAuthService.ProxyGitHubAPI:output_type -> hotbed.v1.ProxyGitHubAPIResponse
+	440, // 1144: hotbed.v1.CloudflareAuthService.StartCloudflareLogin:output_type -> hotbed.v1.CloudflareLoginChallenge
+	438, // 1145: hotbed.v1.CloudflareAuthService.CompleteCloudflareLogin:output_type -> hotbed.v1.CloudflareCredential
+	438, // 1146: hotbed.v1.CloudflareAuthService.PutCloudflareCredential:output_type -> hotbed.v1.CloudflareCredential
+	444, // 1147: hotbed.v1.CloudflareAuthService.ListCloudflareCredentials:output_type -> hotbed.v1.ListCloudflareCredentialsResponse
+	446, // 1148: hotbed.v1.CloudflareAuthService.DeleteCloudflareCredential:output_type -> hotbed.v1.DeleteCloudflareCredentialResponse
+	448, // 1149: hotbed.v1.CloudflareAuthService.ProxyCloudflareAPI:output_type -> hotbed.v1.ProxyCloudflareAPIResponse
+	506, // 1150: hotbed.v1.IssueService.ReportIssue:output_type -> hotbed.v1.BoardTaskResult
+	452, // 1151: hotbed.v1.MemoryService.ProposeMemory:output_type -> hotbed.v1.Memory
+	461, // 1152: hotbed.v1.MemoryService.ListMemories:output_type -> hotbed.v1.ListMemoriesResponse
+	463, // 1153: hotbed.v1.MemoryService.GetMemories:output_type -> hotbed.v1.GetMemoriesResponse
+	452, // 1154: hotbed.v1.MemoryService.ShowMemory:output_type -> hotbed.v1.Memory
+	452, // 1155: hotbed.v1.MemoryService.ReviseMemory:output_type -> hotbed.v1.Memory
+	452, // 1156: hotbed.v1.MemoryService.ArchiveMemory:output_type -> hotbed.v1.Memory
+	452, // 1157: hotbed.v1.MemoryService.RestoreMemory:output_type -> hotbed.v1.Memory
+	452, // 1158: hotbed.v1.MemoryService.DeleteMemory:output_type -> hotbed.v1.Memory
+	452, // 1159: hotbed.v1.MemoryService.MoveMemory:output_type -> hotbed.v1.Memory
+	474, // 1160: hotbed.v1.SkillService.PutSkill:output_type -> hotbed.v1.Skill
+	480, // 1161: hotbed.v1.SkillService.ListSkills:output_type -> hotbed.v1.ListSkillsResponse
+	482, // 1162: hotbed.v1.SkillService.GetSkill:output_type -> hotbed.v1.GetSkillResponse
+	474, // 1163: hotbed.v1.SkillService.ShowSkill:output_type -> hotbed.v1.Skill
+	474, // 1164: hotbed.v1.SkillService.ReviseSkill:output_type -> hotbed.v1.Skill
+	474, // 1165: hotbed.v1.SkillService.ArchiveSkill:output_type -> hotbed.v1.Skill
+	474, // 1166: hotbed.v1.SkillService.RestoreSkill:output_type -> hotbed.v1.Skill
+	474, // 1167: hotbed.v1.SkillService.DeleteSkill:output_type -> hotbed.v1.Skill
+	474, // 1168: hotbed.v1.SkillService.MoveSkill:output_type -> hotbed.v1.Skill
+	505, // 1169: hotbed.v1.BoardService.PostBoardMessage:output_type -> hotbed.v1.BoardMessageResult
+	505, // 1170: hotbed.v1.BoardService.EditBoardMessage:output_type -> hotbed.v1.BoardMessageResult
+	499, // 1171: hotbed.v1.BoardService.DeleteBoardMessage:output_type -> hotbed.v1.BoardMessage
+	499, // 1172: hotbed.v1.BoardService.ReactBoardMessage:output_type -> hotbed.v1.BoardMessage
+	499, // 1173: hotbed.v1.BoardService.LabelBoardMessage:output_type -> hotbed.v1.BoardMessage
+	514, // 1174: hotbed.v1.BoardService.ListBoardThreads:output_type -> hotbed.v1.ListBoardThreadsResponse
+	516, // 1175: hotbed.v1.BoardService.GetBoardThread:output_type -> hotbed.v1.GetBoardThreadResponse
+	518, // 1176: hotbed.v1.BoardService.ListBoardEvents:output_type -> hotbed.v1.ListBoardEventsResponse
+	520, // 1177: hotbed.v1.BoardService.ListBoardActors:output_type -> hotbed.v1.ListBoardActorsResponse
+	491, // 1178: hotbed.v1.BoardService.UploadBoardAttachment:output_type -> hotbed.v1.BoardAttachment
+	523, // 1179: hotbed.v1.BoardService.DownloadBoardAttachment:output_type -> hotbed.v1.DownloadBoardAttachmentResponse
+	525, // 1180: hotbed.v1.BoardService.ListBoardSchemas:output_type -> hotbed.v1.ListBoardSchemasResponse
+	502, // 1181: hotbed.v1.BoardService.GetBoardSchema:output_type -> hotbed.v1.BoardSchema
+	528, // 1182: hotbed.v1.BoardService.CreateBoardSchema:output_type -> hotbed.v1.CreateBoardSchemaResponse
+	507, // 1183: hotbed.v1.BoardService.ScheduleBoardMessage:output_type -> hotbed.v1.BoardScheduleResult
+	531, // 1184: hotbed.v1.BoardService.ListBoardSchedules:output_type -> hotbed.v1.ListBoardSchedulesResponse
+	533, // 1185: hotbed.v1.BoardService.CancelBoardSchedule:output_type -> hotbed.v1.CancelBoardScheduleResponse
+	506, // 1186: hotbed.v1.BoardService.CreateBoardTask:output_type -> hotbed.v1.BoardTaskResult
+	538, // 1187: hotbed.v1.BoardService.BatchCreateBoardTasks:output_type -> hotbed.v1.BatchCreateBoardTasksResponse
+	540, // 1188: hotbed.v1.BoardService.ListBoardTasks:output_type -> hotbed.v1.ListBoardTasksResponse
+	506, // 1189: hotbed.v1.BoardService.ClaimBoardTask:output_type -> hotbed.v1.BoardTaskResult
+	506, // 1190: hotbed.v1.BoardService.RenewBoardTask:output_type -> hotbed.v1.BoardTaskResult
+	499, // 1191: hotbed.v1.BoardService.ReleaseBoardTask:output_type -> hotbed.v1.BoardMessage
+	499, // 1192: hotbed.v1.BoardService.CompleteBoardTask:output_type -> hotbed.v1.BoardMessage
+	499, // 1193: hotbed.v1.BoardService.FailBoardTask:output_type -> hotbed.v1.BoardMessage
+	499, // 1194: hotbed.v1.BoardService.BlockBoardTask:output_type -> hotbed.v1.BoardMessage
+	499, // 1195: hotbed.v1.BoardService.UnblockBoardTask:output_type -> hotbed.v1.BoardMessage
+	499, // 1196: hotbed.v1.BoardService.ReopenBoardTask:output_type -> hotbed.v1.BoardMessage
+	499, // 1197: hotbed.v1.BoardService.AssignBoardTask:output_type -> hotbed.v1.BoardMessage
+	499, // 1198: hotbed.v1.BoardService.SetBoardTaskNeeds:output_type -> hotbed.v1.BoardMessage
+	499, // 1199: hotbed.v1.BoardService.CancelBoardTask:output_type -> hotbed.v1.BoardMessage
+	555, // 1200: hotbed.v1.BoardService.ImportBoard:output_type -> hotbed.v1.ImportBoardResponse
+	561, // 1201: hotbed.v1.CloudService.ListCloudOffers:output_type -> hotbed.v1.ListCloudOffersResponse
+	556, // 1202: hotbed.v1.CloudService.CreateCloudNode:output_type -> hotbed.v1.CloudNode
+	564, // 1203: hotbed.v1.CloudService.ListCloudNodes:output_type -> hotbed.v1.ListCloudNodesResponse
+	556, // 1204: hotbed.v1.CloudService.UpdateCloudNode:output_type -> hotbed.v1.CloudNode
+	556, // 1205: hotbed.v1.CloudService.DestroyCloudNode:output_type -> hotbed.v1.CloudNode
+	567, // 1206: hotbed.v1.CloudService.PutCloudSecret:output_type -> hotbed.v1.CloudSecret
+	570, // 1207: hotbed.v1.CloudService.ListCloudSecrets:output_type -> hotbed.v1.ListCloudSecretsResponse
+	567, // 1208: hotbed.v1.CloudService.DeleteCloudSecret:output_type -> hotbed.v1.CloudSecret
+	573, // 1209: hotbed.v1.CloudService.ReportCloudBoot:output_type -> hotbed.v1.ReportCloudBootResponse
+	575, // 1210: hotbed.v1.CloudService.TakeCloudBootSecrets:output_type -> hotbed.v1.CladefsSecrets
+	582, // 1211: hotbed.v1.CIService.StartCIRun:output_type -> hotbed.v1.CIRun
+	591, // 1212: hotbed.v1.CIService.ListCIRuns:output_type -> hotbed.v1.ListCIRunsResponse
+	588, // 1213: hotbed.v1.CIService.GetCIRun:output_type -> hotbed.v1.CIRunDetail
+	588, // 1214: hotbed.v1.CIService.RerunCINodes:output_type -> hotbed.v1.CIRunDetail
+	582, // 1215: hotbed.v1.CIService.CancelCIRun:output_type -> hotbed.v1.CIRun
+	596, // 1216: hotbed.v1.CIService.GetCILog:output_type -> hotbed.v1.GetCILogResponse
+	598, // 1217: hotbed.v1.CIService.GetCIOutput:output_type -> hotbed.v1.GetCIOutputResponse
+	601, // 1218: hotbed.v1.CIService.ListCIArtifacts:output_type -> hotbed.v1.ListCIArtifactsResponse
+	604, // 1219: hotbed.v1.CIService.GetCIArtifact:output_type -> hotbed.v1.GetCIArtifactResponse
+	606, // 1220: hotbed.v1.CIService.SweepCIObjects:output_type -> hotbed.v1.SweepCIObjectsResponse
+	613, // 1221: hotbed.v1.CIService.RegisterCIWorkflow:output_type -> hotbed.v1.CIWorkflow
+	616, // 1222: hotbed.v1.CIService.ListCIWorkflows:output_type -> hotbed.v1.ListCIWorkflowsResponse
+	582, // 1223: hotbed.v1.CIService.TriggerCIWorkflow:output_type -> hotbed.v1.CIRun
+	619, // 1224: hotbed.v1.CIService.UnregisterCIWorkflow:output_type -> hotbed.v1.UnregisterCIWorkflowResponse
+	622, // 1225: hotbed.v1.CIService.CreateCIWebhook:output_type -> hotbed.v1.CreateCIWebhookResponse
+	624, // 1226: hotbed.v1.CIService.ListCIWebhooks:output_type -> hotbed.v1.ListCIWebhooksResponse
+	620, // 1227: hotbed.v1.CIService.GetCIWebhook:output_type -> hotbed.v1.CIWebhook
+	627, // 1228: hotbed.v1.CIService.UpdateCIWebhook:output_type -> hotbed.v1.UpdateCIWebhookResponse
+	629, // 1229: hotbed.v1.CIService.DeleteCIWebhook:output_type -> hotbed.v1.DeleteCIWebhookResponse
+	632, // 1230: hotbed.v1.CIService.SkipCIJobs:output_type -> hotbed.v1.SkipCIJobsResponse
+	634, // 1231: hotbed.v1.CIService.ListCISkips:output_type -> hotbed.v1.ListCISkipsResponse
+	636, // 1232: hotbed.v1.CIService.DeleteCISkip:output_type -> hotbed.v1.DeleteCISkipResponse
+	638, // 1233: hotbed.v1.CIService.FindCoveringCIJobs:output_type -> hotbed.v1.FindCoveringCIJobsResponse
+	608, // 1234: hotbed.v1.CIService.ReportCIJobResult:output_type -> hotbed.v1.ReportCIJobResultResponse
+	610, // 1235: hotbed.v1.CIService.PutCIBlob:output_type -> hotbed.v1.PutCIBlobResponse
+	612, // 1236: hotbed.v1.CIService.GetCIBlob:output_type -> hotbed.v1.GetCIBlobResponse
+	641, // 1237: hotbed.v1.AgentService.SetAgent:output_type -> hotbed.v1.PersistentAgent
+	641, // 1238: hotbed.v1.AgentService.TakeoverAgent:output_type -> hotbed.v1.PersistentAgent
+	652, // 1239: hotbed.v1.AgentService.ListAgents:output_type -> hotbed.v1.ListAgentsResponse
+	641, // 1240: hotbed.v1.AgentService.ShowAgent:output_type -> hotbed.v1.PersistentAgent
+	641, // 1241: hotbed.v1.AgentService.EditAgent:output_type -> hotbed.v1.PersistentAgent
+	641, // 1242: hotbed.v1.AgentService.ArchiveAgent:output_type -> hotbed.v1.PersistentAgent
+	641, // 1243: hotbed.v1.AgentService.RestoreAgent:output_type -> hotbed.v1.PersistentAgent
+	641, // 1244: hotbed.v1.AgentService.DeleteAgent:output_type -> hotbed.v1.PersistentAgent
+	641, // 1245: hotbed.v1.AgentService.MoveAgent:output_type -> hotbed.v1.PersistentAgent
+	660, // 1246: hotbed.v1.AgentService.SendAgentMessage:output_type -> hotbed.v1.SendAgentMessageResponse
+	662, // 1247: hotbed.v1.AgentService.ListAgentMessages:output_type -> hotbed.v1.ListAgentMessagesResponse
+	679, // 1248: hotbed.v1.BenchmarkService.RecordBenchmark:output_type -> hotbed.v1.BenchmarkRun
+	684, // 1249: hotbed.v1.BenchmarkService.ListBenchmarks:output_type -> hotbed.v1.ListBenchmarksResponse
+	679, // 1250: hotbed.v1.BenchmarkService.GetBenchmark:output_type -> hotbed.v1.BenchmarkRun
+	689, // 1251: hotbed.v1.BenchmarkService.CompareBenchmarks:output_type -> hotbed.v1.CompareBenchmarksResponse
+	679, // 1252: hotbed.v1.BenchmarkService.UpdateBenchmark:output_type -> hotbed.v1.BenchmarkRun
+	692, // 1253: hotbed.v1.BenchmarkService.DeleteBenchmark:output_type -> hotbed.v1.DeleteBenchmarkResponse
+	693, // 1254: hotbed.v1.FailureWatchService.PutFailureWatch:output_type -> hotbed.v1.FailureWatch
+	698, // 1255: hotbed.v1.FailureWatchService.ListFailureWatches:output_type -> hotbed.v1.ListFailureWatchesResponse
+	693, // 1256: hotbed.v1.FailureWatchService.GetFailureWatch:output_type -> hotbed.v1.FailureWatch
+	701, // 1257: hotbed.v1.FailureWatchService.DeleteFailureWatch:output_type -> hotbed.v1.DeleteFailureWatchResponse
+	693, // 1258: hotbed.v1.FailureWatchService.PauseFailureWatch:output_type -> hotbed.v1.FailureWatch
+	694, // 1259: hotbed.v1.FailureWatchService.LaunchFailureThread:output_type -> hotbed.v1.ThreadLaunch
+	705, // 1260: hotbed.v1.FailureWatchService.ClaimThreadLaunch:output_type -> hotbed.v1.ClaimThreadLaunchResponse
+	707, // 1261: hotbed.v1.FailureWatchService.ReportThreadLaunch:output_type -> hotbed.v1.ReportThreadLaunchResponse
+	739, // 1262: hotbed.v1.FalsimService.StartFalsimRun:output_type -> hotbed.v1.FalsimRun
+	739, // 1263: hotbed.v1.FalsimService.GetFalsimRun:output_type -> hotbed.v1.FalsimRun
+	742, // 1264: hotbed.v1.FalsimService.ListFalsimRuns:output_type -> hotbed.v1.ListFalsimRunsResponse
+	739, // 1265: hotbed.v1.FalsimService.CancelFalsimRun:output_type -> hotbed.v1.FalsimRun
+	729, // 1266: hotbed.v1.FalsimService.PlanFalsimRootfs:output_type -> hotbed.v1.PlanFalsimRootfsResponse
+	727, // 1267: hotbed.v1.FalsimService.CommitFalsimRootfs:output_type -> hotbed.v1.FalsimRootfsSnapshot
+	727, // 1268: hotbed.v1.FalsimService.GetFalsimRootfs:output_type -> hotbed.v1.FalsimRootfsSnapshot
+	734, // 1269: hotbed.v1.FalsimService.ListFalsimRootfs:output_type -> hotbed.v1.ListFalsimRootfsResponse
+	736, // 1270: hotbed.v1.FalsimService.DeleteFalsimRootfs:output_type -> hotbed.v1.DeleteFalsimRootfsResponse
+	750, // 1271: hotbed.v1.FalsimService.ReportFalsimShardStatus:output_type -> hotbed.v1.ReportFalsimShardStatusResponse
+	994, // [994:1272] is the sub-list for method output_type
+	716, // [716:994] is the sub-list for method input_type
+	713, // [713:716] is the sub-list for extension type_name
+	710, // [710:713] is the sub-list for extension extendee
+	0,   // [0:710] is the sub-list for field type_name
 }
 
 func init() { file_hotbed_v1_hotbed_proto_init() }
@@ -77201,7 +77743,7 @@ func file_hotbed_v1_hotbed_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hotbed_v1_hotbed_proto_rawDesc), len(file_hotbed_v1_hotbed_proto_rawDesc)),
 			NumEnums:      49,
-			NumMessages:   749,
+			NumMessages:   759,
 			NumExtensions: 3,
 			NumServices:   18,
 		},

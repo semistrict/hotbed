@@ -1,3 +1,4 @@
+import { sandboxRoute } from "./sandbox-route.ts";
 import { WELL_KNOWN_BOUNCER_PATH } from "@bouncer/client";
 import { handleAdminAgentRoute } from "./admin-agent-routes.ts";
 import { handleArtifactWriteRoute } from "./artifacts.ts";
@@ -308,6 +309,7 @@ export default {
 		const url = new URL(request.url);
 		const testHarness = env.TEST_HARNESS === "1";
 
+		if (url.pathname.startsWith("/v1/sandboxes/")) return sandboxRoute(request, url, env);
 		// 1. Local test harness control endpoints bypass auth routing.
 		if (testHarness && url.pathname.startsWith("/__test/")) {
 			const doName =

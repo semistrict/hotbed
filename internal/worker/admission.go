@@ -286,6 +286,11 @@ const idleDiskReserveTTL = 5 * time.Minute
 // separate multi-NVMe pools much larger than the worker's root filesystem).
 // Call with e.mu held.
 func (e *Engine) reservedDiskByStorage() (local, cladefs int64) {
+	if e.governed != nil && e.governed.allowance > 0 {
+		cladefs = int64(len(e.sandboxes)) * sandboxDisk
+	} else {
+		local = int64(len(e.sandboxes)) * sandboxDisk
+	}
 	b := e.cladefs()
 	nowMs := e.nowMs()
 	for _, w := range e.workspaces {

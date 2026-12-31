@@ -38,7 +38,7 @@ var topLevelSections = []commandSection{
 	},
 	{
 		title:    "Cluster & infrastructure",
-		commands: []string{"nodes", "node", "cloud", "config", "placements", "events", "daemon-logs", "snapshot", "system"},
+		commands: []string{"nodes", "node", "cloud", "sandbox", "config", "placements", "events", "daemon-logs", "snapshot", "system"},
 	},
 	{
 		title:    "Account, auth & admin",

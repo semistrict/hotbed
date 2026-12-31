@@ -34,6 +34,7 @@ import (
 
 // restartHold is the work in flight a restart would cut short now.
 type restartHold struct {
+	sandboxes  int
 	transfers  int // requests commands make of the worker under way
 	bases      int // bases being built or finalized that do not outlive the worker
 	freshens   int // background freshens not yet building a base that outlives it
@@ -59,7 +60,7 @@ func (h restartHold) onlyTransfers() bool {
 }
 
 func (h restartHold) attrs() []any {
-	return []any{"transfers", h.transfers, "bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
+	return []any{"sandboxes", h.sandboxes, "transfers", h.transfers, "bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
 		"captures", h.captures, "snapshots", h.snapshots, "retiring", h.retiring, "migrations", h.migrations, "releases", h.releases, "syncs", h.syncs, "system", h.system, "falsim", h.falsim}
 }
 
@@ -72,7 +73,7 @@ func (e *Engine) restartHold() restartHold {
 
 // restartHoldLocked is the work a restart would cut short now. Call with e.mu held.
 func (e *Engine) restartHoldLocked() restartHold {
-	h := restartHold{transfers: e.transfers}
+	h := restartHold{transfers: e.transfers, sandboxes: len(e.sandboxes)}
 	for _, c := range e.commands {
 		if c.admitting || (e.runsOnNativeHost(c) && api.Live(c.cmd().State)) {
 			h.commands++

@@ -1,3 +1,4 @@
+import { sandboxRoute } from "../src/sandbox-route.ts";
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { createClient, type Interceptor } from "@connectrpc/connect";
@@ -7,6 +8,8 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import {
 	ClusterService,
+	SandboxControlSchema,
+	SandboxReplySchema,
 	CreateWorkspaceRequestSchema,
 	HeartbeatRequestSchema,
 	ResourcesSchema,
@@ -103,6 +106,7 @@ function ownerClients() {
 async function joinAndConnectWorker(
 	hostname: string,
 	onFrame: (msg: TunnelDownMessage, send: (up: TunnelUpMessage) => void) => void,
+	sandbox = false,
 ) {
 	const nodeId = `node-${hostname}`;
 	const joinClient = createClient(
@@ -114,13 +118,14 @@ async function joinAndConnectWorker(
 	await workerCluster.heartbeat(
 		create(HeartbeatRequestSchema, {
 			clusterId: joined.clusterId,
+			...(sandbox ? { cladefsIncarnation: 12n, diskRoomBytes: 32n << 30n } : {}),
 			resources: create(ResourcesSchema, {
 				arch: "amd64",
 				os: "linux",
 				cpus: 8,
 				memoryBytes: 16n * 1024n * 1024n * 1024n,
 				runtimes: ["vm"],
-				capabilities: ["http-proxy"],
+				capabilities: sandbox ? ["http-proxy", "move", "sandbox-v1:test"] : ["http-proxy"],
 			}),
 		}),
 	);
@@ -884,4 +889,102 @@ describe("TunnelFrameDecoder, ByteChunkQueue, and malformed base64 resilience", 
 			await closeSocket(w1.ws);
 		}
 	});
+});
+
+it("routes sandbox control and binary upgrades through an authenticated worker tunnel without a session", async () => {
+	const key = "c".repeat(64);
+	const digest = Array.from(
+		new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))),
+		(b) => b.toString(16).padStart(2, "0"),
+	).join("");
+	const bindings = env as unknown as ControllerEnv;
+	const testEnv = {
+		...bindings,
+		DEFAULT_ORG_ID: "fixture",
+		SANDBOX_CLIENTS: JSON.stringify({
+			[digest]: { org: "fixture", owner: "fixture", images: ["test"] },
+		}),
+	};
+	const ops: string[] = [];
+	const worker = await joinAndConnectWorker(
+		"sbx-test",
+		(msg, send) => {
+			if (msg.type === "rpc_req" && msg.procedure === "/internal/sandbox") {
+				const control = fromBinary(SandboxControlSchema, decodeBase64(msg.body));
+				ops.push(control.operation);
+				const reply = create(SandboxReplySchema, {
+					status: control.operation === "stop" ? 204 : 200,
+				});
+				send({
+					type: "rpc_msg",
+					id: msg.id,
+					body: encodeBase64(toBinary(SandboxReplySchema, reply)),
+				});
+			}
+			if (msg.type === "ws_open") send({ type: "ws_opened", id: msg.id });
+			if (msg.type === "ws_msg")
+				send({ type: "ws_msg", id: msg.id, binary: msg.binary, body: msg.body });
+			if (msg.type === "http_req")
+				send({
+					type: "http_res",
+					id: msg.id,
+					status: 200,
+					done: true,
+					body: encodeBase64(new TextEncoder().encode(msg.path)),
+				});
+		},
+		true,
+	);
+	try {
+		await runInDurableObject(bindings.CONTROLLER.getByName("default"), (instance) => {
+			(instance as unknown as { bindOrg(org: string): void }).bindOrg("fixture");
+		});
+		const call = (path: string, init: RequestInit = {}) => {
+			const url = new URL("https://controller.test/v1/sandboxes/" + "c".repeat(32) + "/" + path);
+			const headers = new Headers(init.headers);
+			headers.set("X-Sandbox-Key", key);
+			return sandboxRoute(new Request(url, { ...init, headers }), url, testEnv);
+		};
+		expect(
+			(
+				await call("create", {
+					method: "POST",
+					body: JSON.stringify({
+						image: "test",
+						network: "none",
+						vcpus: 1,
+						memoryMiB: 1024,
+						ports: [4747],
+						leaseSeconds: 300,
+					}),
+				})
+			).status,
+		).toBe(200);
+		expect(await (await call("ports/4747/hello?q=b")).text()).toBe("/hello?q=b");
+		const upgrade = await call("ports/4747/echo", { headers: { Upgrade: "websocket" } });
+		expect(upgrade.status).toBe(101);
+		const ws = upgrade.webSocket!;
+		ws.accept();
+		const echo = new Promise<Uint8Array>((resolve) =>
+			ws.addEventListener(
+				"message",
+				(ev) => {
+					if (ev.data instanceof Blob)
+						resolve(ev.data.arrayBuffer().then((b) => new Uint8Array(b)));
+					else resolve(new Uint8Array(ev.data as ArrayBuffer));
+				},
+				{
+					once: true,
+				},
+			),
+		);
+		const data = new Uint8Array([0, 255, 1]);
+		ws.send(data);
+		expect(await echo).toEqual(data);
+		await closeSocket(ws);
+		expect((await call("stop", { method: "POST" })).status).toBe(204);
+		expect(ops).toEqual(["create", "stop"]);
+	} finally {
+		await closeSocket(worker.ws);
+	}
 });

@@ -288,6 +288,8 @@ var DefaultLogLimit = cmdlog.Limit{Head: 16 << 20, Tail: 240 << 20}
 // Engine is a worker's bases, workspaces and commands. The messages it
 // holds are its own; it hands out clones.
 type Engine struct {
+	sandboxes      map[string]*sandbox // membership and reservations under e.mu
+	sandboxHost    *sandboxHost
 	boot           hostBoot
 	cfg            EngineConfig
 	db             *db
@@ -1100,6 +1102,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		e.cfg.VM.SetProgressHostSock(ps.SockPath())
 		e.cfg.VM.SetBeforeVMStop(e.keepStoppingVMProfile)
 	}
+	e.initSandboxes()
 	e.sweepOrphans(ctx)
 	e.startResumedBaseBuilds()
 	e.startResumedPrepares(ctx)

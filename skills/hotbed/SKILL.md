@@ -33,6 +33,16 @@ An organization admin can run `hotbed d7 status --check-workload` to verify D7 a
 
 Review submissions and standalone user comments can wake the linked owner's agent. Offline messages wait in D7. Desktop acceptance does not indicate completion. Retry a submission with the same `--submission-id` and unchanged inputs. `hotbed d7 disconnect` stops new submissions and requests cancellation of unaccepted deliveries. If status says revoking, Hotbed is still waiting for confirmation from D7. Existing review links require explicit approval for additional events. In **Organization → D7 Cloud → Review permissions in D7**, enable notifications for answers and dismissals, interventions, agent messages, memory and agent updates and PR failures. Failure watches need separate launch permission and an explicit source thread. Refresh status after approval. New events for linked threads go directly to D7. Legacy T3 Code threads continue to use the daemon.
 
+## Service sandboxes
+
+Use `hotbed sandbox create|inspect|renew|exec|migrate|stop ID` with an operator-issued
+`HOTBED_SANDBOX_KEY` and HTTPS `HOTBED_CONTROLLER`. Create, renew, exec and migrate read
+JSON on stdin. Generate and retain a fresh 32-hex boot ID before create. Use
+`hotbed sandbox proxy ID --port PORT --socket PATH` for HTTP/WebSocket access through
+a Unix socket in a private directory. No session or checkout is involved. Migration
+cold-boots the same disk and needs fresh boot input. See `docs/sandboxes.md` in Hotbed
+for the guest protocol, lease limits, image registration and fencing requirements.
+
 ## The loop
 
 ```sh

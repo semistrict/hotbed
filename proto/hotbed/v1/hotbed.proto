@@ -13744,3 +13744,50 @@ message WorkerMergeFalsimReportsResponse {
   string summary_json = 2;
   string error = 3;
 }
+
+// Service-only HTTPS /v1/sandboxes ingress. JSON names are part of the public
+// contract. Boot and exec inputs are transient, never command or session data.
+message SandboxCreate {
+  string image = 1;
+  uint32 vcpus = 2;
+  uint32 memory_mi_b = 3;
+  string network = 4;
+  repeated uint32 ports = 5;
+  uint32 lease_seconds = 6;
+  map<string, string> env = 7;
+  bool maintenance = 8;
+}
+message SandboxBoot {
+  map<string, string> env = 1;
+  bool maintenance = 2;
+}
+message SandboxExec {
+  repeated string args = 1;
+  map<string, string> env = 2;
+  string stdin = 3;
+}
+message SandboxExecResult {
+  string stdout = 1;
+  string stderr = 2;
+  int32 exit_code = 3;
+}
+message SandboxStatus {
+  string id = 1;
+  string state = 2;
+  double expires_at = 3;
+}
+// Private worker tunnel POST. Never mount this on the worker's local API.
+// Name is a controller-generated placement ID, independent of caller IDs.
+message SandboxControl {
+  string name = 1;
+  string operation = 2;
+  SandboxCreate spec = 3;
+  int64 expires_at = 4;
+  uint64 destination = 5;
+  CellMove move = 6;
+  string peer = 7;
+}
+message SandboxReply {
+  uint32 status = 1;
+  CellMove move = 2;
+}
