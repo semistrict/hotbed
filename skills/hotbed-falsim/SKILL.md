@@ -11,11 +11,15 @@ Hotbed manages and runs `falsim` directly on bare-metal Linux workers' L0 `/dev/
 
 Use Falsim v0.9.0 or newer with matching guest kernel and initrd. The worker runs the top-level `run`, `explore`, `merge-reports` and `replay-repro` commands. Give the executable a release version such as `falsim-v0.9.0` or `v0.9.1-rc.1`, including for overrides. A commit hash alone cannot establish the runtime version.
 
-Bare-metal Linux workers (`amd64` / `arm64` with `/dev/kvm`) advertise the `falsim-l0` capability once their managed `falsim` binary, guest `vmlinux`, and `initrd` are staged under `WorkerSystemConfig`:
+Bare-metal Linux workers (`amd64` / `arm64` with `/dev/kvm`) advertise the `falsim-l0` capability once their managed `falsim` binary, guest `vmlinux`, and `initrd` are staged under `WorkerSystemConfig`. When a relocatable `system.falsimBpfToolchain` tarball (`falsim-bpf-toolchain-linux-<arch>.tar.gz`) is also staged and verified, workers advertise `falsim-ebpf-rust`, mount the toolchain read-only via `FALSIM_BPF_TOOLCHAIN_DIR` (and `FALSIM_BPF_VENDOR_DIR` when `vendor/` is present), and share a persistent read-write `FALSIM_EBPF_CACHE_DIR` across runs so `EbpfSpec::RustSource` programs compile offline and hit cache:
 
-- Ship a pinned release from `semistrict/falsim` to R2 and update cluster config:
+- Ship a pinned release (and optional relocatable BPF toolchain) from `semistrict/falsim` to R2 and update cluster config:
   ```sh
-  ./scripts/release-falsim-local.sh --tarball falsim-x86_64-linux.tar.gz --tag falsim-v0.9.0 --apply
+  ./scripts/release-falsim-local.sh --tarball falsim-x86_64-linux.tar.gz --bpf-toolchain falsim-bpf-toolchain-linux-amd64.tar.gz --tag v0.11.0 --apply
+  ```
+- Or publish/update only the managed BPF toolchain:
+  ```sh
+  ./scripts/release-falsim-local.sh --bpf-toolchain falsim-bpf-toolchain-linux-amd64.tar.gz --tag v0.11.0 --apply
   ```
 - Inspect active fleet versions and capabilities:
   ```sh

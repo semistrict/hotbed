@@ -840,3 +840,79 @@ func TestNestedKVMHeartbeatFollowsWorkerConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigSyncerSyncsManagedFalsimBPFToolchain(t *testing.T) {
+	t.Parallel()
+	if goruntime.GOOS != "linux" {
+		t.Skip("managed falsim sync runs on Linux workers")
+	}
+	tcTar := buildTestTarGz(t, []testTarEntry{
+		{name: "bin/cargo", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "bin/rustc", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "bin/bpf-linker", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "vendor/aya-ebpf/Cargo.toml", body: "[package]\n", mode: 0o644},
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tc.tar.gz" {
+			_, _ = w.Write(tcTar)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	workerDir := t.TempDir()
+	local := statedir.WorkerConfig{ClusterID: "c1", User: "ramon"}
+	artifacts := &ArtifactStore{WorkerDir: workerDir, DownloadClient: srv.Client()}
+	syncer := NewConfigSyncer(workerDir, local, nil, local, artifacts)
+	syncer.Arch = "amd64"
+	eng := &Engine{
+		cfg: EngineConfig{
+			Dir:               workerDir,
+			Store:             &fake.Store{Root: t.TempDir()},
+			Artifacts:         artifacts,
+			SystemUpgradeArch: "amd64",
+			FalsimRunner:      &fakeFalsimRunner{},
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 16 << 30},
+	}
+
+	reply := &pb.HeartbeatResponse{
+		WorkerConfig: &pb.WorkerConfig{
+			Revision: 1,
+			System: &pb.WorkerSystemConfig{
+				FalsimBpfToolchain: map[string]*pb.ManagedArtifact{
+					"amd64": {
+						Url:     srv.URL + "/tc.tar.gz",
+						Sha256:  sha256Hex(tcTar),
+						Version: "v0.11.0",
+					},
+				},
+			},
+		},
+	}
+	if restart := syncer.Reconcile(t.Context(), eng, reply); restart {
+		t.Fatal("managed BPF toolchain sync must not require worker restart")
+	}
+	if !hasCap(eng.Heartbeat("c1").GetResources().GetCapabilities(), CapFalsimEbpfRust) {
+		t.Fatalf("expected %s after config sync", CapFalsimEbpfRust)
+	}
+	if artifacts.ActivePath(artifactFalsimBPFToolchain, "amd64") == "" {
+		t.Fatal("expected persisted active BPF toolchain path after config sync")
+	}
+
+	// Clearing system.falsim_bpf_toolchain withdraws the capability and active marker.
+	clearReply := &pb.HeartbeatResponse{
+		WorkerConfig: &pb.WorkerConfig{
+			Revision: 2,
+			System:   &pb.WorkerSystemConfig{},
+		},
+	}
+	syncer.Reconcile(t.Context(), eng, clearReply)
+	if hasCap(eng.Heartbeat("c1").GetResources().GetCapabilities(), CapFalsimEbpfRust) {
+		t.Fatalf("did not expect %s after clearing config", CapFalsimEbpfRust)
+	}
+	if artifacts.ActivePath(artifactFalsimBPFToolchain, "amd64") != "" {
+		t.Fatal("expected active BPF toolchain path cleared")
+	}
+}

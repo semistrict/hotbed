@@ -39,6 +39,7 @@ const FALSIM_L0_CAPABILITY = "falsim-l0";
 const FALSIM_L0_V3_CAPABILITY = "falsim-l0-v3";
 const FALSIM_L0_V3_COMPAT_CAPABILITY = "falsim-l0-v3-compat";
 const FALSIM_MOUNT_CAPABILITY = "falsim-mounts";
+const FALSIM_EBPF_RUST_CAPABILITY = "falsim-ebpf-rust";
 const FALSIM_SNAP_READ_CAPABILITY = "falsim-snap-read";
 const FALSIM_ROOTFS_CAPABILITY = "falsim-rootfs";
 const FALSIM_ROOTFS_INCR_CAPABILITY = "falsim-rootfs-incr";
@@ -181,6 +182,46 @@ export function requiresFullV3Cpu(
 	return kind === "replay-repro";
 }
 
+/**
+ * Reports whether specJson declares any EbpfSpec::RustSource ("kind": "rust_source")
+ * entries at cluster or node level (including inside a minimized reproducer).
+ */
+export function requiresEbpfRust(specJson: string): boolean {
+	if (!specJson.trim()) return false;
+	type EbpfEntry = { kind?: unknown };
+	type NodeEntry = { ebpf?: unknown };
+	type ClusterEntry = { ebpf?: unknown; nodes?: unknown };
+	let parsed: ClusterEntry & { spec?: ClusterEntry };
+	try {
+		parsed = JSON.parse(specJson) as typeof parsed;
+	} catch {
+		return false;
+	}
+	const hasRust = (entries: unknown): boolean => {
+		if (!Array.isArray(entries)) return false;
+		return entries.some(
+			(e) =>
+				typeof e === "object" &&
+				e !== null &&
+				typeof (e as EbpfEntry).kind === "string" &&
+				((e as EbpfEntry).kind as string).trim().toLowerCase() === "rust_source",
+		);
+	};
+	const checkCluster = (c?: ClusterEntry): boolean => {
+		if (!c || typeof c !== "object") return false;
+		if (hasRust(c.ebpf)) return true;
+		if (Array.isArray(c.nodes)) {
+			for (const n of c.nodes) {
+				if (n && typeof n === "object" && hasRust((n as NodeEntry).ebpf)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	return checkCluster(parsed) || checkCluster(parsed?.spec);
+}
+
 export function aggregateProgress(shards: FalsimRun["shards"], nowMs: number): FalsimProgress {
 	let branches = 0n;
 	let passed = 0n;
@@ -307,6 +348,7 @@ export function createFalsimService(
 		allowShrink = false,
 		requireFullV3 = false,
 		requireMounts = false,
+		requireEbpfRust = false,
 	) => {
 		const targetArch = arch.trim() || "amd64";
 		const effectiveMem = memBytes > 0n ? memBytes : DEFAULT_FALSIM_SHARD_MEM_BYTES;
@@ -327,6 +369,7 @@ export function createFalsimService(
 			const caps = res.capabilities ?? [];
 			if (!caps.includes(FALSIM_L0_CAPABILITY)) return false;
 			if (requireMounts && !caps.includes(FALSIM_MOUNT_CAPABILITY)) return false;
+			if (requireEbpfRust && !caps.includes(FALSIM_EBPF_RUST_CAPABILITY)) return false;
 			if (requireSnapRead && !caps.includes(FALSIM_SNAP_READ_CAPABILITY)) return false;
 			if (
 				requireFullV3 &&
@@ -348,6 +391,7 @@ export function createFalsimService(
 		if (capable.length === 0) {
 			const neededParts = [FALSIM_L0_CAPABILITY];
 			if (requireMounts) neededParts.push(FALSIM_MOUNT_CAPABILITY);
+			if (requireEbpfRust) neededParts.push(FALSIM_EBPF_RUST_CAPABILITY);
 			if (requireSnapRead) neededParts.push(FALSIM_SNAP_READ_CAPABILITY);
 			if (requireFullV3) neededParts.push(`${FALSIM_L0_V3_CAPABILITY} (full x86-64-v3 with ERMS)`);
 			const needed = neededParts.join(" + ");
@@ -359,9 +403,11 @@ export function createFalsimService(
 			).withSuggestion(
 				requireFullV3
 					? "this x86-64-v3 run/repro needs a host CPU with ERMS + PREFETCHW (e.g. ubu1); replay on a falsim-l0-v3 node or re-record with --cpu v3-compat"
-					: requireSnapRead
-						? "ensure managed falsim artifacts are staged and cladefsd supports Cladefsd.ReadVersion (`hotbed system upgrade`)"
-						: "configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`",
+					: requireEbpfRust
+						? "configure system.falsim_bpf_toolchain via `hotbed config set` and run `hotbed system upgrade`"
+						: requireSnapRead
+							? "ensure managed falsim artifacts are staged and cladefsd supports Cladefsd.ReadVersion (`hotbed system upgrade`)"
+							: "configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`",
 			);
 		}
 		const eligible = capable.filter((n) => !n.hb?.admission?.holding);
@@ -1175,6 +1221,7 @@ export function createFalsimService(
 			}
 
 			const requireFullV3 = requiresFullV3Cpu(kind, arch, req.specJson, req.optionsJson);
+			const requireEbpfRust = requiresEbpfRust(req.specJson);
 			const {
 				targets,
 				pool: placementPool,
@@ -1188,6 +1235,7 @@ export function createFalsimService(
 				kind === "explore" && requestedShards > 1,
 				requireFullV3,
 				mounts.size > 0,
+				requireEbpfRust,
 			);
 			const shards = targets.length;
 			const runId = randomId("fsim");

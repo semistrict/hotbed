@@ -67,6 +67,9 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 				}
 			}
 		}
+		if e.falsimEbpfRustReadyLocked() && !slices.Contains(h.Resources.Capabilities, CapFalsimEbpfRust) {
+			h.Resources.Capabilities = append(h.Resources.Capabilities, CapFalsimEbpfRust)
+		}
 	}
 	if h.Resources != nil && e.falsimRootfsReadyLocked() {
 		if !slices.Contains(h.Resources.Capabilities, CapFalsimRootfs) {

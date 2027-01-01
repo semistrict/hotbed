@@ -1,7 +1,9 @@
 package worker
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,8 +16,10 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1187,5 +1191,386 @@ func TestFalsimBridgeCommitDelegatesOffNonL0AndTightMemoryHosts(t *testing.T) {
 	}
 	if tightL0Eng.shouldBuildBridgeRootfsLocally("", "", "") {
 		t.Fatal("expected shouldBuildBridgeRootfsLocally=false when host lacks helper VM memory headroom")
+	}
+}
+
+type testTarEntry struct {
+	name     string
+	typeflag byte
+	body     string
+	linkname string
+	mode     int64
+}
+
+func buildTestTarGz(t *testing.T, entries []testTarEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for _, ent := range entries {
+		mode := ent.mode
+		if mode == 0 {
+			if ent.typeflag == tar.TypeDir {
+				mode = 0o755
+			} else {
+				mode = 0o644
+			}
+		}
+		tf := ent.typeflag
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		hdr := &tar.Header{
+			Name:     ent.name,
+			Typeflag: tf,
+			Mode:     mode,
+			Linkname: ent.linkname,
+			Size:     int64(len(ent.body)),
+		}
+		if tf != tar.TypeReg {
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if tf == tar.TypeReg && len(ent.body) > 0 {
+			if _, err := tw.Write([]byte(ent.body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestArtifactStoreEnsureFalsimBPFToolchain(t *testing.T) {
+	t.Parallel()
+
+	goodTar := buildTestTarGz(t, []testTarEntry{
+		{name: "falsim-bpf-toolchain-linux-amd64/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "falsim-bpf-toolchain-linux-amd64/bin/cargo", body: "#!/bin/sh\n", mode: 0o700},
+		{name: "falsim-bpf-toolchain-linux-amd64/bin/rustc", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "falsim-bpf-toolchain-linux-amd64/bin/bpf-linker", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "falsim-bpf-toolchain-linux-amd64/lib/libLLVM.so", body: "elf", mode: 0o644},
+		{name: "falsim-bpf-toolchain-linux-amd64/lib/libLLVM-alias.so", typeflag: tar.TypeSymlink, linkname: "libLLVM.so"},
+		{name: "falsim-bpf-toolchain-linux-amd64/vendor/aya-ebpf/Cargo.toml", body: "[package]\nname = \"aya-ebpf\"\n", mode: 0o644},
+	})
+	missingLinkerTar := buildTestTarGz(t, []testTarEntry{
+		{name: "bin/cargo", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "bin/rustc", body: "#!/bin/sh\n", mode: 0o755},
+	})
+	escapeSymlinkTar := buildTestTarGz(t, []testTarEntry{
+		{name: "bin/cargo", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "bin/rustc", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "bin/bpf-linker", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "lib/escape", typeflag: tar.TypeSymlink, linkname: "../../../etc/passwd"},
+	})
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/good.tar.gz":
+			_, _ = w.Write(goodTar)
+		case "/missing-linker.tar.gz":
+			_, _ = w.Write(missingLinkerTar)
+		case "/escape.tar.gz":
+			_, _ = w.Write(escapeSymlinkTar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	store := &ArtifactStore{
+		WorkerDir:      t.TempDir(),
+		DownloadClient: srv.Client(),
+	}
+
+	goodArt := &pb.ManagedArtifact{
+		Url:     srv.URL + "/good.tar.gz",
+		Sha256:  sha256Hex(goodTar),
+		Version: "v0.11.0",
+	}
+	dir1, err := store.EnsureFalsimBPFToolchain(t.Context(), "amd64", goodArt)
+	if err != nil {
+		t.Fatalf("EnsureFalsimBPFToolchain(good): %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("download hits = %d, want 1", hits.Load())
+	}
+	if !isValidFalsimBPFToolchainDir(dir1) {
+		t.Fatalf("expected valid extracted toolchain dir at %s", dir1)
+	}
+	// Verify 0700 cargo inside tarball was normalized to world-readable/executable for L0 user.
+	fi, err := os.Stat(filepath.Join(dir1, "bin", "cargo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm()&0o555 != 0o555 {
+		t.Fatalf("bin/cargo mode = %04o, want readable/executable by non-root L0 user", fi.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(dir1, "vendor", "aya-ebpf", "Cargo.toml")); err != nil {
+		t.Fatalf("expected stripped top-level dir with vendor/aya-ebpf/Cargo.toml: %v", err)
+	}
+
+	// Second Ensure must hit cache with zero downloads.
+	dir2, err := store.EnsureFalsimBPFToolchain(t.Context(), "amd64", goodArt)
+	if err != nil || dir2 != dir1 {
+		t.Fatalf("second Ensure = (%q, %v), want (%q, nil)", dir2, err, dir1)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("download hits after cache hit = %d, want 1", hits.Load())
+	}
+
+	// Reject SHA-256 mismatch, missing required binary, and escaping symlink.
+	if _, err := store.EnsureFalsimBPFToolchain(t.Context(), "amd64", &pb.ManagedArtifact{
+		Url:    srv.URL + "/good.tar.gz",
+		Sha256: strings.Repeat("0", 64),
+	}); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch error, got %v", err)
+	}
+	if _, err := store.EnsureFalsimBPFToolchain(t.Context(), "amd64", &pb.ManagedArtifact{
+		Url:    srv.URL + "/missing-linker.tar.gz",
+		Sha256: sha256Hex(missingLinkerTar),
+	}); err == nil || !strings.Contains(err.Error(), "bpf-linker") {
+		t.Fatalf("expected missing bpf-linker error, got %v", err)
+	}
+	if _, err := store.EnsureFalsimBPFToolchain(t.Context(), "amd64", &pb.ManagedArtifact{
+		Url:    srv.URL + "/escape.tar.gz",
+		Sha256: sha256Hex(escapeSymlinkTar),
+	}); err == nil || !strings.Contains(err.Error(), "escapes root") {
+		t.Fatalf("expected symlink escape error, got %v", err)
+	}
+}
+
+func makeFakeBPFToolchainDir(t *testing.T, withVendor bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"cargo", "rustc", "bpf-linker"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if withVendor {
+		if err := os.MkdirAll(filepath.Join(dir, "vendor"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestWorkerFalsimBPFToolchainEnvSystemdAndCapability(t *testing.T) {
+	t.Parallel()
+
+	workerDir := t.TempDir()
+	var gotSpec FalsimRunSpec
+	runner := &fakeFalsimRunner{
+		runFunc: func(_ context.Context, spec FalsimRunSpec) error {
+			gotSpec = spec
+			// Simulate falsim writing a compiled object into FALSIM_EBPF_CACHE_DIR.
+			var cacheDir string
+			for _, kv := range spec.Env {
+				if v, ok := strings.CutPrefix(kv, "FALSIM_EBPF_CACHE_DIR="); ok {
+					cacheDir = v
+				}
+			}
+			if cacheDir == "" {
+				return errors.New("missing FALSIM_EBPF_CACHE_DIR")
+			}
+			if err := os.MkdirAll(filepath.Join(cacheDir, "objects"), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(cacheDir, "objects", "abc.bpf.o"), []byte("ELF"), 0o644); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(spec.RunDir, "out", "report.json"), []byte(`{"verdict":"pass","total_branches":1,"passed":1,"failed":0}`), 0o644)
+		},
+	}
+
+	eng := &Engine{
+		cfg: EngineConfig{
+			Dir:          workerDir,
+			Host:         "ubu1",
+			Store:        &fake.Store{Root: t.TempDir()},
+			FalsimRunner: runner,
+		},
+		resources: &pb.Resources{Arch: "amd64", MemoryBytes: 16 << 30},
+	}
+
+	// Without managed BPF toolchain: falsim-l0 is advertised, falsim-ebpf-rust is NOT.
+	hb0 := eng.Heartbeat("cl-1")
+	if !hasCap(hb0.GetResources().GetCapabilities(), CapFalsimL0) {
+		t.Fatalf("expected %s in heartbeat, got %v", CapFalsimL0, hb0.GetResources().GetCapabilities())
+	}
+	if hasCap(hb0.GetResources().GetCapabilities(), CapFalsimEbpfRust) {
+		t.Fatalf("did not expect %s without staged BPF toolchain, got %v", CapFalsimEbpfRust, hb0.GetResources().GetCapabilities())
+	}
+
+	// Stage BPF toolchain with vendor/: capability flips on, env & systemd paths wire cleanly.
+	tcWithVendor := makeFakeBPFToolchainDir(t, true)
+	eng.setManagedFalsimBPFToolchain(tcWithVendor)
+	hb1 := eng.Heartbeat("cl-1")
+	if !hasCap(hb1.GetResources().GetCapabilities(), CapFalsimEbpfRust) {
+		t.Fatalf("expected %s in heartbeat once toolchain is staged, got %v", CapFalsimEbpfRust, hb1.GetResources().GetCapabilities())
+	}
+
+	runShard := func(runID string) {
+		t.Helper()
+		if _, err := eng.StartWorkerFalsimShard(t.Context(), &pb.WorkerStartFalsimShardRequest{
+			RunId:    runID,
+			Kind:     "explore",
+			SpecJson: `{"name":"ebpf-rust","ebpf":[{"kind":"rust_source","source":"// fake"}],"nodes":[]}`,
+		}); err != nil {
+			t.Fatalf("StartWorkerFalsimShard(%s): %v", runID, err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			cur, err := eng.GetWorkerFalsimShard(t.Context(), &pb.WorkerGetFalsimShardRequest{RunId: runID, ShardIndex: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cur.GetState() == "completed" {
+				return
+			}
+			if cur.GetState() == "failed" {
+				t.Fatalf("shard %s failed: %s", runID, cur.GetError())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for shard %s", runID)
+	}
+
+	runShard("fsim-bpf-1")
+
+	wantCacheDir := filepath.Join(workerDir, "falsim-ebpf-cache")
+	wantVendorDir := filepath.Join(tcWithVendor, "vendor")
+	if !slices.Contains(gotSpec.Env, "FALSIM_BPF_TOOLCHAIN_DIR="+tcWithVendor) {
+		t.Fatalf("missing FALSIM_BPF_TOOLCHAIN_DIR in env: %v", gotSpec.Env)
+	}
+	if !slices.Contains(gotSpec.Env, "FALSIM_BPF_VENDOR_DIR="+wantVendorDir) {
+		t.Fatalf("missing FALSIM_BPF_VENDOR_DIR in env: %v", gotSpec.Env)
+	}
+	if !slices.Contains(gotSpec.Env, "FALSIM_EBPF_CACHE_DIR="+wantCacheDir) {
+		t.Fatalf("missing FALSIM_EBPF_CACHE_DIR in env: %v", gotSpec.Env)
+	}
+	if !slices.Contains(gotSpec.ExtraROPaths, tcWithVendor) {
+		t.Fatalf("missing toolchain dir in ExtraROPaths: %v", gotSpec.ExtraROPaths)
+	}
+	if !slices.Contains(gotSpec.ExtraRWPaths, wantCacheDir) {
+		t.Fatalf("missing ebpf cache dir in ExtraRWPaths: %v", gotSpec.ExtraRWPaths)
+	}
+
+	sdArgs := systemdFalsimArgs(gotSpec)
+	for _, want := range []string{
+		"--property=ReadOnlyPaths=" + tcWithVendor,
+		"--property=ReadWritePaths=" + wantCacheDir,
+		"--setenv=FALSIM_BPF_TOOLCHAIN_DIR=" + tcWithVendor,
+		"--setenv=FALSIM_BPF_VENDOR_DIR=" + wantVendorDir,
+		"--setenv=FALSIM_EBPF_CACHE_DIR=" + wantCacheDir,
+	} {
+		if !slices.Contains(sdArgs, want) {
+			t.Fatalf("systemdFalsimArgs missing %q; args=%v", want, sdArgs)
+		}
+	}
+
+	// Verify compiled eBPF object persists across runDir teardown.
+	if _, err := os.Stat(filepath.Join(wantCacheDir, "objects", "abc.bpf.o")); err != nil {
+		t.Fatalf("expected persistent eBPF cache object to survive shard cleanup: %v", err)
+	}
+
+	// Toolchain without vendor/ must omit FALSIM_BPF_VENDOR_DIR.
+	tcNoVendor := makeFakeBPFToolchainDir(t, false)
+	eng.setManagedFalsimBPFToolchain(tcNoVendor)
+	runShard("fsim-bpf-2")
+	if !slices.Contains(gotSpec.Env, "FALSIM_BPF_TOOLCHAIN_DIR="+tcNoVendor) {
+		t.Fatalf("missing FALSIM_BPF_TOOLCHAIN_DIR without vendor: %v", gotSpec.Env)
+	}
+	for _, kv := range gotSpec.Env {
+		if strings.HasPrefix(kv, "FALSIM_BPF_VENDOR_DIR=") {
+			t.Fatalf("unexpected FALSIM_BPF_VENDOR_DIR when vendor/ absent: %s", kv)
+		}
+	}
+
+	// Clearing toolchain withdraws falsim-ebpf-rust capability.
+	eng.clearManagedFalsimBPFToolchain()
+	if hasCap(eng.Heartbeat("cl-1").GetResources().GetCapabilities(), CapFalsimEbpfRust) {
+		t.Fatal("expected falsim-ebpf-rust omitted after clearing BPF toolchain")
+	}
+}
+
+func TestFalsimRequestRequiresEbpfRust(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		spec string
+		want bool
+	}{
+		{name: "empty", spec: "", want: false},
+		{name: "plain", spec: `{"nodes":[{"name":"n1"}]}`, want: false},
+		{name: "declarative-program", spec: `{"ebpf":[{"kind":"program","hooks":[]}]}`, want: false},
+		{name: "cluster-rust-source", spec: `{"ebpf":[{"kind":"rust_source","source":"fn a(){}"}]}`, want: true},
+		{name: "node-rust-source", spec: `{"nodes":[{"name":"n1","ebpf":[{"kind":"rust_source","source":"fn a(){}"}]}]}`, want: true},
+		{name: "repro-nested-rust-source", spec: `{"spec":{"nodes":[{"name":"n1","ebpf":[{"kind":"rust_source","source":"fn a(){}"}]}]}}`, want: true},
+	}
+	for _, tc := range cases {
+		if got := falsimRequestRequiresEbpfRust(tc.spec); got != tc.want {
+			t.Errorf("%s: falsimRequestRequiresEbpfRust = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestPruneFalsimEbpfCache(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Now()
+	for _, sub := range []string{"objects", "sources", "target"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldObj := filepath.Join(dir, "objects", "old.bpf.o")
+	newObj := filepath.Join(dir, "objects", "new.bpf.o")
+	tmpObj := filepath.Join(dir, "objects", "stale.tmp.123")
+	targetFile := filepath.Join(dir, "target", "libcore.rlib")
+
+	for _, f := range []struct {
+		path string
+		size int
+		age  time.Duration
+	}{
+		{oldObj, 4000, 3 * time.Hour},
+		{newObj, 4000, 1 * time.Minute},
+		{tmpObj, 2000, 1 * time.Minute},
+		{targetFile, 2000, 5 * time.Hour},
+	} {
+		if err := os.WriteFile(f.path, bytes.Repeat([]byte("a"), f.size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-f.age)
+		_ = os.Chtimes(f.path, ts, ts)
+	}
+
+	// Budget 7000 bytes: target (2000) + newObj (4000) = 6000 <= 7000.
+	// Must remove tmpObj and oldObj while keeping newObj and target/.
+	pruneFalsimEbpfCache(dir, 7000)
+	for _, gone := range []string{tmpObj, oldObj} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s pruned", filepath.Base(gone))
+		}
+	}
+	for _, kept := range []string{newObj, targetFile} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s kept: %v", filepath.Base(kept), err)
+		}
 	}
 }

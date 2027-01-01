@@ -131,6 +131,9 @@ export function validateWorkerConfig(cfg: WorkerConfig, scope = ""): void {
 		for (const [arch, art] of Object.entries(sys.falsimInitrd)) {
 			validateArtifact("system.falsim_initrd", arch, art);
 		}
+		for (const [arch, art] of Object.entries(sys.falsimBpfToolchain)) {
+			validateArtifact("system.falsim_bpf_toolchain", arch, art);
+		}
 		if (sys.cladefsdBin && !sys.cladefsdBin.startsWith("/")) {
 			throw hotbedError(
 				ErrorCode.InvalidArgs,
@@ -282,6 +285,7 @@ export function mergeWorkerSystemConfig(
 	out.falsim = normalizeArtifactMap(out.falsim, patch.falsim);
 	out.falsimKernel = normalizeArtifactMap(out.falsimKernel, patch.falsimKernel);
 	out.falsimInitrd = normalizeArtifactMap(out.falsimInitrd, patch.falsimInitrd);
+	out.falsimBpfToolchain = normalizeArtifactMap(out.falsimBpfToolchain, patch.falsimBpfToolchain);
 	return out;
 }
 
