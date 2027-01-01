@@ -1,3 +1,4 @@
+import { snapshotInputs } from "../falsim-spec.ts";
 import { create } from "@bufbuild/protobuf";
 import { createContextValues, type HandlerContext } from "@connectrpc/connect";
 import { describe, expect, it } from "vitest";
@@ -27,7 +28,6 @@ import {
 	aggregateProgress,
 	createFalsimService,
 	diffManifests,
-	extractSnapshotRefs,
 	requiresFullV3Cpu,
 } from "./falsim.ts";
 import { mergeWorkerConfig, validateWorkerConfig } from "../worker-config.ts";
@@ -75,7 +75,7 @@ describe("falsim controller helpers", () => {
 				{ name: "local", root: "/tmp/local.erofs" },
 			],
 		});
-		expect(extractSnapshotRefs(spec)).toEqual([
+		expect(snapshotInputs(spec).refs).toEqual([
 			"cladefs-snap://fsnap-abc",
 			"cladefs-snap://fsnap-def",
 		]);
@@ -87,10 +87,38 @@ describe("falsim controller helpers", () => {
 				nodes: [{ name: "n1", root: "cladefs-snap://fsnap-repro", root_hash: "deadbeef" }],
 			},
 		});
-		expect(extractSnapshotRefs(repro)).toEqual(["cladefs-snap://fsnap-repro"]);
-		expect(() => extractSnapshotRefs("{not-json")).toThrow(/invalid spec_json/);
+		expect(snapshotInputs(repro).refs).toEqual(["cladefs-snap://fsnap-repro"]);
+		expect(() => snapshotInputs("{not-json")).toThrow(/invalid spec_json/);
 	});
 
+	it("uses the same pinned mount cells for placement and retention", () => {
+		const ref = "cladefs-snap://fsnap-input";
+		const nodes = [
+			{
+				mounts: [{ source: ref, read_only: true }, { source: ref + "/bin/tool" }],
+				disk_image: ref + "/disk.raw",
+			},
+			{ root: "cladefs-snap://fsnap-base", mounts: [{ source: ref }] },
+		];
+		for (const input of [{ nodes }, { spec: { nodes } }]) {
+			expect(snapshotInputs(JSON.stringify(input)).refs).toEqual([
+				"cladefs-snap://fsnap-base",
+				ref,
+			]);
+		}
+		for (const source of [
+			"/host",
+			"relative",
+			ref + "/../x",
+			ref + "//file",
+			ref + "/./x",
+			"cladefs-snap://latest",
+		]) {
+			expect(() => snapshotInputs(JSON.stringify({ nodes: [{ mounts: [{ source }] }] }))).toThrow(
+				/mount source/,
+			);
+		}
+	});
 	it("aggregates multi-shard progress cleanly", () => {
 		const agg = aggregateProgress(
 			[
@@ -764,6 +792,16 @@ describe("falsim controller helpers", () => {
 					meta: { get: () => null },
 					fleet: { list: () => fleetNodes },
 					falsim: {
+						getRootfs: (ref: string) => ({
+							imageFormat: "mount-tar",
+							snapshot: create(FalsimRootfsSnapshotSchema, {
+								project: ref.endsWith("-foreign") ? "other" : "cladefs",
+								rootRef: ref,
+								rootHash: "a".repeat(64),
+								sizeBytes: 1024n,
+								cell: { cell: 2n, version: 1n },
+							}),
+						}),
 						createRun: (input: {
 							id: string;
 							shardsRequested: number;
@@ -818,6 +856,27 @@ describe("falsim controller helpers", () => {
 			"falsim-l0-v3",
 			"falsim-snap-read",
 		]);
+
+		// Neither ordinary runs nor nested reproducers may reach a pre-mount
+		// worker, even when it has the most free memory.
+		const upgraded = makeNode("n-mounts", "new", 18n, [
+			"falsim-l0",
+			"falsim-snap-read",
+			"falsim-mounts",
+		]);
+		const mountSpec = {
+			nodes: [{ mounts: [{ source: "cladefs-snap://fsnap-app/tool", target: "/tool" }] }],
+		};
+		for (const kind of ["run", "explore", "replay-repro"]) {
+			const spec = JSON.stringify(
+				kind === "replay-repro" ? { cpu: "v3-compat", spec: mountSpec } : mountSpec,
+			);
+			expect(await runOn([vultrCompat, upgraded], kind, spec)).toEqual(["n-mounts"]);
+			await expect(runOn([vultrCompat], kind, spec)).rejects.toThrow(/falsim-mounts/);
+			await expect(
+				runOn([upgraded], kind, spec.replace("fsnap-app", "fsnap-foreign")),
+			).rejects.toThrow(/project/);
+		}
 
 		// 1. replay-repro with cpu="v3" routes to ubu1 (ERMS) despite vultr having 9x more RAM.
 		expect(

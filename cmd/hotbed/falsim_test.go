@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/fake"
+	"github.com/semistrict/hotbed/internal/falsimmount"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/nbd"
 	"github.com/semistrict/hotbed/internal/worker"
@@ -59,14 +61,14 @@ func (r *cliFakeVersionReader) ReadVersion(_ context.Context, tenant, cell, vers
 }
 
 type cliFakeFalsimRunner struct {
-	mu           sync.Mutex
-	calls        []worker.FalsimRunSpec
-	blockCh      chan struct{}
-	nbdVerified     atomic.Int32
-	reproVerified   atomic.Int32
-	mergeCount      atomic.Int32
-	expectedHead    []byte
-	failSingleRun   atomic.Bool
+	mu            sync.Mutex
+	calls         []worker.FalsimRunSpec
+	blockCh       chan struct{}
+	nbdVerified   atomic.Int32
+	reproVerified atomic.Int32
+	mergeCount    atomic.Int32
+	expectedHead  []byte
+	failSingleRun atomic.Bool
 }
 
 func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec) error {
@@ -82,8 +84,8 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 		}
 	}
 
-	// Merge mode: falsim cluster merge-reports <shard1> <shard2> ... -o <out>
-	if slices.Contains(spec.Argv, "merge-reports") {
+	// Merge mode: falsim merge-reports <shard1> <shard2> ... -o <out>
+	if len(spec.Argv) > 0 && spec.Argv[0] == "merge-reports" {
 		f.mergeCount.Add(1)
 		outPath := flagVal(spec.Argv, "-o")
 		htmlPath := flagVal(spec.Argv, "--report-html")
@@ -112,9 +114,9 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 		return nil
 	}
 
-	// Replay minimized reproducer: falsim cluster replay-repro <repro.json> --json (#8128)
-	if len(spec.Argv) >= 3 && spec.Argv[0] == "cluster" && spec.Argv[1] == "replay-repro" {
-		rawRepro, err := os.ReadFile(spec.Argv[2])
+	// Replay minimized reproducer: falsim replay-repro <repro.json> --json (#8128)
+	if len(spec.Argv) >= 2 && spec.Argv[0] == "replay-repro" {
+		rawRepro, err := os.ReadFile(spec.Argv[1])
 		if err != nil {
 			return err
 		}
@@ -122,6 +124,11 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 			Lineage []any `json:"lineage"`
 			Spec    struct {
 				Nodes []struct {
+					Mounts []struct {
+						Source   string
+						Target   string
+						ReadOnly bool `json:"read_only"`
+					}
 					Name     string `json:"name"`
 					Root     string `json:"root"`
 					RootHash string `json:"root_hash"`
@@ -135,6 +142,12 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 			return fmt.Errorf("reproducer lineage was dropped")
 		}
 		for _, n := range parsed.Spec.Nodes {
+			if len(n.Mounts) != 1 || n.Mounts[0].Target != "/app" || !n.Mounts[0].ReadOnly {
+				return fmt.Errorf("lost source mount on replay: %+v", n)
+			}
+			if b, err := os.ReadFile(filepath.Join(n.Mounts[0].Source, "tool")); err != nil || string(b) != "version 1" {
+				return fmt.Errorf("replay input: %q, %v", b, err)
+			}
 			if !strings.HasPrefix(n.Root, "nbd+unix://") {
 				return fmt.Errorf("repro node root not rewritten to fresh nbd+unix:// socket: %q", n.Root)
 			}
@@ -164,8 +177,8 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 		return nil
 	}
 
-	// Single cluster run: falsim cluster run <spec> --json
-	if len(spec.Argv) >= 3 && spec.Argv[0] == "cluster" && spec.Argv[1] == "run" {
+	// Single cluster run: falsim run <spec> --json
+	if len(spec.Argv) >= 2 && spec.Argv[0] == "run" {
 		if f.failSingleRun.Load() {
 			b := []byte(`{"verdict":{"state":"failed","reasons":["node n1 panicked"]},"seed":42,"schedule":7,"virtual_ms":1200}`)
 			if spec.StdoutPath != "" {
@@ -182,13 +195,14 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 
 	// Explore mode: verify rewritten spec's nbd+unix:// root actually serves
 	// the immutable CladeFS snapshot bytes read-only over Unix socket!
-	var firstNBDURI, firstRootHash string
+	var mountedSpec json.RawMessage
 	specIdx := slices.Index(spec.Argv, "explore")
 	if specIdx >= 0 && specIdx+1 < len(spec.Argv) {
 		rawSpec, err := os.ReadFile(spec.Argv[specIdx+1])
 		if err != nil {
 			return err
 		}
+		mountedSpec = rawSpec
 		var parsed struct {
 			Nodes []struct {
 				Name     string `json:"name"`
@@ -201,10 +215,6 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 		}
 		for _, n := range parsed.Nodes {
 			if strings.HasPrefix(n.Root, "nbd+unix://") {
-				if firstNBDURI == "" {
-					firstNBDURI = n.Root
-					firstRootHash = n.RootHash
-				}
 				sock := strings.TrimPrefix(n.Root, "nbd+unix://")
 				cl, err := nbd.DialUnix(ctx, sock, "")
 				if err != nil {
@@ -247,13 +257,8 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 			"events":  []any{},
 			"lineage": []any{map[string]any{"seed": 1, "step": 0}},
 		}
-		if firstNBDURI != "" {
-			reproDoc["spec"] = map[string]any{
-				"name": "cladefs-test",
-				"nodes": []any{
-					map[string]any{"name": "n1", "root": firstNBDURI, "root_hash": firstRootHash},
-				},
-			}
+		if len(mountedSpec) > 0 {
+			reproDoc["spec"] = mountedSpec
 		}
 		rb, _ := json.Marshal(reproDoc)
 		_ = os.WriteFile(rep, rb, 0o600)
@@ -292,11 +297,19 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 		if len(req.GetTarData()) > 0 {
 			copy(img[64:], req.GetTarData()[:min(len(req.GetTarData()), len(img)-64)])
 		}
+		if req.GetRawImageFormat() == "mount-tar" {
+			img = append(slices.Clone(req.GetTarData()), make([]byte, 4096)...)
+		}
 		vr.put(7, cellID, 1, img)
-		return &pb.FalsimRootfsSnapshot{
+		snapshot := &pb.FalsimRootfsSnapshot{
 			Cell:      &pb.CladefsCell{Tenant: 7, Cell: cellID, Version: 1},
 			SizeBytes: int64(len(img)),
-		}, nil
+		}
+		if req.GetRawImageFormat() == "mount-tar" {
+			snapshot.SizeBytes = int64(len(req.GetTarData()))
+			snapshot.RootHash = fmt.Sprintf("%x", sha256.Sum256(req.GetTarData()))
+		}
+		return snapshot, nil
 	}
 
 	c := newFleetWith(t, 2, clusterOpts{
@@ -392,12 +405,43 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 		t.Fatalf("expected raw snapshot %s deleted", rawSnap.GetId())
 	}
 
+	inputs := t.TempDir()
+	tool := filepath.Join(inputs, "tool")
+	if err := os.WriteFile(tool, []byte("version 1"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var app, hit, changed pb.FalsimRootfsSnapshot
+	baseCalls := commitCalls.Load()
+	c.ok(&app, "falsim", "mount", "-p", "test", "--dir", inputs)
+	archive := filepath.Join(t.TempDir(), "inputs.tar")
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := falsimmount.Pack(inputs, f); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.ok(&hit, "falsim", "mount", "-p", "test", "--tar", archive)
+	if app.GetId() == "" || hit.GetId() != app.GetId() || commitCalls.Load() != baseCalls+1 {
+		t.Fatal("identical inputs were not cached")
+	}
+	if err := os.WriteFile(tool, []byte("version 2"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	c.ok(&changed, "falsim", "mount", "-p", "test", "--dir", inputs)
+	if changed.GetRootHash() == app.GetRootHash() || commitCalls.Load() != baseCalls+2 {
+		t.Fatal("binary change must create exactly one independent snapshot")
+	}
+
 	// 2. Single-shard L0 explore backed by cladefs-snap:// + R2 artifact download.
 	specPath := filepath.Join(t.TempDir(), "spec.json")
 	specDoc := map[string]any{
 		"name": "cladefs-smoke",
 		"nodes": []map[string]any{
-			{"name": "n1", "root": "cladefs-snap://latest"},
+			{"name": "n1", "root": "cladefs-snap://latest", "mounts": []map[string]any{{"source": app.GetRootRef(), "target": "/app", "read_only": true}}},
 		},
 	}
 	specBytes, _ := json.Marshal(specDoc)
@@ -434,7 +478,7 @@ func TestFalsimCLIAndMultiNodeEndToEnd(t *testing.T) {
 	if b, err := os.ReadFile(htmlOut); err != nil || !strings.Contains(string(b), "report-html") {
 		t.Fatalf("downloaded report.html invalid: err=%v body=%q", err, string(b))
 	}
-	if b, err := os.ReadFile(reproOut); err != nil || !strings.Contains(string(b), "cladefs-snap://") || strings.Contains(string(b), "nbd+unix://") {
+	if b, err := os.ReadFile(reproOut); err != nil || !strings.Contains(string(b), app.GetRootRef()) || strings.Contains(string(b), "nbd+unix://") {
 		t.Fatalf("downloaded repro.json must contain immutable cladefs-snap:// ref (no ephemeral nbd+unix://): err=%v body=%q", err, string(b))
 	}
 

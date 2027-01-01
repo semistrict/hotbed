@@ -397,6 +397,7 @@ type Engine struct {
 	falsimCPUFullV3      bool
 	falsimCPUErr         error
 	falsimNBDCache       *nbd.SharedCache
+	falsimMountMu        sync.Mutex
 	falsimWarmMu         sync.RWMutex
 	// resumed is the base builds the last restart left running, which
 	// NewEngine carries on once the engine is up.
