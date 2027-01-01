@@ -9,11 +9,13 @@ Hotbed manages and runs `falsim` directly on bare-metal Linux workers' L0 `/dev/
 
 ## Managed L0 `falsim` component
 
+Use Falsim v0.9.0 or newer with matching guest kernel and initrd. The worker runs the top-level `run`, `explore`, `merge-reports` and `replay-repro` commands. Give the executable a release version such as `falsim-v0.9.0` or `v0.9.1-rc.1`, including for overrides. A commit hash alone cannot establish the runtime version.
+
 Bare-metal Linux workers (`amd64` / `arm64` with `/dev/kvm`) advertise the `falsim-l0` capability once their managed `falsim` binary, guest `vmlinux`, and `initrd` are staged under `WorkerSystemConfig`:
 
 - Ship a pinned release from `semistrict/falsim` to R2 and update cluster config:
   ```sh
-  ./scripts/release-falsim-local.sh <tag-or-dir>
+  ./scripts/release-falsim-local.sh --tarball falsim-x86_64-linux.tar.gz --tag falsim-v0.9.0 --apply
   ```
 - Inspect active fleet versions and capabilities:
   ```sh
@@ -26,9 +28,9 @@ Bare-metal Linux workers (`amd64` / `arm64` with `/dev/kvm`) advertise the `fals
 - Test an unreleased `semistrict/falsim` build without touching cluster config using per-run overrides:
   ```sh
   hotbed falsim explore --spec spec.json \
-    --falsim-override "v0.0.0-pr,https://.../falsim,SHA256" \
-    --kernel-override "v0.0.0-pr,https://.../vmlinux,SHA256" \
-    --initrd-override "v0.0.0-pr,https://.../initrd,SHA256"
+    --falsim-override "v0.9.1-rc.1,https://.../falsim,SHA256" \
+    --kernel-override "v0.9.1-rc.1,https://.../vmlinux,SHA256" \
+    --initrd-override "v0.9.1-rc.1,https://.../initrd,SHA256"
   ```
 
 ## Immutable CladeFS snapshot rootfs
@@ -48,7 +50,30 @@ hotbed falsim rootfs show -p cladefs cladefs-falsim-base
 hotbed falsim rootfs rm fsnap-<id>
 ```
 
-Reference snapshots in `ClusterSpecFile` node specs as `"root": "cladefs-snap://<id>"`. On L0 workers, Hotbed exposes the immutable CladeFS version read-only over a per-run Unix NBD socket (`nbd+unix://...`) backed by `cladefsd.ReadVersion` with a 64 KiB LRU singleflight cache — zero host FUSE mounts and lazy R2 extent paging.
+Reference snapshots in `ClusterSpecFile` node specs as `"root": "cladefs-snap://<id>"`. On L0 workers, Hotbed exposes the immutable CladeFS version read-only over a per-run Unix NBD socket (`nbd+unix://...`) backed by `cladefsd.ReadVersion` with a 256 KiB LRU singleflight cache — zero host FUSE mounts and lazy R2 extent paging.
+
+## Mounting runtime inputs separately from the OS
+
+Publish one portable tree (an application, test executable, runfiles, scripts, fixtures or disk images). The CLI accepts a directory or a prepared uncompressed tar. Use the same project for publication and runs.
+
+```sh
+app=$(hotbed falsim mount -p demo --dir ./runtime --json | jq -er .data.rootRef)
+# Or use hotbed falsim mount -p demo --tar runtime.tar --json
+jq --arg app "$app" '.nodes |= map(if .name=="driver" then
+  .mounts = [{source:$app, target:"/app", read_only:true},
+             {source:($app+"/fixtures/state"), target:"/state", read_only:false}]
+  | .command = ["/app/probe"] else . end)' base.json > spec.json
+hotbed falsim run -p demo --spec spec.json --seed 42
+hotbed falsim explore -p demo --spec spec.json --branches 4 --repro-out repro.json
+# On a discovered failure, keep both snapshots and replay the exported reproducer.
+hotbed falsim replay-repro -p demo --spec repro.json
+```
+
+- A source is `cladefs-snap://fsnap-ID` for the whole tree or that URI followed by `/relative/path` to a regular file or directory. Mount targets must be absolute and non-overlapping. Set `read_only:true` explicitly for application inputs. Falsim defaults an omitted flag to writable.
+- The uploaded source stays immutable. Falsim owns the private VirtioFS edits, branch checkpoints and restart behavior. Selecting one source on two nodes reuses the inputs. It does not create a shared writable volume. For crash-persistent storage use Falsim's `disk_mib` and `disk_mount`, optionally with `disk_image` set to a snapshot URI ending in a raw image file. Leave named volumes and tmpfs translated by Falsim in their native forms.
+- Materialize external Bazel links in the portable tree before packing. Internal relative symlinks are allowed. Use real paths for the mount sources themselves. Tar entries must be relative paths, regular files, directories or relative symlinks. No hard links or devices. The limit is 2 GiB and 100,000 entries. Executable permissions are preserved.
+- Hotbed stores the archive in an independent raw CladeFS cell. Identical archive bytes reuse the project's snapshot. Each L0 worker verifies SHA256 before publishing its cached tree. Changing a binary creates a new input snapshot and leaves `node.root` unchanged. Keep the old IDs for replay. `hotbed falsim rootfs ls/show/rm` also manages these snapshots (format `mount-tar`).
+- Check `hotbed nodes --json` for `falsim-mounts` on the intended L0 workers. For portable replays across cache eviction and workers the engine must support `FALSIM_SOURCE_DIGESTS`, a JSON object mapping each canonical source path to the lowercase archive SHA256 plus the selected `/relative/path`, if any. The original 0.9.0 release can include host directory timestamps in the cluster identity.
 
 ## Running L0 simulations & multi-node sharding
 
@@ -74,6 +99,8 @@ hotbed falsim download fsim-<id> report.html -o report.html
 
 Every Hotbed VM workspace exports `HOTBED_FALSIM_URL` (mounted alongside `HOTBED_PROGRESS_URL` over the existing vsock progress bridge, requiring zero credentials inside the VM):
 
+- `GET $HOTBED_FALSIM_URL/mounts/{sha256}` — look up a lowercase archive SHA256 in the workspace project (404 on cache miss)
+- `POST $HOTBED_FALSIM_URL/mounts` — send the uncompressed tar directly as the request body. Both mount endpoints return `{snapshot_id, root_ref, root_hash}`. Use `root_ref` in the same spec as the CLI. The bridge cannot read a workspace path directly.
 - `POST $HOTBED_FALSIM_URL/rootfs/plan` — compare staging manifest against latest snapshot
 - `POST $HOTBED_FALSIM_URL/rootfs/commit` — multipart `meta` JSON + `tar`/`image` bytes -> `{snapshot_id, root_ref, root_hash, size_bytes, cell}`
 - `POST $HOTBED_FALSIM_URL/explore`, `/run`, and `/replay-repro` — dispatch to L0 bare metal and stream NDJSON events (`started`, `progress`, `result`, `error`)

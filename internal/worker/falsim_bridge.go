@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/falsimmount"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
@@ -44,6 +45,42 @@ func (e *Engine) falsimURL(c *command) string {
 
 func (e *Engine) falsimBridgeHandler(project, sessionID string) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /mounts/{digest}", func(w http.ResponseWriter, r *http.Request) {
+		plan, err := falsimmount.Plan(r.Context(), e.cfg.FalsimClient, project, r.PathValue("digest"))
+		if err != nil {
+			writeBridgeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		if !plan.GetUpToDate() {
+			writeBridgeErr(w, http.StatusNotFound, "mount not found")
+			return
+		}
+		writeBridgeMount(w, plan.GetSnapshot())
+	})
+	mux.HandleFunc("POST /mounts", func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Minute))
+		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Minute))
+		f, err := os.CreateTemp(e.cfg.Dir, ".mount-upload-*")
+		if err != nil {
+			writeBridgeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		if _, err = io.Copy(f, http.MaxBytesReader(w, r.Body, falsimmount.MaxBytes)); err != nil {
+			writeBridgeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		snap, err := falsimmount.Publish(r.Context(), e.cfg.FalsimClient, project, f, func(url, token string, _ int64) error {
+			return e.uploadFalsimFileToURL(r.Context(), url, token, "application/x-tar", f.Name())
+		})
+		if err != nil {
+			writeBridgeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeBridgeMount(w, snap)
+	})
 	mux.HandleFunc("POST /rootfs/plan", func(w http.ResponseWriter, r *http.Request) {
 		e.handleBridgeRootfsPlan(w, r, project)
 	})
@@ -726,4 +763,8 @@ func writeBridgeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeBridgeErr(w http.ResponseWriter, code int, msg string) {
 	writeBridgeJSON(w, code, map[string]any{"ok": false, "error": msg})
+}
+
+func writeBridgeMount(w http.ResponseWriter, s *pb.FalsimRootfsSnapshot) {
+	writeBridgeJSON(w, http.StatusOK, map[string]any{"root_ref": s.GetRootRef(), "root_hash": s.GetRootHash(), "snapshot_id": s.GetId()})
 }

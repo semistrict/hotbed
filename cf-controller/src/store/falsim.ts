@@ -1,3 +1,4 @@
+import { snapshotInputs } from "../falsim-spec.ts";
 import { and, desc, eq, isNotNull, isNull, notInArray } from "drizzle-orm";
 import { clone, create, fromJsonString, toJsonString } from "@bufbuild/protobuf";
 import {
@@ -295,32 +296,20 @@ export class FalsimStore {
 	 */
 	referencedCellsForSpec(specJson: string): Array<{ tenant: string; cell: string }> {
 		const out: Array<{ tenant: string; cell: string }> = [];
-		let parsed: {
-			nodes?: Array<{ root?: unknown }>;
-			spec?: { nodes?: Array<{ root?: unknown }> };
-		};
+		let refs: string[];
 		try {
-			parsed = JSON.parse(specJson) as typeof parsed;
+			refs = snapshotInputs(specJson).refs;
 		} catch {
 			return out;
 		}
-		const seen = new Set<string>();
-		for (const nodes of [parsed.nodes, parsed.spec?.nodes]) {
-			if (!Array.isArray(nodes)) continue;
-			for (const n of nodes) {
-				if (typeof n?.root !== "string" || !n.root.startsWith("cladefs-snap://")) continue;
-				const id = n.root.slice("cladefs-snap://".length).trim();
-				if (!id || seen.has(id)) continue;
-				seen.add(id);
-				const row = this.sql.db
-					.select({ tenant: falsimRootfsSnapshots.tenant, cell: falsimRootfsSnapshots.cell })
-					.from(falsimRootfsSnapshots)
-					.where(eq(falsimRootfsSnapshots.id, id))
-					.get();
-				if (row && row.cell !== "0") {
-					out.push({ tenant: row.tenant, cell: row.cell });
-				}
-			}
+		for (const ref of refs) {
+			const id = ref.slice("cladefs-snap://".length).trim();
+			const row = this.sql.db
+				.select({ tenant: falsimRootfsSnapshots.tenant, cell: falsimRootfsSnapshots.cell })
+				.from(falsimRootfsSnapshots)
+				.where(eq(falsimRootfsSnapshots.id, id))
+				.get();
+			if (row && row.cell !== "0") out.push({ tenant: row.tenant, cell: row.cell });
 		}
 		return out;
 	}

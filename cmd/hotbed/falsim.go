@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/falsimmount"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
@@ -31,6 +32,7 @@ type falsimCmd struct {
 	Ls          falsimLsCmd          `cmd:"" aliases:"list" help:"List recent Falsim runs."`
 	Cancel      falsimCancelCmd      `cmd:"" help:"Cancel an in-progress Falsim run and all its active shards."`
 	Download    falsimDownloadCmd    `cmd:"" help:"Download an archived artifact (report.json, report.html, repro.json, recordings.tar.zst) from a Falsim run."`
+	Mount       falsimMountCmd       `cmd:"" help:"Publish a portable directory for Falsim file, directory and disk mounts."`
 	Rootfs      falsimRootfsCmd      `cmd:"" help:"Manage immutable CladeFS rootfs snapshots for L0 Falsim runs."`
 }
 
@@ -1319,4 +1321,39 @@ func buildDeltaTarFile(dir string, paths []string) (string, int64, error) {
 	}
 	ok = true
 	return tmpPath, fi.Size(), nil
+}
+
+type falsimMountCmd struct {
+	controllerClient
+	Project string `short:"p" env:"HOTBED_PROJECT" required:"" help:"Project owning the immutable mount."`
+	Dir     string `xor:"input" required:"" help:"Portable input directory. Materialize external symlinks first."`
+	Tar     string `xor:"input" required:"" help:"Uncompressed tar of a portable directory."`
+}
+
+func (c *falsimMountCmd) Exec(ctx context.Context, d deps) (any, error) {
+	cl, err := c.clients(d.stream)
+	if err != nil {
+		return nil, err
+	}
+	var f *os.File
+	if c.Dir != "" {
+		f, err = os.CreateTemp("", "hotbed-falsim-mount-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		if err := falsimmount.Pack(c.Dir, f); err != nil {
+			return nil, err
+		}
+	} else {
+		f, err = os.Open(c.Tar)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+	}
+	return falsimmount.Publish(ctx, cl.falsim, c.Project, f, func(url, token string, size int64) error {
+		return c.uploadStagedRootfsPayload(ctx, d, url, token, f, size)
+	})
 }

@@ -90,6 +90,7 @@ var defaultFormatSpecs = map[string]formatSpec{
 	"falsim ls":               {&pb.ListFalsimRunsResponse{}, "{{range .runs}}{{pad 22 .id}}  {{pad 10 .state}}  {{pad 8 .kind}}  {{pad 14 .project}}  shards={{.shardsRequested}}{{with .progress}}  {{.status}}{{end}}\n{{else}}(no falsim runs)\n{{end}}"},
 	"falsim cancel":           {&pb.FalsimRun{}, "{{.id}}  {{.state}}"},
 	"falsim download":         {falsimDownloadResult{}, "{{.runId}}  {{.name}} -> {{.path}} ({{bytes .sizeBytes}})"},
+	"falsim mount":            {&pb.FalsimRootfsSnapshot{}, "{{.rootRef}}  sha256={{.rootHash}}  {{bytes .sizeBytes}}"},
 	"falsim rootfs sync":      {&pb.FalsimRootfsSnapshot{}, "{{.id}}  {{.rootRef}}  {{.name}}  files={{.fileCount}}  {{bytes .sizeBytes}}{{with .cell}}  cell={{.tenant}}/{{.cell}}@v{{.version}}{{end}}"},
 	"falsim rootfs publish":   {&pb.FalsimRootfsSnapshot{}, "{{.id}}  {{.rootRef}}  {{.name}}  {{bytes .sizeBytes}}{{with .cell}}  cell={{.tenant}}/{{.cell}}@v{{.version}}{{end}}"},
 	"falsim rootfs show":      {&pb.FalsimRootfsSnapshot{}, "{{.id}}  {{.rootRef}}  {{.project}}/{{.name}}  hash={{.rootHash}}  files={{.fileCount}}  {{bytes .sizeBytes}}{{with .cell}}  cell={{.tenant}}/{{.cell}}@v{{.version}}{{end}}"},

@@ -1,3 +1,4 @@
+import { snapshotInputs } from "../falsim-spec.ts";
 import { create } from "@bufbuild/protobuf";
 import type { HandlerContext, ServiceImpl } from "@connectrpc/connect";
 import { getCaller } from "../connect-adapter.ts";
@@ -37,6 +38,7 @@ import {
 const FALSIM_L0_CAPABILITY = "falsim-l0";
 const FALSIM_L0_V3_CAPABILITY = "falsim-l0-v3";
 const FALSIM_L0_V3_COMPAT_CAPABILITY = "falsim-l0-v3-compat";
+const FALSIM_MOUNT_CAPABILITY = "falsim-mounts";
 const FALSIM_SNAP_READ_CAPABILITY = "falsim-snap-read";
 const FALSIM_ROOTFS_CAPABILITY = "falsim-rootfs";
 const FALSIM_ROOTFS_INCR_CAPABILITY = "falsim-rootfs-incr";
@@ -120,33 +122,6 @@ export function diffManifests(
 	return { uploadPaths, deletePaths };
 }
 
-export function extractSnapshotRefs(specJson: string): string[] {
-	const refs = new Set<string>();
-	let parsed: {
-		nodes?: Array<{ root?: unknown }>;
-		spec?: { nodes?: Array<{ root?: unknown }> };
-	};
-	try {
-		parsed = JSON.parse(specJson) as typeof parsed;
-	} catch (err) {
-		throw hotbedError(
-			ErrorCode.InvalidArgs,
-			`invalid spec_json: ${err instanceof Error ? err.message : String(err)}`,
-		);
-	}
-	const addNodes = (nodes: Array<{ root?: unknown }> | undefined) => {
-		if (!Array.isArray(nodes)) return;
-		for (const n of nodes) {
-			if (typeof n?.root === "string" && n.root.startsWith("cladefs-snap://")) {
-				refs.add(n.root);
-			}
-		}
-	};
-	addNodes(parsed.nodes);
-	addNodes(parsed.spec?.nodes);
-	return [...refs];
-}
-
 /**
  * Reports whether an L0 Falsim run requires a host CPU supporting Falsim's
  * full x86-64-v3 model (including ERMS leaf 7 EBX bit 9 and PREFETCHW).
@@ -196,7 +171,7 @@ export function requiresFullV3Cpu(
 				for (const n of parsed.spec.nodes) collect(n?.cpu);
 			}
 		} catch {
-			// specJson was already validated by extractSnapshotRefs.
+			// specJson was already validated by snapshotInputs.
 		}
 	}
 	for (const m of models) {
@@ -331,6 +306,7 @@ export function createFalsimService(
 		memBytes: bigint = DEFAULT_FALSIM_SHARD_MEM_BYTES,
 		allowShrink = false,
 		requireFullV3 = false,
+		requireMounts = false,
 	) => {
 		const targetArch = arch.trim() || "amd64";
 		const effectiveMem = memBytes > 0n ? memBytes : DEFAULT_FALSIM_SHARD_MEM_BYTES;
@@ -350,6 +326,7 @@ export function createFalsimService(
 			if (res.arch && res.arch !== targetArch) return false;
 			const caps = res.capabilities ?? [];
 			if (!caps.includes(FALSIM_L0_CAPABILITY)) return false;
+			if (requireMounts && !caps.includes(FALSIM_MOUNT_CAPABILITY)) return false;
 			if (requireSnapRead && !caps.includes(FALSIM_SNAP_READ_CAPABILITY)) return false;
 			if (
 				requireFullV3 &&
@@ -370,6 +347,7 @@ export function createFalsimService(
 		}
 		if (capable.length === 0) {
 			const neededParts = [FALSIM_L0_CAPABILITY];
+			if (requireMounts) neededParts.push(FALSIM_MOUNT_CAPABILITY);
 			if (requireSnapRead) neededParts.push(FALSIM_SNAP_READ_CAPABILITY);
 			if (requireFullV3) neededParts.push(`${FALSIM_L0_V3_CAPABILITY} (full x86-64-v3 with ERMS)`);
 			const needed = neededParts.join(" + ");
@@ -646,7 +624,16 @@ export function createFalsimService(
 		const artifactBase = `${publicOrigin()}/falsim-artifacts/${runId}`;
 
 		try {
-			const { pool: mergePool } = selectL0Nodes(run.arch, "", 1, false, FALSIM_MERGE_MEM_BYTES);
+			const { pool: mergePool } = selectL0Nodes(
+				run.arch,
+				"",
+				1,
+				false,
+				FALSIM_MERGE_MEM_BYTES,
+				false,
+				false,
+				!!meta.specJson && snapshotInputs(meta.specJson).mounts.size > 0,
+			);
 			const mergeCandidates = mergePool
 				.filter(
 					(e) => e.assigned > 0 || e.remaining === null || e.remaining >= FALSIM_MERGE_MEM_BYTES,
@@ -865,6 +852,15 @@ export function createFalsimService(
 				};
 			};
 
+			if (req.rawImageFormat.trim() === "mount-tar") {
+				const latest = ctrl.store.falsim.latestRootfs(project, name);
+				if (latest?.imageFormat === "mount-tar" && name === "mount-" + latest.snapshot.rootHash) {
+					return create(PlanFalsimRootfsResponseSchema, {
+						upToDate: true,
+						snapshot: latest.snapshot,
+					});
+				}
+			}
 			if (req.rawImageFormat.trim()) {
 				const { uploadUrl, uploadToken } = await mintUpload();
 				return create(PlanFalsimRootfsResponseSchema, {
@@ -934,6 +930,19 @@ export function createFalsimService(
 				req.manifestSha256.trim() ||
 				(files.length > 0 ? await sha256Hex(canonicalManifestJson(files, sizeMib)) : "");
 
+			const isMount = rawFmt === "mount-tar";
+			if (
+				isMount &&
+				(!/^[a-f0-9]{64}$/.test(manifestSha256) ||
+					name !== "mount-" + manifestSha256 ||
+					req.sizeBytes < 1024n ||
+					req.sizeBytes > 2147483648n ||
+					req.sizeBytes % 512n !== 0n ||
+					req.cell ||
+					files.length)
+			) {
+				throw hotbedError(ErrorCode.InvalidArgs, "invalid mount archive digest, name or size");
+			}
 			let cell = req.cell;
 			let sizeBytes = Number(req.sizeBytes);
 			let baseCell = undefined;
@@ -1019,6 +1028,12 @@ export function createFalsimService(
 						throw lastErr;
 					}
 					cell = built.cell;
+					if (isMount && (built.rootHash !== manifestSha256 || built.sizeBytes !== req.sizeBytes)) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							"worker did not verify the mount archive size and digest; upgrade Hotbed workers",
+						);
+					}
 					sizeBytes = Number(built.sizeBytes);
 				}
 			} finally {
@@ -1046,9 +1061,11 @@ export function createFalsimService(
 				});
 			}
 
-			const rootHash = await sha256Hex(
-				`cladefs-snap:${cell.tenant.toString()}:${cell.cell.toString()}:${cell.version.toString()}:${manifestSha256}`,
-			);
+			const rootHash = isMount
+				? manifestSha256
+				: await sha256Hex(
+						`cladefs-snap:${cell.tenant.toString()}:${cell.cell.toString()}:${cell.version.toString()}:${manifestSha256}`,
+					);
 			return ctrl.store.falsim.insertRootfs({
 				id,
 				project,
@@ -1130,12 +1147,22 @@ export function createFalsimService(
 				kind === "run" || kind === "replay-repro" ? 1 : Math.max(1, Math.min(req.shards || 1, 32));
 			const arch = req.arch.trim() || "amd64";
 
-			const snapRefs = extractSnapshotRefs(req.specJson);
+			const { refs: snapRefs, mounts, roots } = snapshotInputs(req.specJson);
 			const resolvedRootfs: ResolvedFalsimRootfs[] = [];
 			for (const ref of snapRefs) {
 				const rec = ctrl.store.falsim.getRootfs(ref);
 				if (!rec) {
 					throw hotbedError(ErrorCode.NotFound, `rootfs snapshot "${ref}" not found`);
+				}
+				if (
+					(mounts.has(ref) &&
+						(rec.imageFormat !== "mount-tar" || rec.snapshot.project !== req.project.trim())) ||
+					(roots.has(ref) && rec.imageFormat === "mount-tar")
+				) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`snapshot ${ref} has the wrong format or project for this input`,
+					);
 				}
 				resolvedRootfs.push(
 					create(ResolvedFalsimRootfsSchema, {
@@ -1160,6 +1187,7 @@ export function createFalsimService(
 				req.memBytes,
 				kind === "explore" && requestedShards > 1,
 				requireFullV3,
+				mounts.size > 0,
 			);
 			const shards = targets.length;
 			const runId = randomId("fsim");

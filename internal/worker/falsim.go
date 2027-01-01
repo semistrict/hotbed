@@ -599,6 +599,9 @@ func (e *Engine) resolveFalsimBinaries(ctx context.Context, override *pb.FalsimA
 				WithSuggestion("configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`")
 		}
 	}
+	if e.cfg.FalsimRunner == nil && !art.supportsMounts() {
+		return falsimArtifacts{}, api.Errorf(api.CodePlatformNotSupported, "Falsim v0.9.0 or later with matching kernel and initrd required; got %q", art.version).WithSuggestion("upgrade the managed bundle or use versioned v0.9.0+ overrides")
+	}
 	return art, nil
 }
 
@@ -869,9 +872,20 @@ func (e *Engine) runFalsimShard(
 		extraRWPaths = append(extraRWPaths, warmCacheDir, diskScratchDir)
 	}
 
+	if warmCacheDir != "" {
+		e.falsimWarmMu.RLock()
+		defer func() {
+			e.falsimWarmMu.RUnlock()
+			if e.falsimWarmMu.TryLock() {
+				pruneFalsimWarmCache(warmCacheDir, defaultFalsimWarmCacheMaxBytes)
+				pruneFalsimWarmCache(filepath.Join(e.cfg.Dir, "falsim-mounts"), defaultFalsimWarmCacheMaxBytes)
+				e.falsimWarmMu.Unlock()
+			}
+		}()
+	}
 	// Resolve cladefs-snap:// rootfs references in spec_json into per-run
 	// read-only NBD Unix sockets backed by host cladefsd.ReadVersion.
-	rewrittenSpec, nbdServers, nbdToSnap, err := e.prepareFalsimSpecAndNBD(ctx, req.GetSpecJson(), req.GetResolvedRootfs(), nbdDir)
+	rewrittenSpec, nbdServers, inputs, err := e.prepareFalsimSpecAndNBD(ctx, req.GetSpecJson(), req.GetResolvedRootfs(), nbdDir)
 	defer func() {
 		for _, srv := range nbdServers {
 			_ = srv.Close()
@@ -930,6 +944,10 @@ func (e *Engine) runFalsimShard(
 		"FALSIM_BIN=" + art.bin,
 		"TMPDIR=" + tmpDir,
 	}
+	if len(inputs.digests) > 0 {
+		digests, _ := json.Marshal(inputs.digests)
+		env = append(env, "FALSIM_SOURCE_DIGESTS="+string(digests))
+	}
 	if diskScratchDir != "" {
 		env = append(env, "FALSIM_DISK_DIR="+diskScratchDir)
 	}
@@ -963,9 +981,6 @@ func (e *Engine) runFalsimShard(
 		stdoutPath = reportPath
 	}
 	unitName := fmt.Sprintf("hotbed-falsim-%s-s%d", req.GetRunId(), shardIdx)
-	if warmCacheDir != "" {
-		e.falsimWarmMu.RLock()
-	}
 	runErr := runner.Run(ctx, FalsimRunSpec{
 		UnitName:     unitName,
 		Slice:        cmp.Or(e.cfg.Slice, unit.DefaultSlice),
@@ -983,16 +998,6 @@ func (e *Engine) runFalsimShard(
 		CPUWeight:    100,
 		OnProgress:   onProgress,
 	})
-	if warmCacheDir != "" {
-		e.falsimWarmMu.RUnlock()
-		// Prune only when TryLock succeeds (guaranteed zero active shards using
-		// .inputs or <key>.lock, #8233).
-		if e.falsimWarmMu.TryLock() {
-			pruneFalsimWarmCache(warmCacheDir, defaultFalsimWarmCacheMaxBytes)
-			e.falsimWarmMu.Unlock()
-		}
-	}
-
 	// Archive produced artifacts (report.json, report.html, repro.json,
 	// coverage.json, and any failure recordings in FALSIM_HOME/clusters/) even
 	// when falsim exited non-zero (e.g. exit 1 when a bug was found!).
@@ -1030,7 +1035,7 @@ func (e *Engine) runFalsimShard(
 	if rawRepro, rerr := os.ReadFile(reproPath); rerr == nil && len(rawRepro) > 0 {
 		// Restore immutable cladefs-snap://<id> references in repro.json so the
 		// archived reproducer remains portable after ephemeral NBD sockets close (#8089).
-		rawRepro = rewriteReproSnapshotRefs(rawRepro, nbdToSnap)
+		rawRepro = rewriteReproSnapshotRefs(rawRepro, inputs.restore)
 		uploadOne("repro.json", "application/json", rawRepro)
 	}
 	if rawCov, rerr := os.ReadFile(covPath); rerr == nil && len(rawCov) > 0 {
@@ -1129,7 +1134,7 @@ func (e *Engine) pushFalsimShardStatus(st *pb.WorkerFalsimShardStatus, terminal 
 }
 
 // MergeWorkerFalsimReports downloads shard reports/coverages/repros from R2,
-// runs managed `falsim cluster merge-reports` in a private scratch dir, and
+// runs managed `falsim merge-reports` in a private scratch dir, and
 // uploads the merged report.json / report.html / repro.json back to R2.
 func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMergeFalsimReportsRequest) (*pb.WorkerMergeFalsimReportsResponse, error) {
 	if req.GetRunId() == "" || len(req.GetShardReportNames()) == 0 {
@@ -1187,7 +1192,7 @@ func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMer
 		return p, nil
 	}
 
-	argv := []string{"cluster", "merge-reports"}
+	argv := []string{"merge-reports"}
 	for _, name := range req.GetShardReportNames() {
 		p, err := download(name)
 		if err != nil {
@@ -1242,7 +1247,7 @@ func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMer
 		MemMaxBytes:  falsimMergeMemReserveBytes,
 		CPUWeight:    100,
 	})
-	// `falsim cluster merge-reports` exits 1 when the merged report contains a
+	// `falsim merge-reports` exits 1 when the merged report contains a
 	// discovered bug (mirroring `explore` exit 1). Inspect the merged report
 	// before failing so callers always receive the merged report, HTML & repro (#8059).
 	var artifacts []*pb.FalsimArtifact
@@ -1303,7 +1308,7 @@ func (e *Engine) MergeWorkerFalsimReports(ctx context.Context, req *pb.WorkerMer
 	}, nil
 }
 
-// prepareFalsimSpecAndNBD scans specJSON's nodes[*].root for "cladefs-snap://"
+// prepareFalsimSpecAndNBD resolves mounts and scans nodes[*].root for "cladefs-snap://"
 // references, starts a per-snapshot read-only NBD Unix socket server backed by
 // host cladefsd.ReadVersion, rewrites node.root to "nbd+unix://<sock>", and
 // sets node.root_hash. Plain file/URL rootfs inputs are passed through unchanged.
@@ -1312,7 +1317,7 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 	specJSON string,
 	resolved []*pb.ResolvedFalsimRootfs,
 	nbdDir string,
-) ([]byte, []*nbd.Server, map[string]string, error) {
+) ([]byte, []*nbd.Server, *falsimInputs, error) {
 	dec := json.NewDecoder(strings.NewReader(specJSON))
 	dec.UseNumber()
 	var spec map[string]any
@@ -1335,7 +1340,7 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 		}
 	}
 	serversByRef := make(map[string]string)
-	nbdToSnap := make(map[string]string)
+	inputs := &falsimInputs{restore: make(map[string]string), digests: make(map[string]string)}
 	var servers []*nbd.Server
 	cleanup := func() {
 		for _, s := range servers {
@@ -1354,6 +1359,10 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 			if !ok {
 				continue
 			}
+			if err := e.resolveFalsimMounts(ctx, node, byRef, inputs); err != nil {
+				cleanup()
+				return nil, nil, nil, fmt.Errorf("resolve Falsim mount: %w", err)
+			}
 			rootVal, _ := node["root"].(string)
 			if !strings.HasPrefix(rootVal, "cladefs-snap://") {
 				continue
@@ -1365,18 +1374,8 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 			}
 			sockURI, already := serversByRef[rootVal]
 			if !already {
-				var vr nbd.VersionReader
-				if e.cfg.FalsimVersionReader != nil {
-					vr = e.cfg.FalsimVersionReader
-				} else if b := e.cladefs(); b != nil && b.currentStore() != nil {
-					vr = b.currentStore()
-				}
-				if vr == nil {
-					cleanup()
-					return nil, nil, nil, api.Errorf(api.CodeWorkerUnreachable, "host cladefsd is unavailable to serve rootfs snapshot %s", rootVal)
-				}
 				c := res.GetCell()
-				rawReader, err := nbd.OpenCladefsReader(ctx, vr, c.GetTenant(), c.GetCell(), c.GetVersion())
+				rawReader, err := e.falsimSnapshotReader(ctx, res)
 				if err != nil {
 					cleanup()
 					return nil, nil, nil, fmt.Errorf("open cladefs snapshot %s: %w", rootVal, err)
@@ -1396,7 +1395,7 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 				servers = append(servers, srv)
 				sockURI = "nbd+unix://" + sockPath
 				serversByRef[rootVal] = sockURI
-				nbdToSnap[sockURI] = rootVal
+				inputs.restore[sockURI] = rootVal
 			}
 			node["root"] = sockURI
 			if res.GetRootHash() != "" {
@@ -1414,14 +1413,14 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 		cleanup()
 		return nil, nil, nil, err
 	}
-	return out, servers, nbdToSnap, nil
+	return out, servers, inputs, nil
 }
 
-// rewriteReproSnapshotRefs replaces ephemeral per-run nbd+unix:// socket URIs
+// rewriteReproSnapshotRefs replaces worker cache paths and ephemeral NBD URIs
 // inside repro.json with their original immutable cladefs-snap://<id> references
 // so archived reproducers stay replayable after the run directory is wiped (#8089).
-func rewriteReproSnapshotRefs(raw []byte, nbdToSnap map[string]string) []byte {
-	if len(raw) == 0 || len(nbdToSnap) == 0 {
+func rewriteReproSnapshotRefs(raw []byte, restoreRefs map[string]string) []byte {
+	if len(raw) == 0 || len(restoreRefs) == 0 {
 		return raw
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -1435,7 +1434,7 @@ func rewriteReproSnapshotRefs(raw []byte, nbdToSnap map[string]string) []byte {
 	rewrite = func(v any) any {
 		switch x := v.(type) {
 		case string:
-			if snap, ok := nbdToSnap[x]; ok {
+			if snap, ok := restoreRefs[x]; ok {
 				changed = true
 				return snap
 			}
@@ -1455,6 +1454,20 @@ func rewriteReproSnapshotRefs(raw []byte, nbdToSnap map[string]string) []byte {
 		}
 	}
 	doc = rewrite(doc)
+	// Falsim archives the original spec again as a JSON string. Apply the
+	// same substitutions there without rounding 64-bit seeds or rewriting argv.
+	if repro, ok := doc.(map[string]any); ok {
+		if source, ok := repro["spec_source"].(string); ok {
+			dec := json.NewDecoder(strings.NewReader(source))
+			dec.UseNumber()
+			var embedded map[string]any
+			if dec.Decode(&embedded) == nil {
+				if b, err := json.Marshal(rewrite(embedded)); err == nil {
+					repro["spec_source"] = string(b)
+				}
+			}
+		}
+	}
 	if !changed {
 		return raw
 	}
@@ -1573,7 +1586,7 @@ func buildFalsimArgv(kind, specPath, optionsJSON string, p falsimArgPaths) ([]st
 		}
 	}
 	if kind == "replay-repro" {
-		argv := []string{"cluster", "replay-repro", specPath, "--json"}
+		argv := []string{"replay-repro", specPath, "--json"}
 		if opt.Record {
 			argv = append(argv, "--record")
 		}
@@ -1585,7 +1598,7 @@ func buildFalsimArgv(kind, specPath, optionsJSON string, p falsimArgPaths) ([]st
 	}
 	nemesis := opt.NemesisEnabled || opt.Nemesis
 	if kind == "run" {
-		argv := []string{"cluster", "run", specPath, "--json"}
+		argv := []string{"run", specPath, "--json"}
 		if opt.Seed != nil {
 			argv = append(argv, "--seed", strconv.FormatUint(*opt.Seed, 10))
 		}
@@ -1617,7 +1630,7 @@ func buildFalsimArgv(kind, specPath, optionsJSON string, p falsimArgPaths) ([]st
 		return argv, nil
 	}
 
-	argv := []string{"--progress", "json", "cluster", "explore", specPath, "--report-out", p.reportOut}
+	argv := []string{"--progress", "json", "explore", specPath, "--report-out", p.reportOut}
 	if opt.Mode != "" {
 		argv = append(argv, "--mode", opt.Mode)
 	}

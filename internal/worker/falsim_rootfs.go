@@ -16,20 +16,21 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cladefs"
+	"github.com/semistrict/hotbed/internal/falsimmount"
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/vm"
 )
 
 const (
-	defaultFalsimRootfsMiB        = 512
-	minFalsimRootfsMiB            = 64
-	maxFalsimRootfsMiB            = 8192
-	maxFalsimRootfsPayloadBytes   = 2 << 30
-	rootfsHelperDiskTag           = "rootfs"
-	rootfsStagingMemReserveBytes  = 256 << 20
-	rootfsHelperMemReserveBytes   = 1 << 30
-	rootfsCleanupTimeout          = 30 * time.Second
+	defaultFalsimRootfsMiB       = 512
+	minFalsimRootfsMiB           = 64
+	maxFalsimRootfsMiB           = 8192
+	maxFalsimRootfsPayloadBytes  = 2 << 30
+	rootfsHelperDiskTag          = "rootfs"
+	rootfsStagingMemReserveBytes = 256 << 20
+	rootfsHelperMemReserveBytes  = 1 << 30
+	rootfsCleanupTimeout         = 30 * time.Second
 )
 
 // CommitWorkerFalsimRootfs builds or incrementally updates a dedicated CladeFS
@@ -167,6 +168,25 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 		}
 	}
 
+	// Verify the bytes received from staging before publishing a reusable
+	// digest. The client may have changed its input between plan and upload.
+	var mountDigest string
+	if req.GetRawImageFormat() == falsimmount.Format {
+		f, err := os.Open(payloadPath)
+		if err != nil {
+			return nil, err
+		}
+		digest, _, err := falsimmount.Inspect(f)
+		_ = f.Close()
+		if err != nil {
+			return nil, api.Errorf(api.CodeInvalidArgs, "invalid mount archive: %v", err)
+		}
+		if req.GetName() != "mount-"+digest {
+			return nil, api.Errorf(api.CodeInvalidArgs, "mount archive SHA256 differs from upload plan")
+		}
+		mountDigest = digest
+	}
+
 	var cellRef cladefs.CellRef
 	var err error
 
@@ -179,7 +199,7 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 		}
 		imgSize := uint64(payloadSize)
 		if imgSize > capBytes {
-			capBytes = (imgSize + (1<<20) - 1) &^ ((1 << 20) - 1)
+			capBytes = (imgSize + (1 << 20) - 1) &^ ((1 << 20) - 1)
 		}
 		cellRef, err = st.ImportRawImage(ctx, payloadPath, capBytes)
 		if err != nil {
@@ -328,13 +348,18 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 		})
 	}
 
+	publishedBytes := int64(capBytes)
+	if mountDigest != "" {
+		publishedBytes = payloadSize
+	}
 	return &pb.FalsimRootfsSnapshot{
+		RootHash: mountDigest,
 		Cell: &pb.CladefsCell{
 			Tenant:  cellRef.Tenant,
 			Cell:    cellRef.Cell,
 			Version: cellRef.Version,
 		},
-		SizeBytes: int64(capBytes),
+		SizeBytes: publishedBytes,
 		SizeMib:   int32(sizeMiB),
 	}, nil
 }
