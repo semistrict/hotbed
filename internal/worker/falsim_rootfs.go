@@ -172,17 +172,9 @@ func (e *Engine) commitWorkerFalsimRootfsFile(ctx context.Context, req *pb.Worke
 	// digest. The client may have changed its input between plan and upload.
 	var mountDigest string
 	if req.GetRawImageFormat() == falsimmount.Format {
-		f, err := os.Open(payloadPath)
+		digest, err := stageMountImage(payloadPath, req.GetName())
 		if err != nil {
 			return nil, err
-		}
-		digest, _, err := falsimmount.Inspect(f)
-		_ = f.Close()
-		if err != nil {
-			return nil, api.Errorf(api.CodeInvalidArgs, "invalid mount archive: %v", err)
-		}
-		if req.GetName() != "mount-"+digest {
-			return nil, api.Errorf(api.CodeInvalidArgs, "mount archive SHA256 differs from upload plan")
 		}
 		mountDigest = digest
 	}
@@ -501,4 +493,29 @@ func (b *VMBackend) dropRootfsHelper(ctx context.Context, r vm.ReapedVM) {
 			b.cleanupCell(ctx, tenant, cell)
 		}
 	}
+}
+
+// stageMountImage operates on the worker's private staging file only.
+func stageMountImage(payloadPath, name string) (string, error) {
+	f, err := os.Open(payloadPath)
+	if err != nil {
+		return "", err
+	}
+	digest, size, err := falsimmount.Inspect(f)
+	_ = f.Close()
+	if err != nil {
+		return "", api.Errorf(api.CodeInvalidArgs, "invalid mount archive: %v", err)
+	}
+	if name != "mount-"+digest {
+		return "", api.Errorf(api.CodeInvalidArgs, "mount archive SHA256 differs from upload plan")
+	}
+	// CladeFS requires whole 4 KiB blocks. Keep the original size and
+	// digest in the snapshot so the worker never hashes this disk padding.
+	const block = 4096
+	if n := size % block; n != 0 {
+		if err := os.Truncate(payloadPath, size+block-n); err != nil {
+			return "", fmt.Errorf("align mount image: %w", err)
+		}
+	}
+	return digest, nil
 }

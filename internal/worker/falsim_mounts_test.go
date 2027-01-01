@@ -144,3 +144,43 @@ func TestFalsimCLIRollout(t *testing.T) {
 		}
 	}
 }
+
+func TestMountImageBlockAlignment(t *testing.T) {
+	for _, size := range []int{1024, 3584, 4096, 4608, 10240} {
+		b := make([]byte, size) // empty tar and optional record padding
+		name := fmt.Sprintf("%x", sha256.Sum256(b))
+		p := filepath.Join(t.TempDir(), "archive")
+		if err := os.WriteFile(p, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stageMountImage(p, "mount-wrong"); err == nil {
+			t.Fatal("accepted wrong digest")
+		}
+		got, err := stageMountImage(p, "mount-"+name)
+		if err != nil || got != name {
+			t.Fatalf("stage %d: %s %v", size, got, err)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil || len(raw) != (size+4095)/4096*4096 || !bytes.Equal(raw[:size], b) {
+			t.Errorf("archive of %d bytes produced invalid raw disk of %d bytes: %v", size, len(raw), err)
+		}
+	}
+}
+
+func TestFalsimServiceWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	// cmd.Dir sets the launcher's cwd. The separate service defaults to /.
+	if err := os.WriteFile(filepath.Join(dir, "systemd-run"), []byte(`#!/bin/sh
+for arg in "$@"; do
+  [ "$arg" = "--working-directory=$PWD" ] && exit 0
+done
+echo "missing service working directory" >&2
+exit 1
+`), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	if err := (systemdFalsimRunner{}).Run(t.Context(), FalsimRunSpec{RunDir: dir, Binary: "falsim"}); err != nil {
+		t.Fatal(err)
+	}
+}
