@@ -69,10 +69,18 @@ func TestFalsimMountBridgeAndReplay(t *testing.T) {
 		if err != nil || len(servers) != 0 || len(inputs.restore) != 2 {
 			t.Fatalf("prepare: %s %v %v", data, inputs, err)
 		}
+		unitRoot := filepath.Join(serviceInputs, digest+"-fsnap-app")
+		if len(inputs.trees) != 1 || inputs.trees[unitRoot] == "" {
+			t.Fatalf("expected only the selected tree in service namespace: %v", inputs.trees)
+		}
 		for p, ref := range inputs.restore {
 			if want := digest + strings.TrimPrefix(ref, snap.RootRef); inputs.digests[p] != want {
 				t.Fatalf("digest for %s = %s, want %s", p, inputs.digests[p], want)
 			}
+			if strings.Contains(p, e.cfg.Dir) || p != unitRoot+strings.TrimPrefix(ref, snap.RootRef) {
+				t.Fatalf("wrong service path: %s", p)
+			}
+			p = inputs.trees[unitRoot] + strings.TrimPrefix(p, unitRoot)
 			if ref == snap.RootRef {
 				p = filepath.Join(p, "alias")
 			}
@@ -93,7 +101,7 @@ func TestFalsimMountBridgeAndReplay(t *testing.T) {
 	if err := json.Compact(&compact, repro); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(compact.String(), eng.cfg.Dir) || !strings.Contains(compact.String(), "18446744073709551615") {
+	if strings.Contains(compact.String(), serviceInputs) || strings.Contains(compact.String(), eng.cfg.Dir) || !strings.Contains(compact.String(), "18446744073709551615") {
 		t.Fatal(compact.String())
 	}
 	var saved struct{ Spec json.RawMessage }
@@ -171,16 +179,20 @@ func TestFalsimServiceWorkingDirectory(t *testing.T) {
 	dir := t.TempDir()
 	// cmd.Dir sets the launcher's cwd. The separate service defaults to /.
 	if err := os.WriteFile(filepath.Join(dir, "systemd-run"), []byte(`#!/bin/sh
+cwd=0
+bind=0
 for arg in "$@"; do
-  [ "$arg" = "--working-directory=$PWD" ] && exit 0
+  [ "$arg" = "--working-directory=$PWD" ] && cwd=1
+  [ "$arg" = "--property=BindReadOnlyPaths=/private/worker/tree:/run/hotbed-falsim-inputs/tree" ] && bind=1
 done
-echo "missing service working directory" >&2
+[ "$cwd$bind" = "11" ] && exit 0
+echo "missing service working directory or read-only bind" >&2
 exit 1
 `), 0755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	if err := (systemdFalsimRunner{}).Run(t.Context(), FalsimRunSpec{RunDir: dir, Binary: "falsim"}); err != nil {
+	if err := (systemdFalsimRunner{}).Run(t.Context(), FalsimRunSpec{RunDir: dir, Binary: "falsim", MountTrees: map[string]string{serviceInputs + "/tree": "/private/worker/tree"}}); err != nil {
 		t.Fatal(err)
 	}
 }

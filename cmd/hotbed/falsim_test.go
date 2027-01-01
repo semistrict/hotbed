@@ -145,7 +145,7 @@ func (f *cliFakeFalsimRunner) Run(ctx context.Context, spec worker.FalsimRunSpec
 			if len(n.Mounts) != 1 || n.Mounts[0].Target != "/app" || !n.Mounts[0].ReadOnly {
 				return fmt.Errorf("lost source mount on replay: %+v", n)
 			}
-			if b, err := os.ReadFile(filepath.Join(n.Mounts[0].Source, "tool")); err != nil || string(b) != "version 1" {
+			if b, err := os.ReadFile(filepath.Join(spec.MountTrees[n.Mounts[0].Source], "tool")); err != nil || string(b) != "version 1" {
 				return fmt.Errorf("replay input: %q, %v", b, err)
 			}
 			if !strings.HasPrefix(n.Root, "nbd+unix://") {

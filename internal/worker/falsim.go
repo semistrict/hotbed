@@ -90,6 +90,7 @@ type FalsimRunSpec struct {
 	RunDir       string
 	ArtifactsDir string
 	ExtraRWPaths []string
+	MountTrees   map[string]string // service path -> verified worker tree
 	NoPrivateTmp bool
 	StdoutPath   string
 	User         string
@@ -990,6 +991,7 @@ func (e *Engine) runFalsimShard(
 		RunDir:       runDir,
 		ArtifactsDir: artifactsDir,
 		ExtraRWPaths: extraRWPaths,
+		MountTrees:   inputs.trees,
 		NoPrivateTmp: noPrivateTmp,
 		StdoutPath:   stdoutPath,
 		User:         e.cfg.User,
@@ -1340,7 +1342,7 @@ func (e *Engine) prepareFalsimSpecAndNBD(
 		}
 	}
 	serversByRef := make(map[string]string)
-	inputs := &falsimInputs{restore: make(map[string]string), digests: make(map[string]string)}
+	inputs := &falsimInputs{trees: make(map[string]string), restore: make(map[string]string), digests: make(map[string]string)}
 	var servers []*nbd.Server
 	cleanup := func() {
 		for _, s := range servers {
@@ -1818,6 +1820,14 @@ func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
 		// Falsim stages recordings under $PWD/.falsim independently of
 		// FALSIM_HOME. systemd does not inherit its launcher's working directory.
 		"--working-directory=" + spec.RunDir,
+	}
+	if len(spec.MountTrees) > 0 {
+		// Use a private parent so systemd creates no per-snapshot mount
+		// points in the host's /run. Bind only the selected immutable trees.
+		args = append(args, "--property=TemporaryFileSystem="+serviceInputs+":ro")
+		for dest, src := range spec.MountTrees {
+			args = append(args, "--property=BindReadOnlyPaths="+src+":"+dest)
+		}
 	}
 	if !spec.NoPrivateTmp {
 		args = append(args, "--property=PrivateTmp=yes")

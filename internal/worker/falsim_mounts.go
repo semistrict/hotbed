@@ -128,7 +128,10 @@ func (e *Engine) mountTree(ctx context.Context, res *pb.ResolvedFalsimRootfs) (s
 // Cache paths are local to the worker. Reproducers keep portable snapshot
 // references, and Falsim keys its source state on the archive digest and
 // selected subpath, independent of extraction timestamps and cache location.
+const serviceInputs = "/run/hotbed-falsim-inputs"
+
 type falsimInputs struct {
+	trees   map[string]string
 	restore map[string]string
 	digests map[string]string
 }
@@ -162,6 +165,12 @@ func (e *Engine) resolveFalsimMounts(ctx context.Context, node map[string]any, b
 		if err != nil || canonical != local {
 			return fmt.Errorf("%s must select a real path within the snapshot: %q", field, source)
 		}
+		// VirtioFS opens every parent O_RDONLY, while the worker directory
+		// allows traversal only. Expose this tree alone in the unit, without
+		// granting the simulation listing access to unrelated worker state.
+		unitRoot := filepath.Join(serviceInputs, filepath.Base(base))
+		inputs.trees[unitRoot] = base
+		local = filepath.Join(unitRoot, sub)
 		if field == "source" {
 			inputs.digests[local] = res.GetRootHash() + strings.TrimPrefix(source, ref)
 		}
