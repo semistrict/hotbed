@@ -1815,6 +1815,9 @@ func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
 		"--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
 		"--property=OOMScoreAdjust=1000",
 		"--property=ReadWritePaths=" + spec.RunDir,
+		// Falsim stages recordings under $PWD/.falsim independently of
+		// FALSIM_HOME. systemd does not inherit its launcher's working directory.
+		"--working-directory=" + spec.RunDir,
 	}
 	if !spec.NoPrivateTmp {
 		args = append(args, "--property=PrivateTmp=yes")
