@@ -1276,6 +1276,8 @@ message WorkerSystemConfig {
   map<string, ManagedArtifact> falsim_initrd = 8;
   // Host install path for managed falsim binary (default "/usr/local/bin/falsim").
   optional string falsim_bin = 9;
+  // Managed L0 falsim relocatable BPF toolchain tarballs (.tar.gz) keyed by GOARCH ("amd64", "arm64").
+  map<string, ManagedArtifact> falsim_bpf_toolchain = 10;
 }
 
 // Controller-managed base freshen throttling and safety caps.
@@ -1466,6 +1468,7 @@ message WorkerUpgradeSystemRequest {
   ManagedArtifact falsim_kernel = 12;
   ManagedArtifact falsim_initrd = 13;
   string falsim_bin = 14;
+  ManagedArtifact falsim_bpf_toolchain = 15;
 }
 
 message NodeSystemUpgrade {
@@ -1497,6 +1500,9 @@ message NodeSystemUpgrade {
   string falsim_initrd_version = 25;
   string falsim_initrd_sha256 = 26;
   bool falsim_initrd_updated = 27;
+  string falsim_bpf_toolchain_version = 28;
+  string falsim_bpf_toolchain_sha256 = 29;
+  bool falsim_bpf_toolchain_updated = 30;
 }
 
 message UpgradeSystemResponse {

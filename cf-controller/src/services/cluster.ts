@@ -2275,6 +2275,7 @@ export function createClusterService(
 				const falsim = arch ? sys?.falsim[arch] : undefined;
 				const falsimKernel = arch ? sys?.falsimKernel[arch] : undefined;
 				const falsimInitrd = arch ? sys?.falsimInitrd[arch] : undefined;
+				const falsimBpfToolchain = arch ? sys?.falsimBpfToolchain[arch] : undefined;
 
 				if (
 					!cladefsd &&
@@ -2283,6 +2284,7 @@ export function createClusterService(
 					!falsim &&
 					!falsimKernel &&
 					!falsimInitrd &&
+					!falsimBpfToolchain &&
 					!opts.force &&
 					!opts.wipeLocalData
 				) {
@@ -2305,6 +2307,7 @@ export function createClusterService(
 						falsim,
 						falsimKernel,
 						falsimInitrd,
+						falsimBpfToolchain,
 						cladefsdBin: sys?.cladefsdBin ?? "",
 						cladefsdService: sys?.cladefsdService ?? "",
 						firecrackerBin: sys?.firecrackerBin ?? vm?.firecrackerBin ?? "",
@@ -2369,6 +2372,11 @@ export function createClusterService(
 				if (res.falsimInitrdUpdated) {
 					parts.push(
 						`falsim-initrd=${res.falsimInitrdVersion || res.falsimInitrdSha256.slice(0, 12)}`,
+					);
+				}
+				if (res.falsimBpfToolchainUpdated) {
+					parts.push(
+						`falsim-bpf-toolchain=${res.falsimBpfToolchainVersion || res.falsimBpfToolchainSha256.slice(0, 12)}`,
 					);
 				}
 				if (wiped) {

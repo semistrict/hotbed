@@ -65,6 +65,11 @@ const CapFalsimRootfs = "falsim-rootfs"
 // incremental ext4 rootfs updates (has a VM backend with a cached OS base image).
 const CapFalsimRootfsIncr = "falsim-rootfs-incr"
 
+// CapFalsimEbpfRust is advertised alongside CapFalsimL0 when a managed
+// relocatable BPF toolchain (cargo, rustc, bpf-linker) is staged and verified
+// on this worker so Falsim can compile EbpfSpec::RustSource offline.
+const CapFalsimEbpfRust = "falsim-ebpf-rust"
+
 // defaultFalsimShardMemBytes is the default memory reservation per L0 Falsim
 // shard when the caller does not specify mem_bytes.
 const defaultFalsimShardMemBytes int64 = 4 << 30
@@ -79,6 +84,10 @@ const maxRetainedFalsimDone = 64
 // snapshot cache shared across L0 Falsim runs under <workerDir>/falsim-warm-cache.
 const defaultFalsimWarmCacheMaxBytes int64 = 8 << 30
 
+// defaultFalsimEbpfCacheMaxBytes caps the worker-level persistent compiled eBPF
+// object cache shared across L0 Falsim runs under <workerDir>/falsim-ebpf-cache.
+const defaultFalsimEbpfCacheMaxBytes int64 = 2 << 30
+
 // FalsimRunSpec is the locked-down execution specification handed to a
 // FalsimRunner on L0.
 type FalsimRunSpec struct {
@@ -89,6 +98,7 @@ type FalsimRunSpec struct {
 	Env          []string
 	RunDir       string
 	ArtifactsDir string
+	ExtraROPaths []string
 	ExtraRWPaths []string
 	MountTrees   map[string]string // service path -> verified worker tree
 	NoPrivateTmp bool
@@ -150,6 +160,94 @@ func (e *Engine) clearManagedFalsimArtifacts() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.falsimArt = falsimArtifacts{}
+}
+
+func (e *Engine) setManagedFalsimBPFToolchain(dir string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.falsimBPFToolchain = dir
+}
+
+func (e *Engine) clearManagedFalsimBPFToolchain() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.falsimBPFToolchain = ""
+}
+
+func (e *Engine) loadCachedFalsimBPFToolchainLocked() string {
+	if e.falsimBPFToolchain != "" && isValidFalsimBPFToolchainDir(e.falsimBPFToolchain) {
+		return e.falsimBPFToolchain
+	}
+	store := e.cfg.Artifacts
+	if store == nil && e.cfg.Dir != "" {
+		store = &ArtifactStore{WorkerDir: e.cfg.Dir}
+	}
+	if store != nil {
+		arch := cmp.Or(e.cfg.SystemUpgradeArch, goruntime.GOARCH)
+		if p := store.ActivePath(artifactFalsimBPFToolchain, arch); p != "" && isValidFalsimBPFToolchainDir(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// falsimEbpfRustReadyLocked reports whether a managed relocatable BPF toolchain
+// is staged and verified on this worker. Call with e.mu held.
+func (e *Engine) falsimEbpfRustReadyLocked() bool {
+	return e.loadCachedFalsimBPFToolchainLocked() != ""
+}
+
+// falsimRequestRequiresEbpfRust reports whether specJSON declares any
+// EbpfSpec::RustSource ("kind": "rust_source") entries at cluster or node level.
+func falsimRequestRequiresEbpfRust(specJSON string) bool {
+	if strings.TrimSpace(specJSON) == "" {
+		return false
+	}
+	type ebpfEntry struct {
+		Kind string `json:"kind"`
+	}
+	type nodeEntry struct {
+		Ebpf []ebpfEntry `json:"ebpf"`
+	}
+	type clusterEntry struct {
+		Ebpf  []ebpfEntry `json:"ebpf"`
+		Nodes []nodeEntry `json:"nodes"`
+	}
+	var doc struct {
+		Ebpf  []ebpfEntry   `json:"ebpf"`
+		Nodes []nodeEntry   `json:"nodes"`
+		Spec  *clusterEntry `json:"spec"`
+	}
+	if json.Unmarshal([]byte(specJSON), &doc) != nil {
+		return false
+	}
+	hasRust := func(entries []ebpfEntry) bool {
+		for _, ent := range entries {
+			if strings.EqualFold(strings.TrimSpace(ent.Kind), "rust_source") {
+				return true
+			}
+		}
+		return false
+	}
+	if hasRust(doc.Ebpf) {
+		return true
+	}
+	for _, n := range doc.Nodes {
+		if hasRust(n.Ebpf) {
+			return true
+		}
+	}
+	if doc.Spec != nil {
+		if hasRust(doc.Spec.Ebpf) {
+			return true
+		}
+		for _, n := range doc.Spec.Nodes {
+			if hasRust(n.Ebpf) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) loadCachedFalsimArtifactsLocked() falsimArtifacts {
@@ -655,6 +753,15 @@ func (e *Engine) StartWorkerFalsimShard(ctx context.Context, req *pb.WorkerStart
 				WithSuggestion("configure system.falsim / system.falsim_kernel / system.falsim_initrd via `hotbed config set` and run `hotbed system upgrade`")
 		}
 	}
+	if e.cfg.FalsimRunner == nil && falsimRequestRequiresEbpfRust(req.GetSpecJson()) {
+		e.mu.Lock()
+		hasBPF := e.falsimEbpfRustReadyLocked()
+		e.mu.Unlock()
+		if !hasBPF {
+			return nil, api.Errorf(api.CodePlatformNotSupported, "node %s has no managed BPF toolchain staged for EbpfSpec::RustSource", e.cfg.Host).
+				WithSuggestion("configure system.falsim_bpf_toolchain via `hotbed config set` and run `hotbed system upgrade`")
+		}
+	}
 
 	memBytes := req.GetMemBytes()
 	if memBytes <= 0 {
@@ -846,16 +953,17 @@ func (e *Engine) runFalsimShard(
 	}
 	defer func() { _ = os.RemoveAll(runDir) }()
 
-	// Share a bounded persistent warm-root cache and a stable FALSIM_DISK_DIR
-	// across runs so Falsim's BLAKE3 warm-root key (which hashes home.disks())
-	// hits across distinct run IDs while keeping clusters/ recordings and locks
-	// isolated per run (#8232, #8233, #8236).
-	var warmCacheDir, diskScratchDir string
+	// Share a bounded persistent warm-root cache, a stable FALSIM_DISK_DIR, and
+	// a persistent eBPF compiled-object cache across runs so Falsim's BLAKE3
+	// warm-root key and RustSource eBPF cache hit across distinct run IDs while
+	// keeping clusters/ recordings and locks isolated per run (#8232, #8233, #8236).
+	var warmCacheDir, diskScratchDir, ebpfCacheDir string
 	if e.cfg.Dir != "" {
 		warmCacheDir = filepath.Join(e.cfg.Dir, "falsim-warm-cache")
 		diskScratchDir = filepath.Join(e.cfg.Dir, "falsim-disks")
+		ebpfCacheDir = filepath.Join(e.cfg.Dir, "falsim-ebpf-cache")
 		homeCacheDir := filepath.Join(homeDir, "cache")
-		for _, d := range []string{warmCacheDir, diskScratchDir, homeCacheDir} {
+		for _, d := range []string{warmCacheDir, diskScratchDir, ebpfCacheDir, homeCacheDir} {
 			if err := os.MkdirAll(d, 0o755); err != nil {
 				e.finishFalsimShard(st, "failed", nil, "", fmt.Errorf("mkdir persistent falsim dir %s: %w", d, err))
 				return
@@ -870,7 +978,7 @@ func (e *Engine) runFalsimShard(
 			e.finishFalsimShard(st, "failed", nil, "", fmt.Errorf("symlink warm-root cache %s -> %s: %w", warmLink, warmCacheDir, err))
 			return
 		}
-		extraRWPaths = append(extraRWPaths, warmCacheDir, diskScratchDir)
+		extraRWPaths = append(extraRWPaths, warmCacheDir, diskScratchDir, ebpfCacheDir)
 	}
 
 	if warmCacheDir != "" {
@@ -880,6 +988,7 @@ func (e *Engine) runFalsimShard(
 			if e.falsimWarmMu.TryLock() {
 				pruneFalsimWarmCache(warmCacheDir, defaultFalsimWarmCacheMaxBytes)
 				pruneFalsimWarmCache(filepath.Join(e.cfg.Dir, "falsim-mounts"), defaultFalsimWarmCacheMaxBytes)
+				pruneFalsimEbpfCache(ebpfCacheDir, defaultFalsimEbpfCacheMaxBytes)
 				e.falsimWarmMu.Unlock()
 			}
 		}()
@@ -937,6 +1046,11 @@ func (e *Engine) runFalsimShard(
 		return
 	}
 
+	e.mu.Lock()
+	bpfToolchainDir := e.loadCachedFalsimBPFToolchainLocked()
+	e.mu.Unlock()
+
+	var extraROPaths []string
 	env := []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
 		"FALSIM_HOME=" + homeDir,
@@ -951,6 +1065,17 @@ func (e *Engine) runFalsimShard(
 	}
 	if diskScratchDir != "" {
 		env = append(env, "FALSIM_DISK_DIR="+diskScratchDir)
+	}
+	if bpfToolchainDir != "" {
+		extraROPaths = append(extraROPaths, bpfToolchainDir)
+		env = append(env, "FALSIM_BPF_TOOLCHAIN_DIR="+bpfToolchainDir)
+		vendorDir := filepath.Join(bpfToolchainDir, "vendor")
+		if fi, serr := os.Stat(vendorDir); serr == nil && fi.IsDir() {
+			env = append(env, "FALSIM_BPF_VENDOR_DIR="+vendorDir)
+		}
+	}
+	if ebpfCacheDir != "" {
+		env = append(env, "FALSIM_EBPF_CACHE_DIR="+ebpfCacheDir)
 	}
 
 	var lastPush time.Time
@@ -990,6 +1115,7 @@ func (e *Engine) runFalsimShard(
 		Env:          env,
 		RunDir:       runDir,
 		ArtifactsDir: artifactsDir,
+		ExtraROPaths: extraROPaths,
 		ExtraRWPaths: extraRWPaths,
 		MountTrees:   inputs.trees,
 		NoPrivateTmp: noPrivateTmp,
@@ -1798,7 +1924,9 @@ func buildFalsimArgv(kind, specPath, optionsJSON string, p falsimArgPaths) ([]st
 // cgroup memory & CPU accounting, no host FUSE, no host shell).
 type systemdFalsimRunner struct{}
 
-func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
+// systemdFalsimArgs constructs the systemd-run invocation for a locked-down L0
+// Falsim transient service unit.
+func systemdFalsimArgs(spec FalsimRunSpec) []string {
 	args := []string{
 		"--wait",
 		"--pipe",
@@ -1840,6 +1968,11 @@ func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
 	if spec.ArtifactsDir != "" {
 		args = append(args, "--property=ReadOnlyPaths="+spec.ArtifactsDir)
 	}
+	for _, p := range spec.ExtraROPaths {
+		if p != "" && p != spec.ArtifactsDir {
+			args = append(args, "--property=ReadOnlyPaths="+p)
+		}
+	}
 	if spec.User != "" {
 		args = append(args, "--uid="+spec.User)
 		if _, gerr := user.LookupGroup("kvm"); gerr == nil {
@@ -1860,6 +1993,11 @@ func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
 	}
 	args = append(args, "--", spec.Binary)
 	args = append(args, spec.Argv...)
+	return args
+}
+
+func (systemdFalsimRunner) Run(ctx context.Context, spec FalsimRunSpec) error {
+	args := systemdFalsimArgs(spec)
 
 	cmd := exec.CommandContext(ctx, "systemd-run", args...)
 	cmd.Dir = spec.RunDir
@@ -2472,6 +2610,71 @@ func pruneFalsimWarmCache(dir string, maxBytes int64) {
 	// Only remove shared sealed .inputs when no warm-root entries remain.
 	if remaining == 0 && inputsPath != "" && total > maxBytes && inputsSize > 0 {
 		_ = os.RemoveAll(inputsPath)
+	}
+}
+
+// pruneFalsimEbpfCache keeps the persistent RustSource eBPF cache dir under
+// maxBytes when NO Falsim shards are active (caller must hold e.falsimWarmMu
+// write lock). It removes crashed *.tmp.* staging files, preserves the shared
+// Cargo target/ directory while under budget, and evicts oldest objects/ and
+// sources/ entries by latest access/modification time.
+func pruneFalsimEbpfCache(dir string, maxBytes int64) {
+	if dir == "" || maxBytes <= 0 {
+		return
+	}
+	type item struct {
+		path    string
+		size    int64
+		lastUse time.Time
+	}
+	var entries []item
+	var total int64
+	for _, sub := range []string{"objects", "sources"} {
+		subDir := filepath.Join(dir, sub)
+		ents, err := os.ReadDir(subDir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range ents {
+			name := ent.Name()
+			p := filepath.Join(subDir, name)
+			if strings.Contains(name, ".tmp.") {
+				_ = os.RemoveAll(p)
+				continue
+			}
+			info, ierr := ent.Info()
+			if ierr != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			total += info.Size()
+			entries = append(entries, item{
+				path:    p,
+				size:    info.Size(),
+				lastUse: fileLatestUseTime(info),
+			})
+		}
+	}
+	targetDir := filepath.Join(dir, "target")
+	if info, err := os.Stat(targetDir); err == nil && info.IsDir() {
+		sz, _ := dirSizeAndLatestUse(targetDir, fileLatestUseTime(info))
+		total += sz
+	}
+	if total <= maxBytes {
+		return
+	}
+	slices.SortFunc(entries, func(a, b item) int {
+		return a.lastUse.Compare(b.lastUse)
+	})
+	for _, it := range entries {
+		if total <= maxBytes {
+			break
+		}
+		if err := os.Remove(it.path); err == nil {
+			total -= it.size
+		}
+	}
+	if total > maxBytes {
+		_ = os.RemoveAll(targetDir)
 	}
 }
 

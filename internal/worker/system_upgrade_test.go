@@ -1074,3 +1074,81 @@ func TestUpgradeSystemKeepsHoldWhenRestartOrReconnectFails(t *testing.T) {
 		t.Fatalf("hold not cleared after retry succeeded: upgrading=%v hold=%+v", eng.isSystemUpgrading(), eng.restartHold())
 	}
 }
+
+func TestUpgradeSystemFalsimBPFToolchainNonDisruptive(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	tcTar := buildTestTarGz(t, []testTarEntry{
+		{name: "bin/cargo", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "bin/rustc", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "bin/bpf-linker", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "vendor/aya-ebpf/Cargo.toml", body: "[package]\n", mode: 0o644},
+	})
+	srv := newTestUpgradeServer(t, map[string][]byte{
+		"/falsim-bpf-toolchain-linux-amd64.tar.gz": tcTar,
+	})
+
+	var restarts atomic.Int32
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+		Artifacts:         &ArtifactStore{WorkerDir: dir, DownloadClient: srv.Client()},
+		SystemUpgradeArch: "amd64",
+		SystemUpgradeOps: &SystemUpgradeOps{
+			RestartService: func(context.Context, string) error {
+				restarts.Add(1)
+				return nil
+			},
+			Reconnect: func(context.Context) (uint64, error) { return 1, nil },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	// Seed a live command to verify BPF toolchain upgrade is completely non-disruptive.
+	eng.mu.Lock()
+	eng.commands["cmd-live"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "cmd-live", State: running, Limits: &pb.CommandLimits{}}}}
+	eng.mu.Unlock()
+
+	tcArt := &pb.ManagedArtifact{
+		Url:     srv.URL + "/falsim-bpf-toolchain-linux-amd64.tar.gz",
+		Sha256:  sha256HexBytes(tcTar),
+		Version: "v0.11.0",
+	}
+	res, err := eng.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		FalsimBpfToolchain: tcArt,
+	})
+	if err != nil {
+		t.Fatalf("UpgradeSystem BPF toolchain: %v", err)
+	}
+	if res.Status != "upgraded" || !res.FalsimBpfToolchainUpdated || res.FalsimBpfToolchainVersion != "v0.11.0" || res.RestartedCladefsd || res.StoppedCommands != 0 {
+		t.Fatalf("unexpected upgrade result: %+v", res)
+	}
+	if restarts.Load() != 0 {
+		t.Fatalf("BPF toolchain upgrade restarted cladefsd %d times, want 0", restarts.Load())
+	}
+	eng.mu.Lock()
+	ready := eng.falsimEbpfRustReadyLocked()
+	cmdState := eng.commands["cmd-live"].rec.Command.State
+	eng.mu.Unlock()
+	if !ready {
+		t.Fatal("expected falsimEbpfRustReadyLocked()=true after BPF toolchain upgrade")
+	}
+	if cmdState != running {
+		t.Fatalf("live command disrupted: state=%v, want running", cmdState)
+	}
+
+	// Second upgrade with identical artifact reports up-to-date.
+	res2, err := eng.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		FalsimBpfToolchain: tcArt,
+	})
+	if err != nil {
+		t.Fatalf("second UpgradeSystem BPF toolchain: %v", err)
+	}
+	if res2.Status != "up-to-date" || res2.FalsimBpfToolchainUpdated {
+		t.Fatalf("expected up-to-date on second run, got %+v", res2)
+	}
+}

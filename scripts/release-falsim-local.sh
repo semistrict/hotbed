@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Publish a Falsim L0 runtime bundle (static falsim binary + vmlinux + initrd)
+# and/or a relocatable BPF toolchain tarball (`falsim-bpf-toolchain-linux-<arch>.tar.gz`)
 # directly to Hotbed's R2/Worker artifact store (/artifacts/falsim/<tag>/<asset>)
 # and print (or apply) the `hotbed config set` payload for `system.falsim*`.
 #
 # Usage:
-#   scripts/release-falsim-local.sh --tarball falsim-x86_64-linux.tar.gz --tag falsim-v0.1.0 [--apply]
-#   scripts/release-falsim-local.sh --repo ~/src/falsim [--ref origin/main] [--tag falsim-<short8>] [--apply]
+#   scripts/release-falsim-local.sh --tarball falsim-x86_64-linux.tar.gz [--bpf-toolchain falsim-bpf-toolchain-linux-amd64.tar.gz] --tag v0.11.0 [--apply]
+#   scripts/release-falsim-local.sh --bpf-toolchain falsim-bpf-toolchain-linux-amd64.tar.gz [--tag v0.11.0] [--apply]
+#   scripts/release-falsim-local.sh --repo ~/src/falsim [--ref origin/main] [--bpf-toolchain PATH] [--tag falsim-<short8>] [--apply]
 set -euo pipefail
 
 HOTBED_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,6 +16,7 @@ UPLOAD_SCRIPT="${HOTBED_ROOT}/scripts/upload-artifact.sh"
 REPO=""
 REF=""
 TARBALL=""
+BPF_TOOLCHAIN=""
 TAG=""
 ARCH="amd64"
 APPLY_CONFIG=0
@@ -23,10 +26,11 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO="${2:?}"; shift 2 ;;
     --ref) REF="${2:?}"; shift 2 ;;
     --tarball) TARBALL="${2:?}"; shift 2 ;;
+    --bpf-toolchain) BPF_TOOLCHAIN="${2:?}"; shift 2 ;;
     --tag) TAG="${2:?}"; shift 2 ;;
     --arch) ARCH="${2:?}"; shift 2 ;;
     --apply) APPLY_CONFIG=1; shift ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "release-falsim-local.sh: unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -49,7 +53,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+HAS_RUNTIME=0
 if [[ -n "$TARBALL" ]]; then
+  HAS_RUNTIME=1
   [[ -f "$TARBALL" ]] || { echo "tarball not found: $TARBALL" >&2; exit 1; }
   EXTRACT="$OUT_DIR/extract"
   mkdir -p "$EXTRACT"
@@ -74,6 +80,7 @@ if [[ -n "$TARBALL" ]]; then
   cp -fL "$INITRD" "$OUT_DIR/initrd-linux-${ARCH}"
   TAG="${TAG:-falsim-$(sha256_file "$OUT_DIR/falsim-linux-${ARCH}" | cut -c1-8)}"
 elif [[ -n "$REPO" ]]; then
+  HAS_RUNTIME=1
   [[ -d "$REPO/.git" || -f "$REPO/.git" ]] || { echo "not a git checkout: $REPO" >&2; exit 1; }
   BUILD_DIR="$REPO"
   if [[ -n "$REF" ]]; then
@@ -118,39 +125,87 @@ extra-trusted-public-keys = falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdK
     done
     rm -rf "$dl_tmp"
   )
-else
-  echo "release-falsim-local.sh: pass --tarball PATH or --repo PATH" >&2
+fi
+
+if [[ -n "$BPF_TOOLCHAIN" ]]; then
+  [[ -f "$BPF_TOOLCHAIN" ]] || { echo "bpf toolchain tarball not found: $BPF_TOOLCHAIN" >&2; exit 1; }
+  TC_LIST="$(tar -tzf "$BPF_TOOLCHAIN")"
+  for req in bin/cargo bin/rustc bin/bpf-linker; do
+    if ! printf '%s\n' "$TC_LIST" | grep -Eq "(^|/)(\./)?${req}$"; then
+      echo "bpf toolchain tarball missing required entry ${req}: $BPF_TOOLCHAIN" >&2
+      exit 1
+    fi
+  done
+  BPF_ASSET="falsim-bpf-toolchain-linux-${ARCH}.tar.gz"
+  cp -fL "$BPF_TOOLCHAIN" "${OUT_DIR}/${BPF_ASSET}"
+  TAG="${TAG:-falsim-bpf-$(sha256_file "${OUT_DIR}/${BPF_ASSET}" | cut -c1-8)}"
+fi
+
+if [[ "$HAS_RUNTIME" -eq 0 && -z "$BPF_TOOLCHAIN" ]]; then
+  echo "release-falsim-local.sh: pass --tarball PATH, --repo PATH, and/or --bpf-toolchain PATH" >&2
   exit 2
+fi
+
+ASSETS=()
+if [[ "$HAS_RUNTIME" -eq 1 ]]; then
+  ASSETS+=("falsim-linux-${ARCH}" "vmlinux-linux-${ARCH}" "initrd-linux-${ARCH}")
+fi
+if [[ -n "$BPF_TOOLCHAIN" ]]; then
+  ASSETS+=("falsim-bpf-toolchain-linux-${ARCH}.tar.gz")
+fi
+
+SUMS_FILE="SHA256SUMS"
+if [[ "$HAS_RUNTIME" -eq 0 ]]; then
+  SUMS_FILE="SHA256SUMS.bpf-toolchain"
 fi
 
 (
   cd "$OUT_DIR"
-  for f in "falsim-linux-${ARCH}" "vmlinux-linux-${ARCH}" "initrd-linux-${ARCH}"; do
+  for f in "${ASSETS[@]}"; do
     printf '%s  %s\n' "$(sha256_file "$f")" "$f"
-  done | sort -k2 > SHA256SUMS
+  done | sort -k2 > "$SUMS_FILE"
 )
 
 echo "==> Uploading ${TAG} artifacts to Cloudflare Worker/R2..."
-for f in "falsim-linux-${ARCH}" "vmlinux-linux-${ARCH}" "initrd-linux-${ARCH}" SHA256SUMS; do
+for f in "${ASSETS[@]}" "$SUMS_FILE"; do
   "$UPLOAD_SCRIPT" "falsim/${TAG}/${f}" "${OUT_DIR}/${f}"
 done
 
-sha_of() { awk -v a="$1" '$2 == a { print $1 }' "${OUT_DIR}/SHA256SUMS"; }
+sha_of() { awk -v a="$1" '$2 == a { print $1 }' "${OUT_DIR}/${SUMS_FILE}"; }
+
+F_SHA=""
+K_SHA=""
+I_SHA=""
+BPF_SHA=""
+if [[ "$HAS_RUNTIME" -eq 1 ]]; then
+  F_SHA="$(sha_of "falsim-linux-${ARCH}")"
+  K_SHA="$(sha_of "vmlinux-linux-${ARCH}")"
+  I_SHA="$(sha_of "initrd-linux-${ARCH}")"
+fi
+if [[ -n "$BPF_TOOLCHAIN" ]]; then
+  BPF_SHA="$(sha_of "falsim-bpf-toolchain-linux-${ARCH}.tar.gz")"
+fi
 
 CFG_JSON="$(jq -n \
   --arg tag "$TAG" \
   --arg arch "$ARCH" \
-  --arg f_sha "$(sha_of "falsim-linux-${ARCH}")" \
-  --arg k_sha "$(sha_of "vmlinux-linux-${ARCH}")" \
-  --arg i_sha "$(sha_of "initrd-linux-${ARCH}")" \
+  --arg f_sha "$F_SHA" \
+  --arg k_sha "$K_SHA" \
+  --arg i_sha "$I_SHA" \
+  --arg bpf_sha "$BPF_SHA" \
   '
   def art($name; $sha): {url: "", path: ("/artifacts/falsim/" + $tag + "/" + $name), sha256: $sha, version: $tag};
   {
-    system: {
-      falsim: { ($arch): art("falsim-linux-" + $arch; $f_sha) },
-      falsimKernel: { ($arch): art("vmlinux-linux-" + $arch; $k_sha) },
-      falsimInitrd: { ($arch): art("initrd-linux-" + $arch; $i_sha) }
-    }
+    system: (
+      (if $f_sha != "" then {
+        falsim: { ($arch): art("falsim-linux-" + $arch; $f_sha) },
+        falsimKernel: { ($arch): art("vmlinux-linux-" + $arch; $k_sha) },
+        falsimInitrd: { ($arch): art("initrd-linux-" + $arch; $i_sha) }
+      } else {} end)
+      + (if $bpf_sha != "" then {
+        falsimBpfToolchain: { ($arch): art("falsim-bpf-toolchain-linux-" + $arch + ".tar.gz"; $bpf_sha) }
+      } else {} end)
+    )
   }')"
 
 if [[ "$APPLY_CONFIG" -eq 1 ]]; then

@@ -481,6 +481,25 @@ func (c *ConfigSyncer) Reconcile(ctx context.Context, eng *Engine, reply *pb.Hea
 				eng.clearManagedFalsimArtifacts()
 			}
 		}
+
+		// Sync optional managed relocatable BPF toolchain independently so
+		// RustSource eBPF compilation can roll out or update without disrupting
+		// falsim-l0 readiness or cladefsd.
+		bpfArt := sys.GetFalsimBpfToolchain()[arch]
+		if bpfArt != nil && len(strings.TrimSpace(bpfArt.GetSha256())) == 64 {
+			if p, err := c.Artifacts.EnsureFalsimBPFToolchain(ctx, arch, bpfArt); err != nil {
+				slog.Warn("sync managed falsim BPF toolchain failed", "arch", arch, "version", bpfArt.GetVersion(), "err", err)
+			} else if serr := c.Artifacts.SaveActivePath(artifactFalsimBPFToolchain, arch, p); serr != nil {
+				slog.Warn("persist active falsim BPF toolchain failed", "arch", arch, "err", serr)
+			} else if eng != nil {
+				eng.setManagedFalsimBPFToolchain(p)
+			}
+		} else {
+			_ = c.Artifacts.ClearActivePath(artifactFalsimBPFToolchain, arch)
+			if eng != nil {
+				eng.clearManagedFalsimBPFToolchain()
+			}
+		}
 	}
 
 	if RequiresConfigRestart(curApplied, desired) {

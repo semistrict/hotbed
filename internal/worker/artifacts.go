@@ -1,6 +1,9 @@
 package worker
 
 import (
+	"archive/tar"
+	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,15 +11,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
@@ -40,13 +47,14 @@ type artifactKind struct {
 }
 
 var (
-	artifactGuestd       = artifactKind{dir: "guestd", filename: "hotbed-guestd", mode: 0o755}
-	artifactKernel       = artifactKind{dir: "kernels", filename: "vmlinux", mode: 0o644}
-	artifactCladefsd     = artifactKind{dir: "cladefsd", filename: "cladefsd", mode: 0o755}
-	artifactFirecracker  = artifactKind{dir: "firecracker", filename: "firecracker", mode: 0o755}
-	artifactFalsim       = artifactKind{dir: "falsim", filename: "falsim", mode: 0o755}
-	artifactFalsimKernel = artifactKind{dir: "falsim-kernels", filename: "vmlinux", mode: 0o644}
-	artifactFalsimInitrd = artifactKind{dir: "falsim-initrds", filename: "initrd", mode: 0o644}
+	artifactGuestd             = artifactKind{dir: "guestd", filename: "hotbed-guestd", mode: 0o755}
+	artifactKernel             = artifactKind{dir: "kernels", filename: "vmlinux", mode: 0o644}
+	artifactCladefsd           = artifactKind{dir: "cladefsd", filename: "cladefsd", mode: 0o755}
+	artifactFirecracker        = artifactKind{dir: "firecracker", filename: "firecracker", mode: 0o755}
+	artifactFalsim             = artifactKind{dir: "falsim", filename: "falsim", mode: 0o755}
+	artifactFalsimKernel       = artifactKind{dir: "falsim-kernels", filename: "vmlinux", mode: 0o644}
+	artifactFalsimInitrd       = artifactKind{dir: "falsim-initrds", filename: "initrd", mode: 0o644}
+	artifactFalsimBPFToolchain = artifactKind{dir: "falsim-bpf-toolchain", filename: "toolchain", mode: 0o755}
 )
 
 // CachedPath returns the on-disk path if art is already present and valid in
@@ -99,6 +107,330 @@ func (s *ArtifactStore) EnsureFalsimKernel(ctx context.Context, arch string, art
 // EnsureFalsimInitrd stages and SHA-256-verifies a managed L0 falsim guest initrd.
 func (s *ArtifactStore) EnsureFalsimInitrd(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
 	return s.Ensure(ctx, artifactFalsimInitrd, arch, art)
+}
+
+const (
+	maxBPFToolchainEntries = 150000
+	maxBPFToolchainBytes   = 4 << 30
+)
+
+// isValidFalsimBPFToolchainDir reports whether dir is an extracted relocatable
+// BPF toolchain tree containing executable bin/cargo, bin/rustc, and bin/bpf-linker
+// contained strictly within dir.
+func isValidFalsimBPFToolchainDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	for _, rel := range []string{"bin/cargo", "bin/rustc", "bin/bpf-linker"} {
+		fi, err := root.Stat(rel)
+		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// EnsureFalsimBPFToolchain downloads, SHA-256-verifies, and atomically extracts
+// a managed relocatable BPF toolchain tarball (.tar.gz / .tar.zst) into
+// <WorkerDir>/artifacts/falsim-bpf-toolchain/<arch>/<sha16>/toolchain.
+func (s *ArtifactStore) EnsureFalsimBPFToolchain(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	if s == nil || s.WorkerDir == "" {
+		return "", fmt.Errorf("artifact store has no worker dir")
+	}
+	if art == nil {
+		return "", fmt.Errorf("artifact is nil")
+	}
+	sha := strings.ToLower(strings.TrimSpace(art.GetSha256()))
+	if len(sha) != 64 {
+		return "", fmt.Errorf("%s artifact for %s has invalid sha256 %q", artifactFalsimBPFToolchain.dir, arch, art.GetSha256())
+	}
+	if _, err := hex.DecodeString(sha); err != nil {
+		return "", fmt.Errorf("%s artifact for %s has invalid sha256 %q", artifactFalsimBPFToolchain.dir, arch, art.GetSha256())
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	archDir := filepath.Join(s.WorkerDir, "artifacts", artifactFalsimBPFToolchain.dir, arch)
+	shaDir := filepath.Join(archDir, sha[:16])
+	toolchainDir := filepath.Join(shaDir, artifactFalsimBPFToolchain.filename)
+	shaFile := filepath.Join(shaDir, "sha256")
+
+	if raw, err := os.ReadFile(shaFile); err == nil && strings.TrimSpace(string(raw)) == sha && isValidFalsimBPFToolchainDir(toolchainDir) {
+		return toolchainDir, nil
+	}
+
+	downloadURL, client, err := s.resolveSource(art)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s artifact source: %w", artifactFalsimBPFToolchain.dir, err)
+	}
+
+	_ = ensureDirTraversable(s.WorkerDir)
+	for _, d := range []string{
+		filepath.Join(s.WorkerDir, "artifacts"),
+		filepath.Join(s.WorkerDir, "artifacts", artifactFalsimBPFToolchain.dir),
+		archDir,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return "", fmt.Errorf("mkdir %s: %w", d, err)
+		}
+		_ = os.Chmod(d, 0o755)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "hotbed-worker")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("GET %s: %w", downloadURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET %s: %s", downloadURL, resp.Status)
+	}
+
+	tmpArchive, err := os.CreateTemp(archDir, ".bpf-toolchain.tar.tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpArchivePath := tmpArchive.Name()
+	defer func() { _ = os.Remove(tmpArchivePath) }()
+
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmpArchive, h), resp.Body); err != nil {
+		_ = tmpArchive.Close()
+		return "", fmt.Errorf("download %s: %w", downloadURL, err)
+	}
+	if err := tmpArchive.Close(); err != nil {
+		return "", err
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if got != sha {
+		return "", fmt.Errorf("%s artifact sha256 mismatch: got %s, want %s", artifactFalsimBPFToolchain.dir, got, sha)
+	}
+
+	tmpShaDir, err := os.MkdirTemp(archDir, ".tmp-"+sha[:16]+"-*")
+	if err != nil {
+		return "", err
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(tmpShaDir)
+		}
+	}()
+	if err := os.Chmod(tmpShaDir, 0o755); err != nil {
+		return "", err
+	}
+
+	extractDir := filepath.Join(tmpShaDir, "extract")
+	if err := os.MkdirAll(extractDir, 0o755); err != nil {
+		return "", err
+	}
+	if err := extractBPFToolchainArchive(tmpArchivePath, extractDir); err != nil {
+		return "", fmt.Errorf("extract %s: %w", artifactFalsimBPFToolchain.dir, err)
+	}
+
+	stagedToolchain := filepath.Join(tmpShaDir, artifactFalsimBPFToolchain.filename)
+	switch {
+	case isValidFalsimBPFToolchainDir(extractDir):
+		if err := os.Rename(extractDir, stagedToolchain); err != nil {
+			return "", err
+		}
+	default:
+		ents, err := os.ReadDir(extractDir)
+		if err != nil {
+			return "", err
+		}
+		var subDirs []string
+		for _, ent := range ents {
+			if ent.IsDir() {
+				subDirs = append(subDirs, ent.Name())
+			}
+		}
+		if len(subDirs) == 1 {
+			cand := filepath.Join(extractDir, subDirs[0])
+			if isValidFalsimBPFToolchainDir(cand) {
+				if err := os.Rename(cand, stagedToolchain); err != nil {
+					return "", err
+				}
+				_ = os.RemoveAll(extractDir)
+				break
+			}
+		}
+		return "", fmt.Errorf("%s archive is missing required executable bin/cargo, bin/rustc, and bin/bpf-linker", artifactFalsimBPFToolchain.dir)
+	}
+	if err := os.Chmod(stagedToolchain, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(tmpShaDir, "sha256"), []byte(sha+"\n"), 0o644); err != nil {
+		return "", err
+	}
+
+	// Replace any stale/incomplete shaDir atomically.
+	if _, err := os.Stat(shaDir); err == nil {
+		if err := os.RemoveAll(shaDir); err != nil {
+			return "", err
+		}
+	}
+	if err := os.Rename(tmpShaDir, shaDir); err != nil {
+		return "", err
+	}
+	published = true
+
+	s.pruneOldLocked(archDir, filepath.Base(shaDir), 2)
+	return toolchainDir, nil
+}
+
+func extractBPFToolchainArchive(archivePath, destDir string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	br := bufio.NewReaderSize(f, 64<<10)
+	var tarStream io.Reader = br
+	if magic, perr := br.Peek(4); perr == nil || len(magic) >= 2 {
+		switch {
+		case len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b:
+			gz, err := gzip.NewReader(br)
+			if err != nil {
+				return err
+			}
+			defer gz.Close()
+			tarStream = gz
+		case len(magic) >= 4 && magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd:
+			zr, err := zstd.NewReader(br)
+			if err != nil {
+				return err
+			}
+			defer zr.Close()
+			tarStream = zr
+		}
+	}
+
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	tr := tar.NewReader(tarStream)
+	var symlinks []tar.Header
+	var hardlinks []tar.Header
+	var total int64
+	for count := 0; ; count++ {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if count >= maxBPFToolchainEntries {
+			return fmt.Errorf("bpf toolchain archive exceeds %d entries", maxBPFToolchainEntries)
+		}
+		if h.Size < 0 || h.Size > maxBPFToolchainBytes-total {
+			return fmt.Errorf("bpf toolchain archive exceeds %d bytes", maxBPFToolchainBytes)
+		}
+		total += h.Size
+
+		name := strings.TrimPrefix(strings.TrimSuffix(h.Name, "/"), "./")
+		if (name == "" || name == ".") && h.Typeflag == tar.TypeDir {
+			continue
+		}
+		if !fs.ValidPath(name) || name == "." || strings.ContainsRune(name, 0) {
+			return fmt.Errorf("invalid bpf toolchain entry %q", h.Name)
+		}
+		if parent := path.Dir(name); parent != "." {
+			if err := root.MkdirAll(parent, 0o755); err != nil {
+				return err
+			}
+		}
+
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if err := root.MkdirAll(name, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			perm := os.FileMode(h.Mode).Perm()
+			mode := (perm &^ 0o022) | 0o444
+			if perm&0o111 != 0 {
+				mode |= 0o111
+			}
+			out, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			n, copyErr := io.Copy(out, io.LimitReader(tr, h.Size+1))
+			if copyErr == nil && n != h.Size {
+				copyErr = fmt.Errorf("entry %q size mismatch: wrote %d, header %d", name, n, h.Size)
+			}
+			if copyErr == nil {
+				copyErr = out.Chmod(mode)
+			}
+			closeErr := out.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		case tar.TypeSymlink:
+			if h.Linkname == "" || path.IsAbs(h.Linkname) || strings.ContainsRune(h.Linkname, 0) {
+				return fmt.Errorf("invalid bpf toolchain symlink %q -> %q", name, h.Linkname)
+			}
+			target := path.Join(path.Dir(name), h.Linkname)
+			if !fs.ValidPath(target) {
+				return fmt.Errorf("bpf toolchain symlink escapes root: %q -> %q", name, h.Linkname)
+			}
+			h.Name = name
+			symlinks = append(symlinks, *h)
+		case tar.TypeLink:
+			target := strings.TrimPrefix(strings.TrimSuffix(h.Linkname, "/"), "./")
+			if !fs.ValidPath(target) || target == "." || strings.ContainsRune(target, 0) {
+				return fmt.Errorf("invalid bpf toolchain hardlink %q -> %q", name, h.Linkname)
+			}
+			h.Name = name
+			h.Linkname = target
+			hardlinks = append(hardlinks, *h)
+		default:
+			return fmt.Errorf("unsupported bpf toolchain entry %q (type %q)", name, h.Typeflag)
+		}
+	}
+
+	for _, h := range hardlinks {
+		fi, err := root.Lstat(h.Linkname)
+		if err != nil || !fi.Mode().IsRegular() {
+			return fmt.Errorf("bpf toolchain hardlink %q -> %q does not target a regular file", h.Name, h.Linkname)
+		}
+		if err := root.Link(h.Linkname, h.Name); err != nil {
+			return err
+		}
+	}
+	for _, h := range symlinks {
+		if err := root.Symlink(h.Linkname, h.Name); err != nil {
+			return err
+		}
+	}
+	// Verify no symlink chain escapes the extraction root (os.Root enforces
+	// beneath-root resolution; broken intra-tree relative symlinks are allowed
+	// only if they do not escape).
+	for _, h := range symlinks {
+		if _, err := root.Stat(h.Name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("unsafe bpf toolchain symlink %q -> %q: %w", h.Name, h.Linkname, err)
+		}
+	}
+	return nil
 }
 
 // Ensure downloads, verifies, and atomically installs art into the content-

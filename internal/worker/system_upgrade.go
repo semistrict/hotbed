@@ -510,18 +510,20 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 
 	// Phase 1: Stage and SHA-256-verify all artifacts before disrupting work.
 	var (
-		stagedCladefsd      string
-		cladefsdChanged     bool
-		stagedFirecracker   string
-		fcChanged           bool
-		stagedKernel        string
-		kernelChanged       bool
-		stagedFalsim        string
-		falsimChanged       bool
-		stagedFalsimKernel  string
-		falsimKernelChanged bool
-		stagedFalsimInitrd  string
-		falsimInitrdChanged bool
+		stagedCladefsd            string
+		cladefsdChanged           bool
+		stagedFirecracker         string
+		fcChanged                 bool
+		stagedKernel              string
+		kernelChanged             bool
+		stagedFalsim              string
+		falsimChanged             bool
+		stagedFalsimKernel        string
+		falsimKernelChanged       bool
+		stagedFalsimInitrd        string
+		falsimInitrdChanged       bool
+		stagedFalsimBPFToolchain  string
+		falsimBPFToolchainChanged bool
 	)
 
 	if art := req.GetCladefsd(); art != nil && strings.TrimSpace(art.GetSha256()) != "" {
@@ -624,6 +626,21 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		falsimInitrdChanged = !ok || curFI != stagedFalsimInitrd
 	}
 
+	if art := req.GetFalsimBpfToolchain(); art != nil && strings.TrimSpace(art.GetSha256()) != "" {
+		if artifacts == nil {
+			return nil, api.Errorf(api.CodeInternal, "worker has no artifact store configured")
+		}
+		p, err := artifacts.EnsureFalsimBPFToolchain(ctx, arch, art)
+		if err != nil {
+			return nil, fmt.Errorf("stage falsim BPF toolchain (%s): %w", arch, err)
+		}
+		stagedFalsimBPFToolchain = p
+		res.FalsimBpfToolchainVersion = art.GetVersion()
+		res.FalsimBpfToolchainSha256 = strings.ToLower(strings.TrimSpace(art.GetSha256()))
+		curBT := artifacts.ActivePath(artifactFalsimBPFToolchain, arch)
+		falsimBPFToolchainChanged = curBT != stagedFalsimBPFToolchain || !isValidFalsimBPFToolchainDir(curBT)
+	}
+
 	cladefsdStale := !cladefsdChanged && stagedCladefsd != "" && e.cladefsdBinaryNewerThanService(ctx, cladefsdBin, cladefsdService)
 	backend := e.cladefs()
 	cladefsTOML := linuxCladefsTOMLPath
@@ -640,7 +657,7 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 	hasService := backend != nil || (e.cfg.SystemUpgradeOps != nil && (e.cfg.SystemUpgradeOps.RestartService != nil || e.cfg.SystemUpgradeOps.StopService != nil))
 	needRestart := !stopOnly && (cladefsdChanged || cladefsdStale || tomlChanged || wipeLocal || req.GetForce() || wasHeld) && hasService
 	needDrain := needRestart || cladefsdChanged || cladefsdStale || tomlChanged || wipeLocal || stopOnly || req.GetForce()
-	needAnyChange := cladefsdChanged || fcChanged || kernelChanged || falsimChanged || falsimKernelChanged || falsimInitrdChanged || tomlChanged || wipeLocal || stopOnly || needRestart
+	needAnyChange := cladefsdChanged || fcChanged || kernelChanged || falsimChanged || falsimKernelChanged || falsimInitrdChanged || falsimBPFToolchainChanged || tomlChanged || wipeLocal || stopOnly || needRestart
 
 	if !needAnyChange {
 		res.Status = "up-to-date"
@@ -667,6 +684,7 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		res.FalsimUpdated = falsimChanged
 		res.FalsimKernelUpdated = falsimKernelChanged
 		res.FalsimInitrdUpdated = falsimInitrdChanged
+		res.FalsimBpfToolchainUpdated = falsimBPFToolchainChanged
 		res.RestartedCladefsd = needRestart
 		return res, nil
 	}
@@ -731,6 +749,18 @@ func (e *Engine) upgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 			if artifacts != nil && artifacts.LoadActiveFalsimBundle(arch).Bin != "" {
 				_ = artifacts.ClearActiveFalsimBundle(arch)
 				e.clearManagedFalsimArtifacts()
+			}
+		}
+		if falsimBPFToolchainChanged {
+			if err := artifacts.SaveActivePath(artifactFalsimBPFToolchain, arch, stagedFalsimBPFToolchain); err != nil {
+				return fmt.Errorf("persist active falsim BPF toolchain: %w", err)
+			}
+			e.setManagedFalsimBPFToolchain(stagedFalsimBPFToolchain)
+			res.FalsimBpfToolchainUpdated = true
+		} else if req.GetFalsimBpfToolchain() == nil && !stopOnly {
+			if artifacts != nil && artifacts.ActivePath(artifactFalsimBPFToolchain, arch) != "" {
+				_ = artifacts.ClearActivePath(artifactFalsimBPFToolchain, arch)
+				e.clearManagedFalsimBPFToolchain()
 			}
 		}
 		if tomlChanged {

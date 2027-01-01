@@ -28,6 +28,7 @@ import {
 	aggregateProgress,
 	createFalsimService,
 	diffManifests,
+	requiresEbpfRust,
 	requiresFullV3Cpu,
 } from "./falsim.ts";
 import { mergeWorkerConfig, validateWorkerConfig } from "../worker-config.ts";
@@ -183,6 +184,13 @@ describe("falsim controller helpers", () => {
 						sha256: validSha,
 					}),
 				},
+				falsimBpfToolchain: {
+					amd64: create(ManagedArtifactSchema, {
+						version: "v0.11.0",
+						path: "/artifacts/falsim/v0.11.0/falsim-bpf-toolchain-linux-amd64.tar.gz",
+						sha256: validSha,
+					}),
+				},
 				falsimBin: "/usr/local/bin/falsim",
 			}),
 		});
@@ -204,6 +212,7 @@ describe("falsim controller helpers", () => {
 		expect(merged.system?.falsim.amd64?.version).toBe("v0.9.1");
 		expect(merged.system?.falsimKernel.amd64?.version).toBe("v0.9.0");
 		expect(merged.system?.falsimInitrd.amd64?.version).toBe("v0.9.0");
+		expect(merged.system?.falsimBpfToolchain.amd64?.version).toBe("v0.11.0");
 		expect(merged.system?.falsimBin).toBe("/usr/local/bin/falsim");
 
 		const bad = create(WorkerConfigSchema, {
@@ -900,5 +909,31 @@ describe("falsim controller helpers", () => {
 		await expect(
 			runOn([vultrCompat], "replay-repro", '{"cpu":"v3","spec":{"nodes":[]}}'),
 		).rejects.toThrow(/falsim-l0-v3.*ERMS/);
+
+		// 6. Specs declaring EbpfSpec::RustSource route only to falsim-ebpf-rust nodes.
+		expect(requiresEbpfRust('{"nodes":[]}')).toBe(false);
+		expect(requiresEbpfRust('{"ebpf":[{"kind":"program","hooks":[]}]}')).toBe(false);
+		expect(requiresEbpfRust('{"ebpf":[{"kind":"rust_source","source":"fn a(){}"}]}')).toBe(true);
+		expect(
+			requiresEbpfRust(
+				'{"nodes":[{"name":"n1","ebpf":[{"kind":"rust_source","source":"fn a(){}"}]}]}',
+			),
+		).toBe(true);
+		expect(requiresEbpfRust('{"spec":{"ebpf":[{"kind":"rust_source","source":"fn a(){}"}]}}')).toBe(
+			true,
+		);
+
+		const rustCapable = makeNode("n-bpf", "ubu1", 18n, [
+			"falsim-l0",
+			"falsim-l0-v3",
+			"falsim-snap-read",
+			"falsim-ebpf-rust",
+		]);
+		const rustSpec = JSON.stringify({
+			ebpf: [{ kind: "rust_source", name: "det", source: "// rust ebpf" }],
+			nodes: [],
+		});
+		expect(await runOn([vultrCompat, rustCapable], "explore", rustSpec)).toEqual(["n-bpf"]);
+		await expect(runOn([vultrCompat], "explore", rustSpec)).rejects.toThrow(/falsim-ebpf-rust/);
 	});
 });

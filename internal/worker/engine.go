@@ -384,6 +384,7 @@ type Engine struct {
 	// Managed L0 falsim artifacts, active shards/merges/rootfs ops, and bounded
 	// terminal status cache, guarded by mu.
 	falsimArt            falsimArtifacts
+	falsimBPFToolchain   string
 	falsimShards         map[string]*falsimShardState
 	falsimDone           map[string]*pb.WorkerFalsimShardStatus
 	falsimDoneOrder      []string
@@ -625,14 +626,14 @@ type workspace struct {
 	forkCancel context.CancelFunc // guarded by e.mu: cancels in-flight cladefs prepare on release
 	// awaitingBase, guarded by e.mu, is set while its cladefs prepare waits
 	// for its project's base: what runs meanwhile is the base's build.
-	awaitingBase  bool
+	awaitingBase    bool
 	pendingFork     *forkOutcome     // guarded by e.mu: fork outcome deferred while releasing
 	checkoutPending *checkoutPending // guarded by e.mu: branch-head checkout deferred until fork completes
-	releasing     bool          // guarded by e.mu: ReleaseWorkspace is in progress
-	releaseQueued bool          // guarded by e.mu: background release goroutine is queued
-	syncing       bool          // guarded by e.mu: Sync RPC is in flight (receiving, waiting on capture, or applying)
-	releaseDone   chan struct{} // guarded by e.mu: closed when in-flight ReleaseWorkspace finishes
-	releaseErr    error         // guarded by e.mu: error from the last ReleaseWorkspace attempt
+	releasing       bool             // guarded by e.mu: ReleaseWorkspace is in progress
+	releaseQueued   bool             // guarded by e.mu: background release goroutine is queued
+	syncing         bool             // guarded by e.mu: Sync RPC is in flight (receiving, waiting on capture, or applying)
+	releaseDone     chan struct{}    // guarded by e.mu: closed when in-flight ReleaseWorkspace finishes
+	releaseErr      error            // guarded by e.mu: error from the last ReleaseWorkspace attempt
 	// vmUsed says a command has started in the workspace's current VM.
 	// Guarded by e.mu.
 	vmUsed bool
