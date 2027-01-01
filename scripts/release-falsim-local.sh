@@ -131,7 +131,7 @@ if [[ -n "$BPF_TOOLCHAIN" ]]; then
   [[ -f "$BPF_TOOLCHAIN" ]] || { echo "bpf toolchain tarball not found: $BPF_TOOLCHAIN" >&2; exit 1; }
   TC_LIST="$(tar -tzf "$BPF_TOOLCHAIN")"
   for req in bin/cargo bin/rustc bin/bpf-linker; do
-    if ! printf '%s\n' "$TC_LIST" | grep -Eq "(^|/)(\./)?${req}$"; then
+    if ! grep -Eq "(^|/)(\./)?${req}$" <<< "$TC_LIST"; then
       echo "bpf toolchain tarball missing required entry ${req}: $BPF_TOOLCHAIN" >&2
       exit 1
     fi
