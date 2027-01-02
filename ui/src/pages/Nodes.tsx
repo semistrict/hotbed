@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { Plus, Trash2 } from "lucide-react";
+import { OctagonX, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -10,6 +10,7 @@ import { Meter, SegmentedBar, Sparkline } from "../components/charts/Bars";
 import { Heatmap } from "../components/charts/Heatmap";
 import { CloudNodesCard } from "../components/CloudNodes";
 import { DeleteNodeDialog } from "../components/DeleteNodeDialog";
+import { StopNodeWorkDialog } from "../components/StopNodeWorkDialog";
 import { EventFeed } from "../components/EventFeed";
 import { nodeCacheHit } from "../components/ObjectStorePanel";
 import { Card } from "../components/Panel";
@@ -25,12 +26,25 @@ export function NodesPage() {
   const { data: auth } = useAuthMe();
   const colors = useNodeColors(data?.nodes);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [stopWorkTargetId, setStopWorkTargetId] = useState<string | null>(null);
   const [addWorkerOpen, setAddWorkerOpen] = useState(false);
   if (!data) return null;
   const nowMs = Number(data.now);
   const isViewer = isReadOnlyViewer(auth);
   const onDelete = isViewer ? undefined : (n: Node) => setDeleteTargetId(n.id);
+  const onStopWork = isViewer ? undefined : (n: Node) => setStopWorkTargetId(n.id);
   const deleteTarget = deleteTargetId ? (data.nodes.find((n) => n.id === deleteTargetId) ?? null) : null;
+  const stopWorkTarget = stopWorkTargetId ? (data.nodes.find((n) => n.id === stopWorkTargetId) ?? null) : null;
+  const stopWorkLiveCount = stopWorkTarget
+    ? data.commands.filter(
+        (c) =>
+          c.nodeId === stopWorkTarget.id &&
+          (c.state === CommandState.RUNNING ||
+            c.state === CommandState.PARKED ||
+            c.state === CommandState.PAUSED ||
+            c.state === CommandState.QUEUED),
+      ).length
+    : 0;
   return (
     <div className="space-y-6">
       <PageTitle
@@ -47,7 +61,16 @@ export function NodesPage() {
       />
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {data.nodes.map((n, i) => (
-          <NodeCard key={n.id} n={n} s={data} color={colors.get(n.id) ?? "var(--faint)"} now={nowMs} delay={i * 50} onDelete={onDelete} />
+          <NodeCard
+            key={n.id}
+            n={n}
+            s={data}
+            color={colors.get(n.id) ?? "var(--faint)"}
+            now={nowMs}
+            delay={i * 50}
+            onDelete={onDelete}
+            onStopWork={onStopWork}
+          />
         ))}
       </div>
       <CloudNodesCard canEdit={isOrgAdmin(auth)} now={nowMs} delay={200} />
@@ -59,6 +82,13 @@ export function NodesPage() {
         node={deleteTarget}
         onOpenChange={(open) => {
           if (!open) setDeleteTargetId(null);
+        }}
+      />
+      <StopNodeWorkDialog
+        node={stopWorkTarget}
+        liveCount={stopWorkLiveCount}
+        onOpenChange={(open) => {
+          if (!open) setStopWorkTargetId(null);
         }}
       />
       {!isViewer && <AddWorkerDialog open={addWorkerOpen} onOpenChange={setAddWorkerOpen} />}
@@ -98,7 +128,23 @@ function Admission({ s, now }: { s: Snapshot; now: number }) {
   );
 }
 
-export function NodeCard({ n, s, color, now, delay, onDelete }: { n: Node; s: Snapshot; color: string; now: number; delay: number; onDelete?: (n: Node) => void }) {
+export function NodeCard({
+  n,
+  s,
+  color,
+  now,
+  delay,
+  onDelete,
+  onStopWork,
+}: {
+  n: Node;
+  s: Snapshot;
+  color: string;
+  now: number;
+  delay: number;
+  onDelete?: (n: Node) => void;
+  onStopWork?: (n: Node) => void;
+}) {
   const buildingBases = s.bases.filter((b) => b.nodeId === n.id && b.state === BaseState.BUILDING);
   const buildingCmdIds = new Set(buildingBases.map((b) => b.command).filter(Boolean));
   const cmds = s.commands.filter(
@@ -234,9 +280,22 @@ export function NodeCard({ n, s, color, now, delay, onDelete }: { n: Node; s: Sn
                   {n.daemonLogs.errors24h > 0 ? `${n.daemonLogs.errors24h} err` : `${n.daemonLogs.warns24h} warn`}
                 </span>
               )}
-              <span className="ml-auto flex flex-wrap gap-1">
+              <span className="ml-auto flex flex-wrap items-center gap-1.5">
                 {pills.slice(0, 3)}
                 {pills.length > 3 && <span className="text-faint">+{pills.length - 3}</span>}
+                {onStopWork && (cmds.length > 0 || buildingBases.length > 0) && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => onStopWork(n)}
+                    aria-label={`Stop all work on ${n.hostname}`}
+                    className="relative z-10 h-auto gap-1 rounded-full border-border bg-card/70 px-2 py-0.5 font-mono text-[10px] text-muted-foreground hover:border-critical/60 hover:text-critical"
+                  >
+                    <OctagonX className="size-3" />
+                    Stop all work
+                  </Button>
+                )}
               </span>
             </div>
           </>

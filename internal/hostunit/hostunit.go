@@ -37,6 +37,7 @@ var MachinedCapabilities = []string{
 
 const (
 	DefaultWorkerService   = "hotbed-worker.service"
+	DefaultWorkerSlice     = "hotbedworker.slice"
 	DefaultMachinedService = "machined.service"
 	DefaultCladefsSlice    = "cladefs.slice"
 	DefaultSystemdUnitDir  = "/etc/systemd/system"
@@ -47,7 +48,49 @@ const (
 	DefaultMachinedBin     = "/usr/local/bin/machined"
 	DefaultFirecrackerBin  = "/usr/local/bin/firecracker"
 	DefaultHotbedBin       = "/usr/local/bin/hotbed"
+
+	// OOM kill order on Linux hosts (higher oom_score_adj is killed first):
+	//   1000: Firecracker VMs, host commands, and L0 falsim runs (unit.OOMScoreAdjust)
+	//    800: hotbed-worker.service (and direct git/tar/zstd children)
+	//    600: machined.service (embedded cladefsd)
+	//   0..300: desktop apps (browsers, IDEs, Electron/T3 Code, user session)
+	//  -1000..0: core system services
+	WorkerOOMScoreAdjust   = 800
+	MachinedOOMScoreAdjust = 600
 )
+
+// SystemdWorkerSlice renders hotbedworker.slice (no dash in the name so
+// systemd keeps it a top-level sibling of user.slice rather than nesting it
+// under hotbed.slice's command memory backstop) with low CPU and IO weight so
+// the worker daemon yields to desktop and system processes while keeping a
+// small floor for controller heartbeats and memory reclaim, and a stricter
+// systemd-oomd threshold than desktop user@.service (50%).
+func SystemdWorkerSlice() string {
+	return "[Unit]\n" +
+		"Description=hotbed worker daemon\n\n" +
+		"[Slice]\n" +
+		"CPUWeight=1\n" +
+		"IOWeight=1\n" +
+		"ManagedOOMMemoryPressure=kill\n" +
+		"ManagedOOMMemoryPressureLimit=40%\n"
+}
+
+// SystemdWorkerPriorityDropIn renders a systemd drop-in that applies the same
+// low-priority slice, CPU/IO weights, nice level, I/O scheduling class, and
+// OOM score adjustment to existing unmanaged hotbed-worker.service units.
+func SystemdWorkerPriorityDropIn() string {
+	return fmt.Sprintf("[Service]\n"+
+		"Slice=%s\n"+
+		"OOMScoreAdjust=%d\n"+
+		"Nice=10\n"+
+		"IOSchedulingClass=best-effort\n"+
+		"IOSchedulingPriority=7\n"+
+		"CPUWeight=1\n"+
+		"IOWeight=1\n",
+		DefaultWorkerSlice,
+		WorkerOOMScoreAdjust,
+	)
+}
 
 // SystemdWorkerUnit renders the systemd unit file for hotbed-worker.service.
 func SystemdWorkerUnit(binaryPath, stateDir string) string {
@@ -57,7 +100,14 @@ func SystemdWorkerUnit(binaryPath, stateDir string) string {
 	b.WriteString("After=network-online.target machined.service\n")
 	b.WriteString("Wants=network-online.target machined.service\n\n")
 	b.WriteString("[Service]\n")
+	fmt.Fprintf(&b, "Slice=%s\n", DefaultWorkerSlice)
 	fmt.Fprintf(&b, "ExecStart=%s serve %s\n", systemdQuote(binaryPath), systemdQuote(stateDir))
+	fmt.Fprintf(&b, "OOMScoreAdjust=%d\n", WorkerOOMScoreAdjust)
+	b.WriteString("Nice=10\n")
+	b.WriteString("IOSchedulingClass=best-effort\n")
+	b.WriteString("IOSchedulingPriority=7\n")
+	b.WriteString("CPUWeight=1\n")
+	b.WriteString("IOWeight=1\n")
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartSec=5\n")
 	b.WriteString("LimitNOFILE=1048576\n\n")
@@ -70,10 +120,15 @@ func SystemdWorkerUnit(binaryPath, stateDir string) string {
 // cladefs daemon). Per cladefs docs/operating.md, set none of MemoryMin=,
 // MemoryLow=, MemoryHigh=, MemoryMax=, or MemorySwapMax= on the daemon's cgroup
 // or slice so the kernel never protects cold DAX cache over VMs' hot memory.
+// CPUWeight=1 and IOWeight=1 keep machined/cladefsd below desktop apps
+// (user.slice weight 100) while staying SCHED_NORMAL above SCHED_IDLE VMs so
+// memory reclaim and control RPCs never starve.
 func SystemdCladefsSlice() string {
 	return "[Unit]\n" +
 		"Description=cladefs (machined and embedded cladefsd)\n\n" +
-		"[Slice]\n"
+		"[Slice]\n" +
+		"CPUWeight=1\n" +
+		"IOWeight=1\n"
 }
 
 // SetupHostScript returns the idempotent root pre-start script that enforces
@@ -235,7 +290,13 @@ func SystemdMachinedUnit(opts MachinedUnitOptions) string {
 		systemdQuote(cfg),
 		systemdQuote(cgBase),
 	)
-	b.WriteString("OOMScoreAdjust=-900\n")
+	fmt.Fprintf(&b, "OOMScoreAdjust=%d\n", MachinedOOMScoreAdjust)
+	// Lower disk I/O priority below desktop/system best-effort (4). Nice= is
+	// intentionally omitted here so measurement VMs (--bench, moved out of
+	// machined-vms into benchSlice) inherit nice 0, while normal VMs yield to
+	// desktop apps via machined-vms cgroup cpu.idle=1 and io.prio.class=idle.
+	b.WriteString("IOSchedulingClass=best-effort\n")
+	b.WriteString("IOSchedulingPriority=7\n")
 	b.WriteString("LimitNOFILE=1048576\n")
 	b.WriteString("KillSignal=SIGTERM\n")
 	b.WriteString("TimeoutStopSec=90\n")

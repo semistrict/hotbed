@@ -342,6 +342,15 @@ service ClusterService {
       format: "{{.hostname}}  ready"
     };
   }
+  // Stop all active (running, queued, parked, or paused) commands on a node.
+  // Optionally cordon the node so no new work lands on it until uncordoned.
+  rpc StopNodeWork(StopNodeWorkRequest) returns (StopNodeWorkResponse) {
+    option (command) = {
+      name: "node stop-work"
+      waits: true
+      format: "{{.node}}  stopped {{.stoppedCount}} command(s){{if .failedCount}} ({{.failedCount}} failed){{end}}{{if .draining}}  [draining]{{end}}\n{{range .commands}}  {{pad 24 .commandId}}  {{if .error}}FAILED: {{.error}}{{else}}stopped{{end}}\n{{end}}"
+    };
+  }
   // Placement decisions, newest first: each candidate node with its cost
   // in parts, or why it was ruled out, and the node chosen. Kept a day.
   rpc ListPlacements(ListPlacementsRequest) returns (ListPlacementsResponse) {
@@ -4711,6 +4720,33 @@ message UncordonNodeRequest {
     positional: true
     required: true
   }];
+}
+
+message StopNodeWorkRequest {
+  // Its host name or ID.
+  string node = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Optional reason/comment recorded on each stopped command (and drain_reason if --cordon is set).
+  string comment = 2;
+  // Also cordon the node so no new work lands on it until uncordoned.
+  bool cordon = 3;
+}
+
+message StopNodeWorkResult {
+  string command_id = 1;
+  string error = 2;
+}
+
+message StopNodeWorkResponse {
+  // Hostname of the node.
+  string node = 1;
+  int32 stopped_count = 2;
+  int32 failed_count = 3;
+  // True when the node is currently cordoned/draining.
+  bool draining = 4;
+  repeated StopNodeWorkResult commands = 5;
 }
 
 message MigrateWorkspaceRequest {

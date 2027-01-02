@@ -1472,6 +1472,8 @@ func TestWorkerFalsimBPFToolchainEnvSystemdAndCapability(t *testing.T) {
 
 	sdArgs := systemdFalsimArgs(gotSpec)
 	for _, want := range []string{
+		"--property=Nice=19",
+		"--property=IOSchedulingClass=idle",
 		"--property=ReadOnlyPaths=" + tcWithVendor,
 		"--property=ReadWritePaths=" + wantCacheDir,
 		"--setenv=FALSIM_BPF_TOOLCHAIN_DIR=" + tcWithVendor,

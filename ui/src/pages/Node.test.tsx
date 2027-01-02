@@ -3,10 +3,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { CloudNodeSchema, CloudNodeState, NodeSchema, ResourcesSchema, SnapshotSchema } from "../api";
+import { CloudNodeSchema, CloudNodeState, CommandSchema, CommandState, NodeSchema, ResourcesSchema, SnapshotSchema } from "../api";
 
 let mockHostname = "old-box";
 let mockRole = "member";
+let mockCommands: ReturnType<typeof create<typeof CommandSchema>>[] = [];
 let mockNodes = [
   create(NodeSchema, {
     id: "n-offline",
@@ -50,7 +51,7 @@ vi.mock("../lib/data", async (importOriginal) => {
   return {
     ...actual,
     useSnapshot: () => ({
-      data: create(SnapshotSchema, { now: 100_000n, nodes: mockNodes }),
+      data: create(SnapshotSchema, { now: 100_000n, nodes: mockNodes, commands: mockCommands }),
     }),
   };
 });
@@ -71,6 +72,7 @@ function renderNodePage(qc = new QueryClient()) {
 beforeEach(() => {
   mockHostname = "old-box";
   mockRole = "member";
+  mockCommands = [];
 });
 
 describe("NodePage delete button", () => {
@@ -121,5 +123,30 @@ describe("NodePage delete button", () => {
     const memberHtml = renderNodePage(qc);
     expect(memberHtml).not.toContain('aria-label="Change idle delete time for ubu1"');
     expect(memberHtml).toContain("idle delete: 2h");
+  });
+
+  it("shows Stop all work enabled when online with live commands, disabled when idle, and hidden for viewers", () => {
+    mockHostname = "ubu1";
+    mockCommands = [];
+    const idleHtml = renderNodePage();
+    const idleBtn = idleHtml.match(/<button\b[^>]*aria-label="Stop all work on ubu1"[^>]*>/)?.[0] ?? "";
+    expect(idleBtn).toContain('aria-label="Stop all work on ubu1"');
+    expect(idleBtn).toMatch(/\sdisabled(?:=""|\s|>)/);
+
+    mockCommands = [
+      create(CommandSchema, {
+        id: "cmd-live-1",
+        nodeId: "n-online",
+        state: CommandState.RUNNING,
+      }),
+    ];
+    const busyHtml = renderNodePage();
+    const busyBtn = busyHtml.match(/<button\b[^>]*aria-label="Stop all work on ubu1"[^>]*>/)?.[0] ?? "";
+    expect(busyBtn).toContain('aria-label="Stop all work on ubu1"');
+    expect(busyBtn).not.toMatch(/\sdisabled(?:=""|\s|>)/);
+
+    mockRole = "viewer";
+    const viewerHtml = renderNodePage();
+    expect(viewerHtml).not.toContain('aria-label="Stop all work on ubu1"');
   });
 });

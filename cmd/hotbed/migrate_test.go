@@ -66,4 +66,19 @@ func TestNodeDrainUncordonAndWorkspaceMigrateCLI(t *testing.T) {
 	if _, e := c.fails("workspace", "migrate", wsID); e == nil || (e.Code != api.CodePlatformNotSupported && e.Code != api.CodeConflict) {
 		t.Fatalf("workspace migrate on non-VM worker = %+v, want PLATFORM_NOT_SUPPORTED or CONFLICT", e)
 	}
+
+	// Start a long-running detached command on mini, then cancel all work on
+	// mini via `hotbed node stop-work mini --cordon`.
+	var started pb.Command
+	c.ok(&started, "run", "-s", S, "-d", "long sleep", "--detach", "--mem", "256M", "--arch", "amd64", "--", "sleep", "60")
+	var stopRes pb.StopNodeWorkResponse
+	c.ok(&stopRes, "node", "stop-work", "mini", "--comment", "desktop busy", "--cordon")
+	if stopRes.Node != "mini" || stopRes.StoppedCount < 1 || stopRes.FailedCount != 0 || !stopRes.Draining {
+		t.Fatalf("node stop-work mini = %+v, want stoppedCount>=1 failedCount=0 draining=true", &stopRes)
+	}
+	var uncAfterStop pb.Node
+	c.ok(&uncAfterStop, "node", "uncordon", "mini")
+	if uncAfterStop.Draining {
+		t.Fatalf("uncordon after stop-work left draining=true: %+v", &uncAfterStop)
+	}
 }

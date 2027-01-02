@@ -234,10 +234,11 @@ type guestExecutor struct {
 	// (machined's /sys/fs/cgroup/machined-vms/machined-vm-hotbed-vm-<id>-* or
 	// legacy systemd hotbed-vm-<id> units), and pushes idle/paused memory to swap.
 	host Units
-	// cgroupRoot and machinedCgroupBase locate machined's direct VM cgroups
-	// under /sys/fs/cgroup/machined-vms; overridable in tests.
+	// cgroupRoot, machinedCgroupBase, and procRoot locate machined's direct VM
+	// cgroups under /sys/fs/cgroup/machined-vms and /proc; overridable in tests.
 	cgroupRoot         string
 	machinedCgroupBase string
+	procRoot           string
 	// isVMQuiescent reports whether nothing runs in a VM now, so all its
 	// host memory above vmHostMinResidentBytes may go to swap.
 	isVMQuiescent func(target string) bool
@@ -809,10 +810,19 @@ func (g *guestExecutor) effectiveVMCPUWeight(wsID string) int {
 	return best
 }
 
+func (g *guestExecutor) procDir() string {
+	if g.procRoot != "" {
+		return g.procRoot
+	}
+	return "/proc"
+}
+
 // applyVMCPUWeight writes the active commands' effective cpu.weight onto wsID's
 // machined host cgroup leaf so competing VMs share host CPU fairly by weight
-// rather than flatly per vCPU thread (board 20514). If cpu.weight is absent
-// because machined created or recreated machined-vms after prepareHost, it
+// rather than flatly per vCPU thread (board 20514), and ensures every live VM
+// PID in that leaf has oom_score_adj=1000 so VMs are OOM-killed before desktop
+// apps. If cpu.weight is absent because machined created or recreated
+// machined-vms after prepareHost, it restores machined-vms priority and
 // delegates +cpu in machinedCgroupBase/cgroup.subtree_control and retries once.
 func (g *guestExecutor) applyVMCPUWeight(wsID string) {
 	if wsID == "" || g.machinedCgroupBase == "" || g.cgroupRoot == "" {
@@ -828,13 +838,16 @@ func (g *guestExecutor) applyVMCPUWeight(wsID string) {
 		g.mu.Lock()
 		g.vmCgroups[wsID] = cg
 		g.mu.Unlock()
-		p := filepath.Join(g.cgroupRoot, strings.TrimPrefix(cg, "/"), "cpu.weight")
+		leafDir := filepath.Join(g.cgroupRoot, strings.TrimPrefix(cg, "/"))
+		setCgroupTreeOOMScoreAdj(g.procDir(), leafDir, unit.OOMScoreAdjust)
+		p := filepath.Join(leafDir, "cpu.weight")
 		if _, err := os.Stat(p); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				slog.Warn("stat VM host cgroup cpu.weight", "workspace", wsID, "path", p, "err", err)
 				return
 			}
 			if attempt == 0 {
+				applyMachinedCgroupPriorityWithProc(g.machinedCgroupBase, g.procDir())
 				if serr := enableMachinedSubtreeControllers(g.machinedCgroupBase); serr != nil {
 					slog.Warn("enable cpu controller on machined VM cgroup", "workspace", wsID, "base", g.machinedCgroupBase, "err", serr)
 					return

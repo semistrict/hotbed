@@ -138,7 +138,8 @@ func (n *nativeHostExecutor) Start(_ context.Context, l launch) error {
 		return fmt.Errorf("start native host command: %w", err)
 	}
 
-	cmd := exec.Command(exe, spec.Argv[1:]...)
+	execBin, execArgs := wrapNativeHostCommand(exe, spec.Argv[1:])
+	cmd := exec.Command(execBin, execArgs...)
 	cmd.Dir = spec.Dir
 	cmd.Env = spec.Env
 	cmd.Stdout = logWriter
@@ -155,6 +156,7 @@ func (n *nativeHostExecutor) Start(_ context.Context, l launch) error {
 		}
 		return fmt.Errorf("start native host command: %w", err)
 	}
+	lowerNativeHostProcessPriority(cmd.Process.Pid)
 
 	proc := &nativeProc{
 		cmd:     cmd,

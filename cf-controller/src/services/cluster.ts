@@ -51,6 +51,9 @@ import {
 	StepSchema,
 	StepState,
 	StepStatusSchema,
+	StopCommandRequestSchema,
+	StopNodeWorkResponseSchema,
+	StopNodeWorkResultSchema,
 	TotalsSchema,
 	InstallSandboxImageRequestSchema,
 	InstallSandboxImageResponseSchema,
@@ -2036,6 +2039,71 @@ export function createClusterService(
 			ctrl.capacityChanges.wake("*");
 			const updated = ctrl.store.fleet.get(r.node.id);
 			return ctrl.withOnline(updated.node);
+		},
+
+		async stopNodeWork(req, ctx) {
+			const caller = getCaller(ctx.values);
+			if (caller.role === "worker" || caller.orgRole === "viewer") {
+				throw hotbedError(ErrorCode.NotAuthorized, "workers and viewers cannot stop node work");
+			}
+			const r = ctrl.findNodeByNameOrId(req.node.trim());
+			const comment = req.comment.trim();
+			const reason = comment || `stopped all work on ${r.node.hostname}`;
+			if (req.cordon) {
+				ctrl.store.fleet.setDraining(r.node.id, true, reason);
+				ctrl.nodeChanges.wake(r.node.hostname);
+				ctrl.capacityChanges.wake("*");
+			}
+			const nv = ctrl.readonlyViews().find((v) => v.node.id === r.node.id);
+			let nodeCommands: readonly Command[] = nv?.commands ?? [];
+			if (nv?.online) {
+				const liveMap = await ctrl.liveNodeCommands([nv], new Set([r.node.id]), "");
+				const queried = liveMap.get(r.node.id);
+				if (queried) {
+					nodeCommands = queried;
+				}
+			}
+			const seen = new Set<string>();
+			const liveIds: string[] = [];
+			for (const c of nodeCommands) {
+				if (!c.id || seen.has(c.id) || !isCommandLive(c.state)) continue;
+				seen.add(c.id);
+				liveIds.push(c.id);
+			}
+			const results = await Promise.all(
+				liveIds.map(async (id) => {
+					try {
+						await workspaces.stopCommandInternal(
+							create(StopCommandRequestSchema, {
+								id,
+								comment,
+								reason,
+								internal: true,
+							}),
+						);
+						return create(StopNodeWorkResultSchema, { commandId: id });
+					} catch (err) {
+						return create(StopNodeWorkResultSchema, {
+							commandId: id,
+							error: err instanceof Error ? err.message : String(err),
+						});
+					}
+				}),
+			);
+			const stoppedCount = results.filter((x) => !x.error).length;
+			const failedCount = results.length - stoppedCount;
+			if (stoppedCount > 0) {
+				ctrl.nodeChanges.wake(r.node.hostname);
+				ctrl.capacityChanges.wake("*");
+			}
+			const updated = ctrl.store.fleet.get(r.node.id);
+			return create(StopNodeWorkResponseSchema, {
+				node: r.node.hostname,
+				stoppedCount,
+				failedCount,
+				draining: updated.node.draining,
+				commands: results,
+			});
 		},
 
 		listPlacements(req) {

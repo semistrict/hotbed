@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -392,6 +393,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 			backoff = min(backoff*2, time.Second)
 		}
 	}
+	d.setVMOOMScoreAdj(started.GetMachine().GetPid())
 	d.copyConsole(m)
 	return Booted{
 		VsockUDS:          started.GetMachine().GetVsockSocket(),
@@ -651,9 +653,29 @@ func (d *Machined) Status(ctx context.Context, unit string) (ProcessStatus, erro
 		return ProcessStatus{}, err
 	}
 	st := machineStatus(got.GetMachine().GetStatus())
-	st.helperPID = int(got.GetMachine().GetPid())
+	pid := got.GetMachine().GetPid()
+	st.helperPID = int(pid)
+	if st.Running && pid > 0 {
+		d.setVMOOMScoreAdj(pid)
+	}
 	st.CPUFingerprint = got.GetMachine().GetCpuFingerprint()
 	return st, nil
+}
+
+// setVMOOMScoreAdj marks a Linux Firecracker VM process with unit.OOMScoreAdjust
+// (+1000) so the kernel OOM killer always terminates hotbed VMs before desktop
+// apps or other host processes. Best-effort on non-root / synthetic test setups.
+func (d *Machined) setVMOOMScoreAdj(pid uint32) {
+	if d.goos() != "linux" || pid == 0 {
+		return
+	}
+	p := filepath.Join(d.root(), "proc", strconv.FormatUint(uint64(pid), 10), "oom_score_adj")
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(strconv.Itoa(unit.OOMScoreAdjust))
+	_ = f.Close()
 }
 
 // machineStatus is a machine's status as a VM's.
@@ -843,8 +865,9 @@ func (d *Machined) Resume(ctx context.Context, m Machine, spec ResumeSpec, cfg C
 		wakeAndRemoveMemorySock(memSock)
 		return Booted{}, fmt.Errorf("vm %s: restore its machine: %w", m.ID, err)
 	}
-	d.copyConsole(m)
 	rm := restored.GetMachine()
+	d.setVMOOMScoreAdj(rm.GetPid())
+	d.copyConsole(m)
 	return Booted{
 		VsockUDS:          rm.GetVsockSocket(),
 		MemoryCell:        spec.MemoryCell,

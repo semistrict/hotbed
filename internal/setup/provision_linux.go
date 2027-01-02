@@ -385,12 +385,15 @@ func provisionLinux(
 	}
 
 	// Install managed host script and systemd units.
-	progressf(o.Progress, "installing systemd units (%s, %s, %s)", linuxCladefsSlice, cladefsdSvc, linuxWorkerService)
+	progressf(o.Progress, "installing systemd units (%s, %s, %s, %s)", linuxCladefsSlice, cladefsdSvc, linuxWorkerSlice, linuxWorkerService)
 	if err := writeFileAtomicOwned(env.setupHostBin, []byte(hostunit.SetupHostScript()), 0o755, 0, 0, env.chown); err != nil {
 		return Result{}, fmt.Errorf("write %s: %w", env.setupHostBin, err)
 	}
 	if err := writeFileAtomicOwned(filepath.Join(env.unitDir, linuxCladefsSlice), []byte(hostunit.SystemdCladefsSlice()), 0o644, 0, 0, env.chown); err != nil {
 		return Result{}, fmt.Errorf("write %s: %w", linuxCladefsSlice, err)
+	}
+	if err := writeFileAtomicOwned(filepath.Join(env.unitDir, linuxWorkerSlice), []byte(hostunit.SystemdWorkerSlice()), 0o644, 0, 0, env.chown); err != nil {
+		return Result{}, fmt.Errorf("write %s: %w", linuxWorkerSlice, err)
 	}
 	machinedUnit := hostunit.SystemdMachinedUnit(hostunit.MachinedUnitOptions{
 		Binary:        cladefsdBin,

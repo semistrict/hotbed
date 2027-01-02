@@ -103,6 +103,7 @@ func TestPatchMachinedUnitCapabilities(t *testing.T) {
 		"SupplementaryGroups=kvm",
 		"MemoryLow=4G",
 		"MemoryMax=16G",
+		"OOMScoreAdjust=-900",
 		"AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN",
 		"CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN",
 		"NoNewPrivileges=yes",
@@ -118,12 +119,15 @@ func TestPatchMachinedUnitCapabilities(t *testing.T) {
 		"AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE\n",
 		"CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE\n",
 		"NoNewPrivileges=yes\n",
+		"OOMScoreAdjust=600\n",
+		"IOSchedulingClass=best-effort\n",
+		"IOSchedulingPriority=7\n",
 	} {
 		if !strings.Contains(patched, want) {
 			t.Fatalf("missing %q in patched unit:\n%s", want, patched)
 		}
 	}
-	for _, forbid := range []string{"User=cladefsd", "Group=cladefsd", "SupplementaryGroups=kvm", "MemoryLow=", "MemoryMax="} {
+	for _, forbid := range []string{"User=cladefsd", "Group=cladefsd", "SupplementaryGroups=kvm", "MemoryLow=", "MemoryMax=", "OOMScoreAdjust=-900"} {
 		if strings.Contains(patched, forbid) {
 			t.Fatalf("patched unit still contains %q:\n%s", forbid, patched)
 		}
@@ -148,5 +152,26 @@ func TestPatchMachinedUnitCapabilities(t *testing.T) {
 	fresh := renderMachinedUnitFromLegacy(legacyCladefsdConfig{DataRoots: []string{"/var/lib/cladefsd"}}, "", "", "")
 	if again, changedFresh := patchMachinedUnitCapabilities(fresh); changedFresh || again != fresh {
 		t.Fatalf("fresh machined.service should need no patch, got changed=%v:\n%s", changedFresh, again)
+	}
+}
+
+func TestUnitHasServiceDirective(t *testing.T) {
+	t.Parallel()
+	const sample = `[Unit]
+Slice=ignored.slice
+
+[Service]
+# Slice=commented.slice
+ExecStart=/usr/local/bin/hotbed serve /var/lib/hotbed/worker
+`
+	if unitHasServiceDirective(sample, "Slice") {
+		t.Fatal("unitHasServiceDirective reported Slice present when only in [Unit]/comment")
+	}
+	if !unitHasServiceDirective(sample, "ExecStart") {
+		t.Fatal("unitHasServiceDirective missed ExecStart in [Service]")
+	}
+	withSlice := sample + "Slice=hotbedworker.slice\n"
+	if !unitHasServiceDirective(withSlice, "Slice") {
+		t.Fatal("unitHasServiceDirective missed Slice in [Service]")
 	}
 }

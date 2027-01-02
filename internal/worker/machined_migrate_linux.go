@@ -74,6 +74,27 @@ func reconcileLinuxMachinedHostUnits(ctx context.Context) (bool, error) {
 			unitsChanged = true
 		}
 	}
+	// Keep hotbedworker.slice and an unmanaged hotbed-worker.service priority
+	// drop-in up to date so existing hosts (e.g. workstations not provisioned
+	// by `hotbed worker setup`) move hotbed-worker.service out of system.slice
+	// on their next restart without forcing a machined.service restart.
+	if cur, err := os.ReadFile(linuxWorkerSlicePath); err != nil || string(cur) != linuxWorkerSliceUnit {
+		if err := writeFileAtomic(linuxWorkerSlicePath, []byte(linuxWorkerSliceUnit), 0o644); err != nil {
+			return false, fmt.Errorf("update %s: %w", linuxWorkerSlicePath, err)
+		}
+		unitsChanged = true
+	}
+	if workerUnitBytes, err := os.ReadFile(linuxWorkerServicePath); err == nil && !unitHasServiceDirective(string(workerUnitBytes), "Slice") {
+		if cur, err := os.ReadFile(linuxWorkerPriorityDropIn); err != nil || string(cur) != linuxWorkerPriorityDropInS {
+			if err := os.MkdirAll(linuxWorkerDropInDir, 0o755); err != nil {
+				return false, fmt.Errorf("mkdir %s: %w", linuxWorkerDropInDir, err)
+			}
+			if err := writeFileAtomic(linuxWorkerPriorityDropIn, []byte(linuxWorkerPriorityDropInS), 0o644); err != nil {
+				return false, fmt.Errorf("update %s: %w", linuxWorkerPriorityDropIn, err)
+			}
+			unitsChanged = true
+		}
+	}
 	if unitsChanged {
 		if out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
 			return changedAny, fmt.Errorf("systemctl daemon-reload: %w (%s)", err, strings.TrimSpace(string(out)))

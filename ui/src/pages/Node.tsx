@@ -1,5 +1,5 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { Clock, Trash2 } from "lucide-react";
+import { Clock, OctagonX, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { BaseState, baseStateLabel, CloudNodeState, CommandState, nodeAdmission, WorkspaceState, type Base } from "../api";
@@ -13,6 +13,7 @@ import { EditCloudNodeIdleDialog } from "../components/CloudNodes";
 import { ContinuousProfilePanel } from "../components/ContinuousProfilePanel";
 import { DaemonLogsPanel } from "../components/DaemonLogsPanel";
 import { DeleteNodeDialog } from "../components/DeleteNodeDialog";
+import { StopNodeWorkDialog } from "../components/StopNodeWorkDialog";
 import { EventFeed } from "../components/EventFeed";
 import { NodeObjectStoreSection } from "../components/ObjectStorePanel";
 import { Card, Empty, StatTile } from "../components/Panel";
@@ -34,6 +35,7 @@ export function NodePage() {
   const { data: cloudNodes } = useCloudNodes();
   const colors = useNodeColors(s?.nodes);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [stopWorkOpen, setStopWorkOpen] = useState(false);
   const [editIdleOpen, setEditIdleOpen] = useState(false);
   const drain = useDrainNode();
   const uncordon = useUncordonNode();
@@ -118,6 +120,31 @@ export function NodePage() {
                   {cloudNode.idleDestroyAfter === "0" ? "idle delete: never" : `idle delete: ${cloudNode.idleDestroyAfter || "30m"}`}
                 </span>
               ))}
+            {!isViewer && (
+              <span
+                className="inline-flex"
+                title={
+                  !n.online
+                    ? `${n.hostname} is offline`
+                    : live.length === 0
+                      ? `No active work on ${n.hostname}`
+                      : `Stop all ${live.length} active ${live.length === 1 ? "command" : "commands"} on ${n.hostname}`
+                }
+              >
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={!n.online || live.length === 0}
+                  onClick={() => setStopWorkOpen(true)}
+                  aria-label={`Stop all work on ${n.hostname}`}
+                  className="h-auto gap-1 rounded-full border-border bg-card/70 px-2.5 py-0.5 font-mono text-[10.5px] text-muted-foreground hover:border-critical/60 hover:text-critical"
+                >
+                  <OctagonX className="size-3" />
+                  Stop all work
+                </Button>
+              </span>
+            )}
             {!isViewer &&
               (n.draining ? (
                 <Button
@@ -362,6 +389,7 @@ export function NodePage() {
         onOpenChange={setDeleteOpen}
         onDeleted={() => void navigate({ to: "/nodes" })}
       />
+      <StopNodeWorkDialog node={stopWorkOpen ? n : null} liveCount={live.length} onOpenChange={setStopWorkOpen} />
     </div>
   );
 }

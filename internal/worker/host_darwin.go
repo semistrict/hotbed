@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strings"
 
@@ -15,10 +16,17 @@ import (
 	"github.com/semistrict/hotbed/internal/sysinfo"
 )
 
+const darwinWorkerProcessNice = 15
+
 // prepareHost checks a Mac can be the worker it is configured as: every
 // command runs in a VM of machined's, which macOS gives its memory and CPU
-// as it does any process, so there is no slice to make or bound.
+// as it does any process, so there is no slice to make or bound. It also
+// lowers the worker's own nice value so direct subprocesses yield to desktop
+// apps even when launched outside macworker.Supervisor.
 func prepareHost(_ context.Context, h hostPrep) error {
+	if err := unix.Setpriority(unix.PRIO_PROCESS, 0, darwinWorkerProcessNice); err != nil {
+		slog.Warn("lower macOS worker process nice", "nice", darwinWorkerProcessNice, "err", err)
+	}
 	if h.ecfg.VM == nil {
 		return api.Errorf(api.CodePlatformNotSupported, "a macOS worker runs every command in a VM of machined's: enable vm with machinedSock in hotbed.json")
 	}

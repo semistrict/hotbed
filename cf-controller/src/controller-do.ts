@@ -247,6 +247,7 @@ const SLOW_RPC_EXEMPT_PATHS = new Set<string>([
 	"/hotbed.v1.CIService/TriggerCIWorkflow",
 	"/hotbed.v1.CIService/RerunCINode",
 	"/hotbed.v1.ClusterService/DrainNode",
+	"/hotbed.v1.ClusterService/StopNodeWork",
 	"/hotbed.v1.ClusterService/RetireNode",
 	"/hotbed.v1.ClusterService/UpgradeSystem",
 	"/hotbed.v1.ClusterService/EnsureOSBaseImage",

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -12,12 +13,15 @@ import (
 )
 
 const (
-	linuxMachinedServicePath = "/etc/systemd/system/machined.service"
-	linuxCladefsdServicePath = "/etc/systemd/system/cladefsd.service"
-	linuxCladefsSlicePath    = "/etc/systemd/system/cladefs.slice"
-	linuxCladefsTOMLPath     = "/etc/cladefs/cladefs.toml"
-	linuxSetupHostBinPath    = "/usr/local/sbin/hotbed-setup-host"
-	linuxWorkerDropInDir     = "/etc/systemd/system/hotbed-worker.service.d"
+	linuxMachinedServicePath     = "/etc/systemd/system/machined.service"
+	linuxCladefsdServicePath     = "/etc/systemd/system/cladefsd.service"
+	linuxCladefsSlicePath        = "/etc/systemd/system/cladefs.slice"
+	linuxWorkerServicePath       = "/etc/systemd/system/hotbed-worker.service"
+	linuxWorkerSlicePath         = "/etc/systemd/system/hotbedworker.slice"
+	linuxCladefsTOMLPath         = "/etc/cladefs/cladefs.toml"
+	linuxSetupHostBinPath        = "/usr/local/sbin/hotbed-setup-host"
+	linuxWorkerDropInDir         = "/etc/systemd/system/hotbed-worker.service.d"
+	linuxWorkerPriorityDropIn    = "/etc/systemd/system/hotbed-worker.service.d/priority.conf"
 )
 
 // legacyCladefsdConfig captures the host-specific disk, mount, peer, and
@@ -139,9 +143,32 @@ func bucketFromEnvFile(envText string) string {
 }
 
 var (
-	linuxSetupHostScript  = hostunit.SetupHostScript()
-	linuxCladefsSliceUnit = hostunit.SystemdCladefsSlice()
+	linuxSetupHostScript       = hostunit.SetupHostScript()
+	linuxCladefsSliceUnit      = hostunit.SystemdCladefsSlice()
+	linuxWorkerSliceUnit       = hostunit.SystemdWorkerSlice()
+	linuxWorkerPriorityDropInS = hostunit.SystemdWorkerPriorityDropIn()
 )
+
+// unitHasDirective reports whether a systemd unit's [Service] section already
+// sets key= (ignoring comments and blank lines).
+func unitHasServiceDirective(unitText, key string) bool {
+	prefix := key + "="
+	section := ""
+	for _, raw := range strings.Split(unitText, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = line
+			continue
+		}
+		if section == "[Service]" && strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 func renderMachinedUnitFromLegacy(cfg legacyCladefsdConfig, sock, images, helper string) string {
 	var roPaths []string
@@ -173,31 +200,86 @@ func renderMachinedUnitFromLegacy(cfg legacyCladefsdConfig, sock, images, helper
 // combined with seccomp directives so sd-executor does not strip CAP_SETUID
 // from CapEff. Returns the updated unit text and whether any change was made.
 func patchMachinedUnitCapabilities(unit string) (string, bool) {
+	wantOOMAdj := fmt.Sprintf("OOMScoreAdjust=%d", hostunit.MachinedOOMScoreAdjust)
 	lines := strings.Split(unit, "\n")
-	out := make([]string, 0, len(lines)+1)
+	out := make([]string, 0, len(lines)+4)
 	changed := false
 	section := ""
 	hasAmbient := false
+	hasOOMAdj := false
+	hasIOClass := false
+	hasIOPrio := false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
 			section = trimmed
 			continue
 		}
-		if section == "[Service]" && strings.HasPrefix(trimmed, "AmbientCapabilities=") {
-			hasAmbient = true
+		if section == "[Service]" {
+			switch {
+			case strings.HasPrefix(trimmed, "AmbientCapabilities="):
+				hasAmbient = true
+			case strings.HasPrefix(trimmed, "OOMScoreAdjust="):
+				hasOOMAdj = true
+			case strings.HasPrefix(trimmed, "IOSchedulingClass="):
+				hasIOClass = true
+			case strings.HasPrefix(trimmed, "IOSchedulingPriority="):
+				hasIOPrio = true
+			}
 		}
+	}
+	appendMissingServiceDirectives := func() {
+		if hasOOMAdj && hasIOClass && hasIOPrio {
+			return
+		}
+		// Keep any trailing blank lines at the end of [Service] (before the next
+		// section or EOF trailing newline) after the inserted directives.
+		tail := len(out)
+		for tail > 0 && strings.TrimSpace(out[tail-1]) == "" {
+			tail--
+		}
+		var insert []string
+		if !hasOOMAdj {
+			insert = append(insert, wantOOMAdj)
+			hasOOMAdj = true
+			changed = true
+		}
+		if !hasIOClass {
+			insert = append(insert, "IOSchedulingClass=best-effort")
+			hasIOClass = true
+			changed = true
+		}
+		if !hasIOPrio {
+			insert = append(insert, "IOSchedulingPriority=7")
+			hasIOPrio = true
+			changed = true
+		}
+		trailing := append([]string(nil), out[tail:]...)
+		out = append(out[:tail], insert...)
+		out = append(out, trailing...)
 	}
 	section = ""
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			if section == "[Service]" {
+				appendMissingServiceDirectives()
+			}
 			section = trimmed
 			out = append(out, line)
 			continue
 		}
 		if section == "[Service]" {
 			switch {
+			case strings.HasPrefix(trimmed, "OOMScoreAdjust="):
+				if trimmed != wantOOMAdj {
+					out = append(out, wantOOMAdj)
+					changed = true
+				} else {
+					out = append(out, line)
+				}
+				appendMissingServiceDirectives()
+				continue
 			case strings.HasPrefix(trimmed, "User="):
 				if strings.TrimSpace(strings.SplitN(trimmed, "=", 2)[1]) != "root" {
 					out = append(out, "User=root")
@@ -257,6 +339,9 @@ func patchMachinedUnitCapabilities(unit string) (string, bool) {
 			}
 		}
 		out = append(out, line)
+	}
+	if section == "[Service]" {
+		appendMissingServiceDirectives()
 	}
 	if !changed {
 		return unit, false

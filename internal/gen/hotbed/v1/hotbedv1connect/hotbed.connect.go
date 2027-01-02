@@ -159,6 +159,9 @@ const (
 	// ClusterServiceUncordonNodeProcedure is the procedure name of the ClusterService's UncordonNode
 	// RPC.
 	ClusterServiceUncordonNodeProcedure = "/hotbed.v1.ClusterService/UncordonNode"
+	// ClusterServiceStopNodeWorkProcedure is the procedure name of the ClusterService's StopNodeWork
+	// RPC.
+	ClusterServiceStopNodeWorkProcedure = "/hotbed.v1.ClusterService/StopNodeWork"
 	// ClusterServiceListPlacementsProcedure is the procedure name of the ClusterService's
 	// ListPlacements RPC.
 	ClusterServiceListPlacementsProcedure = "/hotbed.v1.ClusterService/ListPlacements"
@@ -1112,6 +1115,13 @@ var (
 			Procedure:  ClusterServiceUncordonNodeProcedure,
 		}
 	})
+	clusterServiceStopNodeWorkSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("StopNodeWork"),
+			Procedure:  ClusterServiceStopNodeWorkProcedure,
+		}
+	})
 	clusterServiceListPlacementsSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -1302,6 +1312,9 @@ type ClusterServiceClient interface {
 	DrainNode(context.Context, *v1.DrainNodeRequest) (*v1.DrainNodeResponse, error)
 	// Clear a node's draining/cordoned state so placement sends new work to it again.
 	UncordonNode(context.Context, *v1.UncordonNodeRequest) (*v1.Node, error)
+	// Stop all active (running, queued, parked, or paused) commands on a node.
+	// Optionally cordon the node so no new work lands on it until uncordoned.
+	StopNodeWork(context.Context, *v1.StopNodeWorkRequest) (*v1.StopNodeWorkResponse, error)
 	// Placement decisions, newest first: each candidate node with its cost
 	// in parts, or why it was ruled out, and the node chosen. Kept a day.
 	ListPlacements(context.Context, *v1.ListPlacementsRequest) (*v1.ListPlacementsResponse, error)
@@ -1468,6 +1481,9 @@ type ClusterServiceHandler interface {
 	DrainNode(context.Context, *v1.DrainNodeRequest) (*v1.DrainNodeResponse, error)
 	// Clear a node's draining/cordoned state so placement sends new work to it again.
 	UncordonNode(context.Context, *v1.UncordonNodeRequest) (*v1.Node, error)
+	// Stop all active (running, queued, parked, or paused) commands on a node.
+	// Optionally cordon the node so no new work lands on it until uncordoned.
+	StopNodeWork(context.Context, *v1.StopNodeWorkRequest) (*v1.StopNodeWorkResponse, error)
 	// Placement decisions, newest first: each candidate node with its cost
 	// in parts, or why it was ruled out, and the node chosen. Kept a day.
 	ListPlacements(context.Context, *v1.ListPlacementsRequest) (*v1.ListPlacementsResponse, error)
@@ -1536,6 +1552,7 @@ func RegisterClusterServiceHandler(server *connect.Server, svc ClusterServiceHan
 		connect.Method{Spec: clusterServiceRetireNodeSpec(), Handler: adapter.retireNode},
 		connect.Method{Spec: clusterServiceDrainNodeSpec(), Handler: adapter.drainNode},
 		connect.Method{Spec: clusterServiceUncordonNodeSpec(), Handler: adapter.uncordonNode},
+		connect.Method{Spec: clusterServiceStopNodeWorkSpec(), Handler: adapter.stopNodeWork},
 		connect.Method{Spec: clusterServiceListPlacementsSpec(), Handler: adapter.listPlacements},
 		connect.Method{Spec: clusterServiceListEventsSpec(), Handler: adapter.listEvents},
 		connect.Method{Spec: clusterServiceGetWorkerConfigSpec(), Handler: adapter.getWorkerConfig},
@@ -1703,6 +1720,10 @@ func (UnimplementedClusterServiceHandler) DrainNode(context.Context, *v1.DrainNo
 
 func (UnimplementedClusterServiceHandler) UncordonNode(context.Context, *v1.UncordonNodeRequest) (*v1.Node, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.UncordonNode is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) StopNodeWork(context.Context, *v1.StopNodeWorkRequest) (*v1.StopNodeWorkResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.StopNodeWork is not implemented")
 }
 
 func (UnimplementedClusterServiceHandler) ListPlacements(context.Context, *v1.ListPlacementsRequest) (*v1.ListPlacementsResponse, error) {
@@ -2044,6 +2065,14 @@ func (c *clusterServiceClient) DrainNode(ctx context.Context, req *v1.DrainNodeR
 func (c *clusterServiceClient) UncordonNode(ctx context.Context, req *v1.UncordonNodeRequest) (*v1.Node, error) {
 	var res v1.Node
 	if err := c.client.CallUnary(ctx, clusterServiceUncordonNodeSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) StopNodeWork(ctx context.Context, req *v1.StopNodeWorkRequest) (*v1.StopNodeWorkResponse, error) {
+	var res v1.StopNodeWorkResponse
+	if err := c.client.CallUnary(ctx, clusterServiceStopNodeWorkSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -2569,6 +2598,18 @@ func (h clusterServiceHandler) uncordonNode(ctx context.Context, _ connect.Spec,
 		return err
 	}
 	res, err := h.svc.UncordonNode(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) stopNodeWork(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.StopNodeWorkRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.StopNodeWork(ctx, &req)
 	if err != nil {
 		return err
 	}

@@ -40,7 +40,17 @@ func TestCopyFileAtomic(t *testing.T) {
 // (no tailscaled, ZFS mounts, or hard Requires=).
 func TestSystemdWorkerUnitDependencies(t *testing.T) {
 	unit := SystemdWorkerUnit("/usr/local/bin/hotbed", "/var/lib/hotbed/worker")
-	for _, want := range []string{"After=network-online.target machined.service\n", "Wants=network-online.target machined.service\n"} {
+	for _, want := range []string{
+		"After=network-online.target machined.service\n",
+		"Wants=network-online.target machined.service\n",
+		"Slice=hotbedworker.slice\n",
+		"OOMScoreAdjust=800\n",
+		"Nice=10\n",
+		"IOSchedulingClass=best-effort\n",
+		"IOSchedulingPriority=7\n",
+		"CPUWeight=1\n",
+		"IOWeight=1\n",
+	} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("unit lacks %q:\n%s", want, unit)
 		}
@@ -52,6 +62,11 @@ func TestSystemdWorkerUnitDependencies(t *testing.T) {
 
 func TestSystemdMachinedUnit(t *testing.T) {
 	slice := SystemdCladefsSlice()
+	for _, want := range []string{"CPUWeight=1\n", "IOWeight=1\n"} {
+		if !strings.Contains(slice, want) {
+			t.Fatalf("cladefs.slice lacks %q:\n%s", want, slice)
+		}
+	}
 	for _, forbid := range []string{"MemoryMin", "MemoryLow", "MemoryHigh", "MemoryMax", "MemorySwapMax"} {
 		if strings.Contains(slice, forbid) {
 			t.Fatalf("cladefs.slice must omit %q:\n%s", forbid, slice)
@@ -65,6 +80,9 @@ func TestSystemdMachinedUnit(t *testing.T) {
 		"Slice=cladefs.slice",
 		"User=root",
 		"Group=root",
+		"OOMScoreAdjust=600",
+		"IOSchedulingClass=best-effort",
+		"IOSchedulingPriority=7",
 		"AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE",
 		"CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE",
 		"RuntimeDirectory=machined",
@@ -78,7 +96,7 @@ func TestSystemdMachinedUnit(t *testing.T) {
 			t.Fatalf("machined.service lacks %q:\n%s", want, unit)
 		}
 	}
-	for _, forbid := range []string{"MemoryMin", "MemoryLow", "MemoryHigh", "MemoryMax", "MemorySwapMax", "User=cladefsd"} {
+	for _, forbid := range []string{"MemoryMin", "MemoryLow", "MemoryHigh", "MemoryMax", "MemorySwapMax", "User=cladefsd", "Nice="} {
 		if strings.Contains(unit, forbid) {
 			t.Fatalf("machined.service must not contain %q:\n%s", forbid, unit)
 		}

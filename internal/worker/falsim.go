@@ -1944,6 +1944,8 @@ func systemdFalsimArgs(spec FalsimRunSpec) []string {
 		"--property=DeviceAllow=/dev/urandom r",
 		"--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
 		"--property=OOMScoreAdjust=1000",
+		"--property=Nice=19",
+		"--property=IOSchedulingClass=idle",
 		"--property=ReadWritePaths=" + spec.RunDir,
 		// Falsim stages recordings under $PWD/.falsim independently of
 		// FALSIM_HOME. systemd does not inherit its launcher's working directory.

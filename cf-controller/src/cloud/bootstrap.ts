@@ -461,6 +461,8 @@ cat > /etc/systemd/system/cladefs.slice <<'EOF'
 Description=cladefs (machined and embedded cladefsd)
 
 [Slice]
+CPUWeight=1
+IOWeight=1
 EOF
 cat > /etc/systemd/system/machined.service <<EOF
 [Unit]
@@ -483,7 +485,9 @@ Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key
 ExecStartPre=+/usr/local/sbin/hotbed-setup-host
 ExecStartPre=-/bin/rm -f /run/machined/machined.sock
 ExecStart=/usr/local/bin/machined --socket /run/machined/machined.sock --images /var/lib/machined/images --state /run/machined/state --helper /usr/local/bin/firecracker --cladefs-config /etc/cladefs/cladefs.toml --cgroup-base /sys/fs/cgroup/machined-vms
-OOMScoreAdjust=-900
+OOMScoreAdjust=600
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 LimitNOFILE=1048576
 KillSignal=SIGTERM
 TimeoutStopSec=90

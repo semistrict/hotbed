@@ -300,6 +300,13 @@ func TestProvisionLinuxEndToEnd(t *testing.T) {
 	}
 
 	// Verify systemd units were written and started in order.
+	workerSlice, err := os.ReadFile(filepath.Join(env.unitDir, linuxWorkerSlice))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(workerSlice), "CPUWeight=1") || !strings.Contains(string(workerSlice), "IOWeight=1") {
+		t.Fatalf("unexpected %s:\n%s", linuxWorkerSlice, workerSlice)
+	}
 	workerUnit, err := os.ReadFile(filepath.Join(env.unitDir, linuxWorkerService))
 	if err != nil {
 		t.Fatal(err)

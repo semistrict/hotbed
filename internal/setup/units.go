@@ -7,6 +7,11 @@ import (
 	"github.com/semistrict/hotbed/internal/hostunit"
 )
 
+// SystemdWorkerSlice renders hotbedworker.slice for hotbed-worker.service.
+func SystemdWorkerSlice() string {
+	return hostunit.SystemdWorkerSlice()
+}
+
 // SystemdWorkerUnit renders the systemd unit file for hotbed-worker.service.
 func SystemdWorkerUnit(binaryPath, stateDir string) string {
 	return hostunit.SystemdWorkerUnit(binaryPath, stateDir)

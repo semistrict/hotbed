@@ -60,6 +60,9 @@ func TestReconcileManagedHostWritesAndReloadsOnlyOnChange(t *testing.T) {
 		"ReadWritePaths=/var/lib/cladefsd /mnt/cladefs0/cladefsd",
 		"User=root",
 		"Group=root",
+		"OOMScoreAdjust=600",
+		"IOSchedulingClass=best-effort",
+		"IOSchedulingPriority=7",
 		"CAP_SYS_ADMIN",
 		"CAP_SETUID",
 		"CAP_SETGID",
@@ -70,12 +73,32 @@ func TestReconcileManagedHostWritesAndReloadsOnlyOnChange(t *testing.T) {
 			t.Fatalf("machined.service missing %q:\n%s", want, machinedUnit)
 		}
 	}
+	for _, slice := range []string{"cladefs.slice", "hotbedworker.slice"} {
+		b, err := os.ReadFile(filepath.Join(unitDir, slice))
+		if err != nil {
+			t.Fatalf("read %s: %v", slice, err)
+		}
+		if !strings.Contains(string(b), "CPUWeight=1") || !strings.Contains(string(b), "IOWeight=1") {
+			t.Fatalf("%s missing low CPU/IO weights:\n%s", slice, b)
+		}
+	}
 	workerUnit, err := os.ReadFile(filepath.Join(unitDir, "hotbed-worker.service"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(workerUnit), "ExecStart=/usr/local/bin/hotbed serve /var/lib/hotbed/worker") {
-		t.Fatalf("unexpected worker unit:\n%s", workerUnit)
+	for _, want := range []string{
+		"Slice=hotbedworker.slice",
+		"ExecStart=/usr/local/bin/hotbed serve /var/lib/hotbed/worker",
+		"OOMScoreAdjust=800",
+		"Nice=10",
+		"IOSchedulingClass=best-effort",
+		"IOSchedulingPriority=7",
+		"CPUWeight=1",
+		"IOWeight=1",
+	} {
+		if !strings.Contains(string(workerUnit), want) {
+			t.Fatalf("worker unit missing %q:\n%s", want, workerUnit)
+		}
 	}
 
 	// Second identical run is a complete no-op (zero systemctl invocations).
