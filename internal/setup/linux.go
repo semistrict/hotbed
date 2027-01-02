@@ -31,6 +31,7 @@ import (
 
 const (
 	linuxWorkerService   = "hotbed-worker.service"
+	linuxWorkerSlice     = "hotbedworker.slice"
 	linuxMachinedService = "machined.service"
 	linuxCladefsSlice    = "cladefs.slice"
 	systemdUnitDir       = "/etc/systemd/system"
@@ -145,6 +146,11 @@ func Setup(ctx context.Context, o Options, hc *http.Client, check worker.Check) 
 
 	if err := ensureMachinedService(systemdUnitDir, o.Progress); err != nil {
 		return Result{}, err
+	}
+
+	workerSlicePath := filepath.Join(systemdUnitDir, linuxWorkerSlice)
+	if err := os.WriteFile(workerSlicePath, []byte(SystemdWorkerSlice()), 0o644); err != nil {
+		return Result{}, fmt.Errorf("write %s: %w", workerSlicePath, err)
 	}
 
 	servicePath := filepath.Join(systemdUnitDir, linuxWorkerService)

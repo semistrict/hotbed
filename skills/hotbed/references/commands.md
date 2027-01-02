@@ -316,6 +316,18 @@ Clear a node's draining/cordoned state so placement sends new work to it again.
 | --- | --- | --- |
 | `NODE` |  | Its host name or ID. |
 
+### `hotbed node stop-work NODE`
+
+Stop all active (running, queued, parked, or paused) commands on a node. Optionally cordon the node so no new work lands on it until uncordoned.
+
+*MCP tool: `node_stop-work` · waits (no short deadline)*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NODE` |  | Its host name or ID. |
+| `--comment` |  | Optional reason/comment recorded on each stopped command (and drain_reason if --cordon is set). |
+| `--cordon` |  | Also cordon the node so no new work lands on it until uncordoned. |
+
 ## `placements`
 
 ### `hotbed placements`

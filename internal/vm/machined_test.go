@@ -981,3 +981,39 @@ func TestMachinedCloseStopsConsolesCleanly(t *testing.T) {
 		t.Fatalf("remaining consoles after Close = %d, want 0", remaining)
 	}
 }
+
+func TestMachinedSetVMOOMScoreAdj(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	oomPath := filepath.Join(root, "proc", "4321", "oom_score_adj")
+	if err := os.MkdirAll(filepath.Dir(oomPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oomPath, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	linuxVMM := NewMachined(newFakeMachinedClient(), t.TempDir(), WithMachinedGOOS("linux"))
+	linuxVMM.fsRoot = root
+	linuxVMM.setVMOOMScoreAdj(4321)
+	if got, err := os.ReadFile(oomPath); err != nil || string(got) != "1000" {
+		t.Fatalf("oom_score_adj = (%q, %v), want 1000", string(got), err)
+	}
+
+	// Missing PID does not create a file.
+	linuxVMM.setVMOOMScoreAdj(9999)
+	if _, err := os.Stat(filepath.Join(root, "proc", "9999", "oom_score_adj")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected file created for missing pid: %v", err)
+	}
+
+	// Non-linux is a no-op.
+	if err := os.WriteFile(oomPath, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	darwinVMM := NewMachined(newFakeMachinedClient(), t.TempDir(), WithMachinedGOOS("darwin"))
+	darwinVMM.fsRoot = root
+	darwinVMM.setVMOOMScoreAdj(4321)
+	if got, err := os.ReadFile(oomPath); err != nil || string(got) != "0\n" {
+		t.Fatalf("darwin setVMOOMScoreAdj modified oom_score_adj to %q", string(got))
+	}
+}

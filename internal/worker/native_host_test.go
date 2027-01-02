@@ -499,3 +499,53 @@ func TestDisableNativeHostSuppressesHostRuntime(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeHostPriorityAndTaskpolicyWrap(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tp := filepath.Join(dir, "taskpolicy")
+	if err := os.WriteFile(tp, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotBin, gotArgs := wrapNativeHostWithTaskpolicy(tp, "/bin/sh", []string{"-c", "true"})
+	wantArgs := []string{"-c", "utility", "-d", "utility", "--", "/bin/sh", "-c", "true"}
+	if gotBin != tp || !slices.Equal(gotArgs, wantArgs) {
+		t.Fatalf("wrapNativeHostWithTaskpolicy = (%q, %v), want (%q, %v)", gotBin, gotArgs, tp, wantArgs)
+	}
+	if b, a := wrapNativeHostWithTaskpolicy(filepath.Join(dir, "missing"), "/bin/sh", []string{"-c", "true"}); b != "/bin/sh" || !slices.Equal(a, []string{"-c", "true"}) {
+		t.Fatalf("missing taskpolicy = (%q, %v), want passthrough", b, a)
+	}
+
+	// Verify a started native host command receives nice 19.
+	exec := newNativeHostExecutor()
+	defer exec.Close()
+	logPath := filepath.Join(dir, "cmd.log")
+	err := exec.Start(t.Context(), launch{
+		ref: cmdRef{unit: "native-prio", id: "native-prio"},
+		native: nativeHostSpec{
+			// Give lowerNativeHostProcessPriority time to apply before reading nice.
+			Argv:    []string{"sh", "-c", "sleep 0.1; ps -o ni= -p $$"},
+			Dir:     dir,
+			Env:     os.Environ(),
+			LogPath: logPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _ := exec.Status(t.Context(), cmdRef{unit: "native-prio"})
+		if st.Exited {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if !strings.Contains(string(raw), "19") {
+		t.Fatalf("native host command nice log = %q, want nice 19", string(raw))
+	}
+}

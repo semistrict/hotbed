@@ -541,7 +541,8 @@ base64 -d | tar x`): a run's output is for reading, and is cut at `--max-output`
   a peer address (`cladefs_peer_addr`) for that.
 - `hotbed node drain NODE [--to TARGET] [--reason TEXT] [--no-cordon]` cordons any node (bare-metal
   or cloud) so no new work is placed on it and live-migrates all active workspaces off it;
-  `hotbed node uncordon NODE` re-enables placement on it. `hotbed cloud destroy HOST` automatically
+  `hotbed node uncordon NODE` re-enables placement on it; `hotbed node stop-work NODE [--comment TEXT] [--cordon]`
+  cancels all active commands on a node immediately (and optionally cordons it). `hotbed cloud destroy HOST` automatically
   drains and live-migrates active workspaces before deleting the server (pass `--force` to destroy
   immediately without migrating).
 

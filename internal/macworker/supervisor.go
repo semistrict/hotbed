@@ -647,6 +647,9 @@ func (s *Supervisor) adoptMachined(watchCtx context.Context, poll time.Duration)
 		return nil, ""
 	}
 	rel := s.adoptedMachinedRelease(args)
+	if err := lowerProcessPriority(pid); err != nil && !errors.Is(err, syscall.ESRCH) {
+		s.Log.Debug("macworker: lower adopted machined priority", "pid", pid, "err", err)
+	}
 	c := watchAdopted(watchCtx, "machined", pid, pidPath, filepath.Join(s.Paths.Logs, "machined.log"), poll)
 	if sock := s.Paths.cladefsAppSocket(); sock != "" && strings.Contains(args, "--cladefs-socket "+sock) {
 		c.externalCladefs = true
@@ -692,6 +695,9 @@ func (s *Supervisor) adoptWorker(watchCtx context.Context, poll time.Duration) *
 	pid, _, ok := liveProcess(pidPath, s.Paths.Worker)
 	if !ok {
 		return nil
+	}
+	if err := lowerProcessPriority(pid); err != nil && !errors.Is(err, syscall.ESRCH) {
+		s.Log.Debug("macworker: lower adopted worker priority", "pid", pid, "err", err)
 	}
 	return watchAdopted(watchCtx, "worker", pid, pidPath, filepath.Join(s.Paths.Logs, "worker.log"), poll)
 }
@@ -759,7 +765,8 @@ func (s *Supervisor) start(_ context.Context, name, logPath, pidPath, bin string
 	fmt.Fprintf(log, "--- %s: starting %s %s\n", time.Now().UTC().Format(time.RFC3339), bin, strings.Join(args, " "))
 	// Not the daemon's context: the Supervisor stops it, with SIGTERM
 	// first, as the daemon stops.
-	cmd := exec.Command(bin, args...)
+	execBin, execArgs := wrapLowPriorityCommand(bin, args)
+	cmd := exec.Command(execBin, execArgs...)
 	if env != nil {
 		cmd.Env = append(os.Environ(), env...)
 	}
@@ -770,6 +777,9 @@ func (s *Supervisor) start(_ context.Context, name, logPath, pidPath, bin string
 	if err := cmd.Start(); err != nil {
 		log.Close()
 		return nil, err
+	}
+	if err := lowerProcessPriority(cmd.Process.Pid); err != nil && !errors.Is(err, syscall.ESRCH) {
+		s.Log.Debug("macworker: lower process priority", "process", name, "pid", cmd.Process.Pid, "err", err)
 	}
 	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600); err != nil {
 		s.Log.Warn("macworker: record a pid", "process", name, "err", err)

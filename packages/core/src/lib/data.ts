@@ -188,6 +188,18 @@ export function useUncordonNode() {
   });
 }
 
+/** Stop all active (running, queued, parked, or paused) commands on a node. */
+export function useStopNodeWork() {
+  const clients = useHotbedClients();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: { node: string; comment?: string; cordon?: boolean }) => clients.cluster.stopNodeWork(req),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["snapshot"] });
+    },
+  });
+}
+
 /**
  * Each node's series slot index (0..7) by join order, so web (`var(--series-N)`)
  * and mobile (`palette.series[i]`) assign identical stable colors to nodes.

@@ -253,17 +253,37 @@ func TestGuestExecutorSelfHealsMissingCPUSubtreeControl(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(machinedBase, "cgroup.controllers"), []byte("cpu memory\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate machined starting with only +memory delegated (missing +cpu).
+	// Simulate machined starting with only +memory delegated (missing +cpu) and
+	// default priority files on machined-vms.
 	if err := os.WriteFile(filepath.Join(machinedBase, "cgroup.subtree_control"), []byte("memory\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	for _, kv := range [][2]string{
+		{"cpu.weight", "100\n"},
+		{"cpu.idle", "0\n"},
+		{"io.weight", "default 100\n"},
+		{"io.prio.class", "no-change\n"},
+	} {
+		if err := os.WriteFile(filepath.Join(machinedBase, kv[0]), []byte(kv[1]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.WriteFile(filepath.Join(wsLeaf, "cgroup.procs"), []byte("9999\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	procRoot := t.TempDir()
+	procOOM := filepath.Join(procRoot, "9999", "oom_score_adj")
+	if err := os.MkdirAll(filepath.Dir(procOOM), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(procOOM, []byte("0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// Notice cpu.weight does NOT exist yet in wsLeaf.
 	ru := newGuestExecutor(t.Context(), &stubGuestRuntime{}, &fake.Units{}, 0, 0)
 	ru.cgroupRoot = cgRoot
 	ru.machinedCgroupBase = machinedBase
+	ru.procRoot = procRoot
 	t.Cleanup(ru.Close)
 
 	if err := ru.Start(t.Context(), launch{
@@ -278,5 +298,22 @@ func TestGuestExecutorSelfHealsMissingCPUSubtreeControl(t *testing.T) {
 	}
 	if string(gotSub) != "+cpu" {
 		t.Fatalf("cgroup.subtree_control = %q, want %q", string(gotSub), "+cpu")
+	}
+	if gotOOM, err := os.ReadFile(procOOM); err != nil || string(gotOOM) != "1000" {
+		t.Fatalf("VM oom_score_adj = (%q, %v), want 1000", string(gotOOM), err)
+	}
+	for _, kv := range [][2]string{
+		{"cpu.weight", "1"},
+		{"cpu.idle", "1"},
+		{"io.weight", "default 1"},
+		{"io.prio.class", "idle"},
+	} {
+		got, err := os.ReadFile(filepath.Join(machinedBase, kv[0]))
+		if err != nil {
+			t.Fatalf("read %s: %v", kv[0], err)
+		}
+		if string(got) != kv[1] {
+			t.Errorf("%s = %q, want %q", kv[0], string(got), kv[1])
+		}
 	}
 }

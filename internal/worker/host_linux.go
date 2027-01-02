@@ -10,16 +10,50 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/semistrict/hotbed/internal/bench"
+	"github.com/semistrict/hotbed/internal/hostunit"
 	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
 	"github.com/semistrict/hotbed/internal/vm"
 )
 
+const (
+	// linuxWorkerProcessNice lowers the worker daemon (and direct subprocesses
+	// like git, tar, zstd, and mkfs) below desktop apps (nice 0) while staying
+	// above nice 19 workloads so control-plane heartbeats and memory reclaim
+	// remain responsive.
+	linuxWorkerProcessNice = 10
+
+	ioprioWhoProcess = 1
+	ioprioClassShift = 13
+	ioprioClassBE    = 2
+	ioprioLowBEPrio  = 7
+)
+
+// lowerLinuxWorkerSelfPriority lowers the running worker process's own nice
+// value, I/O priority, and OOM score adjustment so both managed and unmanaged
+// Linux workers yield to desktop apps and are OOM-killed before them without
+// waiting for a systemd unit restart.
+func lowerLinuxWorkerSelfPriority() {
+	if err := unix.Setpriority(unix.PRIO_PROCESS, 0, linuxWorkerProcessNice); err != nil {
+		slog.Warn("lower worker process nice", "nice", linuxWorkerProcessNice, "err", err)
+	}
+	ioprio := (ioprioClassBE << ioprioClassShift) | ioprioLowBEPrio
+	if _, _, errno := unix.Syscall(unix.SYS_IOPRIO_SET, uintptr(ioprioWhoProcess), 0, uintptr(ioprio)); errno != 0 {
+		slog.Warn("lower worker process io priority", "err", errno)
+	}
+	if err := writeExistingCgroupFile("/proc/self/oom_score_adj", strconv.Itoa(hostunit.WorkerOOMScoreAdjust)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("set worker process oom_score_adj", "score", hostunit.WorkerOOMScoreAdjust, "err", err)
+	}
+}
+
 // prepareHost readies a Linux machine for the worker's commands: their
 // slice, its priority and its memory bound, and the measurements'
 // isolation.
 func prepareHost(ctx context.Context, h hostPrep) error {
+	lowerLinuxWorkerSelfPriority()
 	// Ensure workspace commands (via the command user's kvm supplementary group)
 	// can open /dev/userfaultfd read-write on Linux hosts, matching Firecracker
 	// guests (cmd/hotbed-guestd/devperms.go) and persisting across reboots.
@@ -38,6 +72,32 @@ func prepareHost(ctx context.Context, h hostPrep) error {
 	}
 	if err := unit.SetProperties(ctx, h.workSlice, "CPUWeight=idle", "IOWeight=1"); err != nil {
 		return fmt.Errorf("set work slice %s priority: %w", h.workSlice, err)
+	}
+	// Best-effort systemd-oomd pressure threshold below desktop user@.service's
+	// 50% so systemd-oomd kills hotbed workloads before desktop apps.
+	if err := unit.SetProperties(ctx, h.workSlice, "ManagedOOMMemoryPressure=kill", "ManagedOOMMemoryPressureLimit=30%"); err != nil {
+		slog.Debug("set work slice managed OOM pressure", "slice", h.workSlice, "err", err)
+	}
+	applyCgroupIdleIOPrio(filepath.Join("/sys/fs/cgroup", unit.SliceDir(h.workSlice)))
+	// Lower live cladefs.slice and hotbedworker.slice priorities immediately
+	// (even when machined.service defers restart because VMs are live), and
+	// update live machined oom_score_adj from legacy -900 to +600 so machined
+	// is OOM-killed before desktop apps (0..300) while still after VMs (+1000).
+	for _, slice := range []string{hostunit.DefaultCladefsSlice, hostunit.DefaultWorkerSlice} {
+		cgDir := filepath.Join("/sys/fs/cgroup", unit.SliceDir(slice))
+		if _, err := os.Stat(cgDir); err == nil {
+			if err := unit.SetProperties(ctx, slice, "CPUWeight=1", "IOWeight=1"); err != nil {
+				slog.Warn("set daemon slice priority", "slice", slice, "err", err)
+			}
+			if slice == hostunit.DefaultWorkerSlice {
+				if err := unit.SetProperties(ctx, slice, "ManagedOOMMemoryPressure=kill", "ManagedOOMMemoryPressureLimit=40%"); err != nil {
+					slog.Debug("set worker slice managed OOM pressure", "slice", slice, "err", err)
+				}
+			}
+			if slice == hostunit.DefaultCladefsSlice {
+				setCgroupTreeOOMScoreAdj("/proc", cgDir, hostunit.MachinedOOMScoreAdjust)
+			}
+		}
 	}
 	// Bound what the commands take together, base builds and work alike,
 	// leaving the host room to stay up (board 9128). On zram hosts, swap
@@ -137,13 +197,7 @@ func boundMachinedCgroup(cgroupBase string, backstop unit.Backstop) error {
 			return fmt.Errorf("write %s=%s: %w", p, kv[1], err)
 		}
 	}
-	// Best-effort low CPU/IO priority matching CPUWeight=idle / IOWeight=1.
-	for _, kv := range [][2]string{{"cpu.weight", "1"}, {"io.weight", "default 1"}} {
-		p := filepath.Join(cgroupBase, kv[0])
-		if err := os.WriteFile(p, []byte(kv[1]), 0o644); err != nil && !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("set machined VM cgroup priority", "path", p, "value", kv[1], "err", err)
-		}
-	}
+	applyMachinedCgroupPriority(cgroupBase)
 	// Delegate cpu (and best-effort io) into machined's per-VM cgroup leaves so
 	// competing VMs share CPU fairly by cgroup cpu.weight rather than flatly per
 	// vCPU thread (board 20514).

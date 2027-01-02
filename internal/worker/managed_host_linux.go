@@ -91,6 +91,14 @@ func reconcileManagedHostWith(
 		slog.Info("reconciled managed systemd slice", "path", slicePath)
 	}
 
+	workerSlicePath := filepath.Join(env.unitDir, hostunit.DefaultWorkerSlice)
+	if changed, err := writeFileIfChanged(workerSlicePath, []byte(hostunit.SystemdWorkerSlice()), 0o644); err != nil {
+		return fmt.Errorf("reconcile %s: %w", workerSlicePath, err)
+	} else if changed {
+		daemonReload = true
+		slog.Info("reconciled managed worker slice", "path", workerSlicePath)
+	}
+
 	machinedUnit := hostunit.SystemdMachinedUnit(hostunit.MachinedUnitOptions{
 		Binary:        cladefsdBin,
 		Helper:        fcBin,
